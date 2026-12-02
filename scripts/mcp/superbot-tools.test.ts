@@ -492,3 +492,72 @@ test("resolveAntigravityMcpServers attaches superbot-tools with turn chat contex
     "/home/mydum/.config/darkfactory/gemini-api.env",
   );
 });
+
+test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and reads mirrored radars when enabled", async (t) => {
+  const blockedDispatcher = createSuperbotDispatcher({
+    env: { ENABLE_SECOND_BRAIN: "0" },
+  });
+  assert.equal(
+    blockedDispatcher
+      .listTools()
+      .some((tool) => tool.name === "read_second_brain_radar"),
+    false,
+  );
+  const blocked = await blockedDispatcher.callTool("read_second_brain_radar", {
+    topic: "contests",
+  });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /ENABLE_SECOND_BRAIN/u);
+
+  const dir = makeScratchDir(t, "second-brain-radars-");
+  mkdirSync(join(dir, "radars"), { recursive: true });
+  writeFileSync(join(dir, "MOC.md"), "# Second Brain MOC\n99 sources\n");
+  writeFileSync(
+    join(dir, "radars", "contests-and-opportunities.md"),
+    "# Contests\n- CayleyPy Rapaport M2\n",
+  );
+  const northStar = join(dir, "NORTH_STAR.md");
+  writeFileSync(northStar, "# NORTH STAR\nRLVR x Agents x Inference\n");
+
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_DIR: dir,
+      NORTH_STAR_FILE: northStar,
+    },
+  });
+  const enabledTools = dispatcher.listTools();
+  assert.ok(enabledTools.some((tool) => tool.name === "query_second_brain"));
+  assert.ok(
+    enabledTools.some((tool) => tool.name === "read_second_brain_radar"),
+  );
+  for (const tool of enabledTools) {
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(tool), "utf8") < 1000,
+      `tool ${tool.name} schema must stay <1000 bytes`,
+    );
+  }
+
+  const contestsRes = await dispatcher.callTool("read_second_brain_radar", {
+    topic: "contests",
+  });
+  assert.equal(contestsRes.isError, undefined);
+  const contestsJson = JSON.parse(contestsRes.content[0].text) as {
+    topic: string;
+    content: string;
+  };
+  assert.equal(contestsJson.topic, "contests");
+  assert.match(contestsJson.content, /CayleyPy Rapaport M2/u);
+
+  const nsRes = await dispatcher.callTool("read_second_brain_radar", {
+    topic: "north_star",
+  });
+  assert.equal(nsRes.isError, undefined);
+  assert.match(nsRes.content[0].text, /RLVR x Agents x Inference/u);
+
+  const badTopic = await dispatcher.callTool("read_second_brain_radar", {
+    topic: "../../etc/passwd",
+  });
+  assert.equal(badTopic.isError, true);
+  assert.match(badTopic.content[0].text, /Unknown topic/u);
+});

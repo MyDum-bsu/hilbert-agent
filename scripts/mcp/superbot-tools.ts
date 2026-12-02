@@ -5,6 +5,7 @@
 //   - react_emoji        (Telegram setMessageReaction)
 //   - web_search         (Gemini Google Search grounding -> zero-key DDG/Wikipedia fallback)
 //   - query_second_brain (STRICTLY gated behind ENABLE_SECOND_BRAIN=1; tg-vault search)
+//   - read_second_brain_radar (STRICTLY gated behind ENABLE_SECOND_BRAIN=1; reads mirrored Second Brain radars & MOC)
 //
 // Security:
 //   - Zero secrets passed through ACP JSON-RPC; loads local IVA_ENV_FILE / .env / GEMINI_API_ENV_FILE.
@@ -1218,6 +1219,71 @@ async function handleQuerySecondBrain(
   });
 }
 
+const DEFAULT_SECOND_BRAIN_DIR = "/home/mydum/darkfactory-hub/second-brain";
+const DEFAULT_NORTH_STAR_FILE = "/home/mydum/darkfactory-hub/NORTH_STAR.md";
+const MAX_RADAR_CHARS = 16_000;
+
+const RADAR_TOPICS: Readonly<Record<string, string>> = {
+  moc: "MOC.md",
+  contests: "radars/contests-and-opportunities.md",
+  vacancies: "radars/vacancies-and-skills.md",
+  repos: "radars/top-repos-and-tools.md",
+  north_star: "__NORTH_STAR__",
+};
+
+function handleReadSecondBrainRadar(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  if (!isSecondBrainEnabled(env)) {
+    return errResult(
+      "read_second_brain_radar is disabled (ENABLE_SECOND_BRAIN!=1)",
+    );
+  }
+  const topic =
+    typeof args.topic === "string" ? args.topic.trim().toLowerCase() : "moc";
+  const rel = RADAR_TOPICS[topic];
+  if (!rel) {
+    return errResult(
+      `Unknown topic "${topic}". Allowed: ${Object.keys(RADAR_TOPICS).join(", ")}`,
+    );
+  }
+
+  const baseDir = resolve(
+    (env.SECOND_BRAIN_DIR ?? DEFAULT_SECOND_BRAIN_DIR).trim() ||
+      DEFAULT_SECOND_BRAIN_DIR,
+  );
+  const targetPath =
+    rel === "__NORTH_STAR__"
+      ? resolve(
+          (env.NORTH_STAR_FILE ?? DEFAULT_NORTH_STAR_FILE).trim() ||
+            DEFAULT_NORTH_STAR_FILE,
+        )
+      : resolve(baseDir, rel);
+
+  if (
+    rel !== "__NORTH_STAR__" &&
+    targetPath !== baseDir &&
+    !targetPath.startsWith(`${baseDir}/`)
+  ) {
+    return errResult("Invalid radar path");
+  }
+  if (!existsSync(targetPath)) {
+    return errResult(`Second Brain file not found for topic "${topic}"`);
+  }
+
+  const raw = readFileSync(targetPath, "utf8").trim();
+  const capped =
+    raw.length > MAX_RADAR_CHARS
+      ? `${raw.slice(0, MAX_RADAR_CHARS)}\n…[truncated]`
+      : raw;
+  return okResult({
+    topic,
+    path: targetPath,
+    content: sanitizeInbound(capped).text,
+  });
+}
+
 const BASE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "send_voice_reply",
@@ -1294,22 +1360,39 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const SECOND_BRAIN_TOOL: McpToolDefinition = {
-  name: "query_second_brain",
-  description:
-    "Query Dmitry's Second Brain Telegram knowledge vault (tg-vault hybrid search).",
-  inputSchema: {
-    type: "object",
-    properties: {
-      query: { type: "string" },
-      limit: { type: "integer" },
-      mode: { type: "string", enum: ["hybrid", "fts"] },
-      source: { type: "string" },
-      kind: { type: "string", enum: ["post", "card", "idea", "comment"] },
+const SECOND_BRAIN_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "query_second_brain",
+    description:
+      "Query Dmitry's Second Brain Telegram knowledge vault (tg-vault hybrid search).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        limit: { type: "integer" },
+        mode: { type: "string", enum: ["hybrid", "fts"] },
+        source: { type: "string" },
+        kind: { type: "string", enum: ["post", "card", "idea", "comment"] },
+      },
+      required: ["query"],
     },
-    required: ["query"],
   },
-};
+  {
+    name: "read_second_brain_radar",
+    description:
+      "Read Dmitry's mirrored Second Brain MOC, radars (contests, vacancies, repos), or NORTH_STAR.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        topic: {
+          type: "string",
+          enum: ["moc", "contests", "vacancies", "repos", "north_star"],
+        },
+      },
+      required: ["topic"],
+    },
+  },
+];
 
 export function createSuperbotDispatcher(
   deps: SuperbotToolsDeps = {},
@@ -1330,7 +1413,7 @@ export function createSuperbotDispatcher(
   return {
     listTools(): readonly McpToolDefinition[] {
       return isSecondBrainEnabled(env)
-        ? [...BASE_TOOLS, SECOND_BRAIN_TOOL]
+        ? [...BASE_TOOLS, ...SECOND_BRAIN_TOOLS]
         : [...BASE_TOOLS];
     },
 
@@ -1355,6 +1438,8 @@ export function createSuperbotDispatcher(
             return await handleWebSearch(args, { env, fetchImpl });
           case "query_second_brain":
             return await handleQuerySecondBrain(args, { env, execFileImpl });
+          case "read_second_brain_radar":
+            return handleReadSecondBrainRadar(args, env);
           default:
             return errResult(`Unknown tool: ${name}`);
         }

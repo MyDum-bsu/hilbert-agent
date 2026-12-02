@@ -830,6 +830,9 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
 export function makeTextModel(options: {
   model?: string;
   sessionId?: string;
+  chatId?: string;
+  threadId?: string;
+  messageId?: string;
   chatModelSeesImages: ImageCapability;
   // Чей шаг ведёт модель: расход компактации eve уходит в usage.jsonl под этим ходом.
   usage?: UsageLabel;
@@ -839,6 +842,11 @@ export function makeTextModel(options: {
       options.model ?? providerConfig.textModel,
       options.sessionId,
       options.usage,
+      {
+        chatId: options.chatId,
+        threadId: options.threadId,
+        messageId: options.messageId,
+      },
     ),
     middleware: [
       repeatGuardMiddleware,
@@ -911,30 +919,97 @@ function antigravityPermissions(env: NodeJS.ProcessEnv): AcpPermissionProfile {
   return "autonomous";
 }
 
-async function resolveAntigravityMcpServers(
+export type AntigravityTurnContext = {
+  readonly chatId?: string;
+  readonly threadId?: string;
+  readonly messageId?: string;
+};
+
+const SUPERBOT_FORWARDED_NONSECRET_ENV = [
+  "IVA_ENV_FILE",
+  "ENABLE_SECOND_BRAIN",
+  "SUPERBOT_TTS_VENV",
+  "SUPERBOT_TTS_BIN",
+  "SUPERBOT_TTS_VOICE",
+  "GEMINI_API_ENV_FILE",
+  "IMAGE_GEN_MODEL",
+  "TTS_GEMINI_MODEL",
+  "TTS_GEMINI_VOICE",
+  "WEB_SEARCH_GEMINI_MODEL",
+  "SECOND_BRAIN_HOST",
+  "SECOND_BRAIN_BIN",
+  "SECOND_BRAIN_REMOTE_BIN",
+] as const;
+
+export async function resolveAntigravityMcpServers(
   env: NodeJS.ProcessEnv,
+  turnContext: AntigravityTurnContext = {},
 ): Promise<AcpMcpServer[]> {
   const specs: AcpMcpServer[] = [];
   const root = process.cwd();
   const data = resolve(root, dataDir());
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
   const vault = resolve(root, rawVault || "vault");
+  const envFile = (env.IVA_ENV_FILE ?? "").trim();
+  const chatId = (turnContext.chatId ?? env.IVA_CHAT_ID ?? "").trim();
+  const threadId = (turnContext.threadId ?? env.IVA_THREAD_ID ?? "").trim();
+  const messageId = (turnContext.messageId ?? env.IVA_MESSAGE_ID ?? "").trim();
+
+  const sharedLocatorEnv = (): Array<{ name: string; value: string }> => {
+    const entries: Array<{ name: string; value: string }> = [
+      { name: "IVA_ROOT", value: root },
+      { name: "ASSISTANT_DATA_DIR", value: data },
+      { name: "ASSISTANT_VAULT_DIR", value: vault },
+    ];
+    if (envFile) entries.push({ name: "IVA_ENV_FILE", value: envFile });
+    if (chatId) entries.push({ name: "IVA_CHAT_ID", value: chatId });
+    if (threadId) entries.push({ name: "IVA_THREAD_ID", value: threadId });
+    if (messageId) entries.push({ name: "IVA_MESSAGE_ID", value: messageId });
+    return entries;
+  };
+
   const bridgeScript = join(
     root,
     "scripts",
     ["iva-acp-tools-mcp", "ts"].join("."),
   );
   if (existsSync(bridgeScript)) {
-    const bridgeEnv: Array<{ name: string; value: string }> = [
-      { name: "IVA_ROOT", value: root },
-      { name: "ASSISTANT_DATA_DIR", value: data },
-      { name: "ASSISTANT_VAULT_DIR", value: vault },
-    ];
     specs.push({
       name: "iva-tools",
       command: process.execPath,
       args: [bridgeScript],
-      env: bridgeEnv,
+      env: sharedLocatorEnv(),
+    });
+  }
+
+  const superbotFlag = (env.SUPERBOT_TOOLS_ENABLED ?? "1").trim().toLowerCase();
+  const superbotEnabled =
+    superbotFlag !== "0" && superbotFlag !== "false" && superbotFlag !== "off";
+  const superbotScript = join(
+    root,
+    "scripts",
+    "mcp",
+    ["superbot-tools", "ts"].join("."),
+  );
+  if (superbotEnabled && existsSync(superbotScript)) {
+    const superbotEnv = sharedLocatorEnv();
+    const seen = new Set(superbotEnv.map((e) => e.name));
+    for (const key of SUPERBOT_FORWARDED_NONSECRET_ENV) {
+      if (seen.has(key)) continue;
+      const val = (env[key] ?? "").trim();
+      if (val) {
+        superbotEnv.push({ name: key, value: val });
+        seen.add(key);
+      }
+    }
+    if (!seen.has("ENABLE_SECOND_BRAIN")) {
+      superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: "0" });
+    }
+    specs.push({
+      name: "superbot-tools",
+      command: process.execPath,
+      args: [superbotScript],
+      env: superbotEnv,
     });
   }
   try {
@@ -989,6 +1064,7 @@ export function makeAntigravityModel(
     sessionId?: string;
     env?: NodeJS.ProcessEnv;
     withTools?: boolean;
+    turnContext?: AntigravityTurnContext;
   } = {},
 ) {
   const env = options.env ?? process.env;
@@ -1005,7 +1081,7 @@ export function makeAntigravityModel(
     mcpServers:
       options.withTools === false
         ? []
-        : () => resolveAntigravityMcpServers(env),
+        : () => resolveAntigravityMcpServers(env, options.turnContext),
   });
 }
 
@@ -1013,6 +1089,7 @@ function makeBareTextModel(
   model: string,
   sessionId?: string,
   usage?: UsageLabel,
+  turnContext?: AntigravityTurnContext,
 ) {
   // Codex-подписка говорит на Responses API — отдельная модель-фабрика (@ai-sdk/openai).
   // Claude-подписка — тоже своя модель: рукописная LanguageModelV4 поверх Claude Code CLI
@@ -1027,7 +1104,7 @@ function makeBareTextModel(
       attemptMiddleware: modelFirstChunkDeadlineMiddleware,
     });
   if (providerName === "antigravity")
-    return makeAntigravityModel(model, { sessionId });
+    return makeAntigravityModel(model, { sessionId, turnContext });
   if (providerName === "opencode")
     return makeOpenCodeModel(
       model,

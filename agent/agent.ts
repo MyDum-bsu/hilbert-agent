@@ -19,6 +19,37 @@ import { stepUsageLabel } from "./lib/usage-tap.js";
 import { compactionThresholdPercent } from "./lib/compaction.js";
 import { chatModelSeesImages } from "./vision.js";
 
+function extractTurnChatContext(
+  ctx: Parameters<typeof usesHelperModel>[0],
+): {
+  readonly chatId?: string;
+  readonly threadId?: string;
+  readonly messageId?: string;
+} {
+  const attrs =
+    ctx?.session?.auth?.current?.attributes ??
+    ctx?.session?.auth?.initiator?.attributes;
+  if (!attrs || typeof attrs !== "object") return {};
+  const chatId =
+    typeof attrs.chat_id === "string" && attrs.chat_id.trim()
+      ? attrs.chat_id.trim()
+      : undefined;
+  const threadId =
+    typeof attrs.message_thread_id === "string" &&
+    attrs.message_thread_id.trim()
+      ? attrs.message_thread_id.trim()
+      : undefined;
+  const messageId =
+    typeof attrs.message_id === "string" && attrs.message_id.trim()
+      ? attrs.message_id.trim()
+      : undefined;
+  return {
+    ...(chatId ? { chatId } : {}),
+    ...(threadId ? { threadId } : {}),
+    ...(messageId ? { messageId } : {}),
+  };
+}
+
 export function stepModelChoice(
   ctx: Parameters<typeof usesHelperModel>[0] & { session: { id: string } },
 ) {
@@ -35,12 +66,14 @@ export function stepModelChoice(
           claudeContextWindow(model),
         )
       : cfg.contextWindow;
+  const turnChat = extractTurnChatContext(ctx);
   return Object.freeze({
     provider: providerName,
     model,
     contextWindow,
     seesImages: () => chatModelSeesImages(model),
     sessionId: ctx.session.id,
+    ...turnChat,
   });
 }
 

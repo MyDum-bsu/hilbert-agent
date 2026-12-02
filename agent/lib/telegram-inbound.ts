@@ -7,7 +7,20 @@
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
 import { tr } from "./i18n.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
-import { allowedTelegramUsers } from "./telegram-allowlist.ts";
+import {
+  allowedTelegramGroups,
+  allowedTelegramUsers,
+  isOwnerOnlyTelegramCommand,
+  isTelegramAccessAllowed,
+} from "./telegram-allowlist.ts";
+import {
+  formatGroupSenderIdentity,
+  formatGroupSenderTag,
+  isGroupPassiveLogEnabled,
+  logPassiveGroupMessage,
+  readRecentPassiveGroupContext,
+  type GroupSenderInfo,
+} from "./telegram-group-passive.ts";
 import {
   inboundTruncationNotice,
   injectionWarning,
@@ -503,13 +516,14 @@ function carrierTextEntries(
   text: string,
   label: string | null,
   raw: TelegramRawMessage,
+  dailyTag = "[text]",
 ): CarrierTextEntries {
   const userText = text.trim();
   if (!userText) return { entries: [], flagged: false };
   const labelled = label === null ? userText : `${label}\n${userText}`;
   const dailyText = dailyMessageText(userText, raw);
   const dailyPath = appendDaily(
-    "[text]",
+    dailyTag,
     label === null ? dailyText : `${label}\n${dailyText}`,
   );
   const sanitized = sanitizeInbound(labelled);
@@ -518,6 +532,33 @@ function carrierTextEntries(
     entries: gatedTextEntries(sanitized, dailyPath),
     flagged: flagged && (sanitized.blocked || sanitized.text !== labelled),
   };
+}
+
+function senderInfoOf(
+  message: TelegramInboundMessage,
+  raw: TelegramRawMessage,
+): GroupSenderInfo | undefined {
+  const rawFrom = asRecord(raw.from);
+  if (rawFrom) {
+    return {
+      id: asScalarText(rawFrom.id) || message.from?.id,
+      isBot: rawFrom.is_bot === true || message.from?.isBot === true,
+      username: rawFrom.username ?? message.from?.username,
+      first_name: rawFrom.first_name,
+      last_name: rawFrom.last_name,
+    };
+  }
+  return message.from;
+}
+
+function hasOwnerOnlyCommand(
+  readings: readonly TelegramMessageTextReading[],
+): boolean {
+  return readings.some(
+    (reading) =>
+      isOwnerOnlyTelegramCommand(reading.text) ||
+      isOwnerOnlyTelegramCommand(reading.caption),
+  );
 }
 
 async function richMediaEntries(
@@ -560,9 +601,19 @@ export async function runTelegramInbound(
   // пишут швы снаружи — acceptance-обёртка, Gate, Outbox, старт хода.
   traceInboundReceived(message);
 
-  // 1. Allowlist — главный барьер доступа.
+  // 1. Allowlist — главный барьер доступа (DM строго по TELEGRAM_ALLOWED_USER_IDS;
+  //    группы — по TELEGRAM_ALLOWED_GROUP_IDS с fail-closed для не перечисленных).
   const allowed = allowedTelegramUsers();
-  if (allowed.size === 0 || !userId || !allowed.has(userId)) {
+  const allowedGroups = allowedTelegramGroups();
+  const access = isTelegramAccessAllowed({
+    userId,
+    isBot: message.from?.isBot,
+    chatType: message.chat.type,
+    chatId: message.chat.id,
+    allowedUsers: allowed,
+    allowedGroups,
+  });
+  if (!access.allowed) {
     await noAccessNote(message, effects, allowed.size === 0);
     return null; // дропаем апдейт
   }
@@ -575,6 +626,11 @@ export async function runTelegramInbound(
       ? readTelegramMessageText(partRaw, message.text, message.caption)
       : readTelegramMessageText(partRaw),
   );
+  // Админ-команды (/model, /settings, /plugins, /auth, /reset, /update, /stop и т.д.)
+  // строго для владельцев (TELEGRAM_ALLOWED_USER_IDS), даже в разрешённой группе.
+  if (!access.isOwner && hasOwnerOnlyCommand(readings)) {
+    return null;
+  }
   const singleReading = partsRaw.length === 1 ? readings[0] : null;
   const carrierReading =
     singleReading ??
@@ -620,6 +676,21 @@ export async function runTelegramInbound(
             : shouldDispatch(partMessage, effects.botUsername);
         });
   if (!shouldDispatchAny) {
+    if (access.isAllowedGroup && isGroupPassiveLogEnabled()) {
+      for (const [partIndex, partRaw] of partsRaw.entries()) {
+        const passiveText = (
+          readings[partIndex].text || readings[partIndex].caption
+        ).trim();
+        if (!passiveText) continue;
+        logPassiveGroupMessage({
+          chatType: message.chat.type,
+          chatId: message.chat.id,
+          from: senderInfoOf(message, partRaw),
+          text: passiveText,
+          allowedGroups,
+        });
+      }
+    }
     await unreadableNotes(message, effects, partsRaw, readings);
     return null;
   }
@@ -687,6 +758,19 @@ export async function runTelegramInbound(
   // bounded and attributed. Foreign quotes stay untrusted; the bot ID is the
   // numeric identity in this installation's Bot API token, never a username.
   const preContext = [...operationalPreContext];
+  const groupSender = access.isAllowedGroup
+    ? senderInfoOf(message, raw)
+    : undefined;
+  const dailyTag = access.isAllowedGroup
+    ? `[group:${formatGroupSenderTag(groupSender)}]`
+    : "[text]";
+  if (access.isAllowedGroup) {
+    if (isGroupPassiveLogEnabled()) {
+      const recentGroupContext = readRecentPassiveGroupContext();
+      if (recentGroupContext !== null) preContext.push(recentGroupContext);
+    }
+    preContext.push(formatGroupSenderIdentity(groupSender));
+  }
   const replyContext = buildTelegramReplyContext(
     raw,
     sanitizeInbound,
@@ -720,7 +804,7 @@ export async function runTelegramInbound(
     const cmd = cmdText.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
     const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
     if (cmd === "/task") {
-      appendDaily("[text]", dailyMessageText(cmdText, raw));
+      appendDaily(dailyTag, dailyMessageText(cmdText, raw));
       await effects.startTyping();
       return withPre({
         auth: buildAuth(message),
@@ -735,7 +819,7 @@ export async function runTelegramInbound(
       });
     }
     if (cmd === "/tasks") {
-      appendDaily("[text]", dailyMessageText(cmdText, raw));
+      appendDaily(dailyTag, dailyMessageText(cmdText, raw));
       await effects.startTyping();
       return withPre({
         auth: buildAuth(message),
@@ -748,7 +832,7 @@ export async function runTelegramInbound(
       });
     }
     if (cmd === "/digest") {
-      appendDaily("[text]", dailyMessageText(cmdText, raw));
+      appendDaily(dailyTag, dailyMessageText(cmdText, raw));
       await effects.startTyping();
       return withPre({
         auth: buildAuth(message),
@@ -766,6 +850,7 @@ export async function runTelegramInbound(
       singleReading.text,
       forwardLabel(raw),
       raw,
+      dailyTag,
     );
     return withPre({
       auth: buildAuth(message),
@@ -799,7 +884,12 @@ export async function runTelegramInbound(
   // 3. Текст → daily (у тапа — короткая цитата) + полный inbound security-гейт.
   if (partsRaw.length === 1) {
     const label = forwardLabel(raw);
-    const carrier = carrierTextEntries(singleReading?.text ?? "", label, raw);
+    const carrier = carrierTextEntries(
+      singleReading?.text ?? "",
+      label,
+      raw,
+      dailyTag,
+    );
 
     await effects.startTyping();
 
@@ -818,7 +908,9 @@ export async function runTelegramInbound(
     const reading = readings[partIndex];
     const label = forwardLabel(partRaw);
     if (reading.rich) {
-      context.push(...carrierTextEntries(reading.text, label, partRaw).entries);
+      context.push(
+        ...carrierTextEntries(reading.text, label, partRaw, dailyTag).entries,
+      );
       context.push(...(await richMediaEntries(effects, reading.rich)));
       continue;
     }
@@ -840,7 +932,7 @@ export async function runTelegramInbound(
       await unreadableNote(message, effects, [partRaw], [reading]); // как у одиночного
       continue;
     }
-    const carrier = carrierTextEntries(userText, label, partRaw);
+    const carrier = carrierTextEntries(userText, label, partRaw, dailyTag);
     const carrierText = carrierReading.text.trim();
     // Пересланная часть не «чистый носитель»: eve донесёт её текст без метки,
     // поэтому помеченную запись отдаём контекстом даже на нулевой части.

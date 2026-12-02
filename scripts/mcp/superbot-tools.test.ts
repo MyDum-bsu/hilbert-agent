@@ -1,0 +1,494 @@
+/* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  SUPERBOT_SERVER_NAME,
+  createSuperbotDispatcher,
+  handleSuperbotMcpLine,
+  isSecondBrainEnabled,
+  loadSuperbotEnv,
+  type ExecFileLike,
+} from "./superbot-tools.ts";
+import { resolveAntigravityMcpServers } from "../../agent/provider.ts";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL("../../", import.meta.url)));
+
+function fetchUrlText(input: string | URL | Request): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
+function bodyText(body: RequestInit["body"]): string {
+  return typeof body === "string" ? body : "";
+}
+
+function makeScratchDir(t: TestContext, prefix: string): string {
+  const base = join(REPO_ROOT, ".scratch");
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(join(base, prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("MCP handshake lists compact tools (<1000 bytes each) and hides/blocks query_second_brain when ENABLE_SECOND_BRAIN!=1", async () => {
+  const dispatcher = createSuperbotDispatcher({
+    env: { ENABLE_SECOND_BRAIN: "0" },
+  });
+
+  const init = await handleSuperbotMcpLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2024-11-05" },
+    }),
+    dispatcher,
+  );
+  assert.ok(init && "result" in init);
+  assert.equal(
+    (init.result as { serverInfo: { name: string } }).serverInfo.name,
+    SUPERBOT_SERVER_NAME,
+  );
+
+  // Notification produces null
+  assert.equal(
+    await handleSuperbotMcpLine(
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      dispatcher,
+    ),
+    null,
+  );
+
+  const list = await handleSuperbotMcpLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    dispatcher,
+  );
+  assert.ok(list && "result" in list);
+  const tools = (list.result as { tools: Array<{ name: string }> }).tools;
+  assert.deepEqual(
+    tools.map((t) => t.name),
+    [
+      "send_voice_reply",
+      "generate_image",
+      "send_gif",
+      "react_emoji",
+      "web_search",
+    ],
+  );
+  for (const tool of tools) {
+    const bytes = Buffer.byteLength(JSON.stringify(tool), "utf8");
+    assert.ok(
+      bytes < 1000,
+      `tool ${tool.name} schema must stay <1000 bytes for eager ACP loading (got ${bytes})`,
+    );
+  }
+
+  // Hard reject even if called directly when disabled
+  const callDisabled = await handleSuperbotMcpLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "query_second_brain", arguments: { query: "test" } },
+    }),
+    dispatcher,
+  );
+  assert.ok(callDisabled && "result" in callDisabled);
+  const result = callDisabled.result as {
+    isError?: boolean;
+    content: Array<{ text: string }>;
+  };
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /ENABLE_SECOND_BRAIN/u);
+  assert.equal(isSecondBrainEnabled({}), false);
+  assert.equal(isSecondBrainEnabled({ ENABLE_SECOND_BRAIN: "0" }), false);
+  assert.equal(isSecondBrainEnabled({ ENABLE_SECOND_BRAIN: "1" }), true);
+});
+
+test("query_second_brain works only when ENABLE_SECOND_BRAIN=1 and safely escapes SSH queries", async () => {
+  const execCalls: Array<{ file: string; args: readonly string[] }> = [];
+  const execFileImpl: ExecFileLike = (file, args) => {
+    execCalls.push({ file, args });
+    return Promise.resolve({
+      stdout: JSON.stringify({ query: "rag", count: 1, hits: [{ title: "RAG" }] }),
+      stderr: "",
+    });
+  };
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_HOST: "cloud-worker",
+    },
+    execFileImpl,
+  });
+
+  const names = dispatcher.listTools().map((t) => t.name);
+  assert.ok(names.includes("query_second_brain"));
+
+  const res = await dispatcher.callTool("query_second_brain", {
+    query: "rag'; rm -rf / #",
+    limit: 5,
+    mode: "fts",
+  });
+  assert.equal(res.isError, undefined);
+  assert.equal(execCalls.length, 1);
+  assert.equal(execCalls[0].file, "ssh");
+  const remoteCmd = execCalls[0].args[execCalls[0].args.length - 1];
+  assert.ok(
+    remoteCmd.includes("'rag'\\''; rm -rf / #'"),
+    `expected strict POSIX single-quote escaping, got: ${remoteCmd}`,
+  );
+});
+
+test("send_voice_reply synthesizes via edge-tts + ffmpeg into scratchDir, sends Telegram sendVoice, and cleans up", async (t) => {
+  const scratchDir = makeScratchDir(t, "superbot-tts-");
+  const fakeBinDir = makeScratchDir(t, "superbot-bins-");
+  const fakeEdge = join(fakeBinDir, "edge-tts");
+  const fakeFfmpeg = join(fakeBinDir, "ffmpeg");
+  writeFileSync(fakeEdge, "#!/bin/sh\nexit 0\n");
+  writeFileSync(fakeFfmpeg, "#!/bin/sh\nexit 0\n");
+  chmodSync(fakeEdge, 0o755);
+  chmodSync(fakeFfmpeg, 0o755);
+
+  const execFileImpl: ExecFileLike = (file, args) => {
+    if (file === fakeEdge) {
+      const outIdx = args.indexOf("--write-media");
+      assert.ok(outIdx >= 0);
+      writeFileSync(args[outIdx + 1], Buffer.from("FAKE_MP3_BYTES"));
+      return Promise.resolve({ stdout: "", stderr: "" });
+    }
+    if (file === fakeFfmpeg) {
+      const outPath = args[args.length - 1];
+      writeFileSync(outPath, Buffer.from("OggS_FAKE_OPUS"));
+      return Promise.resolve({ stdout: "", stderr: "" });
+    }
+    throw new Error(`unexpected binary: ${file}`);
+  };
+
+  let sentUrl = "";
+  let sentChatId = "";
+  let sentHasVoice = false;
+  const fetchImpl: typeof fetch = (url, init) => {
+    sentUrl = fetchUrlText(url);
+    assert.ok(init?.body instanceof FormData);
+    const chatVal = init.body.get("chat_id");
+    sentChatId = typeof chatVal === "string" ? chatVal : "";
+    sentHasVoice = init.body.get("voice") instanceof Blob;
+    return Promise.resolve(
+      new Response(JSON.stringify({ ok: true, result: { message_id: 707 } })),
+    );
+  };
+
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      TELEGRAM_BOT_TOKEN: "12345:super-secret-token",
+      IVA_CHAT_ID: "-1001234567890",
+      SUPERBOT_TTS_BIN: fakeEdge,
+      FFMPEG_BIN: fakeFfmpeg,
+    },
+    scratchDir,
+    execFileImpl,
+    fetchImpl,
+  });
+
+  const res = await dispatcher.callTool("send_voice_reply", {
+    text: "Привет, пацаны!",
+  });
+  assert.equal(res.isError, undefined);
+  const parsed = JSON.parse(res.content[0].text) as {
+    ok: boolean;
+    method: string;
+    provider: string;
+    message_id: number;
+  };
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.method, "sendVoice");
+  assert.equal(parsed.provider, "edge-tts");
+  assert.equal(parsed.message_id, 707);
+  assert.match(sentUrl, /\/sendVoice$/u);
+  assert.equal(sentChatId, "-1001234567890");
+  assert.equal(sentHasVoice, true);
+  assert.deepEqual(
+    readdirSync(scratchDir),
+    [],
+    "scratch files must be cleaned up after sendVoice",
+  );
+});
+
+test("generate_image calls Gemini image API and posts photo via Telegram sendPhoto", async () => {
+  const calls: string[] = [];
+  const fetchImpl: typeof fetch = (url, init) => {
+    const s = fetchUrlText(url);
+    calls.push(s);
+    if (s.includes("generativelanguage.googleapis.com")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: "image/png",
+                        data: Buffer.from("PNG_DATA").toString("base64"),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        ),
+      );
+    }
+    assert.match(s, /\/sendPhoto$/u);
+    assert.ok(init?.body instanceof FormData);
+    assert.equal(init.body.get("chat_id"), "-100555");
+    return Promise.resolve(
+      new Response(JSON.stringify({ ok: true, result: { message_id: 808 } })),
+    );
+  };
+
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      TELEGRAM_BOT_TOKEN: "12345:token",
+      GEMINI_API_KEY: "gemini-secret-key",
+      IVA_CHAT_ID: "-100555",
+      IMAGE_GEN_MODEL: "gemini-2.5-flash-image",
+    },
+    fetchImpl,
+  });
+
+  const res = await dispatcher.callTool("generate_image", {
+    prompt: "Кот-космонавт с шашлыком",
+    caption: "Вот держи!",
+  });
+  assert.equal(res.isError, undefined);
+  const parsed = JSON.parse(res.content[0].text) as {
+    ok: boolean;
+    bytes: number;
+    message_id: number;
+  };
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.bytes, 8);
+  assert.equal(parsed.message_id, 808);
+  assert.equal(calls.length, 2);
+});
+
+test("send_gif handles unconfigured keys gracefully and sends animation when configured", async () => {
+  const unconfigured = createSuperbotDispatcher({
+    env: { TELEGRAM_BOT_TOKEN: "12345:token", IVA_CHAT_ID: "-100555" },
+  });
+  const missingRes = await unconfigured.callTool("send_gif", {
+    query: "mind blown",
+  });
+  assert.equal(missingRes.isError, true);
+  assert.match(missingRes.content[0].text, /KLIPY_API_KEY/u);
+
+  let sentAnimation = "";
+  const configured = createSuperbotDispatcher({
+    env: {
+      TELEGRAM_BOT_TOKEN: "12345:token",
+      IVA_CHAT_ID: "-100555",
+      TENOR_API_KEY: "tenor-key",
+    },
+    randomIndex: () => 0,
+    fetchImpl: (url, init) => {
+      const s = fetchUrlText(url);
+      if (s.includes("tenor.googleapis.com")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              results: [
+                {
+                  media_formats: {
+                    mp4: { url: "https://media.tenor.example/boom.mp4" },
+                  },
+                },
+              ],
+            }),
+          ),
+        );
+      }
+      const body = JSON.parse(bodyText(init?.body)) as { animation: string };
+      sentAnimation = body.animation;
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true, result: { message_id: 909 } })),
+      );
+    },
+  });
+
+  const okRes = await configured.callTool("send_gif", { query: "boom" });
+  assert.equal(okRes.isError, undefined);
+  assert.equal(sentAnimation, "https://media.tenor.example/boom.mp4");
+});
+
+test("react_emoji calls Telegram setMessageReaction with default IVA_CHAT_ID and IVA_MESSAGE_ID", async () => {
+  let payload: Record<string, unknown> = {};
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      TELEGRAM_BOT_TOKEN: "12345:token",
+      IVA_CHAT_ID: "-100777",
+      IVA_MESSAGE_ID: "4242",
+    },
+    fetchImpl: (url, init) => {
+      assert.match(fetchUrlText(url), /\/setMessageReaction$/u);
+      payload = JSON.parse(bodyText(init?.body)) as Record<string, unknown>;
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true, result: true })),
+      );
+    },
+  });
+
+  const res = await dispatcher.callTool("react_emoji", { emoji: "🔥" });
+  assert.equal(res.isError, undefined);
+  assert.deepEqual(payload, {
+    chat_id: "-100777",
+    message_id: 4242,
+    reaction: [{ type: "emoji", emoji: "🔥" }],
+  });
+});
+
+test("web_search supports Gemini Google Search grounding and zero-key DDG/Wikipedia fallback", async () => {
+  const geminiDispatcher = createSuperbotDispatcher({
+    env: { GEMINI_API_KEY: "gemini-key" },
+    fetchImpl: () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: { parts: [{ text: "Испания выиграла Евро-2024." }] },
+                groundingMetadata: {
+                  groundingChunks: [
+                    { web: { title: "UEFA", uri: "https://uefa.example/2024" } },
+                  ],
+                },
+              },
+            ],
+          }),
+        ),
+      ),
+  });
+  const gRes = await geminiDispatcher.callTool("web_search", {
+    query: "кто выиграл евро 2024",
+  });
+  assert.equal(gRes.isError, undefined);
+  const gJson = JSON.parse(gRes.content[0].text) as {
+    ok: boolean;
+    provider: string;
+    answer: string;
+    results: Array<{ url: string }>;
+  };
+  assert.equal(gJson.ok, true);
+  assert.match(gJson.provider, /^gemini-google-search:/u);
+  assert.match(gJson.answer, /Испания/u);
+  assert.equal(gJson.results[0].url, "https://uefa.example/2024");
+
+  const zeroKeyDispatcher = createSuperbotDispatcher({
+    env: {},
+    fetchImpl: (url) => {
+      const s = fetchUrlText(url);
+      if (s.includes("api.duckduckgo.com")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              Heading: "Tokyo",
+              AbstractText: "Tokyo is the capital of Japan.",
+              AbstractURL: "https://en.wikipedia.org/wiki/Tokyo",
+              RelatedTopics: [],
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(["Tokyo", [], [], []])),
+      );
+    },
+  });
+  const zRes = await zeroKeyDispatcher.callTool("web_search", {
+    query: "Tokyo",
+  });
+  assert.equal(zRes.isError, undefined);
+  const zJson = JSON.parse(zRes.content[0].text) as {
+    ok: boolean;
+    provider: string;
+    answer: string;
+  };
+  assert.equal(zJson.ok, true);
+  assert.equal(zJson.provider, "ddg+wikipedia");
+  assert.match(zJson.answer, /capital of Japan/u);
+});
+
+test("loadSuperbotEnv loads IVA_ENV_FILE and GEMINI_API_ENV_FILE without clobbering explicit env", (t) => {
+  const dir = makeScratchDir(t, "superbot-env-");
+  const envFile = join(dir, "friends.env");
+  const geminiFile = join(dir, "gemini.env");
+  writeFileSync(
+    envFile,
+    "TELEGRAM_BOT_TOKEN=from-friends-env\nENABLE_SECOND_BRAIN=1\n",
+  );
+  writeFileSync(geminiFile, "GEMINI_API_KEY=from-gemini-file\n");
+
+  const target: NodeJS.ProcessEnv = {
+    IVA_ENV_FILE: envFile,
+    GEMINI_API_ENV_FILE: geminiFile,
+    ENABLE_SECOND_BRAIN: "0",
+  };
+  loadSuperbotEnv(dir, target);
+  assert.equal(target.TELEGRAM_BOT_TOKEN, "from-friends-env");
+  assert.equal(target.GEMINI_API_KEY, "from-gemini-file");
+  assert.equal(target.ENABLE_SECOND_BRAIN, "0");
+  assert.ok(existsSync(envFile));
+});
+
+test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async () => {
+  const specs = await resolveAntigravityMcpServers(
+    {
+      ASSISTANT_DATA_DIR: "data",
+      ASSISTANT_VAULT_DIR: "vault",
+      IVA_ENV_FILE: "/home/mydum/.local/state/iva-friends/.env",
+      GEMINI_API_ENV_FILE: "/home/mydum/.config/darkfactory/gemini-api.env",
+      TELEGRAM_BOT_TOKEN: "999999:MUST_NEVER_LEAK",
+      GEMINI_API_KEY: "AIza_MUST_NEVER_LEAK",
+      ENABLE_SECOND_BRAIN: "0",
+    },
+    { chatId: "-1001234567890", messageId: "555" },
+  );
+
+  const names = specs.map((s) => s.name);
+  assert.ok(names.includes("iva-tools"));
+  assert.ok(names.includes("superbot-tools"));
+
+  const serialized = JSON.stringify(specs);
+  assert.equal(serialized.includes("MUST_NEVER_LEAK"), false);
+
+  const superSpec = specs.find((s) => s.name === "superbot-tools");
+  assert.ok(superSpec);
+  const envMap = Object.fromEntries(superSpec.env.map((e) => [e.name, e.value]));
+  assert.equal(envMap.IVA_CHAT_ID, "-1001234567890");
+  assert.equal(envMap.IVA_MESSAGE_ID, "555");
+  assert.equal(envMap.ENABLE_SECOND_BRAIN, "0");
+  assert.equal(
+    envMap.IVA_ENV_FILE,
+    "/home/mydum/.local/state/iva-friends/.env",
+  );
+  assert.equal(
+    envMap.GEMINI_API_ENV_FILE,
+    "/home/mydum/.config/darkfactory/gemini-api.env",
+  );
+});

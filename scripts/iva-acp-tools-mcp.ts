@@ -421,7 +421,7 @@ export function loadIvaDotEnv(
   rootDir: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): number {
-  const envFile = join(rootDir, ".env");
+  const envFile = targetEnv.IVA_ENV_FILE?.trim() || join(rootDir, ".env");
   let raw: string;
   try {
     raw = readFileSync(envFile, "utf8");

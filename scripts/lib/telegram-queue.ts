@@ -11,6 +11,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
 import {
+  allowedTelegramGroups,
+  isOwnerOnlyTelegramCommand,
+  isTelegramAccessAllowed,
+} from "#lib/telegram-allowlist.ts";
+import {
   TELEGRAM_MESSAGE_ENVELOPE_KEYS,
   TELEGRAM_MESSAGE_TEXT_KEYS,
 } from "#lib/telegram-parts.ts";
@@ -795,9 +800,11 @@ export function shouldQueueBusyUpdate(
   update: TelegramQueueUpdate | null | undefined,
   {
     allowedUserIds,
+    allowedGroupIds,
     botUsername,
   }: {
     allowedUserIds?: ReadonlySet<string> | Iterable<unknown> | null;
+    allowedGroupIds?: ReadonlySet<string> | Iterable<unknown> | null;
     botUsername?: unknown;
   },
 ): boolean {
@@ -815,9 +822,38 @@ export function shouldQueueBusyUpdate(
   const allowed =
     allowedUserIds instanceof Set
       ? allowedUserIds
-      : new Set(allowedUserIds ?? []);
-  const from = String(message.from?.id ?? "");
-  if (!allowed.size || !allowed.has(from)) return false;
+      : new Set(
+          Array.from(allowedUserIds ?? [], (id) => String(id).trim()).filter(
+            Boolean,
+          ),
+        );
+  const groups =
+    allowedGroupIds === undefined
+      ? allowedTelegramGroups()
+      : allowedGroupIds instanceof Set
+        ? allowedGroupIds
+        : new Set(
+            Array.from(allowedGroupIds ?? [], (id) => String(id).trim()).filter(
+              Boolean,
+            ),
+          );
+  const access = isTelegramAccessAllowed({
+    userId: message.from?.id,
+    isBot: message.from?.is_bot,
+    chatType: message.chat?.type,
+    chatId: message.chat?.id,
+    allowedUsers: allowed,
+    allowedGroups: groups,
+  });
+  if (!access.allowed) return false;
+  if (!access.isOwner) {
+    const hasOwnerCmd = parts.some((part: unknown) => {
+      if (!part || typeof part !== "object") return false;
+      const { text } = messageTextAndEntities(part as TelegramQueueMessage);
+      return isOwnerOnlyTelegramCommand(text);
+    });
+    if (hasOwnerCmd) return false;
+  }
   if (message.chat?.type === "private") return true;
   if (message.chat?.type === "channel") return false;
   if (isReplyToBot(message)) return true;

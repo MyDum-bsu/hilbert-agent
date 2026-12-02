@@ -59,8 +59,102 @@ function keytermQuery(raw: string | undefined): string {
 }
 
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
+const LOCAL_ASR_DEFAULT_PATH = "/v1/audio/transcriptions";
+
+export function isVoiceTranscriptionConfigured(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return Boolean(
+    (env.LOCAL_ASR_URL ?? "").trim() || (env.DEEPGRAM_API_KEY ?? "").trim(),
+  );
+}
+
+/**
+ * Normalizes `LOCAL_ASR_URL`: accepts either a full endpoint
+ * (e.g. `http://127.0.0.1:44130/v1/audio/transcriptions`) or a bare base URL
+ * (e.g. `http://127.0.0.1:44130`), appending `/v1/audio/transcriptions` for bare bases.
+ */
+export function resolveLocalAsrUrl(raw: string | undefined): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.pathname === "" || parsed.pathname === "/") {
+      parsed.pathname = LOCAL_ASR_DEFAULT_PATH;
+      return parsed.toString();
+    }
+    return trimmed;
+  } catch {
+    return trimmed;
+  }
+}
+
+export async function transcribeViaLocalAsr(
+  audio: ArrayBuffer,
+  endpointUrl: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<string> {
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([audio], { type: "audio/ogg" }),
+    "voice.ogg",
+  );
+  const model = (env.LOCAL_ASR_MODEL ?? "gigaam").trim() || "gigaam";
+  form.append("model", model);
+  form.append("response_format", "json");
+  const lang = (env.LOCAL_ASR_LANGUAGE ?? "").trim();
+  if (lang && lang.toLowerCase() !== "multi") {
+    form.append("language", lang);
+  }
+
+  const headers: Record<string, string> = {};
+  const bearer = (
+    env.LOCAL_ASR_API_KEY ??
+    env.LOCAL_ASR_BEARER_TOKEN ??
+    ""
+  ).trim();
+  if (bearer) {
+    headers.Authorization = `Bearer ${bearer}`;
+  }
+
+  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpointUrl, {
+      signal,
+      method: "POST",
+      headers,
+      body: form,
+    });
+    if (!res.ok) throw new Error(`Local ASR HTTP ${res.status}`);
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (contentType.includes("application/json")) {
+      const json = (await res.json()) as { text?: unknown };
+      return typeof json.text === "string" ? json.text : "";
+    }
+    const rawBody = await res.text();
+    try {
+      const parsed = JSON.parse(rawBody) as { text?: unknown };
+      if (typeof parsed.text === "string") return parsed.text;
+    } catch {
+      /* plain text response */
+    }
+    return rawBody.trim();
+  } catch (error) {
+    if (signal.aborted)
+      throw new Error(
+        `Local ASR не ответил за ${TRANSCRIBE_TIMEOUT_MS / 1000} с`,
+        { cause: error },
+      );
+    throw error;
+  }
+}
 
 export async function transcribe(audio: ArrayBuffer): Promise<string> {
+  const localAsrUrl = resolveLocalAsrUrl(process.env.LOCAL_ASR_URL);
+  if (localAsrUrl !== null) {
+    return transcribeViaLocalAsr(audio, localAsrUrl, process.env);
+  }
   const language = process.env.DEEPGRAM_LANGUAGE || "multi";
   const url =
     `https://api.deepgram.com/v1/listen?model=nova-3&language=${language}` +

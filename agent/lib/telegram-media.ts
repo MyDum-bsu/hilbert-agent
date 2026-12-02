@@ -124,10 +124,11 @@ export async function processMediaPart(
     // Старое описание из кэша остаётся в силе: второй раз за ту же картинку не платим.
     const undecidedImage = isStillImage && cached?.vision === undefined;
     let chatSeesImage = false;
-    // Голос необязателен: без ключа Deepgram запись сохраняется, а модели идёт подводка
-    // «расшифровка не настроена» вместо заведомого 401 от провайдера.
+    // Голос необязателен: без локального ASR (LOCAL_ASR_URL) и без ключа Deepgram запись
+    // сохраняется, а модели идёт подводка «расшифровка не настроена» вместо заведомого 401.
     const voiceConfigured = Boolean(
-      (process.env.DEEPGRAM_API_KEY ?? "").trim(),
+      (process.env.LOCAL_ASR_URL ?? "").trim() ||
+        (process.env.DEEPGRAM_API_KEY ?? "").trim(),
     );
     const needsTranscript =
       media.transcribe && voiceConfigured && cached?.transcript === undefined;

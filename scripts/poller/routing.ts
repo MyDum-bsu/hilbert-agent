@@ -27,6 +27,7 @@ import {
   type ChatRecordExpected,
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
+import { allowedTelegramGroups } from "#lib/telegram-allowlist.ts";
 import { tr } from "#lib/i18n.ts";
 import { traceBridgeQueued } from "#lib/trace.ts";
 import {
@@ -266,6 +267,7 @@ export async function routeMessageUpdate(
     now = Date.now,
     trImpl = tr,
     allowedUserIds = ALLOWED,
+    allowedGroupIds = allowedTelegramGroups(),
     botUsername = BOT_USERNAME,
     logImpl = log,
     resetPendingImpl = hasPrivateResetIntent,
@@ -281,6 +283,7 @@ export async function routeMessageUpdate(
       update: TelegramQueueUpdate,
       options: {
         allowedUserIds: ReadonlySet<string>;
+        allowedGroupIds?: ReadonlySet<string>;
         botUsername: unknown;
       },
     ) => boolean;
@@ -315,6 +318,7 @@ export async function routeMessageUpdate(
     now?: () => number;
     trImpl?: (en: string, ru: string) => string;
     allowedUserIds?: ReadonlySet<string>;
+    allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
     logImpl?: (...parts: unknown[]) => void;
     resetPendingImpl?: (chatKey: string) => boolean;
@@ -338,7 +342,13 @@ export async function routeMessageUpdate(
       queueCountImpl(queue, key) > 0 ||
       (turnPolicy === "queue" && runningImpl(key));
     if (mustQueue) {
-      if (!shouldQueueImpl(update, { allowedUserIds, botUsername })) {
+      if (
+        !shouldQueueImpl(update, {
+          allowedUserIds,
+          allowedGroupIds,
+          botUsername,
+        })
+      ) {
         return "dropped";
       }
       let queued;

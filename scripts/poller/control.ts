@@ -1619,9 +1619,10 @@ const SERVICE_RESTART_TIMEOUT_MS = 120_000;
 
 async function restartService(): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const serviceName = process.env.IVA_SERVICE_NAME?.trim() || "iva.service";
   try {
     return await Promise.race([
-      sc("restart", "iva.service"),
+      sc("restart", serviceName),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), SERVICE_RESTART_TIMEOUT_MS);
       }),

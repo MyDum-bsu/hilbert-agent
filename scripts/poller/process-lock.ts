@@ -11,6 +11,7 @@ import { existsSync } from "node:fs";
 import { lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileAtomic } from "#lib/fs-atomic.ts";
+import { resolveDataDir } from "../../packages/data-dir/index.ts";
 
 const OWNER_SCHEMA = "iva-telegram-poll-owner/v2";
 const HOLDER_SCHEMA = "iva-telegram-poll-holder/v2";
@@ -107,7 +108,7 @@ export function parseTelegramProcessOwner(raw: string): TelegramProcessOwner {
 function validGuardResource(value: unknown): value is string {
   return (
     typeof value === "string" &&
-    (/^telegram:[0-9]+$/u.test(value) ||
+    (/^telegram:[0-9]+(?::[a-z0-9][a-z0-9-]{0,31})?$/u.test(value) ||
       /^test:[a-z0-9][a-z0-9-]{0,63}$/u.test(value))
   );
 }
@@ -347,6 +348,23 @@ function guardContext(testGuard: TestGuard | undefined): {
   directory: string;
 } {
   if (testGuard === undefined) {
+    const rawInstance = (process.env.IVA_INSTANCE_NAME ?? "")
+      .trim()
+      .toLowerCase();
+    if (rawInstance.length > 0) {
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/u.test(rawInstance)) {
+        throw new Error(
+          `invalid IVA_INSTANCE_NAME ${JSON.stringify(rawInstance)}; expected lowercase alphanumeric/hyphen`,
+        );
+      }
+      const lockDir =
+        process.env.IVA_LOCK_DIR?.trim() ||
+        join(resolveDataDir(process.cwd()), "poll-lock");
+      return {
+        resource: `${TELEGRAM_PROCESS_RESOURCE}:${rawInstance}`,
+        directory: lockDir,
+      };
+    }
     return {
       resource: TELEGRAM_PROCESS_RESOURCE,
       directory: TELEGRAM_PROCESS_GUARD_BASE,

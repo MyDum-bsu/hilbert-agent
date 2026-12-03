@@ -1,7 +1,7 @@
 // Пассивный контекст группового чата («тихий контекст пацанов»):
 // при TELEGRAM_GROUP_PASSIVE_LOG=1 обычные реплики участников разрешённой группы
 // очищаются через sanitizeInbound, обрезаются до безопасного лимита и дописываются
-// в daily/YYYY-MM-DD.md (`## HH:MM [group:@username]`) БЕЗ запуска хода LLM.
+// в daily/YYYY-MM-DD.md (`## HH:MM [group:@username#id]`) БЕЗ запуска хода LLM.
 // Ночной memory-night.ts естественно разбирает эти записи как часть дня группы,
 // а при упоминании бота свежий хвост реплик даёт контекст текущего разговора.
 
@@ -56,6 +56,11 @@ export function isGroupPassiveLogEnabled(
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
 
+function senderId(sender: GroupSenderInfo | undefined): string {
+  const id = String(sender?.id ?? "").trim();
+  return /^\d{1,20}$/u.test(id) ? id : "";
+}
+
 function extractSenderParts(sender: GroupSenderInfo | undefined): {
   readonly username: string;
   readonly displayName: string;
@@ -69,21 +74,20 @@ function extractSenderParts(sender: GroupSenderInfo | undefined): {
     [first, last].filter(Boolean).join(" "),
     SENDER_NAME_MAX_CHARS,
   );
-  const id =
-    sender?.id !== undefined && sender.id !== null
-      ? String(sender.id).trim()
-      : "";
-  return { username, displayName, id };
+  return { username, displayName, id: senderId(sender) };
 }
 
-/** Short header tag for daily logs, e.g. `@alex`, `Alex Petrov`, or `user:42`. */
+/** Daily tag: the label is for readers; only the terminal #id identifies the sender. */
 export function formatGroupSenderTag(
   sender: GroupSenderInfo | undefined,
 ): string {
   const { username, displayName, id } = extractSenderParts(sender);
-  if (username) return `@${username}`;
-  if (displayName) return clipCodePoints(displayName, 40);
-  return id ? `user:${id}` : "unknown";
+  if (!id) return "unknown";
+  const name = displayName.replace(/#+/gu, " ").trim();
+  const label = username
+    ? `@${username}`
+    : clipCodePoints(name, 40) || `user:${id}`;
+  return `${label}#${id}`;
 }
 
 /** Prompt attribution line for group turns, e.g. `[from @alex / Alex Petrov]`. */
@@ -121,6 +125,7 @@ export function logPassiveGroupMessage(options: {
   readonly chatId: string | number | undefined;
   readonly from: GroupSenderInfo | undefined;
   readonly text: string;
+  readonly vaultDir?: string;
   readonly allowedGroups?: ReadonlySet<string>;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly maxChars?: number;
@@ -134,11 +139,7 @@ export function logPassiveGroupMessage(options: {
     return { logged: false, reason: "group-not-allowed" };
   }
   const isBot = options.from?.isBot === true || options.from?.is_bot === true;
-  const senderId =
-    options.from?.id !== undefined && options.from.id !== null
-      ? String(options.from.id).trim()
-      : "";
-  if (isBot || !senderId) {
+  if (isBot || !senderId(options.from)) {
     return { logged: false, reason: "invalid-sender" };
   }
   const rawText = options.text.trim();
@@ -153,7 +154,7 @@ export function logPassiveGroupMessage(options: {
       secretScan.kinds.join(","),
     );
   }
-  const sanitized = sanitizeInbound(secretScan.redactedText);
+  const sanitized = sanitizeInbound(secretScan.detected ? secretScan.redactedText : rawText);
   if (sanitized.blocked || hasInboundAttackSignal(sanitized)) {
     console.error(
       "[security] passive group message flagged and skipped:",
@@ -172,7 +173,7 @@ export function logPassiveGroupMessage(options: {
     options.maxChars ?? GROUP_PASSIVE_MAX_CHARS,
   );
   const senderTag = formatGroupSenderTag(options.from);
-  const path = appendDaily(`[group:${senderTag}]`, clipped);
+  const path = appendDaily(`[group:${senderTag}]`, clipped, options.vaultDir);
   return { logged: true, path, senderTag, text: clipped };
 }
 
@@ -188,6 +189,7 @@ export function readRecentPassiveGroupContext(options?: {
   readonly maxEntries?: number;
   readonly maxChars?: number;
   readonly cwd?: string;
+  readonly vaultDir?: string;
 }): string | null {
   const maxEntries = options?.maxEntries ?? RECENT_DEFAULT_MAX_ENTRIES;
   const maxChars = options?.maxChars ?? RECENT_DEFAULT_MAX_CHARS;
@@ -195,7 +197,7 @@ export function readRecentPassiveGroupContext(options?: {
   let raw: string;
   try {
     const file = join(
-      resolveVaultDir(options?.cwd ?? process.cwd()),
+      options?.vaultDir ?? resolveVaultDir(options?.cwd ?? process.cwd()),
       "daily",
       `${date}.md`,
     );

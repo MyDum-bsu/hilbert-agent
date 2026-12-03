@@ -13,6 +13,7 @@ export const TELEGRAM_MEDIA_CACHE_LIMIT = 500;
 
 export type TelegramMediaCacheEntry = {
   path: string;
+  vaultDir?: string;
   vision?: string;
   transcript?: string;
   at: number;
@@ -35,6 +36,7 @@ function isEntry(value: unknown): value is TelegramMediaCacheEntry {
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.path === "string" &&
+    (entry.vaultDir === undefined || typeof entry.vaultDir === "string") &&
     Number.isFinite(entry.at) &&
     (entry.vision === undefined || typeof entry.vision === "string") &&
     (entry.transcript === undefined || typeof entry.transcript === "string")

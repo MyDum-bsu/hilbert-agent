@@ -170,17 +170,16 @@ function resolveChatTarget(
   args: Record<string, unknown>,
   env: Readonly<Record<string, string | undefined>>,
 ): { readonly chatId: string; readonly threadId?: string } | null {
-  const explicit =
-    typeof args.chat_id === "string" || typeof args.chat_id === "number"
-      ? String(args.chat_id).trim()
-      : "";
-  const envChat = (env.IVA_CHAT_ID ?? "").trim();
-  const firstGroup = (env.TELEGRAM_ALLOWED_GROUP_IDS ?? "")
-    .split(/[,\s]+/u)
-    .map((s) => s.trim())
-    .find(Boolean);
-  const fallback = notificationChat(env) ?? "";
-  const chatId = explicit || envChat || firstGroup || fallback;
+  const pin = env.IVA_CHAT_ID?.trim();
+  if (Object.hasOwn(args, "chat_id")) {
+    const id = args.chat_id;
+    if (
+      !pin ||
+      (typeof id !== "string" && typeof id !== "number") ||
+      String(id).trim() !== pin
+    ) return null;
+  }
+  const chatId = pin || (env.IVA_SCOPE_ROLE === "owner" ? notificationChat(env) : null);
   if (!chatId) return null;
   const threadRaw =
     typeof args.message_thread_id === "string" ||
@@ -307,7 +306,8 @@ export async function synthesizeVoiceAudio(options: {
   readonly execFileImpl: ExecFileLike;
   readonly fetchImpl: typeof fetch;
 }): Promise<SynthesizedVoice> {
-  const { text, env, scratchDir, execFileImpl, fetchImpl } = options;
+  const { env, scratchDir, execFileImpl, fetchImpl } = options;
+  const text = redactNotice(options.text);
   const id = randomUUID();
   const mp3Path = join(scratchDir, `tts-${id}.mp3`);
   const pcmPath = join(scratchDir, `tts-${id}.pcm`);
@@ -499,6 +499,7 @@ async function handleSendVoiceReply(
   const target = resolveChatTarget(args, deps.env);
   if (!target) return errResult("No target chat_id available");
 
+  mkdirSync(deps.scratchDir, { recursive: true, mode: 0o700 });
   const synthesized = await synthesizeVoiceAudio({
     text,
     voice: typeof args.voice === "string" ? args.voice : undefined,
@@ -573,6 +574,8 @@ async function handleGenerateImage(
   if (prompt.length > 1500) {
     return errResult("prompt exceeds 1500 characters");
   }
+  const target = resolveChatTarget(args, deps.env);
+  if (!target) return errResult("No target chat_id available");
   const geminiKey = resolveGeminiApiKey(deps.env);
   if (!geminiKey) {
     return errResult(
@@ -581,8 +584,6 @@ async function handleGenerateImage(
   }
   const token = (deps.env.TELEGRAM_BOT_TOKEN ?? "").trim();
   if (!token) return errResult("TELEGRAM_BOT_TOKEN is not configured");
-  const target = resolveChatTarget(args, deps.env);
-  if (!target) return errResult("No target chat_id available");
 
   const model = (
     (typeof args.model === "string" ? args.model : "") ||
@@ -1321,13 +1322,13 @@ function handleReadSecondBrainRadar(
   }
   const topic =
     typeof args.topic === "string" ? args.topic.trim().toLowerCase() : "moc";
-  const rel = RADAR_TOPICS[topic];
-  if (!rel) {
+  if (!Object.hasOwn(RADAR_TOPICS, topic)) {
     return errResult(
       `Unknown topic "${topic}". Allowed: ${Object.keys(RADAR_TOPICS).join(", ")}`,
     );
   }
 
+  const rel = RADAR_TOPICS[topic];
   const baseDir = resolve(
     (env.SECOND_BRAIN_DIR ?? DEFAULT_SECOND_BRAIN_DIR).trim() ||
       DEFAULT_SECOND_BRAIN_DIR,
@@ -1508,7 +1509,6 @@ export function createSuperbotDispatcher(
         switch (name) {
           case "send_voice_reply": {
             const scratchDir = getScratchDir(env, deps.scratchDir);
-            mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
             return await handleSendVoiceReply(args, { env, fetchImpl, execFileImpl, scratchDir });
           }
           case "generate_image":

@@ -14,7 +14,12 @@ export type InboundSecretFindingKind =
   | "github_token"
   | "slack_token"
   | "telegram_bot_token"
-  | "aws_access_key";
+  | "aws_access_key"
+  | "stripe_key"
+  | "bearer_token"
+  | "jwt"
+  | "gitlab_token"
+  | "google_oauth_token";
 
 export type InboundSecretScanResult = {
   readonly detected: boolean;
@@ -25,16 +30,32 @@ export type InboundSecretScanResult = {
 
 type SecretRule = readonly [kind: InboundSecretFindingKind, pattern: RegExp];
 
-// Order matters: redact full multi-line PEM private key blocks before standalone headers,
-// then provider-prefixed credentials with strict token boundaries and linear-time regexes.
+// Consume PEM blocks first, including the rest of the input if the footer is missing.
 const INBOUND_SECRET_RULES: readonly SecretRule[] = [
   [
     "private_key",
-    /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/gu,
+    /-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/gu,
   ],
   [
-    "private_key",
-    /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/gu,
+    "bearer_token",
+    // Short opaque tokens need a header; in prose, don't redact "Bearer authentication".
+    /\b(?:Authorization[ \t]*:[ \t]*Bearer[ \t]+[A-Za-z0-9._~+/-]+|Bearer[ \t]+[A-Za-z0-9._~+/-]{16,})=*(?![A-Za-z0-9._~+/=:-])/giu,
+  ],
+  [
+    "jwt",
+    /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu,
+  ],
+  [
+    "stripe_key",
+    /(?<![A-Za-z0-9_])(?:sk_(?:live|test)|rk_live)_[A-Za-z0-9]{16,}/gu,
+  ],
+  [
+    "gitlab_token",
+    /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,}/gu,
+  ],
+  [
+    "google_oauth_token",
+    /(?<![A-Za-z0-9_-])ya29\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*/gu,
   ],
   [
     "google_api_key",
@@ -54,7 +75,7 @@ const INBOUND_SECRET_RULES: readonly SecretRule[] = [
   ],
   [
     "telegram_bot_token",
-    /(?<![0-9A-Za-z_-])\d{8,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/gu,
+    /(?<![0-9])\d{8,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/gu,
   ],
   [
     "aws_access_key",
@@ -73,7 +94,7 @@ export function scanAndRedactInboundSecrets(
     return { detected: false, kinds: [], redactedText: text, count: 0 };
   }
 
-  let redactedText = text;
+  let redactedText = text.replace(/[\u200B-\u200D\u2060\uFEFF]/gu, "");
   let count = 0;
   const foundKinds: InboundSecretFindingKind[] = [];
   const seen = new Set<InboundSecretFindingKind>();

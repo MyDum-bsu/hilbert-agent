@@ -6,6 +6,10 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
+import {
+  REDACTED_SECRET_TOKEN,
+  scanAndRedactInboundSecrets,
+} from "./inbound-secret-filter.ts";
 
 export type VaultStamp = { date: string; hhmm: string; hhmmss: string };
 
@@ -43,18 +47,33 @@ export function localStamp(): VaultStamp {
 const COMMENT_LINE = /^<!--/gmu;
 const ENTRY_HEADER_LINE = /^## ((?:[01]\d|2[0-3]):[0-5]\d)\s+(.+)$/gmu;
 
+function dailyType(type: string): string {
+  const line = type.replace(/[\r\n\u2028\u2029]+/gu, " ");
+  // Keep the attribution and delimiters even when a pasted PEM consumes the
+  // rest of a mutable display name. Brackets inside a group label break parsing.
+  const group = /^\[group:(.*)(#\d{1,20})\]$/u.exec(line);
+  if (!group) return scanAndRedactInboundSecrets(line).redactedText;
+  const label = scanAndRedactInboundSecrets(group[1]).redactedText
+    .replaceAll(REDACTED_SECRET_TOKEN, "REDACTED_SECRET");
+  return `[group:${label}${group[2]}]`;
+}
+
 // Возвращает путь дневного файла: он же ссылка на полную запись, когда гейт
 // усёк вход для модели.
-export function appendDaily(type: string, content: string): string {
+export function appendDaily(
+  type: string,
+  content: string,
+  vaultDirOverride?: string,
+): string {
   const { date, hhmm } = localStamp();
-  const dir = join(resolveVaultDir(process.cwd()), "daily");
+  const dir = join(resolveVaultDir(process.cwd(), vaultDirOverride ?? process.env.ASSISTANT_VAULT_DIR), "daily");
   mkdirSync(dir, { recursive: true });
   // Append-only: существующие записи никогда не переписываются.
   const path = join(dir, `${date}.md`);
-  const text = content
+  const text = scanAndRedactInboundSecrets(content).redactedText
     .replace(COMMENT_LINE, "&lt;!--")
     .replace(ENTRY_HEADER_LINE, "<!-- ## $1 $2 -->");
-  appendFileSync(path, `\n## ${hhmm} ${type}\n${text}\n`, "utf8");
+  appendFileSync(path, `\n## ${hhmm} ${dailyType(type)}\n${text}\n`, "utf8");
   return path;
 }
 
@@ -80,6 +99,7 @@ export function saveBlob(
   kind: string,
   mediaType: string | undefined,
   stamp: Pick<VaultStamp, "date" | "hhmmss">,
+  vaultDirOverride?: string,
 ): string {
   const ext = attExt(name, mediaType, kind);
   const safe = (name ?? "")
@@ -89,7 +109,10 @@ export function saveBlob(
     .replace(/-+$/, "");
   let fname =
     safe && /\.[a-z0-9]+$/.test(safe) ? safe : `${kind}-${stamp.hhmmss}.${ext}`;
-  const dir = join(resolveVaultDir(process.cwd()), "attachments", stamp.date);
+  const dir = join(
+    resolveVaultDir(process.cwd(), vaultDirOverride ?? process.env.ASSISTANT_VAULT_DIR),
+    "attachments", stamp.date,
+  );
   mkdirSync(dir, { recursive: true });
   const dot = fname.lastIndexOf(".");
   const base = dot > 0 ? fname.slice(0, dot) : fname;

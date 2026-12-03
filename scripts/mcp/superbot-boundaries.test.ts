@@ -109,7 +109,8 @@ await test("a matching supplied chat_id can send to the pinned group", async (t)
   assert.ok(!result.isError);
   assert.equal(deps.fetchImpl.mock.callCount(), 1);
   const body = deps.fetchImpl.mock.calls[0].arguments[1]?.body;
-  assert.equal(typeof body === "string" && JSON.parse(body).chat_id, group);
+  assert.ok(typeof body === "string");
+  assert.equal((JSON.parse(body) as { chat_id: string }).chat_id, group);
 });
 
 await test("voice reply redacts spoken text before both Edge and fallback Gemini TTS", async (t) => {
@@ -123,7 +124,10 @@ await test("voice reply redacts spoken text before both Edge and fallback Gemini
       return Promise.reject(new Error("simulate unavailable Edge TTS"));
     },
     fetchImpl: (_url, init) => {
-      const body = JSON.parse(String(init?.body));
+      assert.ok(typeof init?.body === "string");
+      const body = JSON.parse(init.body) as {
+        contents: { parts: { text: string }[] }[];
+      };
       geminiInputs.push(body.contents[0].parts[0].text);
       // No audio is needed: the security boundary is the provider request.
       return Promise.resolve(new Response(null, { status: 503 }));

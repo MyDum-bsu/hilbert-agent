@@ -971,14 +971,17 @@ function antigravityThinkingEffort(
 
 function antigravityPermissions(env: NodeJS.ProcessEnv): AcpPermissionProfile {
   const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "").trim().toLowerCase();
-  if (raw === "sandbox" || raw === "default" || raw === "autonomous") {
-    return raw;
+  if (
+    raw === "autonomous" &&
+    env.TELEGRAM_ALLOWED_GROUP_IDS?.trim() &&
+    env.IVA_ACK_GROUP_AUTONOMOUS !== "1"
+  ) {
+    throw Object.assign(
+      new Error("Autonomous permissions for Telegram groups require IVA_ACK_GROUP_AUTONOMOUS=1"),
+      { code: "IVA_GROUP_AUTONOMOUS_NOT_ACKNOWLEDGED" },
+    );
   }
-  // Fail-closed: any instance serving Telegram groups defaults to sandbox unless explicitly overridden.
-  if ((env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim().length > 0) {
-    return "sandbox";
-  }
-  return "autonomous";
+  return raw === "default" || raw === "autonomous" ? raw : "sandbox";
 }
 
 function antigravityDisableDefaultCustomizations(
@@ -987,10 +990,7 @@ function antigravityDisableDefaultCustomizations(
   const raw = (env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS ?? "")
     .trim()
     .toLowerCase();
-  if (raw === "1" || raw === "true" || raw === "yes") return true;
-  if (raw === "0" || raw === "false" || raw === "no") return false;
-  // Fail-closed for group instances: never inherit host skills/rules into group chats.
-  return (env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim().length > 0;
+  return raw !== "0" && raw !== "false" && raw !== "no";
 }
 
 export type AntigravityTurnContext = {

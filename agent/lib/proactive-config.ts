@@ -2,8 +2,7 @@
 // константы, разбор и правку: тик (scripts/proactive/tick.ts), `iva proactive` и тумблер
 // «Сама пишет» в /menu → Уведомления читают и пишут через него, второй копии правил нет.
 //
-// Нет ключа или поля — значение по умолчанию: установка без `proactive` работает как
-// включённая. Мусор в поле — значение по умолчанию и строка в журнале, остальные поля живут.
+// D-68: proactive delivery is opt-in. Missing or invalid settings must not schedule messages.
 // Ключ digestSchedule прежних версий читать перестаём (Brief заменил дайджест), из файла не удаляем.
 
 /** Предел `list_chats` для личных чатов и для групп: `limit` прокси режет до фильтров. */
@@ -37,14 +36,14 @@ export type ProactiveConfig = {
 export const LIVE_DIALOG_MINUTES = 15;
 
 export const PROACTIVE_DEFAULTS: ProactiveConfig = {
-  enabled: true,
+  enabled: false,
   quietFromHour: 23,
   quietToHour: 8,
   staleMinutes: 60,
   watchCapPerDay: 5,
   modelWakesPerDay: 15,
   ceilingTokensPerDay: 0,
-  briefTimes: ["08:30", "14:00"],
+  briefTimes: [],
   insightTimes: [],
   urgentSenders: [],
 };

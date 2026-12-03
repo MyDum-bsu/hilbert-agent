@@ -94,26 +94,10 @@ export function isTelegramAccessAllowed(options: {
   return { allowed: false, isOwner, isAllowedGroup: false };
 }
 
-// Команды управления и конфигурации бота: строго для владельцев (TELEGRAM_ALLOWED_USER_IDS),
-// никогда не выполняются и не доходят до LLM от обычных участников группы.
-export const OWNER_ONLY_TELEGRAM_COMMANDS: ReadonlySet<string> = new Set([
-  "/menu",
-  "/model",
-  "/think",
-  "/settings",
-  "/plugins",
-  "/auth",
-  "/login",
-  "/reset",
-  "/restart",
-  "/new",
-  "/compact",
-  "/update",
-  "/stop",
-  "/usage",
-  "/config",
-  "/doctor",
-]);
+export const NON_OWNER_ALLOWED_DM_COMMANDS: ReadonlySet<string> =
+  new Set(["/start", "/help", "/forget_me"]);
+export const NON_OWNER_ALLOWED_GROUP_COMMANDS: ReadonlySet<string> =
+  new Set(["/help", "/forget_me"]);
 
 export function extractTelegramCommand(text: string): string | null {
   const trimmed = text.trim();
@@ -125,7 +109,15 @@ export function extractTelegramCommand(text: string): string | null {
   return `/${match.groups.name.toLowerCase()}`;
 }
 
-export function isOwnerOnlyTelegramCommand(text: string): boolean {
+export function isNonOwnerCommandAllowed(text: string, chatType: string | undefined): boolean {
   const cmd = extractTelegramCommand(text);
-  return cmd !== null && OWNER_ONLY_TELEGRAM_COMMANDS.has(cmd);
+  if (!cmd) return false;
+  return chatType === "private"
+    ? NON_OWNER_ALLOWED_DM_COMMANDS.has(cmd)
+    : isGroupChatType(chatType) && NON_OWNER_ALLOWED_GROUP_COMMANDS.has(cmd);
+}
+
+// The poller and busy queue currently admit non-owners only in groups.
+export function isOwnerOnlyTelegramCommand(text: string, chatType = "group"): boolean {
+  return text.trimStart().startsWith("/") && !isNonOwnerCommandAllowed(text, chatType);
 }

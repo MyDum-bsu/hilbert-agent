@@ -144,7 +144,7 @@ for (const isOwner of [false, true]) {
     assert.equal(result.status, "erased");
     const expected = isOwner ? other : [...exact, ...other];
     for (const dir of dirs) {
-      assert.deepEqual(readdirSync(dir).sort(), expected.toSorted(), dir);
+      assert.deepEqual(readdirSync(dir).sort(), [...expected].sort(), dir);
     }
   });
 }

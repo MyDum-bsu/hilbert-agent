@@ -1,8 +1,8 @@
 // User-initiated memory erasure (`/forget_me`):
 //   - Non-owners (group participants / external users) can erase their own
-//     isolated directory (`vault/users/<userId>/`), matching person card(s)
-//     (`vault/people/*<username>*` / `vault/cards/people/*<username>*`), and
-//     their entries in `vault/daily/*.md` without touching anyone else's data.
+//     isolated directory (`vault/users/<userId>/`) and ID-attributed entries
+//     in `vault/daily/*.md`. Only confirmed owners may also erase exact-match
+//     profile cards from the shared people directories.
 //   - Owners' personal vault is protected by default and requires explicit
 //     confirmation (`/forget_me confirm`); CORE.md, PERSONA.md, MOC.md, and
 //     other users' files are never deleted.
@@ -23,21 +23,7 @@ const SAFE_USER_ID_RE = /^\d{1,20}$/u;
 const SAFE_USERNAME_RE = /^[A-Za-z0-9_]{1,32}$/u;
 const DAILY_HEADER_RE = /^## ((?:[01]\d|2[0-3]):[0-5]\d)\s+(.+)$/u;
 
-const OWNER_PRIVATE_DAILY_TAGS = new Set([
-  "[text]",
-  "[queued]",
-  "[photo]",
-  "[voice]",
-  "[audio]",
-  "[video]",
-  "[video_note]",
-  "[document]",
-  "[sticker]",
-  "[animation]",
-  "[location]",
-  "[contact]",
-  "[poll]",
-]);
+const IDENTIFIED_GROUP_TAG_RE = /^\[group:[^[\]\r\n]+#(\d{1,20})\]$/u;
 
 export type ForgetMeCommand = {
   readonly confirmed: boolean;
@@ -80,10 +66,6 @@ export type EraseUserMemoryResult =
       readonly notice: string;
     };
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-
 function isInsideDir(baseDir: string, targetPath: string): boolean {
   const resolvedBase = resolve(baseDir);
   const resolvedTarget = resolve(targetPath);
@@ -99,16 +81,6 @@ function normalizeUsername(raw: string | undefined): string {
   return SAFE_USERNAME_RE.test(cleaned) ? cleaned.toLowerCase() : "";
 }
 
-function normalizeDisplayName(raw: string | undefined): string {
-  if (typeof raw !== "string") return "";
-  return raw
-    .replace(/[[\]\r\n\t]+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim()
-    .slice(0, 40)
-    .toLowerCase();
-}
-
 function matchesPersonFileName(
   fileName: string,
   safeUserId: string,
@@ -117,26 +89,7 @@ function matchesPersonFileName(
   const lower = fileName.toLowerCase();
   if (!lower.endsWith(".md")) return false;
   const stem = lower.slice(0, -3);
-  if (!stem) return false;
-
-  // Match exact or non-digit-bounded numeric user ID
-  if (
-    new RegExp(`(?<!\\d)${escapeRegExp(safeUserId)}(?!\\d)`, "u").test(stem)
-  ) {
-    return true;
-  }
-
-  if (!usernameLower) return false;
-  if (stem === usernameLower || stem === `@${usernameLower}`) return true;
-
-  const escaped = escapeRegExp(usernameLower);
-  if (
-    new RegExp(`(?:^|[-_.\\s@])${escaped}(?:[-_.\\s]|$)`, "u").test(stem)
-  ) {
-    return true;
-  }
-  // Longer usernames (>= 4 chars) also support *<username>* substring matches.
-  return usernameLower.length >= 4 && stem.includes(usernameLower);
+  return stem === safeUserId || (usernameLower !== "" && stem === usernameLower);
 }
 
 function removeUserDirectory(vaultDir: string, safeUserId: string): boolean {
@@ -187,48 +140,16 @@ function removeMatchingPeopleCards(
   return removed;
 }
 
-function headerBelongsToUser(
-  rawTag: string,
-  safeUserId: string,
-  usernameLower: string,
-  displayNameLower: string,
-  includeOwnerPrivateEntries: boolean,
-): boolean {
+function headerBelongsToUser(rawTag: string, safeUserId: string): boolean {
   const tag = rawTag.trim();
-  const tagLower = tag.toLowerCase();
-
-  if (
-    tagLower === `[user:${safeUserId}]` ||
-    tagLower === `[group:user:${safeUserId}]`
-  ) {
-    return true;
-  }
-  if (
-    usernameLower &&
-    (tagLower === `[group:@${usernameLower}]` ||
-      tagLower === `[@${usernameLower}]`)
-  ) {
-    return true;
-  }
-  if (
-    displayNameLower &&
-    tagLower === `[group:${displayNameLower}]`
-  ) {
-    return true;
-  }
-  if (includeOwnerPrivateEntries && OWNER_PRIVATE_DAILY_TAGS.has(tagLower)) {
-    return true;
-  }
-  return false;
+  return (
+    tag === `[user:${safeUserId}]` ||
+    tag === `[group:user:${safeUserId}]` ||
+    IDENTIFIED_GROUP_TAG_RE.exec(tag)?.[1] === safeUserId
+  );
 }
 
-function scrubDailyFile(
-  filePath: string,
-  safeUserId: string,
-  usernameLower: string,
-  displayNameLower: string,
-  includeOwnerPrivateEntries: boolean,
-): number {
+function scrubDailyFile(filePath: string, safeUserId: string): number {
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf8");
@@ -256,15 +177,7 @@ function scrubDailyFile(
   let removedEntries = 0;
   const keptBlocks: typeof blocks = [];
   for (const block of blocks) {
-    if (
-      headerBelongsToUser(
-        block.tag,
-        safeUserId,
-        usernameLower,
-        displayNameLower,
-        includeOwnerPrivateEntries,
-      )
-    ) {
+    if (headerBelongsToUser(block.tag, safeUserId)) {
       removedEntries += 1;
     } else {
       keptBlocks.push(block);
@@ -295,9 +208,6 @@ function scrubDailyFile(
 function scrubDailyDirectory(
   vaultDir: string,
   safeUserId: string,
-  usernameLower: string,
-  displayNameLower: string,
-  includeOwnerPrivateEntries: boolean,
 ): { readonly files: string[]; readonly entries: number } {
   const dailyDir = join(vaultDir, "daily");
   if (!existsSync(dailyDir)) return { files: [], entries: 0 };
@@ -321,13 +231,7 @@ function scrubDailyDirectory(
     } catch {
       continue;
     }
-    const removed = scrubDailyFile(
-      fullPath,
-      safeUserId,
-      usernameLower,
-      displayNameLower,
-      includeOwnerPrivateEntries,
-    );
+    const removed = scrubDailyFile(fullPath, safeUserId);
     if (removed > 0) {
       scrubbedFiles.push(name);
       totalEntries += removed;
@@ -369,22 +273,15 @@ export function eraseUserMemory(
   }
 
   const vaultDir = resolve(options.vaultDir ?? resolveVaultDir(process.cwd()));
-  const usernameLower = normalizeUsername(options.username);
-  const displayNameLower = normalizeDisplayName(options.displayName);
-
   const removedUserDir = removeUserDirectory(vaultDir, safeUserId);
-  const removedPeopleFiles = removeMatchingPeopleCards(
-    vaultDir,
-    safeUserId,
-    usernameLower,
-  );
-  const daily = scrubDailyDirectory(
-    vaultDir,
-    safeUserId,
-    usernameLower,
-    displayNameLower,
-    options.isOwner && options.confirmed,
-  );
+  const removedPeopleFiles = options.isOwner
+    ? removeMatchingPeopleCards(
+        vaultDir,
+        safeUserId,
+        normalizeUsername(options.username),
+      )
+    : [];
+  const daily = scrubDailyDirectory(vaultDir, safeUserId);
 
   const anythingRemoved =
     removedUserDir ||

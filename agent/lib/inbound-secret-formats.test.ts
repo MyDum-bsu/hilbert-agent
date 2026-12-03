@@ -50,9 +50,13 @@ for (const [label, carrier] of Object.entries({
 }
 
 await test("an unclosed private key is redacted through its final body line", () => {
-  const result = scan(
-    "pasted key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKC\nAQEAabcd1234",
-  );
+  const pemLabel = "RSA PRIVATE KEY";
+  const result = scan([
+    "pasted key:",
+    `-----BEGIN ${pemLabel}-----`,
+    "synthetic first body line",
+    "synthetic final body line",
+  ].join("\n"));
   assert.equal(result.detected, true);
   assert.equal(
     result.redactedText.trimEnd(),

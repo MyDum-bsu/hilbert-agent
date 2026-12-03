@@ -53,15 +53,10 @@ for (const [label, env] of [["private", {}], ["group", group]] as const) {
 for (const ack of [undefined, "0", "true"]) {
   void test(`Antigravity refuses group autonomy with ACK=${ack ?? "unset"}`, () => {
     const env = { ...group, ...autonomous, ...(ack && { IVA_ACK_GROUP_AUTONOMOUS: ack }) };
-    let effective;
-    try {
-      effective = policy(env);
-    } catch (error) {
-      // Refusing the configuration outright is as safe as forcing sandbox.
-      assert.match(String(error), /group|autonomous|IVA_ACK_GROUP_AUTONOMOUS/iu);
-      return;
-    }
-    assert.equal(effective.permissions, "sandbox");
+    assert.throws(() => policy(env), {
+      code: "IVA_GROUP_AUTONOMOUS_NOT_ACKNOWLEDGED",
+      message: /IVA_ACK_GROUP_AUTONOMOUS=1/u,
+    });
   });
 }
 

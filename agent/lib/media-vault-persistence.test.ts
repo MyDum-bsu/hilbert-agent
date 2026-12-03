@@ -28,7 +28,7 @@ const { REDACTED_SECRET_TOKEN } = await import("./inbound-secret-filter.ts");
 
 // Use an already recognized format so these failures are independent of new
 // scanner rules. A redaction must preserve the non-secret part of the note.
-const key = "ghp_FixtureOnly0123456789abcdefghijk";
+const key = `ghp_${"x".repeat(36)}`;
 const note = `test note: ${key}`;
 const safeNote = `test note: ${REDACTED_SECRET_TOKEN}`;
 const bytes = new Uint8Array([11, 22, 33]);

@@ -1,9 +1,9 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test owns registrations. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -13,7 +13,16 @@ const tracked = new Set(
     .split("\0")
     .filter(Boolean),
 );
-const text = (path: string) => readFileSync(join(root, path), "utf8");
+function trackedBytes(path: string) {
+  const file = join(root, path);
+  // lstat on the leaf alone still follows symlinks in ancestor directories.
+  if (realpathSync(dirname(file)) !== dirname(file))
+    assert.fail(`${path}:1 [symlink-parent]`);
+  return lstatSync(file).isSymbolicLink()
+    ? Buffer.from(readlinkSync(file))
+    : readFileSync(file);
+}
+const text = (path: string) => trackedBytes(path).toString("utf8");
 
 // Never include source text, captured values, or a JSON parser's input excerpt in TAP.
 function report(locations: string[]) {
@@ -89,23 +98,27 @@ function privateHost(host: string) {
   return dnsSuffix.test(host) || !host.includes(".");
 }
 
-function sensitive(line: string, path: string): boolean {
+// Return only the rule name; the matched text must never reach a diagnostic.
+function sensitive(line: string, path: string) {
+  if (line.includes("\0")) return "text-nul";
   const fixture =
     /(?:\.test\.|\/test_|\/(?:__tests__|fixtures|tests|smoke)\/)/.test(path);
   const doc = /\.(?:md|txt|rst|html?)$/i.test(path);
+  for (const m of line.matchAll(/\bscopes\/(?:dm-(\d+)|group-(-\d+))\b/g))
+    if (!demoId(m[1] ?? m[2])) return "telegram-id";
   for (const m of line.matchAll(idContext)) {
     for (const [id] of m[1].matchAll(/-?\d{5,16}(?!\d)/g))
-      if (!demoId(id)) return true;
+      if (!demoId(id)) return "telegram-id";
   }
   for (const [id] of line.matchAll(/(?<!\w)-100\d{8,13}\b/g))
-    if (!demoId(id)) return true;
+    if (!demoId(id)) return "telegram-id";
 
   for (const [ip] of line.matchAll(
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi,
   )) {
     if (!privateIP(ip) || ip === "169.254.169.254") continue; // well-known cloud metadata endpoint
     if (/\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`)) continue;
-    return true;
+    return "private-ip";
   }
   // A short SSH alias can leak even without a DNS suffix (including in a
   // nullish-coalescing default). Do not mistake JS member access for DNS.
@@ -114,14 +127,25 @@ function sensitive(line: string, path: string): boolean {
   )) {
     const host = m[1] ?? m[2] ?? m[3];
     if (m[3] === "iva") continue; // installer-defined portable SSH alias, not its target
-    if (!isIP(host) && privateHost(host)) return true;
+    if (!isIP(host) && privateHost(host)) return "private-host";
+  }
+  // Require the entire single-label HTTP authority (not a DNS prefix or userinfo).
+  for (const m of line.matchAll(
+    /\bhttps?:\/\/([a-z\d][a-z\d-]*)(?::\d+)?(?=[/?#\s"'`)\]]|$)/gi,
+  )) {
+    const host = m[1].toLowerCase();
+    if (!privateHost(host) || /^(?:invalid|test)$/.test(host)) continue;
+    if (fixture && /^(?:local|fixture|h|x)$/.test(host)) continue;
+    if (doc && line.toLowerCase().includes(`compose service \`${host}\``))
+      continue;
+    return "private-host";
   }
   for (const m of line.matchAll(/(?:\/\/|@|\bssh\s+)([\w-]+(?:\.[\w-]+)+)/gi)) {
     if (
       dnsSuffix.test(m[1]) &&
       !(fixture && /^(?:test|db|cache|proxy)\.(?:local|internal)$/.test(m[1]))
     )
-      return true;
+      return "private-host";
   }
   if (
     doc &&
@@ -129,10 +153,21 @@ function sensitive(line: string, path: string): boolean {
       line,
     )
   )
-    return true;
+    return "private-host";
 
+  if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(line))
+    return "private-key";
   for (const [key] of line.matchAll(keyShape))
-    if (!demoKey(key, fixture)) return true;
+    if (!demoKey(key, fixture)) return "credential";
+  // Only the adjacent default cell, never the Notes column or a prose fragment.
+  if (/\.md$/i.test(path)) {
+    for (const m of line.matchAll(
+      /\|\s*`?[\w-]*api[_-]?key`?\s*\|\s*`?([\w+/.=~-]{8,})`?\s*(?=\||$)/gi,
+    )) {
+      if (/^(?:optional|required|generated)$/i.test(m[1])) continue;
+      if (!demoKey(m[1], fixture)) return "credential";
+    }
+  }
   for (const m of line.matchAll(secretField)) {
     // In code an unquoted identifier/expression is not a literal. In dotenv,
     // shell, YAML and documentation an unquoted literal is quite normal.
@@ -163,16 +198,17 @@ function sensitive(line: string, path: string): boolean {
       /^[\w+/=~-]{8,}$/.test(m[1]) &&
       !demoKey(m[1], fixture)
     )
-      return true;
+      return "credential";
   }
   for (const m of line.matchAll(/\bBearer\s+([\w.+/~=-]{16,})/gi))
-    if (!demoKey(m[1], fixture)) return true;
-  return false;
+    if (!demoKey(m[1], fixture)) return "credential";
+  return undefined;
 }
 
+const id = [76, 214, 859].join("");
+const opaque = ["q7Vn", "2Lp9", "Cs4M", "x8Rz"].join("");
+
 test("detectors flag plausible private values, even beside a placeholder or inside a fixture", () => {
-  const id = [76, 214, 859].join("");
-  const opaque = "q7Vn2Lp9Cs4Mx8Rz";
   for (const sample of [
     `TELEGRAM_ALLOWED_USER_IDS="123456789,${id}"`,
     `TELEGRAM_ALLOWED_USER_IDS=<owner>,${id}`,
@@ -198,20 +234,40 @@ test("detectors flag plausible private values, even beside a placeholder or insi
     assert.ok(sensitive(sample, "scripts/fixtures/probe.env"));
 });
 
-const scopeId = [76, 214, 859].join("");
-const tableKey = ["q7Vn", "2Lp9", "Cs4M", "x8Rz"].join("");
-for (const [label, sample, path] of [
-  ["DM vault", `scopes/dm-${scopeId}/notes.md`, "docs/vault.md"],
-  ["group vault", `scopes/group--${scopeId}/`, "scripts/probe.ts"],
-  ["Markdown key cell", `| \`OLLAMA_API_KEY\` | \`${tableKey}\` | Notes |`, "docs/config.md"],
-  ["short URL host", `ASSISTANT_HOST=http://${["rack", "five"].join("-")}:8080`, ".env.example"],
-  ["private key header", ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" "), "deploy/probe.conf"],
-  ["NUL in documentation", "apparently benign\0text", "docs/guide.md"],
+for (const [label, sample, path, rule] of [
+  ["DM vault", `scopes/dm-${id}/notes.md`, "docs/vault.md", "telegram-id"],
+  ["group vault", `scopes/group--${id}/`, "scripts/probe.ts", "telegram-id"],
+  [
+    "Markdown key cell",
+    `| \`OLLAMA_API_KEY\` | \`${opaque}\` | Notes |`,
+    "docs/config.md",
+    "credential",
+  ],
+  [
+    "short URL host",
+    `ASSISTANT_HOST=http://${["rack", "five"].join("-")}:8080`,
+    ".env.example",
+    "private-host",
+  ],
+  [
+    "private key header",
+    ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" "),
+    "deploy/probe.conf",
+    "private-key",
+  ],
+  [
+    "NUL in documentation",
+    "apparently benign\0text",
+    "docs/guide.md",
+    "text-nul",
+  ],
 ]) {
-  test(`detectors flag ${label}`, () => assert.ok(sensitive(sample, path), label));
+  test(`detectors flag ${label}`, () =>
+    assert.equal(sensitive(sample, path), rule));
 }
 
 test("detectors accept references, synthetic IDs, reserved examples and loopback", () => {
+  const service = "ollama";
   for (const sample of [
     "TELEGRAM_ALLOWED_USER_IDS=123456789",
     "chat_id=<telegram-id>",
@@ -224,9 +280,10 @@ test("detectors accept references, synthetic IDs, reserved examples and loopback
     "| `OLLAMA_API_KEY` | _(empty)_ | Key from the provider. |",
     "| `OLLAMA_API_KEY` | — | `generated` by the provider. |",
     "| `OLLAMA_API_KEY` | See provider documentation | Notes |",
+    "| `OLLAMA_API_KEY` | Optional | Notes |",
     "ASSISTANT_HOST=http://localhost:8080",
     "ASSISTANT_HOST=https://service.example:8080",
-    "The Compose service `ollama` listens at `http://ollama:11434`.",
+    `The Compose service \`${service}\` listens at \`http://${service}:11434\`.`,
     "endpoint=http://localhost:8080",
     "endpoint=http://127.0.0.1",
     "endpoint=https://192.0.2.1",
@@ -243,22 +300,33 @@ test("detectors accept references, synthetic IDs, reserved examples and loopback
   );
 });
 
+function scanBytes(path: string, bytes: Buffer) {
+  const locations: string[] = [];
+  if (bytes.includes(0) && /\.(?:ico|jpe?g|png|webp)$/i.test(path))
+    return locations;
+  bytes
+    .toString("utf8")
+    .split("\n")
+    .forEach((line, i) => {
+      const rule = sensitive(line, path);
+      if (rule) locations.push(`${path}:${i + 1} [${rule}]`);
+    });
+  return locations;
+}
+
+test("NUL does not mask credentials elsewhere in a text file", () => {
+  const bytes = Buffer.from(`note\0\nCUSTOM_API_KEY=${opaque}`);
+  for (const path of ["docs/guide.md", "scripts/setup.sh", ".env.example"])
+    assert.deepEqual(scanBytes(path, bytes), [
+      `${path}:1 [text-nul]`,
+      `${path}:2 [credential]`,
+    ]);
+});
+
 test("tracked release text contains no private identifiers, hosts or credentials", () => {
   const locations: string[] = [];
-  for (const path of tracked) {
-    const file = join(root, path);
-    // Review link text, not an untracked (possibly external) symlink target.
-    const bytes = lstatSync(file).isSymbolicLink()
-      ? Buffer.from(readlinkSync(file))
-      : readFileSync(file);
-    if (bytes.includes(0)) continue;
-    bytes
-      .toString("utf8")
-      .split("\n")
-      .forEach((line, i) => {
-        if (sensitive(line, path)) locations.push(`${path}:${i + 1}`);
-      });
-  }
+  for (const path of tracked)
+    locations.push(...scanBytes(path, trackedBytes(path)));
   report(locations);
 });
 

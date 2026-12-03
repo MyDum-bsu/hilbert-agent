@@ -368,7 +368,18 @@ function parsePermissionProfile(
 function resolveThinkingEffort(
   explicit: AcpThinkingEffort | undefined,
   callReasoning: LanguageModelV4CallOptions["reasoning"],
+  providerOptions?: LanguageModelV4CallOptions["providerOptions"],
 ): AcpThinkingEffort | undefined {
+  const agOptions = isRecord(providerOptions?.antigravity)
+    ? providerOptions.antigravity
+    : undefined;
+  const routed =
+    typeof agOptions?.thinkingEffort === "string"
+      ? agOptions.thinkingEffort.trim().toLowerCase()
+      : undefined;
+  if (routed && VALID_THINKING_EFFORTS.has(routed)) {
+    return routed as AcpThinkingEffort;
+  }
   if (explicit !== undefined) return explicit;
   if (
     typeof callReasoning === "string" &&
@@ -1668,6 +1679,7 @@ async function runAcpTurn(params: {
     const thinkingEffort = resolveThinkingEffort(
       modelOptions.thinkingEffort,
       callOptions.reasoning,
+      callOptions.providerOptions,
     );
 
     const args = buildAcpArgs(

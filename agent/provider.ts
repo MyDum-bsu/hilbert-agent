@@ -28,6 +28,14 @@ import {
   type AcpThinkingEffort,
 } from "./lib/antigravity-acp.ts";
 import { dataDir } from "./lib/data-dir.ts";
+import {
+  extractLatestTurnForEffortRouting,
+  isAutoEffortRouterEnabled,
+  normalizeEffortLevel,
+  readExplicitThinkPin,
+  routeEffort,
+  type EffortLevel,
+} from "./lib/effort-router.ts";
 import { readPluginEnv } from "./lib/plugin-config.ts";
 import { expandPluginPlaceholders, readPlugin } from "./lib/plugin-reader.ts";
 import {
@@ -823,6 +831,50 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
     return Promise.resolve(params);
   },
 });
+export function effortRouterMiddleware(
+  options: {
+    readonly enabled?: boolean;
+    readonly settingsFile?: string;
+    readonly fallbackEffort?: EffortLevel;
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
+): LanguageModelMiddleware {
+  return {
+    transformParams({ params }) {
+      const env = options.env ?? process.env;
+      const enabled = options.enabled ?? isAutoEffortRouterEnabled(env);
+      if (!enabled || params.responseFormat?.type === "json") {
+        return Promise.resolve(params);
+      }
+      const pin = readExplicitThinkPin(options.settingsFile);
+      const fallback =
+        options.fallbackEffort ??
+        normalizeEffortLevel(env.THINKING_EFFORT) ??
+        "medium";
+      const turn = extractLatestTurnForEffortRouting(params.prompt);
+      const decision = routeEffort(turn.text, {
+        hasMedia: turn.hasMedia,
+        hasExplicitPin: pin.hasExplicitPin,
+        explicitPinEffort: pin.hasExplicitPin ? pin.effort : undefined,
+        fallbackEffort: fallback,
+      });
+      const prevAntigravity = isRecord(params.providerOptions?.antigravity)
+        ? params.providerOptions.antigravity
+        : {};
+      return Promise.resolve({
+        ...params,
+        providerOptions: {
+          ...params.providerOptions,
+          antigravity: {
+            ...prevAntigravity,
+            thinkingEffort: decision.effort,
+          },
+        },
+      });
+    },
+  };
+}
+
 /**
  * Текстовая модель активного провайдера. Общая для КАЖДОГО узла графа: корень и субагенты
  * обязаны говорить с одним провайдером, свои createOpenAICompatible/env в субагентах не заводим.
@@ -833,10 +885,13 @@ export function makeTextModel(options: {
   chatId?: string;
   threadId?: string;
   messageId?: string;
+  autoEffortRouter?: boolean;
   chatModelSeesImages: ImageCapability;
   // Чей шаг ведёт модель: расход компактации eve уходит в usage.jsonl под этим ходом.
   usage?: UsageLabel;
 }) {
+  const autoEffortEnabled =
+    options.autoEffortRouter ?? isAutoEffortRouterEnabled();
   return wrapLanguageModel({
     model: makeBareTextModel(
       options.model ?? providerConfig.textModel,
@@ -855,6 +910,9 @@ export function makeTextModel(options: {
       ...(providerName === "claude" || providerName === "antigravity"
         ? []
         : [modelFirstChunkDeadlineMiddleware]),
+      ...(providerName === "antigravity" && autoEffortEnabled
+        ? [effortRouterMiddleware({ enabled: true })]
+        : []),
       adjacentUserMessagesMiddleware,
       // Порядок свободен: кодирование идемпотентно, других читателей toolName в цепочке нет.
       toolNameWireMiddleware(MODEL_PROVIDERS[providerName].toolNameMax),

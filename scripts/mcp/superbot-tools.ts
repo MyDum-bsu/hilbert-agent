@@ -1228,6 +1228,7 @@ const RADAR_TOPICS: Readonly<Record<string, string>> = {
   contests: "radars/contests-and-opportunities.md",
   vacancies: "radars/vacancies-and-skills.md",
   repos: "radars/top-repos-and-tools.md",
+  projects: "radars/projects-digest.md",
   north_star: "__NORTH_STAR__",
 };
 
@@ -1380,13 +1381,20 @@ const SECOND_BRAIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "read_second_brain_radar",
     description:
-      "Read Dmitry's mirrored Second Brain MOC, radars (contests, vacancies, repos), or NORTH_STAR.",
+      "Read Dmitry's mirrored Second Brain MOC, radars (contests, vacancies, repos, projects), or NORTH_STAR.",
     inputSchema: {
       type: "object",
       properties: {
         topic: {
           type: "string",
-          enum: ["moc", "contests", "vacancies", "repos", "north_star"],
+          enum: [
+            "moc",
+            "contests",
+            "vacancies",
+            "repos",
+            "projects",
+            "north_star",
+          ],
         },
       },
       required: ["topic"],

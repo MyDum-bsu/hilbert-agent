@@ -5,8 +5,17 @@
 //
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
+import {
+  eraseUserMemory,
+  parseForgetMeCommand,
+} from "./forget-me.ts";
 import { tr } from "./i18n.ts";
+import {
+  inboundSecretWarningNotice,
+  scanAndRedactInboundSecrets,
+} from "./inbound-secret-filter.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
+import { checkExternalUserRateLimit } from "./user-rate-limit.ts";
 import {
   allowedTelegramGroups,
   allowedTelegramUsers,
@@ -499,6 +508,7 @@ function logInboundFindings(
 type CarrierTextEntries = {
   readonly entries: string[];
   readonly flagged: boolean;
+  readonly secretDetected: boolean;
 };
 
 function dailyMessageText(text: string, raw: TelegramRawMessage): string {
@@ -511,7 +521,8 @@ function dailyMessageText(text: string, raw: TelegramRawMessage): string {
 
 // Обычный текст и rich-fallback проходят один архивный и security-путь.
 // Метка пересылки идёт первой строкой: так она одинакова в дневнике и в контексте
-// и переживает усечение гейтом.
+// и переживает усечение гейтом. Секреты (API-ключи/токены/приватные ключи) маскируются
+// ДО записи в daily/ и ДО передачи модели.
 function carrierTextEntries(
   text: string,
   label: string | null,
@@ -519,18 +530,30 @@ function carrierTextEntries(
   dailyTag = "[text]",
 ): CarrierTextEntries {
   const userText = text.trim();
-  if (!userText) return { entries: [], flagged: false };
-  const labelled = label === null ? userText : `${label}\n${userText}`;
-  const dailyText = dailyMessageText(userText, raw);
+  if (!userText) return { entries: [], flagged: false, secretDetected: false };
+  const userScan = scanAndRedactInboundSecrets(userText);
+  const dailyRaw = dailyMessageText(userText, raw);
+  const dailyScan = scanAndRedactInboundSecrets(dailyRaw);
+  const secretDetected = userScan.detected || dailyScan.detected;
+  if (secretDetected) {
+    const kinds = [...new Set([...userScan.kinds, ...dailyScan.kinds])];
+    console.warn("[security] inbound secret redacted:", kinds.join(","));
+  }
+  const safeUserText = userScan.redactedText;
+  const safeDailyText = dailyScan.redactedText;
+  const labelled = label === null ? safeUserText : `${label}\n${safeUserText}`;
   const dailyPath = appendDaily(
     dailyTag,
-    label === null ? dailyText : `${label}\n${dailyText}`,
+    label === null ? safeDailyText : `${label}\n${safeDailyText}`,
   );
   const sanitized = sanitizeInbound(labelled);
   const flagged = logInboundFindings(sanitized);
   return {
     entries: gatedTextEntries(sanitized, dailyPath),
-    flagged: flagged && (sanitized.blocked || sanitized.text !== labelled),
+    flagged:
+      secretDetected ||
+      (flagged && (sanitized.blocked || sanitized.text !== labelled)),
+    secretDetected,
   };
 }
 
@@ -694,7 +717,74 @@ export async function runTelegramInbound(
     await unreadableNotes(message, effects, partsRaw, readings);
     return null;
   }
+
+  // 1a-trust. Пользовательское удаление памяти (/forget_me): выполняется детерминированно
+  // без вызова LLM и до лимитов, чтобы человек всегда мог удалить свои данные.
+  const earlyCmdText = (
+    singleReading?.rich ? singleReading.text : message.text || ""
+  ).trim();
+  const forgetMeCmd = parseForgetMeCommand(earlyCmdText);
+  if (forgetMeCmd !== null) {
+    const sender = senderInfoOf(message, raw);
+    const displayName = [
+      asText(sender?.first_name ?? sender?.firstName),
+      asText(sender?.last_name ?? sender?.lastName),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const erased = eraseUserMemory({
+      userId: sender?.id ?? userId,
+      username: asText(sender?.username) || message.from?.username,
+      displayName: displayName || undefined,
+      isOwner: access.isOwner,
+      confirmed: forgetMeCmd.confirmed,
+    });
+    try {
+      await effects.sendMessage(erased.notice);
+    } catch (error) {
+      console.error(
+        `[telegram] не смог отправить ответ /forget_me: ${String(error)}`,
+      );
+    }
+    return null;
+  }
+
+  // 1a-rate. Анти-абьюз подушка для внешних пользователей / участников групп
+  // (владельцы в TELEGRAM_ALLOWED_USER_IDS никогда не ограничиваются).
+  const inboundCharLength = readings.reduce(
+    (sum, reading) => sum + (reading.text || reading.caption).length,
+    0,
+  );
+  const rateDecision = checkExternalUserRateLimit({
+    userId,
+    isOwner: access.isOwner,
+    textLength: inboundCharLength,
+  });
+  if (!rateDecision.allowed) {
+    try {
+      await effects.sendMessage(rateDecision.notice);
+    } catch (error) {
+      console.error(
+        `[telegram] не смог отправить уведомление rate-limit: ${String(error)}`,
+      );
+    }
+    return null;
+  }
+
   await effects.onAccepted();
+
+  let secretWarningPending = false;
+  const warnInboundSecretIfNeeded = async (): Promise<void> => {
+    if (!secretWarningPending) return;
+    secretWarningPending = false;
+    try {
+      await effects.sendMessage(inboundSecretWarningNotice());
+    } catch (error) {
+      console.error(
+        `[telegram] не смог отправить предупреждение о секрете: ${String(error)}`,
+      );
+    }
+  };
 
   // 1a-стоп. Пометка о прерванном ходе + совместимость с апдейтом от старого bridge,
   // который приклеивал busy-time строки в message.raw.iva_buffered. Текущий bridge
@@ -718,10 +808,23 @@ export async function runTelegramInbound(
   }
   const rawBuffered = raw.iva_buffered;
   if (Array.isArray(rawBuffered) && rawBuffered.length) {
-    // Буфер — недоверенный пользовательский текст: тот же санитайз, что у обычных реплик.
-    const rawItems = rawBuffered.filter(
-      (s: unknown): s is string => typeof s === "string" && s.trim().length > 0,
-    );
+    // Буфер — недоверенный пользовательский текст: тот же санитайз и фильтр секретов,
+    // что у обычных реплик.
+    const rawItems = rawBuffered
+      .filter(
+        (s: unknown): s is string => typeof s === "string" && s.trim().length > 0,
+      )
+      .map((text) => {
+        const scan = scanAndRedactInboundSecrets(text);
+        if (scan.detected) {
+          secretWarningPending = true;
+          console.warn(
+            "[security] inbound secret redacted:",
+            scan.kinds.join(","),
+          );
+        }
+        return scan.redactedText;
+      });
     const dailyPath = rawItems
       .map((text) => appendDaily("[queued]", text))
       .at(-1);
@@ -804,15 +907,25 @@ export async function runTelegramInbound(
     const cmd = cmdText.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
     const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
     if (cmd === "/task") {
-      appendDaily(dailyTag, dailyMessageText(cmdText, raw));
+      const dailyScan = scanAndRedactInboundSecrets(
+        dailyMessageText(cmdText, raw),
+      );
+      const restScan = scanAndRedactInboundSecrets(rest);
+      if (dailyScan.detected || restScan.detected) {
+        secretWarningPending = true;
+        const kinds = [...new Set([...dailyScan.kinds, ...restScan.kinds])];
+        console.warn("[security] inbound secret redacted:", kinds.join(","));
+      }
+      appendDaily(dailyTag, dailyScan.redactedText);
+      await warnInboundSecretIfNeeded();
       await effects.startTyping();
       return withPre({
         auth: buildAuth(message),
         context: [
-          rest
+          restScan.redactedText
             ? tr(
-                `Add to the task list: ${rest}`,
-                `Добавь в список задач: ${rest}`,
+                `Add to the task list: ${restScan.redactedText}`,
+                `Добавь в список задач: ${restScan.redactedText}`,
               )
             : tr("Ask which task to add.", "Спроси, какую задачу добавить."),
         ],
@@ -852,6 +965,8 @@ export async function runTelegramInbound(
       raw,
       dailyTag,
     );
+    if (carrier.secretDetected) secretWarningPending = true;
+    await warnInboundSecretIfNeeded();
     return withPre({
       auth: buildAuth(message),
       context: [
@@ -862,10 +977,17 @@ export async function runTelegramInbound(
   }
 
   if (partsRaw.length === 1 && media) {
+    if (
+      singleReading?.caption &&
+      scanAndRedactInboundSecrets(singleReading.caption).detected
+    ) {
+      secretWarningPending = true;
+    }
     await effects.startTyping();
     const result = await processMediaPart(effects, raw, media, {
       dropSilent: !operationalPreContext.length,
     });
+    await warnInboundSecretIfNeeded();
     if (result.kind !== "context") {
       await effects.onAbandoned();
       return null;
@@ -874,6 +996,7 @@ export async function runTelegramInbound(
   }
 
   if (singleLocationContext !== null) {
+    await warnInboundSecretIfNeeded();
     await effects.startTyping();
     return withPre({
       auth: buildAuth(message),
@@ -890,6 +1013,8 @@ export async function runTelegramInbound(
       raw,
       dailyTag,
     );
+    if (carrier.secretDetected) secretWarningPending = true;
+    await warnInboundSecretIfNeeded();
 
     await effects.startTyping();
 
@@ -908,14 +1033,20 @@ export async function runTelegramInbound(
     const reading = readings[partIndex];
     const label = forwardLabel(partRaw);
     if (reading.rich) {
-      context.push(
-        ...carrierTextEntries(reading.text, label, partRaw, dailyTag).entries,
-      );
+      const carrier = carrierTextEntries(reading.text, label, partRaw, dailyTag);
+      if (carrier.secretDetected) secretWarningPending = true;
+      context.push(...carrier.entries);
       context.push(...(await richMediaEntries(effects, reading.rich)));
       continue;
     }
     const partMedia = mediaFromRaw(partRaw);
     if (partMedia) {
+      if (
+        reading.caption &&
+        scanAndRedactInboundSecrets(reading.caption).detected
+      ) {
+        secretWarningPending = true;
+      }
       const result = await processMediaPart(effects, partRaw, partMedia);
       context.push(...result.context);
       continue;
@@ -933,6 +1064,7 @@ export async function runTelegramInbound(
       continue;
     }
     const carrier = carrierTextEntries(userText, label, partRaw, dailyTag);
+    if (carrier.secretDetected) secretWarningPending = true;
     const carrierText = carrierReading.text.trim();
     // Пересланная часть не «чистый носитель»: eve донесёт её текст без метки,
     // поэтому помеченную запись отдаём контекстом даже на нулевой части.
@@ -943,6 +1075,7 @@ export async function runTelegramInbound(
       label === null;
     if (!isCleanCarrierText) context.push(...carrier.entries);
   }
+  await warnInboundSecretIfNeeded();
   return withPre({
     auth: buildAuth(message),
     ...(context.length ? { context } : {}),

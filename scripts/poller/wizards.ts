@@ -40,6 +40,7 @@ import {
 import { runDeviceCodeLogin } from "../lib/codex-oauth.ts";
 import { compactNumber, modelSummary } from "../lib/model-summary.ts";
 import { getLang, tr } from "#lib/i18n.ts";
+import { writeSettings } from "#lib/settings.ts";
 import { readEnvValues, upsertEnv } from "../lib/env-file.ts";
 import { createFlows } from "../lib/tg-flow.ts";
 import {
@@ -1411,7 +1412,16 @@ export async function validateAndSaveWizard(
   );
 }
 
-const saveWizard = (st: WizardState) => validateAndSaveWizard(st);
+const saveWizard = async (st: WizardState) => {
+  await validateAndSaveWizard(st);
+  if (st.flow === "think" && st.effort) {
+    try {
+      writeSettings({ thinkingEffort: st.effort });
+    } catch {
+      /* settings.json pin is best-effort; .env THINKING_EFFORT is already saved */
+    }
+  }
+};
 
 export async function showSaved(st: WizardState) {
   const {

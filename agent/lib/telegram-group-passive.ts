@@ -8,6 +8,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveVaultDir } from "@iva/vault-dir";
+import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import {
   allowedTelegramGroups,
@@ -145,7 +146,14 @@ export function logPassiveGroupMessage(options: {
     return { logged: false, reason: "empty" };
   }
 
-  const sanitized = sanitizeInbound(rawText);
+  const secretScan = scanAndRedactInboundSecrets(rawText);
+  if (secretScan.detected) {
+    console.warn(
+      "[security] passive group secret redacted:",
+      secretScan.kinds.join(","),
+    );
+  }
+  const sanitized = sanitizeInbound(secretScan.redactedText);
   if (sanitized.blocked || hasInboundAttackSignal(sanitized)) {
     console.error(
       "[security] passive group message flagged and skipped:",

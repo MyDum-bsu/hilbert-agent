@@ -2,6 +2,7 @@ import {
   claudeContextWindow,
   providerContextWindow,
 } from "../packages/context-window/index.ts";
+import { isAutoEffortRouterEnabled } from "./lib/effort-router.ts";
 import { usesHelperModel } from "./lib/eve-auth.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
 import { defineAgent, defineDynamic } from "eve";
@@ -71,6 +72,7 @@ export function stepModelChoice(
     provider: providerName,
     model,
     contextWindow,
+    autoEffortRouter: !helperModel && isAutoEffortRouterEnabled(),
     seesImages: () => chatModelSeesImages(model),
     sessionId: ctx.session.id,
     ...turnChat,

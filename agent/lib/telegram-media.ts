@@ -11,6 +11,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tr } from "./i18n.ts";
+import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { redactNotice, type NoticeSend } from "./outbox.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import {
@@ -96,7 +97,15 @@ export async function processMediaPart(
 ): Promise<TelegramMediaPart> {
   const tag = `[${media.tag}]`;
   const failures: string[] = [];
-  const caption = readTelegramMessageText(raw, "").text.trim();
+  const rawCaption = readTelegramMessageText(raw, "").text.trim();
+  const captionScan = scanAndRedactInboundSecrets(rawCaption);
+  if (captionScan.detected) {
+    console.warn(
+      "[security] inbound media caption secret redacted:",
+      captionScan.kinds.join(","),
+    );
+  }
+  const caption = captionScan.redactedText;
   const capSuffix = caption ? `\n\n${caption}` : "";
   try {
     let cached = null;

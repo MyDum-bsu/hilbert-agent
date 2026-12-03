@@ -516,6 +516,10 @@ test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and 
     join(dir, "radars", "contests-and-opportunities.md"),
     "# Contests\n- CayleyPy Rapaport M2\n",
   );
+  writeFileSync(
+    join(dir, "radars", "projects-digest.md"),
+    "# Projects Digest\n- iva-bot: smart effort router\n",
+  );
   const northStar = join(dir, "NORTH_STAR.md");
   writeFileSync(northStar, "# NORTH STAR\nRLVR x Agents x Inference\n");
 
@@ -548,6 +552,17 @@ test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and 
   };
   assert.equal(contestsJson.topic, "contests");
   assert.match(contestsJson.content, /CayleyPy Rapaport M2/u);
+
+  const projectsRes = await dispatcher.callTool("read_second_brain_radar", {
+    topic: "projects",
+  });
+  assert.equal(projectsRes.isError, undefined);
+  const projectsJson = JSON.parse(projectsRes.content[0].text) as {
+    topic: string;
+    content: string;
+  };
+  assert.equal(projectsJson.topic, "projects");
+  assert.match(projectsJson.content, /iva-bot: smart effort router/u);
 
   const nsRes = await dispatcher.callTool("read_second_brain_radar", {
     topic: "north_star",

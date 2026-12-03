@@ -1,8 +1,19 @@
 {
-  "name": "iva",
+  "name": "hilbert-agent",
+  "description": "Hilbert is a self-hosted Telegram assistant with separate Markdown vaults for the owner, guests, and groups.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MyDum-bsu/hilbert-agent.git"
+  },
+  "homepage": "https://github.com/MyDum-bsu/hilbert-agent",
+  "bugs": {
+    "url": "https://github.com/MyDum-bsu/hilbert-agent/issues"
+  },
+  "license": "MIT",
   "version": "0.5.16",
   "type": "module",
   "bin": {
+    "hilbert": "bin/iva.mjs",
     "iva": "bin/iva.mjs"
   },
   "imports": {

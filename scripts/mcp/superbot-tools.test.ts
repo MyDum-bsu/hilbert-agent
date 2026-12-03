@@ -1,7 +1,9 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 import assert from "node:assert/strict";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -156,12 +158,20 @@ test("query_second_brain works only when ENABLE_SECOND_BRAIN=1 and safely escape
 test("send_voice_reply synthesizes via edge-tts + ffmpeg into scratchDir, sends Telegram sendVoice, and cleans up", async (t) => {
   const scratchDir = makeScratchDir(t, "superbot-tts-");
   const fakeBinDir = makeScratchDir(t, "superbot-bins-");
-  const fakeEdge = join(fakeBinDir, "edge-tts");
-  const fakeFfmpeg = join(fakeBinDir, "ffmpeg");
+  let fakeEdge = join(fakeBinDir, "edge-tts");
+  let fakeFfmpeg = join(fakeBinDir, "ffmpeg");
   writeFileSync(fakeEdge, "#!/bin/sh\nexit 0\n");
   writeFileSync(fakeFfmpeg, "#!/bin/sh\nexit 0\n");
   chmodSync(fakeEdge, 0o755);
   chmodSync(fakeFfmpeg, 0o755);
+  // In read-only Docker L1 sandboxes where tmpfs is mounted noexec, fall back to
+  // two distinct real rootfs executables (execFileImpl is mocked and never spawns them).
+  try {
+    accessSync(fakeEdge, constants.X_OK);
+  } catch {
+    fakeEdge = "/bin/sh";
+    fakeFfmpeg = "/bin/true";
+  }
 
   const execFileImpl: ExecFileLike = (file, args) => {
     if (file === fakeEdge) {

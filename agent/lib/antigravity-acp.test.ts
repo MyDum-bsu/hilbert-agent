@@ -1,22 +1,28 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
-import test, { afterEach } from "node:test";
+import { delimiter, dirname, join, sep } from "node:path";
+import test, { afterEach, type TestContext } from "node:test";
 import type {
   LanguageModelV4CallOptions,
   LanguageModelV4Prompt,
   LanguageModelV4StreamPart,
 } from "@ai-sdk/provider";
 import fc from "fast-check";
+import { makeAntigravityModel } from "../provider.ts";
+import { deliveryStamp } from "./scoped-prompt.ts";
 import {
   ACP_SESSIONS_FILENAME,
   ANTIGRAVITY_PROVIDER_ID,
@@ -390,8 +396,10 @@ type TestHarness = {
   readonly cleanup: () => void;
 };
 
-function createHarness(initial: Partial<FakeServerConfig> = {}): TestHarness {
-  const dir = mkdtempSync(join(tmpdir(), "iva-acp-test-"));
+function createHarness(
+  initial: Partial<FakeServerConfig> = {},
+  dir = mkdtempSync(join(tmpdir(), "iva-acp-test-")),
+): TestHarness {
   const dataDir = join(dir, "data");
   const serverPath = join(dir, "fake-acp-server.mjs");
   const configPath = join(dir, "config.json");
@@ -1353,6 +1361,156 @@ test("TELEGRAM_BOT_TOKEN and other secrets never reach the child agy acp process
     harness.cleanup();
   }
 });
+
+for (const mode of ["ENOENT", "exit 126"] as const) {
+  test(`ACP launch failure (${mode}) rejects without waiting for shutdown grace`, async t => {
+    const h = createHarness();
+    t.after(h.cleanup);
+    const model = makeAntigravityAcpModel("gemini", {
+      cwd: h.dir, env: {}, exitGraceMs: 30_000,
+      command: mode === "ENOENT" ? join(h.dir, "absent") : process.execPath,
+      baseArgs: mode === "ENOENT" ? [] : ["-e", "process.exit(126)", "--"],
+    });
+    const deadline = new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("ACP launch failure hung")), 2_000);
+      t.after(() => clearTimeout(timer));
+    });
+    await assert.rejects(Promise.race([deadline, model.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }],
+    })]), mode === "ENOENT" ? /not found/iu : /code=126\b/u);
+  });
+}
+
+// Exercise the installed wrapper from eve start's WorkingDirectory. Only agy
+// is a fixture; observe spawn without replacing its implementation.
+const landlockCanaries = {
+  TELEGRAM_BOT_TOKEN: "canary-bot-token",
+  OPENAI_API_KEY: "canary-openai-key",
+  GEMINI_API_KEY: "canary-gemini-key",
+  GOOGLE_API_KEY: "canary-google-key",
+  GOOGLE_APPLICATION_CREDENTIALS: "/canary-credential-file",
+  HTTPS_PROXY: "http://canary-user:canary-password@proxy.invalid",
+  PYTHONPATH: "/canary-python-modules",
+  IVA_ENV_FILE: "/canary-owner.env",
+};
+
+type WireRole = "unscoped" | "owner" | "guest_dm" | "group";
+
+function landlockWire(t: TestContext, role: WireRole, invalidVault = false) {
+  const root = mkdtempSync(join(tmpdir(), "iva-landlock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const owner = join(root, "owner vault");
+  const id = role === "guest_dm" ? "dm-17" : role === "group" ? "group--123" : "owner";
+  const vault = id === "owner" ? owner : join(root, "scopes", id);
+  mkdirSync(owner);
+  mkdirSync(vault, { recursive: true });
+  // scopedGuidance independently checks the authenticated vault against the
+  // installation setting; keep that check live rather than stubbing middleware.
+  const previous = process.env.ASSISTANT_VAULT_DIR;
+  process.env.ASSISTANT_VAULT_DIR = owner;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ASSISTANT_VAULT_DIR;
+    else process.env.ASSISTANT_VAULT_DIR = previous;
+  });
+
+  // Normally the payload, config and logs must all work under the grant. For
+  // rejection tests keep them intact: a missing executable isn't a scope check.
+  const h = createHarness({}, invalidVault ? root : vault);
+  const home = join(root, "host home");
+  mkdirSync(home);
+  const sibling = id === "owner" ? join(root, "sibling-note") : join(owner, "note");
+  const probes = [sibling, join(home, "private")];
+  for (const path of probes) writeFileSync(path, "test fixture");
+  const command = join(h.dir, "fake agy.mjs");
+  writeFileSync(command, `#!${process.execPath}
+process.argv.splice(2, 0, ${JSON.stringify(h.configPath)});
+${FAKE_ACP_SERVER}
+for (const path of ${JSON.stringify(probes)}) {
+  let code = "allowed";
+  try { readFileSync(path); } catch (error) { code = error.code; }
+  log({ event: "read-probe", code });
+}`, { mode: 0o700 });
+  const spawn = t.mock.method(childProcess, "spawn");
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const text = "Probe the ACP spawn";
+  const generate = async () => makeAntigravityModel("gemini", {
+    env: {
+      IVA_LANDLOCK_SANDBOX: "1", PATH: vault,
+      ANTIGRAVITY_COMMAND: command, ASSISTANT_VAULT_DIR: owner, HOME: home,
+      ...landlockCanaries,
+    },
+    withTools: false,
+    turnContext: role === "unscoped" ? {} : {
+      scope: { role, id, vault, deliveryStamp: deliveryStamp([text]) },
+    },
+  }).doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text }] }] });
+  return { generate, readLogs: h.readLogs, spawn, vault, home, command };
+}
+
+for (const role of ["unscoped", "owner", "guest_dm", "group"] as const) {
+  test(`Landlock ${role}: only the turn vault is granted on the provider → ACP spawn wire`, async (t) => {
+    const { generate, readLogs, spawn, vault, home, command } = landlockWire(t, role);
+    const error: unknown = await generate().then(() => undefined, e => e);
+    const logs = readLogs();
+    const probes = logs.filter(e => e.event === "read-probe").map(e => e.code);
+    if (error === undefined) assert.deepEqual(probes, ["EACCES", "EACCES"], "sibling and HOME reads by agy");
+
+    assert.equal(spawn.mock.callCount(), 1, "never retry with bare agy");
+    const [python, args, options] = spawn.mock.calls[0].arguments;
+    assert.ok(["/usr/local/bin/python3", "/usr/bin/python3"].includes(python), `expected trusted Python, got ${python}`);
+    const wrapper = join(process.cwd(), "scripts", "landlock-exec.py");
+    const script = args.indexOf(wrapper);
+    const split = args.indexOf("--");
+    assert.ok(script > 0 && split > script, "absolute installation wrapper before --");
+    for (const flag of ["-I", "-S"]) assert.ok(args.slice(0, script).includes(flag));
+    const rw: string[] = [];
+    for (let i = script + 1; i < split; i += 2) {
+      const path = args[i + 1];
+      if (args[i] === "--rw") rw.push(path);
+      else {
+        assert.equal(args[i], "--ro");
+        assert.ok(path !== sep && path !== home && !home.startsWith(path + sep) && !path.startsWith(home + sep), `HOME grant: ${path}`);
+      }
+    }
+    assert.deepEqual(rw, [vault]);
+    assert.deepEqual(args.slice(split + 1, split + 3), [command, "acp"]);
+    assert.equal(options.cwd, vault);
+    const assertClean = (env: object) => {
+      for (const key of Object.keys(landlockCanaries)) assert.ok(!Object.hasOwn(env, key), `inherited ${key}`);
+    };
+    assertClean(options.env!);
+    if (error !== undefined) {
+      // Accept a fail-closed refusal ONLY if an independent ABI query confirms
+      // the syscall is unavailable; never turn a broken wrapper into a skip.
+      const abi = childProcess.spawnSync(python, ["-I", "-S", "-c",
+        "import ctypes as c, platform; assert platform.machine() in ('x86_64','aarch64','riscv64'); print(c.CDLL(None, use_errno=True).syscall(444, None, 0, 1) or 0)"], { encoding: "utf8" });
+      if (abi.status !== 0 || abi.stdout.trim() !== "-1") throw error;
+      assert.match(String(error), /code=126\b/u);
+      assert.deepEqual(logs, []);
+      return;
+    }
+    const boot = logs.find(e => e.event === "boot");
+    assert.equal(boot?.cwd, vault);
+    assert.deepEqual(boot.argv, args.slice(split + 2));
+    assertClean(boot.env as object);
+    const wire = JSON.stringify([args, logs]);
+    for (const value of Object.values(landlockCanaries)) assert.ok(!wire.includes(value), "credential value on wire");
+    assert.equal((logs.find(e => e.method === "session/new")?.params as { cwd?: string } | undefined)?.cwd, vault);
+  });
+}
+
+for (const role of ["unscoped", "owner", "guest_dm"] as const) {
+  for (const fault of ["missing", "redirected"] as const) {
+    test(`Landlock ${role}: ${fault} scope rejects before either executable starts`, async (t) => {
+      const { generate, spawn, vault, home } = landlockWire(t, role, true);
+      rmSync(vault, { recursive: true });
+      if (fault === "redirected") symlinkSync(home, vault, "dir");
+      await assert.rejects(generate, /vault|scope|directory|cwd|ENOENT/iu);
+      assert.equal(spawn.mock.callCount(), 0, "invalid scope must be rejected before spawn");
+    });
+  }
+}
 
 // ─── 9. AcpSessionStore caps persisted entries at 100 most recent ───
 

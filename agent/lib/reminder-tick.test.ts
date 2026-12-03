@@ -151,14 +151,10 @@ for (const command of [false, true]) {
 
 void test("guest_dm dispatch requires current approval, personal DM and text content", async (t) => {
   deliveryEnv(t);
-  const approved = new Set([guest]);
+  const { setGuestStatus } = await import("./access-registry.ts");
+  await setGuestStatus(caseDir, guest, "approved");
   const stub = jobStub(() => ok());
-  const tick = {
-    runJob: stub.runJob,
-    log: () => {},
-    // The live registry is read at dispatch, not captured when a row is added.
-    allowedGuests: () => new Set(approved),
-  };
+  const tick = { runJob: stub.runJob, log: () => {} };
   await stored("allowed", guest, reminderFile());
   await stored("other-dm", "43", reminderFile());
   await stored("topic", guest, reminderFile(), "text", "9");
@@ -172,7 +168,7 @@ void test("guest_dm dispatch requires current approval, personal DM and text con
   );
 
   await stored("revoked", guest, reminderFile());
-  approved.delete(guest);
+  await setGuestStatus(caseDir, guest, "revoked");
   await runReminderTick(tick);
   assert.deepEqual(
     stub.calls.map((c) => c.argv[1]),

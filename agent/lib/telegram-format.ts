@@ -103,6 +103,16 @@ function inlineHtml(text: unknown): string {
     cursor = link.lastIndex = end + 1;
   }
   s = linked + s.slice(cursor);
+  // Bare Telegram post references `@channel_slug/12345` -> clickable deep link to the exact post
+  // (otherwise Telegram auto-links only `@channel_slug` and leaves `/12345` unclickable).
+  s = s.replace(
+    /(^|[\s([{"'«,:;—–-])@([A-Za-z][A-Za-z0-9_]{3,31})\/(\d{1,10})(?=$|[\s)\]}"'».,:;!?—–-])/g,
+    (_m, lead: string, slug: string, msgId: string) => {
+      const url = `https://t.me/${slug}/${msgId}`;
+      spans.push(`<a href="${escAttr(url)}">t.me/${slug}/${msgId}</a>`);
+      return `${lead}\uE000${spans.length - 1}\uE001`;
+    },
+  );
   // bold
   s = s
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")

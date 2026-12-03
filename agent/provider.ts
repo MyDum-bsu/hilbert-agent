@@ -912,11 +912,27 @@ function antigravityThinkingEffort(
 }
 
 function antigravityPermissions(env: NodeJS.ProcessEnv): AcpPermissionProfile {
-  const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "autonomous")
+  const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "").trim().toLowerCase();
+  if (raw === "sandbox" || raw === "default" || raw === "autonomous") {
+    return raw;
+  }
+  // Fail-closed: any instance serving Telegram groups defaults to sandbox unless explicitly overridden.
+  if ((env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim().length > 0) {
+    return "sandbox";
+  }
+  return "autonomous";
+}
+
+function antigravityDisableDefaultCustomizations(
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const raw = (env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS ?? "")
     .trim()
     .toLowerCase();
-  if (raw === "sandbox" || raw === "default") return raw;
-  return "autonomous";
+  if (raw === "1" || raw === "true" || raw === "yes") return true;
+  if (raw === "0" || raw === "false" || raw === "no") return false;
+  // Fail-closed for group instances: never inherit host skills/rules into group chats.
+  return (env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim().length > 0;
 }
 
 export type AntigravityTurnContext = {
@@ -1077,6 +1093,7 @@ export function makeAntigravityModel(
     cwd: existsSync(vault) ? vault : root,
     thinkingEffort: antigravityThinkingEffort(env),
     permissions: antigravityPermissions(env),
+    disableDefaultCustomizations: antigravityDisableDefaultCustomizations(env),
     env,
     mcpServers:
       options.withTools === false

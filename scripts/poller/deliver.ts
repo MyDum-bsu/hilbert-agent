@@ -10,6 +10,8 @@ import {
   ROUTE,
   ACCEPTANCE_ROUTE,
   BOT_USERNAME,
+  currentGuests,
+  currentGroups,
   SECRET,
   ALLOWED,
   SETTLE_MS,
@@ -91,8 +93,14 @@ async function deliver(
   for (let attempt = 1; ; attempt++) {
     // A queue entry (or a retry) is not a grant. Check again at the last
     // boundary before sending to Eve, and release revoked work silently.
-    if (update.callback_query ? !replayableCallback(update.callback_query)
-      : !shouldQueueBusyUpdate(update, { botUsername: BOT_USERNAME })) {
+    const authorized = update.callback_query
+      ? !update.message && replayableCallback(update.callback_query)
+      : shouldQueueBusyUpdate(update, {
+          botUsername: BOT_USERNAME,
+          allowedGuestIds: currentGuests(),
+          allowedGroupIds: currentGroups(),
+        });
+    if (!authorized || update.my_chat_member || update.stopped_message_generation) {
       log(`dropping update ${update.update_id} before delivery: current ingress policy`);
       return "handled" as const;
     }

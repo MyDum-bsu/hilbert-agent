@@ -57,12 +57,14 @@ export function chatOfTurn(ctx: {
 }
 
 export function reminderAccess(ctx: {
-  readonly session?: { readonly auth?: { readonly current?: ToolActor | null } };
-}): { personalChatId?: string; requested: boolean } | null {
-  const actor = ctx.session?.auth?.current;
+  readonly session?: { readonly auth?: { readonly current?: ToolActor | null; readonly initiator?: ToolActor | null } };
+}): { personalChatId?: undefined } | { personalChatId: string; requested: boolean } | null {
+  const auth = ctx.session?.auth;
+  const actor = auth?.current;
+  if (auth?.initiator?.authenticator === "telegram-webhook" && actor?.authenticator !== "telegram-webhook") return null;
   const role = toolRole(actor);
+  if (role === "owner") return {};
   const requested = actor?.attributes?.iva_reminder_requested === "true";
-  if (role === "owner") return { requested };
   if (role === "guest_dm" && typeof actor?.attributes?.chat_id === "string")
     return { personalChatId: actor.attributes.chat_id, requested };
   return null;

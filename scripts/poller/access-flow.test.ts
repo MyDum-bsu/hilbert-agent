@@ -19,13 +19,16 @@ Object.assign(process.env, {
   TELEGRAM_ALLOWED_USER_IDS: String(owner),
   TELEGRAM_DIGEST_CHAT_ID: String(owner),
   TELEGRAM_ALLOWED_GROUP_IDS: String(knownGroup),
-  TELEGRAM_BOT_USERNAME: username,
+  TELEGRAM_BOT_USERNAME: `@${username}`,
   TELEGRAM_BOT_TOKEN: "990:fixture",
   TELEGRAM_WEBHOOK_SECRET_TOKEN: "fixture",
 });
 const { processTelegramUpdate, routeMessageUpdate, main } =
   await import("./main.ts");
 const { admitTelegramUpdate } = await import("./inbox.ts");
+const { handleControl } = await import("./control.ts");
+const { deliver } = await import("./deliver.ts");
+const { setGuestStatus } = await import("#lib/access-registry.ts");
 const { shouldQueueBusyUpdate, parseTelegramUpdates } =
   await import("../lib/telegram-queue.ts");
 const { acquireTelegramProcessLock } = await import("./process-lock.ts");
@@ -300,6 +303,22 @@ for (const gate of ["inbox", "busy queue"] as const) {
   });
 }
 
+void test("third-person name chatter neither requests access nor posts in the group", async (t) => {
+  const send = bridge(t);
+  for (const allowed of ["", String(knownGroup)]) {
+    process.env.TELEGRAM_ALLOWED_GROUP_IDS = allowed;
+    const chatter = await send(message(76, "They asked Hilbert, not me", knownGroup));
+    assert.deepEqual(chatter.inbox, []);
+    assert.deepEqual(chatter.to(owner), []);
+    assert.deepEqual(chatter.to(knownGroup), []);
+  }
+});
+
+void test("an incomplete membership event is rejected by ingress validation", () => {
+  const item = parseTelegramUpdates([{ update_id: 204, my_chat_member: { chat: { id: 1 } } }])?.[0];
+  assert.ok(item && "skipped" in item);
+});
+
 void test("even an owner admin command cannot post a usage report to an unapproved group", async (t) => {
   const send = bridge(t);
   const gid = -1009001;
@@ -317,6 +336,84 @@ void test("owner callbacks from group messages cannot enter the durable inbox", 
 
 void test("unknown acc:* callbacks in the owner's DM never become model input", async (t) => {
   assert.deepEqual((await bridge(t)(tap("acc:obsolete:99"))).inbox, []);
+});
+
+void test("direct control never dispatches a guest or a group admin action", async (t) => {
+  await setGuestStatus(dataDir, "71", "approved");
+  process.env.TELEGRAM_ALLOWED_GROUP_IDS = String(knownGroup);
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected API call"));
+  for (const update of [
+    message(71, "/usage"), message(owner, "/usage", knownGroup),
+    message(owner, "/invite", 71), tap("iva_menu:r:o", 71),
+    tap("iva_update:do", owner, knownGroup), tap("acc:approve_guest:71", owner, 71),
+  ]) assert.equal(await handleControl(update), true);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+void test("a matching owner DM still reaches the legacy command and button handlers", async () => {
+  const replies: number[] = [];
+  assert.equal(await handleControl(message(owner, "/start"), {
+    replyImpl: async (id) => { replies.push(id!); return { message_id: 1 }; },
+  }), true);
+  assert.deepEqual(replies, [owner]);
+  const button = tap("ordinary choice");
+  assert.equal(await handleControl(button, { ackImpl: async () => ({ ok: true }) }), false);
+  assert.equal(button.callback_query, undefined);
+  assert.equal(await admission(button), "owned");
+});
+
+void test("retrying an invite sends the same configured deep link, without minting another", async (t) => {
+  const links: string[] = [];
+  t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+    assert.ok(url.endsWith("/sendMessage"), "configured username does not require getMe");
+    links.push((JSON.parse(String(init.body)) as Body).text!);
+    return Response.json({ ok: links.length > 1 });
+  });
+  const invite = message(owner, "/invite");
+  const process = () => processTelegramUpdate(invite, invite.update_id, {
+    admitImpl: () => assert.fail("invite is never model input"), saveOffsetImpl: async () => {},
+  });
+  assert.equal((await process()).ingressBlocked, true);
+  assert.equal((await process()).ingressBlocked, false);
+  assert.equal(links.length, 2);
+  assert.match(links[0], /https:\/\/t\.me\/access_fixture_bot\?start=inv_\w+/u);
+  assert.equal(links[0], links[1]);
+});
+
+void test("an approval retry resumes the failed welcome without sending a second owner card", async (t) => {
+  const uid = 71;
+  const chats: string[] = [];
+  let failWelcome = false;
+  t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+    if (!url.endsWith("/sendMessage")) return Response.json({ ok: true });
+    const body = JSON.parse(String(init.body)) as Body;
+    chats.push(String(body.chat_id));
+    return Response.json({ ok: !(failWelcome && String(body.chat_id) === String(uid)) });
+  });
+  await handleControl(message(uid, "hello"));
+  chats.length = 0;
+  const approve = tap(`acc:approve_guest:${uid}`);
+  failWelcome = true;
+  await assert.rejects(handleControl(approve), /not delivered/u);
+  failWelcome = false;
+  assert.equal(await handleControl(approve), true);
+  assert.deepEqual(chats, [String(owner), String(uid), String(uid)]);
+  assert.equal(await handleControl(tap(`acc:approve_guest:${uid}`)), true);
+  assert.equal(chats.length, 3, "an obsolete pending card has no effect");
+});
+
+void test("delivery rechecks the grant between HTTP attempts and discards queued access taps", async (t) => {
+  const uid = 71;
+  await setGuestStatus(dataDir, String(uid), "approved");
+  const post = t.mock.method(globalThis, "fetch", async () => {
+    await setGuestStatus(dataDir, String(uid), "revoked");
+    return new Response(null, { status: 503 });
+  });
+  assert.equal(await deliver(message(uid, "hello"), { boundedAttempts: 2 }), "handled");
+  assert.equal(await deliver(tap("acc:approve_guest:71")), "handled");
+  assert.equal(await admission(tap("acc:approve_guest:71")), "terminal-drop");
+  assert.equal(post.mock.callCount(), 1);
+  await assertAccess(uid, false);
 });
 
 void test("the long poll explicitly subscribes to my_chat_member", async (t) => {

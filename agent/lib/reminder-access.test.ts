@@ -7,7 +7,7 @@ import {
   buildAcpMcpServerSpecs,
   createIvaToolsDispatcher,
 } from "../../scripts/iva-acp-tools-mcp.ts";
-import remind from "../tools/remind.ts";
+import remind, { type RemindAnswer } from "../tools/remind.ts";
 import * as store from "./reminder-store.ts";
 
 const guest = "42";
@@ -21,6 +21,7 @@ const request = {
 } as const;
 
 beforeEach((t) => {
+  assert.ok("mock" in t); // TestContext, not SuiteContext.
   const dir = mkdtempSync(join(tmpdir(), "iva-reminder-access-"));
   const vault = join(dir, "vault");
   const scopeVault = join(dirname(vault), "scopes", `dm-${guest}`);
@@ -205,21 +206,84 @@ void test("guest MCP creates, lists and removes only its authenticated chat's re
 });
 
 // Exercise the Eve entry point without the MCP validator or dispatcher in front of it.
-function direct(
+async function direct(
   input: Parameters<typeof remind.execute>[0],
   attrs: Record<string, string>,
-) {
+  authenticator = "telegram-webhook",
+): Promise<RemindAnswer> {
   const ctx = {
     abortSignal: new AbortController().signal,
     session: {
       auth: {
         initiator: null,
-        current: { authenticator: "telegram-webhook", attributes: attrs },
+        current: { authenticator, attributes: attrs },
       },
     },
   };
-  return remind.execute(input, ctx as Parameters<typeof remind.execute>[1]);
+  const answer = await remind.execute(input, ctx as Parameters<typeof remind.execute>[1]);
+  assert.ok("ok" in answer, "remind returns a concrete answer, not a stream");
+  return answer;
 }
+
+void test("actual owner DM can add a task via native Eve and its production MCP launch without guest consent", async () => {
+  const { runTelegramInbound } = await import("./telegram-inbound.ts");
+  const { noticeSender } = await import("./outbox.ts");
+  const text = "Remind me in 30 minutes to call the clinic.";
+  const noop = () => Promise.resolve();
+  const noMedia = () => assert.fail("unexpected media request in text DM");
+  const turn = await runTelegramInbound({
+    messageId: "2", chat: { id: owner, type: "private" }, from: { id: owner, isBot: false },
+    attachments: [], caption: "", text, raw: { message_id: 2, chat: { id: Number(owner), type: "private" },
+      from: { id: Number(owner), is_bot: false }, text },
+  }, { request: noMedia, describeImage: noMedia, transcribe: noMedia, chatModelSeesImages: noMedia,
+    sendMessage: noticeSender(noop), startTyping: noop, onAccepted: noop, onAbandoned: noop, consumeCancelledMark: () => false });
+  assert.ok(turn?.auth);
+  assert.equal(turn.auth.attributes.iva_role, "owner");
+  assert.equal(turn.auth.attributes.iva_reminder_requested, undefined);
+  const task = { ...request, content: "task" } as const;
+  const answer = await direct(task, turn.auth.attributes, turn.auth.authenticator);
+  assert.ok(answer.ok, JSON.stringify(answer));
+
+  const { stepModelChoice } = await import("../agent.ts");
+  const { resolveAntigravityMcpServers } = await import("../provider.ts");
+  const choice = stepModelChoice({ session: { id: `telegram:${owner}`, auth: { current: turn.auth, initiator: turn.auth } } });
+  const spec = (await resolveAntigravityMcpServers(process.env, choice)).find(s => s.name === "iva-tools");
+  assert.ok(spec);
+  delete process.env.IVA_REMINDER_REQUESTED;
+  Object.assign(process.env, Object.fromEntries(spec.env.map(e => [e.name, e.value])));
+  const mcp = createIvaToolsDispatcher();
+  assert.ok((await mcp.listTools()).some(tool => tool.name === "schedule"));
+  const result = await mcp.callTool("remind", task);
+  assert.ok(!result.isError, result.content[0]?.text);
+  assert.deepEqual((await store.list()).map(r => [r.chat?.id, store.reminderContent(r)]), [[owner, "task"], [owner, "task"]]);
+});
+
+void test("only authenticated local turns get owner reminder access without Telegram attributes", async () => {
+  for (const auth of ["iva-bearer", "local-dev"]) assert.ok((await direct(request, {}, auth)).ok);
+  for (const auth of ["none", "telegram-webhook"]) assert.equal((await direct(request, {}, auth)).ok, false);
+  assert.equal((await direct(request, guestAttrs(), "iva-bearer")).ok, false);
+  assert.equal((await direct({ action: "list" }, { chat_id: owner })).ok, false);
+  assert.deepEqual((await store.list()).map(row => row.chat), [null, null]);
+});
+
+void test("chat-only legacy MCP requires an allowlisted owner and never rescues a partial scope", async () => {
+  for (const key of ["IVA_SCOPE_ROLE", "IVA_SCOPE_ID", "IVA_SCOPE_VAULT", "IVA_USER_ID", "IVA_REMINDER_REQUESTED"]) delete process.env[key];
+  // A notification destination alone is not owner authorization.
+  process.env.TELEGRAM_DIGEST_CHAT_ID = guest;
+  for (const id of [guest, group, ""]) {
+    process.env.IVA_CHAT_ID = id;
+    assert.deepEqual(await createIvaToolsDispatcher().listTools(), []);
+    assert.deepEqual(await buildAcpMcpServerSpecs({ chatId: id }), []);
+  }
+  process.env.IVA_CHAT_ID = owner;
+  assert.ok((await buildAcpMcpServerSpecs({ chatId: owner })).some(s => s.name === "iva-tools"));
+  assert.deepEqual(await buildAcpMcpServerSpecs({ chatId: owner, attributes: {} }), []);
+  const result = await createIvaToolsDispatcher().callTool("remind", { ...request, content: "task" });
+  assert.ok(!result.isError, result.content[0]?.text);
+  process.env.IVA_SCOPE_ROLE = "owner";
+  assert.deepEqual(await createIvaToolsDispatcher().listTools(), []);
+  assert.deepEqual((await store.list()).map(row => row.chat?.id), [owner]);
+});
 
 function guestAttrs() {
   return {

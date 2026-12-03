@@ -5,7 +5,7 @@
 // Ночной memory-night.ts естественно разбирает эти записи как часть дня группы,
 // а при упоминании бота свежий хвост реплик даёт контекст текущего разговора.
 
-import { readFileSync } from "node:fs";
+import { readRegularText, withVaultDirectory } from "./scoped-vault-files.ts";
 import { join } from "node:path";
 import { telegramScope } from "./telegram-scope.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
@@ -196,12 +196,9 @@ export function readRecentPassiveGroupContext(options: {
   const { date } = localStamp();
   let raw: string;
   try {
-    const file = join(
-      options.vaultDir,
-      "daily",
-      `${date}.md`,
+    raw = withVaultDirectory(options.vaultDir, ["daily"], false, (dir) =>
+      readRegularText(join(dir, `${date}.md`)),
     );
-    raw = readFileSync(file, "utf8");
   } catch {
     return null;
   }

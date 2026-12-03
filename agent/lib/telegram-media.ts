@@ -9,13 +9,13 @@
 // Всё, что ходит наружу (Bot API, зрение, транскрипция), приходит эффектами:
 // шаг тестируется без eve и без сети.
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { tr } from "./i18n.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { redactNotice, type NoticeSend } from "./outbox.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import {
   getTelegramMediaCacheEntry,
+  withAttachmentFile,
   saveTelegramMediaCacheEntry,
   type TelegramMediaCacheEntry,
 } from "./telegram-media-cache.ts";
@@ -37,7 +37,8 @@ export type TelegramMediaEffects = {
   // Служебная реплика самого канала (файл >20MB, сбой обработки) — мимо Outbox, но
   // не мимо гейта: отправку канал обязан отдать через noticeSender (см. outbox.ts).
   readonly sendMessage: NoticeSend;
-  readonly describeImage: (
+  // Owner-only fallback; scoped inbound must not receive this capability.
+  readonly describeImage?: (
     bytes: ArrayBuffer,
     mimeType?: string,
   ) => Promise<string>;
@@ -170,7 +171,7 @@ export async function processMediaPart(
       let bytes: ArrayBuffer | undefined;
       if (rel) {
         try {
-          const saved = readFileSync(join(vaultRoot, rel));
+          const saved = withAttachmentFile(rel, vaultRoot, (fd) => readFileSync(fd));
           bytes = saved.buffer.slice(
             saved.byteOffset,
             saved.byteOffset + saved.byteLength,
@@ -247,7 +248,7 @@ export async function processMediaPart(
           bytes.byteLength > 0 &&
           bytes.byteLength <= MAX_IMAGE_BYTES &&
           (await effects.chatModelSeesImages());
-        if (!chatSeesImage && bytes.byteLength > 0) {
+        if (!chatSeesImage && bytes.byteLength > 0 && effects.describeImage) {
           try {
             vision = redactMediaText(
               await effects.describeImage(bytes, media.mimeType),
@@ -297,8 +298,11 @@ export async function processMediaPart(
       body ? `![[${rel}]]\n\n${body}${capSuffix}` : `![[${rel}]]${capSuffix}`,
       vaultRoot,
     );
+    const inlineUnavailable = isStillImage && !vision && !chatSeesImage && !effects.describeImage;
+    if (inlineUnavailable)
+      failures.push(tr("Inline image viewing is unavailable.", "Просмотр изображения в этом сообщении недоступен."));
     if (
-      dropSilent &&
+      dropSilent && !inlineUnavailable &&
       (media.tag === "sticker" || media.tag === "animation") &&
       !vision &&
       !transcript &&

@@ -804,7 +804,7 @@ test("scoped ACP cannot use an orphan tool result as a new user delivery", async
     scoped: true, permissions: "sandbox", cwd: harness.dir, dataDir: harness.dataDir,
     command: process.execPath, baseArgs: [harness.serverPath, harness.configPath],
   });
-  await assert.rejects(model.doGenerate({ prompt: [{ role: "tool", content: [{
+  await assert.rejects(async () => model.doGenerate({ prompt: [{ role: "tool", content: [{
     type: "tool-result", toolCallId: "old", toolName: "read", output: { type: "text", value: "private" },
   }] }] }), /user|delivery/iu);
   assert.ok(!harness.readLogs().some(r => r.method === "session/prompt"));

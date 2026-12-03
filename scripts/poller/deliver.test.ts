@@ -35,7 +35,7 @@ void test("direct acceptance 503 exhausts three attempts and notifies retained o
       message: {
         message_id: 212,
         date: 1,
-        chat: { id: 1, type: "private" },
+        chat: { id: 42, type: "private" },
         from: { id: 42, is_bot: false },
         text: "hello",
       },

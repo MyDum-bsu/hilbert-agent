@@ -19,12 +19,12 @@ import {
 import {
   chatOfTurn,
   describeReminder,
+  reminderAccess,
   schedulerStatus,
   toolFailure,
   type ReminderView,
   type SchedulerStatus,
 } from "../lib/reminder-tool.ts";
-import { reminderAccess } from "../lib/reminder-tool.ts";
 import { formatZoned } from "../lib/zoned-time.ts";
 
 export type RemindAdded = {
@@ -187,9 +187,10 @@ export default defineTool({
       if (!access) return { ok: false, error: "Reminders unavailable for this turn" };
       switch (input.action) {
         case "add":
-          if (!access.requested) return { ok: false, error: "No reminder requested on this turn" };
-          if (access.personalChatId !== undefined && input.content !== "text")
-            return { ok: false, error: "Personal reminders require text content" };
+          if (access.personalChatId !== undefined) {
+            if (!access.requested) return { ok: false, error: "No reminder requested on this turn" };
+            if (input.content !== "text") return { ok: false, error: "Personal reminders require text content" };
+          }
           return await addReminder(input, tz, nowMs, chatOfTurn(ctx), access.personalChatId !== undefined);
         case "list":
           return await listReminders(tz, nowMs, access.personalChatId);

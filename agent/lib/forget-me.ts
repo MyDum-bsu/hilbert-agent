@@ -6,16 +6,13 @@
 //   - Owners' personal vault is protected by default and requires explicit
 //     confirmation (`/forget_me confirm`); CORE.md, PERSONA.md, MOC.md, and
 //     other users' files are never deleted.
+import { randomUUID } from "node:crypto";
 import {
-  existsSync,
-  lstatSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  unlinkSync,
+  constants, fsyncSync, lstatSync, readdirSync, renameSync,
+  rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
-import { writeFileAtomicSync } from "./fs-atomic.ts";
+import { dirname, join, resolve } from "node:path";
+import { readRegularText, withDirectory, withRegularFile, withVaultDirectory } from "./scoped-vault-files.ts";
 import { tr } from "./i18n.ts";
 
 const SAFE_USER_ID_RE = /^\d{1,20}$/u;
@@ -65,15 +62,6 @@ export type EraseUserMemoryResult =
       readonly notice: string;
     };
 
-function isInsideDir(baseDir: string, targetPath: string): boolean {
-  const resolvedBase = resolve(baseDir);
-  const resolvedTarget = resolve(targetPath);
-  return (
-    resolvedTarget !== resolvedBase &&
-    resolvedTarget.startsWith(`${resolvedBase}${sep}`)
-  );
-}
-
 function normalizeUsername(raw: string | undefined): string {
   if (typeof raw !== "string") return "";
   const cleaned = raw.trim().replace(/^@+/u, "");
@@ -91,16 +79,33 @@ function matchesPersonFileName(
   return stem === safeUserId || (usernameLower !== "" && stem === usernameLower);
 }
 
-function removeUserDirectory(vaultDir: string, safeUserId: string): boolean {
-  const usersDir = join(vaultDir, "users");
-  const targetDir = join(usersDir, safeUserId);
-  if (!isInsideDir(usersDir, targetDir) || !existsSync(targetDir)) {
-    return false;
+function inExistingDirectory<T>(vault: string, parts: string[], use: (dir: string, fd: number) => T): T | undefined {
+  try {
+    return withVaultDirectory(vault, parts, false, use);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined;
+    throw error;
   }
-  const stat = lstatSync(targetDir);
-  if (stat.isSymbolicLink()) return false;
-  rmSync(targetDir, { recursive: true, force: true });
-  return true;
+}
+
+// Descend only through pinned directories. Unlinking a nested symlink removes
+// the entry itself, not its target; never pass a mutable subtree to recursive rm.
+function removeTree(path: string): void {
+  withDirectory(path, (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = join(dir, entry.name);
+      if (entry.isDirectory()) removeTree(child);
+      else unlinkSync(child);
+    }
+  });
+  rmdirSync(path);
+}
+
+function removeUserDirectory(vaultDir: string, safeUserId: string): boolean {
+  return inExistingDirectory(vaultDir, ["users"], (dir) => {
+    removeTree(join(dir, safeUserId));
+    return true;
+  }) ?? false;
 }
 
 function removeMatchingPeopleCards(
@@ -109,32 +114,20 @@ function removeMatchingPeopleCards(
   usernameLower: string,
 ): string[] {
   const removed: string[] = [];
-  const candidateDirs = [
-    join(vaultDir, "people"),
-    join(vaultDir, "cards", "people"),
-  ];
-
-  for (const dir of candidateDirs) {
-    if (!existsSync(dir)) continue;
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
-    for (const name of entries) {
-      if (!matchesPersonFileName(name, safeUserId, usernameLower)) continue;
-      const fullPath = join(dir, name);
-      if (!isInsideDir(dir, fullPath)) continue;
-      try {
-        const stat = lstatSync(fullPath);
-        if (!stat.isFile() || stat.isSymbolicLink()) continue;
-        unlinkSync(fullPath);
-        removed.push(basename(fullPath));
-      } catch {
-        // Ignore race if file disappeared concurrently.
+  for (const parts of [["people"], ["cards", "people"]]) {
+    inExistingDirectory(vaultDir, parts, (dir) => {
+      for (const name of readdirSync(dir)) {
+        if (!matchesPersonFileName(name, safeUserId, usernameLower)) continue;
+        const fullPath = join(dir, name);
+        try {
+          if (!lstatSync(fullPath).isFile()) continue;
+          unlinkSync(fullPath);
+          removed.push(name);
+        } catch {
+          // Ignore race if file disappeared concurrently.
+        }
       }
-    }
+    });
   }
   return removed;
 }
@@ -151,7 +144,7 @@ function headerBelongsToUser(rawTag: string, safeUserId: string): boolean {
 function scrubDailyFile(filePath: string, safeUserId: string): number {
   let raw: string;
   try {
-    raw = readFileSync(filePath, "utf8");
+    raw = readRegularText(filePath);
   } catch {
     return 0;
   }
@@ -200,7 +193,21 @@ function scrubDailyFile(filePath: string, safeUserId: string): number {
   }
   const nextContent =
     outLines.length > 0 ? `${outLines.join("\n").replace(/^\n+/u, "")}\n` : "";
-  writeFileAtomicSync(filePath, nextContent, { mode: 0o600 });
+  // Keep both sides of the atomic rename relative to the open daily directory.
+  // Resolving the descriptor path back to a pathname would lose that guarantee.
+  const tmp = join(dirname(filePath), `.${randomUUID()}.tmp`);
+  let created = false;
+  try {
+    withRegularFile(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, (fd) => {
+      created = true;
+      writeFileSync(fd, nextContent);
+      fsyncSync(fd);
+    });
+    renameSync(tmp, filePath);
+    created = false;
+  } finally {
+    if (created) unlinkSync(tmp);
+  }
   return removedEntries;
 }
 
@@ -208,28 +215,16 @@ function scrubDailyDirectory(
   vaultDir: string,
   safeUserId: string,
 ): { readonly files: string[]; readonly entries: number } {
-  const dailyDir = join(vaultDir, "daily");
-  if (!existsSync(dailyDir)) return { files: [], entries: 0 };
+  return inExistingDirectory(vaultDir, ["daily"], (dir, fd) => scrubDays(dir, fd, safeUserId))
+    ?? { files: [], entries: 0 };
+}
 
-  let names: string[];
-  try {
-    names = readdirSync(dailyDir).sort();
-  } catch {
-    return { files: [], entries: 0 };
-  }
-
+function scrubDays(dailyDir: string, dirFd: number, safeUserId: string) {
   const scrubbedFiles: string[] = [];
   let totalEntries = 0;
-  for (const name of names) {
+  for (const name of readdirSync(dailyDir).sort()) {
     if (!name.endsWith(".md")) continue;
     const fullPath = join(dailyDir, name);
-    if (!isInsideDir(dailyDir, fullPath)) continue;
-    try {
-      const stat = lstatSync(fullPath);
-      if (!stat.isFile() || stat.isSymbolicLink()) continue;
-    } catch {
-      continue;
-    }
     const removed = scrubDailyFile(fullPath, safeUserId);
     if (removed > 0) {
       scrubbedFiles.push(name);
@@ -237,6 +232,7 @@ function scrubDailyDirectory(
     }
   }
 
+  if (totalEntries) fsyncSync(dirFd);
   return { files: scrubbedFiles, entries: totalEntries };
 }
 

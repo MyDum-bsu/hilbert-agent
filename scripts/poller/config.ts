@@ -1,6 +1,10 @@
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TELEGRAM_ACCEPTANCE_ROUTE } from "#lib/telegram-acceptance.ts";
+import {
+  allowedTelegramGroups,
+  allowedTelegramGuests,
+} from "#lib/telegram-allowlist.ts";
 import { TELEGRAM_CANCEL_ROUTE } from "#lib/telegram-cancel-route.ts";
 import {
   dataDirSetting,
@@ -12,7 +16,10 @@ export const NODE = process.execPath;
 
 export const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 export const BOT_USER_ID = /^(\d+):/.exec(TOKEN ?? "")?.[1] ?? null;
-export const BOT_USERNAME = process.env.TELEGRAM_BOT_USERNAME ?? "my_bot";
+export const CONFIGURED_BOT_USERNAME =
+  process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/u, "") || undefined;
+// The legacy mention fallback is not a verified destination for invite links.
+export const BOT_USERNAME = CONFIGURED_BOT_USERNAME ?? "my_bot";
 export const SECRET = process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN;
 export const PORT = process.env.IVA_PORT ?? "8723";
 export const HOST = (
@@ -20,6 +27,14 @@ export const HOST = (
 ).replace(/\/$/, "");
 export const DATA_DIR_RAW = dataDirSetting(process.env.ASSISTANT_DATA_DIR);
 export const DATA_DIR = resolveDataDir(ROOT, DATA_DIR_RAW);
+// Resolve grants against the registry the poller writes, even if cwd differs from ROOT.
+export const currentGuests = () =>
+  allowedTelegramGuests({ ASSISTANT_DATA_DIR: DATA_DIR });
+export const currentGroups = () =>
+  allowedTelegramGroups({
+    ASSISTANT_DATA_DIR: DATA_DIR,
+    TELEGRAM_ALLOWED_GROUP_IDS: process.env.TELEGRAM_ALLOWED_GROUP_IDS,
+  });
 // Absolute paths for the /model wizard: .env is read fresh (this process's env goes
 // stale after the wizard edits the file) and data/ holds codex-auth.json.
 export const ENV_PATH = process.env.IVA_ENV_FILE?.trim() || join(ROOT, ".env");

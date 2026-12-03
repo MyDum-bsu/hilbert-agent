@@ -61,6 +61,8 @@ import {
   type TelegramMessageTextReading,
 } from "./telegram-rich-message.ts";
 
+import { deliveryStamp } from "./scoped-prompt.ts";
+
 // Один rich_message обрабатывает не больше обычного Telegram-альбома.
 // Это ограничивает последовательные скачивания и вызовы зрения одним ходом.
 const RICH_MEDIA_LIMIT = 10;
@@ -602,7 +604,7 @@ function firstInboundSecret(texts: Iterable<string>) {
 }
 
 async function richMediaEntries(
-  effects: TelegramInboundEffects,
+  effects: TelegramMediaEffects,
   reading: RichMessageReading,
   storage: { vaultDir: string; cacheDataDir?: string },
 ): Promise<string[]> {
@@ -663,6 +665,9 @@ export async function runTelegramInbound(
 
   if (!userId) return null;
   const role = access.isAllowedGroup ? "group" : access.isOwner ? "owner" : "guest_dm";
+  // The channel's fallback vision callback has no turn identity. Give it only
+  // to owner DMs, never to a guest or a group (even if the sender is the owner).
+  const mediaEffects = role === "owner" ? effects : { ...effects, describeImage: undefined };
   const scope = telegramScope(role, userId, message.chat.id);
   const vaultDir = scope.vault;
   const storage = role === "owner" ? { vaultDir } : { vaultDir, cacheDataDir: join(dataDir(), "scopes", scope.id) };
@@ -751,13 +756,13 @@ export async function runTelegramInbound(
   }
 
   // 1a-rate. Анти-абьюз подушка для внешних пользователей / участников групп
-  // (владельцы в TELEGRAM_ALLOWED_USER_IDS никогда не ограничиваются).
+  // Только личный чат владельца освобождён от лимитов.
   const inboundCharLength = readings.reduce(
     (sum, reading) => sum + (reading.text || reading.caption).length,
     0,
   );
   const rateDecision = checkExternalUserRateLimit({
-    userId,
+    userId: role === "group" ? `${scope.id}:${userId}` : userId,
     isOwner: role === "owner",
     textLength: inboundCharLength,
   });
@@ -908,10 +913,19 @@ export async function runTelegramInbound(
   }
 
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
-  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
-    preContext.length
+  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn => {
+    const turn = preContext.length
       ? { ...res, context: [...preContext, ...(res.context ?? [])] }
       : res;
+    if ((role === "guest_dm" || role === "group") && turn.auth) {
+      // Telegram's uploadPolicy is disabled: dispatchMessage sends context
+      // strings followed by the text/caption. Do not authorize Eve additions.
+      turn.auth.attributes.iva_delivery_stamp = deliveryStamp([
+        ...(turn.context ?? []), message.text || message.caption,
+      ]);
+    }
+    return turn;
+  };
 
   // 1b. Команды, которые роутятся в модель (/help, /restart, /new — обрабатывает поллер-мост
   //     out-of-band и сюда НЕ доставляет; здесь — только те, что нужны модели).
@@ -971,14 +985,14 @@ export async function runTelegramInbound(
       auth,
       context: [
         ...carrier.entries,
-        ...(await richMediaEntries(effects, singleReading.rich, storage)),
+        ...(await richMediaEntries(mediaEffects, singleReading.rich, storage)),
       ],
     });
   }
 
   if (partsRaw.length === 1 && media) {
     await effects.startTyping();
-    const result = await processMediaPart(effects, raw, media, {
+    const result = await processMediaPart(mediaEffects, raw, media, {
       ...storage, dropSilent: !operationalPreContext.length,
     });
     if (result.kind !== "context") {
@@ -1024,12 +1038,12 @@ export async function runTelegramInbound(
     if (reading.rich) {
       const carrier = carrierTextEntries(reading.text, label, partRaw, dailyTag, vaultDir);
       context.push(...carrier.entries);
-      context.push(...(await richMediaEntries(effects, reading.rich, storage)));
+      context.push(...(await richMediaEntries(mediaEffects, reading.rich, storage)));
       continue;
     }
     const partMedia = mediaFromRaw(partRaw);
     if (partMedia) {
-      const result = await processMediaPart(effects, partRaw, partMedia, storage);
+      const result = await processMediaPart(mediaEffects, partRaw, partMedia, storage);
       context.push(...result.context);
       continue;
     }

@@ -6,6 +6,7 @@ import { ContextContainer, contextStorage } from "../../node_modules/eve/dist/sr
 import { deserializeContext, serializeContext } from "../../node_modules/eve/dist/src/context/serialize.js";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 import { appendDaily } from "./vault-daily.ts";
+import { TranscriptScopeError } from "./transcript-vault.ts";
 
 await import("../../scripts/lib/ts-esm-hooks.ts");
 const core = (await import("../instructions/20-core.ts")).default;
@@ -35,7 +36,7 @@ function start(ctx: ReturnType<typeof turn>) {
   return core.events["turn.started"]!({} as never, ctx as never);
 }
 function reply(ctx: ReturnType<typeof turn>, message: string) {
-  return transcript.events["message.completed"]!({ data: { finishReason: "stop", message } } as never, ctx as never);
+  return transcript.events!["message.completed"]!({ data: { finishReason: "stop", message } } as never, ctx as never);
 }
 function entries(root: string) {
   const dir = join(root, "daily");
@@ -66,21 +67,27 @@ await test("invalid or missing current scope replaces the previous grant, never 
       await start(turn(previous));
       const invalid = turn(current, previous);
       await start(invalid);
-      await reply(invalid, "invalid-reply");
+      await assert.rejects(async () => reply(invalid, "invalid-reply"), TranscriptScopeError);
     }
   });
   assert.ok(!entries(owner).includes("invalid-reply"));
   assert.ok(!entries(guest.attributes.iva_scope_vault).includes("invalid-reply"));
 });
 
-await test("an unseeded managed or unmanaged transcript has no default grant; explicit roots still work", async () => {
+await test("unseeded or malformed managed state denies an implicit root; explicit and standalone writes still return a path", async () => {
   const ctx = turn(telegram("73"));
-  await contextStorage.run(new ContextContainer(), () => reply(ctx, "unseeded-reply"));
-  await reply(ctx, "unmanaged-reply");
-  assert.doesNotMatch(entries(owner), /unseeded-reply|unmanaged-reply/u);
   const explicit = join(dirname(owner), "explicit");
-  appendDaily("[iva]", "explicit-reply", explicit);
-  assert.match(entries(explicit), /explicit-reply/u);
+  for (const state of [{}, { "iva.transcript-vault": { id: "dm-73", vault: owner } }]) {
+    const store = await deserializeContext(state);
+    await contextStorage.run(store, async () => {
+      await assert.rejects(async () => reply(ctx, "unseeded-reply"), TranscriptScopeError);
+      assert.match(readFileSync(appendDaily("[iva]", "explicit-reply", explicit), "utf8"), /explicit-reply/u);
+    });
+  }
+  assert.doesNotMatch(entries(owner), /unseeded-reply|explicit-reply/u);
+  const path = appendDaily("[iva]", "standalone-reply");
+  assert.equal(dirname(path), join(owner, "daily"));
+  assert.match(readFileSync(path, "utf8"), /standalone-reply/u);
 });
 
 await test("verified owner background turns retain their transcripts", async () => {

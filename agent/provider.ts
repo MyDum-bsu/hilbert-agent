@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
+import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
 import {
   APICallError,
   wrapLanguageModel,
@@ -892,14 +893,8 @@ export function makeTextModel(options: AntigravityTurnContext & {
 }) {
   const autoEffortEnabled =
     options.autoEffortRouter ?? isAutoEffortRouterEnabled();
-  return wrapLanguageModel({
-    model: makeBareTextModel(
-      options.model ?? providerConfig.textModel,
-      options.sessionId,
-      options.usage,
-      options,
-    ),
-    middleware: [
+  const model = options.model ?? providerConfig.textModel;
+  const middleware: LanguageModelMiddleware[] = [
       repeatGuardMiddleware,
       attachImagesMiddleware(options.chatModelSeesImages, options.scope?.vault),
       toolSchemaRetryMiddleware,
@@ -918,7 +913,12 @@ export function makeTextModel(options: AntigravityTurnContext & {
       ),
       // prettier-ignore
       ...(process.env.IVA_LIVE_WIRE === "1" ? [liveWireObserver(options.model ?? providerConfig.textModel)] : []),
-    ],
+  ];
+  if (providerName === "antigravity")
+    return makeAntigravityModel(model, { sessionId: options.sessionId, turnContext: options }, middleware);
+  return wrapLanguageModel({
+    model: makeBareTextModel(model, options.sessionId, options.usage, options),
+    middleware,
   });
 }
 
@@ -990,7 +990,7 @@ function antigravityDisableDefaultCustomizations(
 }
 
 export type AntigravityTurnContext = {
-  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string };
+  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string; readonly deliveryStamp?: string };
   readonly userId?: string;
   readonly reminderRequested?: boolean;
   readonly chatId?: string;
@@ -1000,7 +1000,6 @@ export type AntigravityTurnContext = {
 
 const SUPERBOT_FORWARDED_NONSECRET_ENV = [
   "IVA_ENV_FILE",
-  "ENABLE_SECOND_BRAIN",
   "SUPERBOT_TTS_VENV",
   "SUPERBOT_TTS_BIN",
   "SUPERBOT_TTS_VOICE",
@@ -1097,9 +1096,8 @@ export async function resolveAntigravityMcpServers(
         seen.add(key);
       }
     }
-    if (!seen.has("ENABLE_SECOND_BRAIN")) {
-      superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: "0" });
-    }
+    // All roles share the installation switch, not the owner's search backend.
+    superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: env.ENABLE_SECOND_BRAIN?.trim() || "0" });
     specs.push({
       name: "superbot-tools",
       command: process.execPath,
@@ -1162,6 +1160,7 @@ export function makeAntigravityModel(
     withTools?: boolean;
     turnContext?: AntigravityTurnContext;
   } = {},
+  middleware: LanguageModelMiddleware[] = [],
 ) {
   const env = options.env ?? process.env;
   const root = process.cwd();
@@ -1170,10 +1169,10 @@ export function makeAntigravityModel(
   const restricted = scope !== undefined && scope.role !== "owner";
   const vault = scope?.vault ?? resolve(root, rawVault || "vault");
   const data = resolve(root, dataDir());
-  return makeAntigravityAcpModel(model, {
+  const acp = makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
-    // Never consult pre-isolation mappings when resuming a scoped conversation.
-    dataDir: restricted ? join(data, "acp-scopes", scope.id) : data,
+    // Earlier scoped sessions may already contain private system instructions.
+    dataDir: restricted ? join(data, "acp-scopes", scope.id, "prompt-v2") : data,
     cwd: restricted || existsSync(vault) ? vault : root,
     scoped: restricted,
     maxEffort: restricted ? "medium" : undefined,
@@ -1185,6 +1184,24 @@ export function makeAntigravityModel(
       options.withTools === false
         ? []
         : () => resolveAntigravityMcpServers(env, options.turnContext),
+  });
+  if (!restricted) return middleware.length ? wrapLanguageModel({ model: acp, middleware }) : acp;
+  return wrapLanguageModel({
+    model: acp,
+    middleware: [
+      { transformParams({ params }) {
+        if (params.responseFormat?.type === "json") throw new Error("Unexpected structured scoped ACP call");
+        return Promise.resolve({ ...params, prompt: authorizedDelivery(params.prompt, scope.deliveryStamp) });
+      } },
+      ...middleware,
+      // Scoped ACP deliberately discards system/history. Supply our own guidance
+      // as part of the current delivery, AFTER scoped image enrichment.
+      { transformParams({ params }) {
+        return Promise.resolve({ ...params, prompt: [
+          { role: "user", content: [{ type: "text", text: scopedGuidance(scope) }] }, ...params.prompt,
+        ] });
+      } },
+    ],
   });
 }
 
@@ -1208,8 +1225,6 @@ function makeBareTextModel(
       turn: usage,
       attemptMiddleware: modelFirstChunkDeadlineMiddleware,
     });
-  if (providerName === "antigravity")
-    return makeAntigravityModel(model, { sessionId, turnContext });
   if (providerName === "opencode")
     return makeOpenCodeModel(
       model,

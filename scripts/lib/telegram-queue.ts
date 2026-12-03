@@ -850,6 +850,7 @@ export function shouldQueueBusyUpdate(
     : [message];
   if (
     !message ||
+    (message.chat?.type === "private" && String(message.chat.id) !== String(message.from?.id)) ||
     message.from?.is_bot === true ||
     !parts.some((part: unknown) => isRecord(part) && hasMessagePayload(part))
   ) {

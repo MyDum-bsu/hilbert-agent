@@ -38,7 +38,7 @@ function messageUpdate(
     message: {
       message_id: updateId,
       date: 1,
-      chat: { id: 1, type: "private" },
+      chat: { id: owner.id, type: "private" },
       from: owner,
       text: "привет",
       ...message,
@@ -138,7 +138,12 @@ await test("служебный тип апдейта не клинит offset (�
     },
     my_chat_member: {
       update_id: 204,
-      my_chat_member: { chat: { id: 1 } },
+      my_chat_member: {
+        chat: { id: -100, type: "supergroup" },
+        from: owner,
+        date: 1,
+        new_chat_member: { status: "member", user: { id: 1, is_bot: true } },
+      },
     },
     message_reaction: {
       update_id: 205,
@@ -185,7 +190,7 @@ await test("контроль: гигантский callback_query владеем
       message: {
         message_id: 501,
         date: 1,
-        chat: { id: 1, type: "private" },
+        chat: { id: owner.id, type: "private" },
         from: owner,
       },
     },

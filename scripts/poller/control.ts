@@ -63,6 +63,7 @@ import {
   resetIntentRetryPending,
   type ResetIntentPhase,
 } from "../lib/telegram-reset-intent.ts";
+import { accessIngress } from "./access-control.ts";
 import { deliverDirectUpdate } from "./routing.ts";
 import { parseUpdateCallbackData } from "./update-callback.ts";
 import {
@@ -692,10 +693,12 @@ async function handleControl(
   update: TelegramUpdate,
   deps: ControlDeps = {},
 ): Promise<ControlResult> {
+  const policy = await accessIngress(update);
+  if (policy !== "control") return policy === "consumed";
+
   const io = controlIo(deps);
   if (update.stopped_message_generation) {
     await handleTelegramDraftStop(update.stopped_message_generation, {
-      allowedImpl: () => ALLOWED,
       urlImpl: () => CANCEL_ROUTE,
       secret: SECRET,
       cancelImpl: io.cancelImpl,

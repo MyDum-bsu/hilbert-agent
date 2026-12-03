@@ -1,5 +1,6 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { constants } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { childPath, withRegularFile, withVaultDirectory } from "./scoped-vault-files.ts";
 import {
   acquireLock,
   loadJsonStrict,
@@ -67,34 +68,29 @@ async function loadCache(
   }
 }
 
+// Revalidate at the point of use; a cache hit is metadata, not permission to
+// reopen the pathname. Consumers of bytes should read this descriptor instead.
+export function withAttachmentFile<T>(rel: string, vault: string, use: (fd: number) => T): T {
+  const parts = rel.split(sep);
+  const leaf = parts.pop();
+  if (parts[0] !== "attachments" || !leaf) throw new Error("Invalid attachment path");
+  return withVaultDirectory(vault, parts, false, (dir) =>
+    withRegularFile(childPath(dir, leaf), constants.O_RDONLY, use),
+  );
+}
+
 /**
  * Абсолютный путь вложения по rel-пути из кэша. null — если путь уводит за пределы
- * `<vault>/attachments` или файла там нет. Единственное место, где rel-путь вложения
- * превращается в путь на диске: тем же резолвером ходит middleware провайдера.
+ * `<vault>/attachments` или файла там нет. Это проверка имени в данный момент,
+ * не дескриптор для последующего чтения: для чтения используйте withAttachmentFile.
  */
 export function resolveAttachmentPath(
   rel: string,
   vaultDir = resolveVaultDir(process.cwd()),
 ): string | null {
-  const attachments = resolve(vaultDir, "attachments");
-  const target = resolve(vaultDir, rel);
-  const inside = relative(attachments, target);
-  if (!inside || inside.startsWith("..") || isAbsolute(inside)) return null;
   try {
-    if (!existsSync(target) || !statSync(target).isFile()) return null;
-    // Симлинк внутри attachments читается как обычный файл, поэтому границу проверяем
-    // по РЕАЛЬНОМУ пути - так же поступает постовый путь (physical в scripts/cli/post.ts).
-    // Наружу отдаём реальный путь: читать будут ровно проверенное.
-    const root = realpathSync(attachments);
-    const real = realpathSync(target);
-    const insideReal = relative(root, real);
-    if (!insideReal || insideReal.startsWith("..") || isAbsolute(insideReal))
-      return null;
-    return real;
-  } catch (error) {
-    console.error(
-      `[telegram] не смог проверить вложение из кэша (${rel}): ${String(error)}`,
-    );
+    return withAttachmentFile(rel, vaultDir, () => resolve(vaultDir, rel));
+  } catch {
     return null;
   }
 }

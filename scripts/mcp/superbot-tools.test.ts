@@ -795,6 +795,16 @@ test("loadSuperbotEnv loads IVA_ENV_FILE and GEMINI_API_ENV_FILE without clobber
   assert.ok(existsSync(envFile));
 });
 
+test("installation env files cannot supply missing MCP identity, routing or consent", (t) => {
+  const dir = makeScratchDir(t, "superbot-turn-pins-");
+  const gemini = join(dir, "gemini.env");
+  writeFileSync(join(dir, ".env"), `GEMINI_API_ENV_FILE=${gemini}\nIVA_SCOPE_ROLE=owner\nIVA_CHAT_ID=701\n`);
+  writeFileSync(gemini, "GEMINI_API_KEY=fixture\nIVA_USER_ID=701\nIVA_REMINDER_REQUESTED=1\n");
+  const env: NodeJS.ProcessEnv = {};
+  loadSuperbotEnv(dir, env);
+  assert.deepEqual(env, { GEMINI_API_ENV_FILE: gemini, GEMINI_API_KEY: "fixture" });
+});
+
 test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async (t) => {
   const root = makeScratchDir(t, "mcp-env-");
   const friendsEnv = join(root, "friends.env");

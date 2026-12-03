@@ -1249,6 +1249,8 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     // Only installation configuration selects the origin and credential. Never follow redirects.
     const url = new URL(env.SECOND_BRAIN_PROXY_URL ?? "");
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return failure();
+    if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "[::1]" &&
+        !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)) return failure();
     url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
     const token = readFileSync(env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "", "utf8").trim();
     if (!token || /\s/u.test(token)) return failure();

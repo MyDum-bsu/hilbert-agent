@@ -33,7 +33,10 @@ export function instructionScope(ctx: Context | undefined, base: string) {
   if (!role || role !== a.iva_role) return null;
   try {
     const scope = telegramScope(role, a.user_id, a.chat_id, base);
-    return scope.id === a.iva_scope_id && scope.vault === a.iva_scope_vault ? scope : null;
+    if (scope.id !== a.iva_scope_id || scope.vault !== a.iva_scope_vault) return null;
+    return role !== "owner" && typeof a.iva_delivery_stamp === "string"
+      ? { ...scope, deliveryStamp: a.iva_delivery_stamp }
+      : scope;
   } catch { return null; }
 }
 

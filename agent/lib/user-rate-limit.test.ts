@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { setGuestStatus } from "./access-registry.ts";
 import { noticeSender } from "./outbox.ts";
 import {
   runTelegramInbound,
@@ -79,21 +80,18 @@ function makeHarness() {
   return { sent, getAccepted: () => accepted, effects };
 }
 
-function makeGroupMessage(
-  userId: number,
-  text: string,
-  username = "guest",
-): TelegramInboundMessage {
+function makeMessage(userId: number, chatId: number, text: string): TelegramInboundMessage {
+  const type = chatId < 0 ? "supergroup" : "private";
   return {
     attachments: [],
     caption: "",
-    chat: { id: "-100777", type: "supergroup", title: "Пацаны" },
-    from: { id: String(userId), isBot: false, username },
+    chat: { id: String(chatId), type },
+    from: { id: String(userId), isBot: false },
     messageId: "11",
     raw: {
       message_id: 11,
-      chat: { id: -100777, type: "supergroup", title: "Пацаны" },
-      from: { id: userId, is_bot: false, username },
+      chat: { id: chatId, type },
+      from: { id: userId, is_bot: false },
       text,
     },
     text,
@@ -131,7 +129,7 @@ test("resolveExternalRateLimitConfig defaults to 20 turns/hour and 4000 chars an
   );
 });
 
-test("createUserRateLimiter enforces sliding window and char cap per non-owner user, never throttling owners", () => {
+test("createUserRateLimiter enforces sliding window and char cap per non-owner user, never throttling the owner role", () => {
   const limiter = createUserRateLimiter();
   const env = {
     IVA_EXTERNAL_MAX_TURNS_PER_HOUR: "2",
@@ -222,7 +220,7 @@ test("createUserRateLimiter enforces sliding window and char cap per non-owner u
   assert.equal(afterWindow.allowed, true);
 });
 
-test("runTelegramInbound throttles non-owner group users without calling LLM while never throttling owner", async (t) => {
+function setupInbound(t: TestContext) {
   const dirs = makeTestDirs(t);
   resetDefaultUserRateLimiter();
   t.after(() => resetDefaultUserRateLimiter());
@@ -231,54 +229,57 @@ test("runTelegramInbound throttles non-owner group users without calling LLM whi
     ASSISTANT_VAULT_DIR: dirs.vault,
     ASSISTANT_DATA_DIR: dirs.data,
     TELEGRAM_ALLOWED_USER_IDS: "10",
-    TELEGRAM_ALLOWED_GROUP_IDS: "-100777",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-100777,-100778",
     IVA_EXTERNAL_MAX_TURNS_PER_HOUR: "2",
     IVA_EXTERNAL_MAX_CHARS: "50",
     AGENT_LANGUAGE: "ru",
   });
 
-  const { sent, getAccepted, effects } = makeHarness();
+  return { ...makeHarness(), dataDir: dirs.data };
+}
 
-  // 1. Non-owner over char limit: polite 1-line Russian notice, null turn, no onAccepted
+test("runTelegramInbound caps each group sender, including the owner, before accepting a turn", async (t) => {
+  const { sent, getAccepted, effects } = setupInbound(t);
   const longText = `@friends_iva_bot ${"а".repeat(60)}`;
-  const rejectedLong = await runTelegramInbound(
-    makeGroupMessage(202, longText, "petya"),
-    effects,
-  );
-  assert.equal(rejectedLong, null);
-  assert.equal(getAccepted(), 0);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0], /лимит 50 символов/u);
-  assert.equal(sent[0].includes("\n"), false);
+  for (const sender of [202, 10]) {
+    const post = (text: string) => runTelegramInbound(makeMessage(sender, -100777, text), effects);
+    const accepted = getAccepted();
+    const notices = sent.length;
+    assert.equal(await post(longText), null);
+    assert.equal(getAccepted(), accepted);
+    assert.equal(sent.length, notices + 1);
+    assert.match(sent[notices], /лимит 50 символов/u);
+    assert.equal(sent[notices].includes("\n"), false);
 
-  // 2. Non-owner two valid turns succeed, third is rate-limited
-  const ok1 = await runTelegramInbound(
-    makeGroupMessage(202, "@friends_iva_bot привет 1", "petya"),
-    effects,
-  );
-  const ok2 = await runTelegramInbound(
-    makeGroupMessage(202, "@friends_iva_bot привет 2", "petya"),
-    effects,
-  );
-  const blocked3 = await runTelegramInbound(
-    makeGroupMessage(202, "@friends_iva_bot привет 3", "petya"),
-    effects,
-  );
-  assert.ok(ok1 !== null);
-  assert.ok(ok2 !== null);
-  assert.equal(blocked3, null);
-  assert.equal(getAccepted(), 2);
-  assert.equal(sent.length, 2);
-  assert.match(sent[1], /лимит 2\/час/u);
-  assert.equal(sent[1].includes("\n"), false);
+    assert.ok(await post("@friends_iva_bot привет 1"));
+    assert.ok(await post("@friends_iva_bot привет 2"));
+    assert.equal(await post("@friends_iva_bot привет 3"), null);
+    assert.equal(getAccepted(), accepted + 2);
+    assert.equal(sent.length, notices + 2);
+    assert.match(sent[notices + 1], /лимит 2\/час/u);
+    assert.equal(sent[notices + 1].includes("\n"), false);
+  }
+});
 
-  // 3. Owner in same group is NEVER throttled even with >50 chars and >2 turns
+test("runTelegramInbound exempts owner DMs from both caps", async (t) => {
+  const { sent, getAccepted, effects } = setupInbound(t);
   for (let i = 0; i < 4; i += 1) {
-    const ownerTurn = await runTelegramInbound(
-      makeGroupMessage(10, `@friends_iva_bot ${"д".repeat(80)} ${i}`, "owner"),
-      effects,
-    );
-    assert.ok(ownerTurn !== null);
+    assert.ok(await runTelegramInbound(makeMessage(10, 10, `${"д".repeat(80)} ${i}`), effects));
+  }
+  assert.equal(getAccepted(), 4);
+  assert.deepEqual(sent, []);
+});
+
+test("a sender has independent turn quotas in each group and in their guest DM", async (t) => {
+  const { sent, getAccepted, effects, dataDir } = setupInbound(t);
+  await setGuestStatus(dataDir, "202", "approved");
+  for (const chat of [-100777, -100778, 202]) {
+    const post = (n: number) => runTelegramInbound(makeMessage(202, chat, `@friends_iva_bot привет ${n}`), effects);
+    assert.ok(await post(1), `first turn in ${chat}`);
+    assert.ok(await post(2));
+    assert.equal(await post(3), null);
+    assert.match(sent.at(-1) ?? "", /лимит 2\/час/u);
   }
   assert.equal(getAccepted(), 6);
+  assert.equal(sent.length, 3);
 });

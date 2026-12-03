@@ -1,6 +1,7 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
 import { readInstructionFile } from "../lib/scoped-instruction-file.ts";
 import { instructionScope } from "../lib/telegram-scope.ts";
+import { setTranscriptScope } from "../lib/transcript-vault.ts";
 import { join } from "node:path";
 import { CORE_CAP } from "../lib/core-cap.ts";
 import { clampCore } from "../lib/core-clamp.ts";
@@ -17,8 +18,9 @@ import { resolveVaultDir } from "@iva/vault-dir";
 // на явное «запомни …». Clamp чистый и общий с ночным brain.
 function coreMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
   let core: string;
+  let scope: ReturnType<typeof instructionScope> = null;
   try {
-    const scope = instructionScope(ctx, resolveVaultDir(process.cwd()));
+    scope = instructionScope(ctx, resolveVaultDir(process.cwd()));
     if (!scope) return "";
     core = readInstructionFile(join(scope.vault, "CORE.md"), scope.role).trim();
   } catch (error) {
@@ -26,6 +28,9 @@ function coreMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
     if (vaultDirErrorText(error) !== null)
       return vaultMisconfiguredMarkdown(error);
     return ""; // нет файла (vault не инициализирован) — молча ничего не инжектим.
+  } finally {
+    // Replace the previous turn's grant even on invalid auth/config or a missing CORE.
+    setTranscriptScope(scope);
   }
   if (!core) return "";
   // Тот же section-aware backstop, что у brain: указатели нельзя отрезать слепым slice.

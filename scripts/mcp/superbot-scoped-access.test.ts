@@ -88,6 +88,24 @@ for (const topic of [undefined, ...publicTopics]) {
   });
 }
 
+await test("an external HTTP proxy never receives a bearer token", async (t) => {
+  const { dispatcher, requests, exec } = scoped(t, { SECOND_BRAIN_PROXY_URL: "http://127.0.0.1.example.invalid" });
+  const result = await dispatcher.callTool(query, { query: "notes" });
+  assert.equal(result.isError, true);
+  assert.equal(requests.length, 0);
+  assert.equal(exec.mock.callCount(), 0);
+});
+
+await test("owner keeps local search and private radar even with a configured proxy", async (t) => {
+  const { dispatcher, requests, exec } = scoped(t, { IVA_SCOPE_ROLE: "owner", SECOND_BRAIN_BIN: "test-private-bin" });
+  const hit = await dispatcher.callTool(query, { query: "notes" });
+  assert.equal(JSON.parse(hit.content[0].text).source, "local-tg-vault");
+  assert.equal(exec.mock.callCount(), 1);
+  const page = await dispatcher.callTool(radar, { topic: "north_star" });
+  assert.equal(JSON.parse(page.content[0].text).content, "private-canary");
+  assert.equal(requests.length, 0);
+});
+
 for (const tool of [query, radar]) {
   for (const reason of ["no URL", "missing token file", "HTTP 503"]) {
     await test(`guest ${tool} fails closed on ${reason} without local or SSH fallback`, async (t) => {

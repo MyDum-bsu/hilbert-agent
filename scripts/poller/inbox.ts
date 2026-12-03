@@ -23,8 +23,6 @@ import {
   createCollector,
 } from "../lib/telegram-collect.ts";
 import {
-  allowedTelegramGroups,
-  allowedTelegramGuests,
   allowedTelegramUsers,
   isOwnerOnlyTelegramCommand,
   isTelegramAccessAllowed,
@@ -34,7 +32,7 @@ import {
   logPassiveGroupMessage,
 } from "#lib/telegram-group-passive.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
-import { BOT_USERNAME, DATA_DIR, ROOT, log } from "./config.ts";
+import { BOT_USERNAME, DATA_DIR, ROOT, currentGroups, currentGuests, log } from "./config.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
@@ -275,8 +273,8 @@ export async function admitTelegramUpdate(
   update: TelegramQueueUpdate,
   {
     allowedUserIds = allowedTelegramUsers(),
-    allowedGuestIds = allowedTelegramGuests(),
-    allowedGroupIds = allowedTelegramGroups(),
+    allowedGuestIds = currentGuests(),
+    allowedGroupIds = currentGroups(),
     botUsername = BOT_USERNAME,
     trustedLocal = false,
     enqueueImpl = (key: string, candidate: TelegramQueueUpdate) =>

@@ -643,6 +643,18 @@ export function extractPromptParts(
   };
 }
 
+// Eve can fold historical system entries into one instruction prefix. It has
+// no per-entry scope provenance on this wire. Only the trailing user delivery
+// (including its context and files) is portable into a scoped ACP session;
+// ACP owns its tool loop and its own scope-local session history.
+function scopedDelivery(prompt: LanguageModelV4Prompt): LanguageModelV4Prompt {
+  let start = prompt.length;
+  while (start > 0 && prompt[start - 1].role === "user") start--;
+  if (start === prompt.length)
+    throw new AntigravityAcpError("Scoped ACP requires a current user delivery");
+  return prompt.slice(start);
+}
+
 function buildJsonFormatInstructions(
   responseFormat: Extract<
     NonNullable<LanguageModelV4CallOptions["responseFormat"]>,
@@ -1686,7 +1698,9 @@ async function runAcpTurn(params: {
       resolvedBinary.extraPathEntries,
       modelOptions.scoped ? cwd : undefined,
     );
-    const extracted = extractPromptParts(callOptions.prompt);
+    const extracted = extractPromptParts(
+      modelOptions.scoped ? scopedDelivery(callOptions.prompt) : callOptions.prompt,
+    );
     const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
 
     if (signal.aborted) throw abortReasonOf(signal);
@@ -1887,7 +1901,7 @@ async function runAcpTurn(params: {
     }
 
     const promptBlocks = buildPromptBlocks(extracted, {
-      includeHistory: !didResume,
+      includeHistory: !modelOptions.scoped && !didResume,
       responseFormat: callOptions.responseFormat,
     });
 

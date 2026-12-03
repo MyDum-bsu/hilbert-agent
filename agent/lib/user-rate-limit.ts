@@ -1,7 +1,5 @@
-// Per-user sliding-window rate limiter and message-length cap for non-owner users
-// (group participants or future external users).
-//
-// Invariant: owners in TELEGRAM_ALLOWED_USER_IDS are NEVER throttled or capped.
+// Per-sender sliding-window rate limiter and message-length cap. Group callers
+// key senders by scope and user; only the owner role in a private chat is exempt.
 import { tr } from "./i18n.ts";
 
 export const DEFAULT_EXTERNAL_MAX_TURNS_PER_HOUR = 20;
@@ -108,7 +106,6 @@ export function createUserRateLimiter(): UserRateLimiter {
 
   return {
     checkAndConsume(input: UserRateLimitCheckInput): UserRateLimitDecision {
-      // Owners in TELEGRAM_ALLOWED_USER_IDS are NEVER throttled.
       if (input.isOwner) {
         return { allowed: true };
       }

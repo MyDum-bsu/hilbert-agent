@@ -175,6 +175,18 @@ await test("Second Brain proxy HTTP contract", async (t) => {
     assert.equal(readFileSync(join(f.mirror, publicFiles.moc), "utf8"), "public page: moc\n");
   });
 
+  await t.test("query uses the public search cwd and HOME independently of owner radar pages", async (t) => {
+    const f = fixture(t);
+    const search = join(f.root, "public");
+    mkdirSync(search);
+    writeFileSync(f.bin, `#!${process.execPath}\nconsole.log(JSON.stringify([process.cwd(), process.env.HOME]));\n`);
+    const port = await start(t, f, { SECOND_BRAIN_SEARCH_DIR: search, SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
+    assert.ok(port);
+    assert.equal(snippet(await http(port, "GET", "/radar/vacancies", owner, "owner"), "content"), "private page: vacancies");
+    const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
+    assert.deepEqual(JSON.parse(snippet(hit, "data")), [search, search]);
+  });
+
   await t.test("private radar access requires an owner credential, not just an owner header", async (t) => {
     const f = fixture(t);
     const port = await start(t, f, { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });

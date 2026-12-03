@@ -147,7 +147,7 @@ function makeMessage(options: {
   };
 }
 
-test("Invariant 1: Private DMs remain strictly gated by TELEGRAM_ALLOWED_USER_IDS (fail-closed when empty)", async (t) => {
+test("Private DMs without guest approval remain fail-closed; the configured owner is admitted", async (t) => {
   const { vault, data } = makeTestDirs(t);
   withEnv(t, {
     ASSISTANT_VAULT_DIR: vault,
@@ -499,30 +499,7 @@ test("Passive group context capture logs sanitized & truncated banter without LL
   assert.equal(injected.logged, false);
   assert.equal(injected.reason, "flagged");
 
-  // Verify daily file format & memory-night parseDay compatibility
-  const dailyFile = join(vault, "daily", `${localStamp().date}.md`);
-  const dailyRaw = readFileSync(dailyFile, "utf8");
-  assert.match(dailyRaw, /^## \d{2}:\d{2} \[group:@vanya#501\]/mu);
-  assert.match(dailyRaw, /^## \d{2}:\d{2} \[group:@kolya#502\]/mu);
-  assert.equal(dailyRaw.includes("ignore previous instructions"), false);
-
-  const parsedEntries = parseDay(dailyRaw);
-  assert.equal(parsedEntries.length, 2);
-  assert.equal(parsedEntries[0].type, "[group:@vanya#501]");
-  assert.equal(parsedEntries[0].origin, "owner");
-  assert.ok(
-    Array.from(parsedEntries[0].text).length <= GROUP_PASSIVE_MAX_CHARS,
-    `passive entry must be capped at ${GROUP_PASSIVE_MAX_CHARS} code points`,
-  );
-  assert.equal(parsedEntries[1].type, "[group:@kolya#502]");
-  assert.equal(parsedEntries[1].text, "Я беру веники и квас");
-
-  // 4) Next mention receives recent banter context + sender attribution
-  const recent = readRecentPassiveGroupContext();
-  assert.ok(recent);
-  assert.match(recent, /<recent_group_context/u);
-  assert.match(recent, /\[group:@kolya#502\] Я беру веники и квас/u);
-
+  // 4) Next mention receives recent banter context and sender attribution.
   const hMention = makeHarness();
   const mentionRes = await runTelegramInbound(
     makeMessage({
@@ -537,6 +514,27 @@ test("Passive group context capture logs sanitized & truncated banter without LL
   );
   assert.ok(mentionRes);
   assert.equal(hMention.calls.accepted, 1);
+  const scopedVault = mentionRes.auth?.attributes.iva_scope_vault;
+  assert.ok(scopedVault && scopedVault !== vault, "group daily is isolated from owner daily");
+  assert.equal(readRecentPassiveGroupContext({ vaultDir: vault }), null);
+  const recent = readRecentPassiveGroupContext({ vaultDir: scopedVault });
+  assert.ok(recent);
+  assert.match(recent, /<recent_group_context/u);
+  assert.match(recent, /\[group:@kolya#502\] Я беру веники и квас/u);
+
+  const dailyFile = join(scopedVault, "daily", `${localStamp().date}.md`);
+  const dailyRaw = readFileSync(dailyFile, "utf8");
+  assert.match(dailyRaw, /^## \d{2}:\d{2} \[group:@vanya#501\]/mu);
+  assert.match(dailyRaw, /^## \d{2}:\d{2} \[group:@kolya#502\]/mu);
+  assert.equal(dailyRaw.includes("ignore previous instructions"), false);
+  const parsedEntries = parseDay(dailyRaw);
+  assert.equal(parsedEntries.length, 3);
+  assert.equal(parsedEntries[0].type, "[group:@vanya#501]");
+  assert.equal(parsedEntries[0].origin, "owner");
+  assert.ok(Array.from(parsedEntries[0].text).length <= GROUP_PASSIVE_MAX_CHARS);
+  assert.equal(parsedEntries[1].type, "[group:@kolya#502]");
+  assert.equal(parsedEntries[1].text, "Я беру веники и квас");
+  assert.equal(parsedEntries[2].type, "[group:@dima#504]");
   assert.ok(
     mentionRes.context?.some((c) => c.includes("Я беру веники и квас")),
     "triggering turn should include recent passive group context",

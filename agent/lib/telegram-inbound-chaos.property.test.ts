@@ -18,6 +18,7 @@ process.env.ASSISTANT_VAULT_DIR = join(root, "vault");
 process.env.ASSISTANT_TIMEZONE = "UTC";
 process.env.AGENT_LANGUAGE = "en";
 process.env.TELEGRAM_ALLOWED_USER_IDS = "42";
+process.env.TELEGRAM_ALLOWED_GROUP_IDS = "-100500";
 process.env.TELEGRAM_BOT_TOKEN = "1:test-token";
 const modulePath = fileURLToPath(
   new URL("./telegram-inbound.ts", import.meta.url),

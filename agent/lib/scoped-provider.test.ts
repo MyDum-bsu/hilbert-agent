@@ -1,0 +1,277 @@
+import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test, { after } from "node:test";
+import type { LanguageModelV4 } from "@ai-sdk/provider";
+import {
+  ACP_SESSIONS_FILENAME,
+  AcpSessionStore,
+  type AcpMcpServer,
+} from "./antigravity-acp.ts";
+import { MCP_SCHEMA_URL, PLUGIN_SCHEMA_URL } from "./plugin-reader.ts";
+
+const root = mkdtempSync(join(tmpdir(), "iva-scoped-provider-"));
+const originalCwd = process.cwd();
+process.chdir(root);
+after(() => {
+  process.chdir(originalCwd);
+  rmSync(root, { recursive: true, force: true });
+});
+function file(path: string, body: string) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, body, { mode: 0o700 });
+}
+const ownerVault = join(root, "vault");
+const data = join(root, "data");
+const rel = "attachments/2026-01-01/photo.jpg";
+const wireLog = join(root, "wire.jsonl");
+const command = join(root, "fake-agy.mjs");
+// Record only the CLI policy and protocol requests. No model, plugin, or MCP process runs.
+file(
+  command,
+  `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const log = row => appendFileSync(${JSON.stringify(wireLog)}, JSON.stringify(row) + '\\n');
+log({method:'boot', params:{cwd:process.cwd(), args:process.argv.slice(2)}});
+for await (const line of createInterface({input:process.stdin})) {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) continue;
+  log(msg);
+  if (msg.method === 'session/prompt') console.log(JSON.stringify({jsonrpc:'2.0', method:'session/update',
+    params:{sessionId:msg.params.sessionId, update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'ok'}}}}));
+  const result = msg.method === 'session/new' ? {sessionId:'fresh'} :
+    msg.method === 'session/resume' ? {sessionId:msg.params.sessionId} :
+    msg.method === 'session/prompt' ? {stopReason:'end_turn'} : {};
+  console.log(JSON.stringify({jsonrpc:'2.0', id:msg.id, result}));
+}
+`,
+);
+file(join(ownerVault, rel), "OWNER");
+file(join(root, "scripts/iva-acp-tools-mcp.ts"), "");
+file(join(root, "scripts/mcp/superbot-tools.ts"), "");
+const plugin = join(data, "custom/plugins/demo");
+file(
+  join(data, "custom/plugins.json"),
+  JSON.stringify({ plugins: [{ name: "demo", trusted: true, enabled: true }] }),
+);
+file(
+  join(plugin, "plugin.json"),
+  JSON.stringify({ $schema: PLUGIN_SCHEMA_URL, name: "demo" }),
+);
+file(
+  join(plugin, "mcp.json"),
+  JSON.stringify({
+    $schema: MCP_SCHEMA_URL,
+    mcpServers: { owner: { type: "stdio", command: "node" } },
+  }),
+);
+const proxy = {
+  SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:9999",
+  SECOND_BRAIN_PROXY_TOKEN_FILE: join(root, "proxy.token"),
+  GUEST_IMAGE_DAILY_CAP: "3",
+};
+Object.assign(process.env, {
+  MODEL_PROVIDER: "antigravity",
+  ANTIGRAVITY_COMMAND: command,
+  ASSISTANT_DATA_DIR: data,
+  ASSISTANT_VAULT_DIR: ownerVault,
+  ANTIGRAVITY_PERMISSIONS: "autonomous",
+  IVA_ACK_GROUP_AUTONOMOUS: "1",
+  ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "0",
+  IVA_AUTO_EFFORT_ROUTER: "1",
+  IVA_ENV_FILE: join(root, "owner.env"),
+  GEMINI_API_ENV_FILE: join(root, "owner-gemini.env"),
+  SUPERBOT_TOOLS_ENABLED: "1",
+  IVA_SCOPE_ROLE: "owner",
+  IVA_USER_ID: "1",
+  TELEGRAM_ALLOWED_USER_IDS: "1",
+  TELEGRAM_DIGEST_CHAT_ID: "1",
+  ...proxy,
+});
+
+// Eve builds authored .js specifiers from TypeScript; plain Node runs the source instead.
+const loader = registerHooks({
+  resolve(name, ctx, next) {
+    if (
+      name.startsWith(".") &&
+      name.endsWith(".js") &&
+      ctx.parentURL?.includes("/agent/") &&
+      !ctx.parentURL.includes("/node_modules/")
+    ) {
+      return next(name.slice(0, -3) + ".ts", ctx);
+    }
+    return next(name, ctx);
+  },
+});
+const { default: agent } = await import("../agent.ts");
+loader.deregister();
+type Actor = { authenticator: string; attributes: Record<string, string> };
+const step = (
+  agent.model as unknown as {
+    events: {
+      "step.started": (
+        event: object,
+        ctx: {
+          session: { id: string; auth: { current: Actor; initiator: Actor } };
+        },
+      ) => { model: LanguageModelV4 };
+    };
+  }
+).events["step.started"];
+
+for (const [role, chat, scope] of [
+  ["guest_dm", "42", "dm-42"],
+  ["group", "-10099", "group--10099"],
+] as const) {
+  void test(`${role}: signed Telegram step confines the actual ACP turn`, async (t) => {
+    const scopeVault = join(dirname(ownerVault), "scopes", scope);
+    const sessionId = `telegram:${chat}`;
+    file(join(scopeVault, rel), scope);
+    if (role === "group") {
+      new AcpSessionStore(join(data, ACP_SESSIONS_FILENAME)).set(sessionId, {
+        acpSessionId: "unscoped",
+        model: "legacy",
+      });
+    }
+    const actor = {
+      authenticator: "telegram-webhook",
+      attributes: {
+        iva_role: role,
+        iva_scope_id: scope,
+        iva_scope_vault: scopeVault,
+        user_id: "42",
+        chat_id: chat,
+        chat_type: role === "guest_dm" ? "private" : "supergroup",
+      },
+    };
+    const { model } = await step(
+      {},
+      {
+        session: { id: sessionId, auth: { current: actor, initiator: actor } },
+      },
+    );
+    writeFileSync(wireLog, "");
+    await model.doGenerate({
+      prompt: [
+        {
+          role: "user",
+          content: [{ type: "text", text: `Prove the theorem in ${rel}` }],
+        },
+      ],
+    });
+    const rows = readFileSync(wireLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const params = (method: string) =>
+      rows.find((row) => row.method === method)?.params;
+    const session = params("session/new") ?? params("session/resume");
+    const servers: AcpMcpServer[] = session.mcpServers;
+    await t.test("scoped process and session cwd", () => {
+      assert.equal(params("boot").cwd, scopeVault);
+      assert.equal(session.cwd, scopeVault);
+    });
+    await t.test(
+      "sandbox without host customizations even when owner opted in",
+      () => {
+        const args: string[] = params("boot").args;
+        assert.ok(
+          args.includes("--sandbox"),
+          `expected sandbox, got ${args.join(" ")}`,
+        );
+        assert.ok(args.includes("--include-default-customizations=false"));
+        assert.ok(!args.includes("--dangerously-skip-permissions"));
+      },
+    );
+    await t.test("only scoped pixels reach the model", () => {
+      const images = params("session/prompt").prompt.filter(
+        (p: { type: string }) => p.type === "image",
+      );
+      assert.deepEqual(
+        images.map((p: { data: string }) =>
+          Buffer.from(p.data, "base64").toString(),
+        ),
+        [scope],
+      );
+    });
+    await t.test("deep reasoning is capped on the wire", () => {
+      const level = rows.find(
+        (r) =>
+          r.method === "session/set_config_option" &&
+          r.params.configId === "thought_level",
+      )?.params.value;
+      assert.ok(
+        ["low", "medium"].includes(level),
+        `unexpected thought level: ${level}`,
+      );
+    });
+    await t.test(
+      "built-in tools receive signed identity, scoped vault and proxy settings",
+      () => {
+        const identity = {
+          IVA_SCOPE_ROLE: role,
+          IVA_SCOPE_ID: scope,
+          IVA_SCOPE_VAULT: scopeVault,
+          ASSISTANT_VAULT_DIR: scopeVault,
+          IVA_CHAT_ID: chat,
+          IVA_USER_ID: "42",
+        };
+        assert.ok(
+          servers.some((s) => s.name === "superbot-tools"),
+          "missing scoped superbot-tools",
+        );
+        for (const server of servers.filter((s) =>
+          ["iva-tools", "superbot-tools"].includes(s.name),
+        )) {
+          const { name } = server;
+          const env = Object.fromEntries(
+            server.env.map((e) => [e.name, e.value]),
+          );
+          for (const [key, value] of Object.entries({
+            ...identity,
+            ...(name === "superbot-tools" ? proxy : {}),
+          }))
+            assert.equal(env[key], value, `${name}: ${key}`);
+        }
+      },
+    );
+    await t.test(
+      "owner credential files are not delegated to scoped tools",
+      () => {
+        for (const { name, env } of servers)
+          assert.deepEqual(
+            env.filter((e) =>
+              [
+                process.env.IVA_ENV_FILE,
+                process.env.GEMINI_API_ENV_FILE,
+              ].includes(e.value),
+            ),
+            [],
+            name,
+          );
+      },
+    );
+    await t.test("owner-installed plugin servers are absent", () => {
+      assert.ok(!servers.some((s) => s.name === "plugin-demo-owner"));
+    });
+    if (role === "group")
+      await t.test("legacy unscoped mapping is never resumed", () => {
+        assert.ok(
+          !rows.some(
+            (r) =>
+              r.method === "session/resume" &&
+              r.params.sessionId === "unscoped",
+          ),
+        );
+      });
+  });
+}

@@ -124,29 +124,35 @@ export const COMMANDS: ReadonlyArray<Command> = [
   { command: "digest", en: "daily brief", ru: "обзор дня" },
 ];
 
+function botDisplayName(): string {
+  return (process.env.IVA_BOT_NAME ?? "").trim() || "Iva";
+}
+
 // Текст /help на текущем языке. Генерится на каждый вызов (язык мог смениться).
 export function helpText(): string {
   const isRu = getLang() === "ru";
+  const name = botDisplayName();
   const pick = (en: string, ru: string): string => (isRu ? ru : en);
   const lines = COMMANDS.map((c) => {
     const hint = c.args ? ` ${pick(c.args.en, c.args.ru)}` : "";
     return `/${c.command}${hint} — ${pick(c.en, c.ru)}`;
   });
-  return [pick("Iva commands:", "Команды Iva:"), ...lines].join("\n");
+  return [pick(`${name} commands:`, `Команды ${name}:`), ...lines].join("\n");
 }
 
 // Ответ на /start: кнопку Start жмут ровно один раз, и до модели она доходить не должна.
 // Генерится на каждый вызов — по тому же правилу, что helpText().
 export function startText(): string {
   const isRu = getLang() === "ru";
+  const name = botDisplayName();
   return isRu
     ? [
-        "Привет, я Iva — твой личный ассистент.",
+        `Привет, я ${name} — твой личный ассистент.`,
         "Просто напиши, что нужно: текстом, голосом или файлом.",
         "Список команд — /help, настройки — /menu.",
       ].join("\n")
     : [
-        "Hi, I'm Iva — your personal assistant.",
+        `Hi, I'm ${name} — your personal assistant.`,
         "Just tell me what you need: text, voice, or a file.",
         "Commands are in /help, settings in /menu.",
       ].join("\n");

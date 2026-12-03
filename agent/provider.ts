@@ -3,7 +3,7 @@ import {
   type OpenCodeProtocol,
 } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
@@ -1015,6 +1015,9 @@ const SUPERBOT_FORWARDED_NONSECRET_ENV = [
   "SECOND_BRAIN_REMOTE_BIN",
 ] as const;
 
+const HILBERT_RELEASE = "/opt/hilbert-bot";
+const PUBLIC_PROXY_TOKEN = "/run/credentials/hilbert.service/public.token";
+
 const SCOPED_PROXY_ENV = [
   "SECOND_BRAIN_PROXY_URL",
   "SECOND_BRAIN_PROXY_TOKEN_FILE",
@@ -1032,7 +1035,24 @@ export async function resolveAntigravityMcpServers(
   const scope = turnContext.scope;
   const restricted = scope !== undefined && scope.role !== "owner";
   const vault = scope?.vault ?? resolve(root, rawVault || "vault");
-  const envFile = restricted ? undefined : env.IVA_ENV_FILE?.trim();
+  const locked = env.IVA_LANDLOCK_SANDBOX === "1";
+  const privateConfig = !restricted && !locked;
+  const envFile = privateConfig ? env.IVA_ENV_FILE?.trim() : undefined;
+  // No code grants from arbitrary checkouts, especially ones under a host HOME.
+  if (locked && root !== HILBERT_RELEASE)
+    throw new Error(`Expected trusted Hilbert release directory at ${HILBERT_RELEASE}`);
+  const superbotFlag = (env.SUPERBOT_TOOLS_ENABLED ?? "1").trim().toLowerCase();
+  const superbotEnabled =
+    superbotFlag !== "0" && superbotFlag !== "false" && superbotFlag !== "off";
+  const secondBrain = env.ENABLE_SECOND_BRAIN?.trim() || "0";
+  // Locked turns may use the public proxy, never the owner's SSH backend.
+  const lockedProxyEnabled = locked && restricted && superbotEnabled && secondBrain === "1";
+  if (lockedProxyEnabled) {
+    if (env.SECOND_BRAIN_PROXY_TOKEN_FILE !== PUBLIC_PROXY_TOKEN)
+      throw new Error(`SECOND_BRAIN_PROXY_TOKEN_FILE must be ${PUBLIC_PROXY_TOKEN}`);
+    if (env.SECOND_BRAIN_PROXY_URL !== "http://127.0.0.1:8739")
+      throw new Error("SECOND_BRAIN_PROXY_URL must be http://127.0.0.1:8739");
+  }
   const { chatId, threadId, messageId, userId } = turnContext;
 
   const sharedLocatorEnv = (): Array<{ name: string; value: string }> => {
@@ -1053,7 +1073,12 @@ export async function resolveAntigravityMcpServers(
       if (restricted) {
         for (const name of SCOPED_PROXY_ENV) {
           const value = env[name]?.trim();
-          if (value) entries.push({ name, value });
+          if (!value) continue;
+          if (locked) {
+            if (name !== "GUEST_IMAGE_DAILY_CAP" && !lockedProxyEnabled) continue;
+            if (name === "GUEST_IMAGE_DAILY_CAP" && !/^\d+$/u.test(value)) continue;
+          }
+          entries.push({ name, value });
         }
       }
     }
@@ -1078,9 +1103,6 @@ export async function resolveAntigravityMcpServers(
     });
   }
 
-  const superbotFlag = (env.SUPERBOT_TOOLS_ENABLED ?? "1").trim().toLowerCase();
-  const superbotEnabled =
-    superbotFlag !== "0" && superbotFlag !== "false" && superbotFlag !== "off";
   const superbotScript = join(
     root,
     "scripts",
@@ -1090,7 +1112,7 @@ export async function resolveAntigravityMcpServers(
   if (superbotEnabled && existsSync(superbotScript)) {
     const superbotEnv = sharedLocatorEnv();
     const seen = new Set(superbotEnv.map((e) => e.name));
-    for (const key of restricted ? [] : SUPERBOT_FORWARDED_NONSECRET_ENV) {
+    for (const key of privateConfig ? SUPERBOT_FORWARDED_NONSECRET_ENV : []) {
       if (seen.has(key)) continue;
       const val = (env[key] ?? "").trim();
       if (val) {
@@ -1099,7 +1121,7 @@ export async function resolveAntigravityMcpServers(
       }
     }
     // All roles share the installation switch, not the owner's search backend.
-    superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: env.ENABLE_SECOND_BRAIN?.trim() || "0" });
+    superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: locked && !lockedProxyEnabled ? "0" : secondBrain });
     specs.push({
       name: "superbot-tools",
       command: process.execPath,
@@ -1107,7 +1129,7 @@ export async function resolveAntigravityMcpServers(
       env: superbotEnv,
     });
   }
-  if (restricted) return specs;
+  if (!privateConfig) return specs;
   try {
     const state = await readPluginsState(data);
     for (const entry of state.plugins) {
@@ -1154,6 +1176,30 @@ export async function resolveAntigravityMcpServers(
   return specs;
 }
 
+async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityTurnContext) {
+  const servers = await resolveAntigravityMcpServers(env, context);
+  if (!servers.length) return { servers, readOnly: [] };
+  // systemd mounts this root-owned release read-only. Grant the entrypoints and
+  // their import trees, not the release root (.env), all node_modules (.cache), or data.
+  const st = statSync(HILBERT_RELEASE);
+  if (process.cwd() !== HILBERT_RELEASE || st.uid !== 0 || (st.mode & 0o022) !== 0)
+    throw new Error("Expected trusted Hilbert release directory");
+  const code = ["package.json", "scripts/lib/ts-esm-hooks.ts", "agent/lib", "packages",
+    "agent/skills/security-defense/outbound-sensitive-keys.json"];
+  if (servers.some(s => s.name === "iva-tools")) {
+    code.push("scripts/iva-acp-tools-mcp.ts", "agent/tools", "node_modules/eve", "node_modules/zod", "node_modules/croner");
+  }
+  if (servers.some(s => s.name === "superbot-tools")) {
+    code.push("scripts/mcp/superbot-tools.ts", "scripts/mcp/image-allowance.ts");
+  }
+  const readOnly = code.map(path => join(HILBERT_RELEASE, path));
+  if (servers.some(s => s.name === "superbot-tools" && s.env.some(e => e.name === "ENABLE_SECOND_BRAIN" && e.value === "1") &&
+      s.env.some(e => e.name === "SECOND_BRAIN_PROXY_TOKEN_FILE" && e.value === PUBLIC_PROXY_TOKEN))) {
+    readOnly.push(PUBLIC_PROXY_TOKEN);
+  }
+  return { servers, readOnly };
+}
+
 export function makeAntigravityModel(
   model: string,
   options: {
@@ -1175,13 +1221,15 @@ export function makeAntigravityModel(
     sessionId: options.sessionId,
     // Earlier scoped sessions may already contain private system instructions.
     dataDir: restricted ? join(data, "acp-scopes", scope.id, "prompt-v2") : data,
-    cwd: restricted || existsSync(vault) ? vault : root,
+    cwd: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || existsSync(vault) ? vault : root,
+    scope,
     scoped: restricted,
     maxEffort: restricted ? "medium" : undefined,
     thinkingEffort: antigravityThinkingEffort(env),
     permissions: restricted ? "sandbox" : antigravityPermissions(env),
-    disableDefaultCustomizations: restricted || antigravityDisableDefaultCustomizations(env),
+    disableDefaultCustomizations: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || antigravityDisableDefaultCustomizations(env),
     env,
+    landlockMcp: options.withTools === false ? undefined : () => landlockBuiltinMcp(env, options.turnContext),
     mcpServers:
       options.withTools === false
         ? []

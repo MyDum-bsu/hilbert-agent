@@ -19,7 +19,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type {
   JSONObject,
@@ -34,7 +35,10 @@ import type {
   SharedV4FileData,
   SharedV4Warning,
 } from "@ai-sdk/provider";
-import { dataDir as defaultDataDir } from "./data-dir.ts";
+import { dataDir as defaultDataDir, resolveDataDir } from "./data-dir.ts";
+import { resolveScopeVaultDir } from "./access-registry.ts";
+import { resolveVaultToolRoot } from "./vault-file-search.ts";
+import type { TelegramRole } from "./telegram-scope.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
 
@@ -124,6 +128,12 @@ export type AntigravityAcpModelOptions = {
   readonly maxEffort?: AcpThinkingEffort;
   /** Use a canonical scoped cwd and a credential-free child environment. */
   readonly scoped?: boolean;
+  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string };
+  /** Installation-owned builtins only; never resolve ordinary/plugin MCP specs under Landlock. */
+  readonly landlockMcp?: () => Promise<{
+    readonly servers: readonly AcpMcpServer[];
+    readonly readOnly: readonly string[];
+  }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
   /** Working directory for `agy acp` sessions (defaults to `process.cwd()`). */
@@ -440,6 +450,91 @@ function ensureDirectory(candidate: string): string {
     );
   }
   return resolved;
+}
+
+function unlockedLaunch(options: AntigravityAcpModelOptions, env: NodeJS.ProcessEnv, args: string[]) {
+  const binary = resolveAntigravityBinary(env, options.command);
+  if (options.scoped && !options.cwd)
+    throw new AntigravityAcpError("Scoped ACP requires a working directory");
+  const cwd = ensureDirectory(options.cwd ?? process.cwd());
+  if (options.scoped && realpathSync(cwd) !== cwd)
+    throw new AntigravityAcpError("Scoped ACP working directory has been redirected");
+  return { command: binary.command, args, cwd,
+    env: buildAcpChildEnv(env, binary.extraPathEntries, options.scoped ? cwd : undefined) };
+}
+
+function within(path: string, root: string): boolean {
+  return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+function overlaps(a: string, b: string): boolean {
+  return within(a, b) || within(b, a);
+}
+
+function lockedLaunch(
+  options: AntigravityAcpModelOptions, env: NodeJS.ProcessEnv, args: string[], readOnly: readonly string[],
+) {
+  const root = process.cwd();
+  // This resolver checks every existing component (including dangling links).
+  const configuredVault = env.ASSISTANT_VAULT_DIR ?? resolveVaultToolRoot();
+  if (configuredVault.trim() !== configuredVault) throw new AntigravityAcpError("Invalid configured vault");
+  const owner = ensureDirectory(resolveScopeVaultDir(configuredVault, "owner"));
+  const scope = options.scope;
+  const id = scope?.id ?? "owner";
+  const validRole = !scope ? !options.scoped :
+    (scope.role === "owner" && id === "owner") ||
+    (scope.role === "guest_dm" && id.startsWith("dm-")) ||
+    (scope.role === "group" && id.startsWith("group--"));
+  if (!validRole) throw new AntigravityAcpError("Invalid ACP vault scope");
+  const cwd = ensureDirectory(resolveScopeVaultDir(owner, id));
+  if ((options.cwd !== undefined && options.cwd !== cwd) || (scope && scope.vault !== cwd) || basename(owner) === "scopes")
+    throw new AntigravityAcpError("ACP cwd does not match the configured vault scope");
+
+  const protectedPaths = [defaultDataDir(), resolveDataDir(root, env.ASSISTANT_DATA_DIR)];
+  for (const home of [homedir(), env.HOME]) {
+    // An unmapped container uid may get HOME=/. It has no home subtree;
+    // / itself and the system home directories are always forbidden below.
+    if (home && isAbsolute(home) && resolve(home) !== sep) protectedPaths.push(resolve(home));
+  }
+  for (const path of [...protectedPaths]) {
+    if (statSync(path, { throwIfNoEntry: false })) protectedPaths.push(realpathSync(path));
+  }
+  for (const vault of [owner, cwd]) {
+    if (dirname(vault) === sep || within(root, vault) ||
+        (within(vault, root) && vault !== join(root, "vault") && vault !== join(root, "scopes", id)) ||
+        /^\/(?:home|root|usr|etc|run|boot|proc|sys|dev|bin|sbin|lib|lib64)(?:\/|$)/u.test(vault) ||
+        /^\/var\/(?:lib|tmp|log|cache|spool)$/u.test(vault) ||
+        protectedPaths.some(path => overlaps(path, vault)))
+      throw new AntigravityAcpError("Unsafe ACP vault directory");
+  }
+
+  // Never discover a program (or infer a grant for its target) via host PATH/HOME.
+  const configured = options.command ?? env.ANTIGRAVITY_COMMAND ?? env.AGY_COMMAND ?? "agy";
+  const system = ["/usr/local/bin/agy", "/usr/bin/agy"];
+  const cli = configured === "agy" ? system.find(isExecutableFile) : configured;
+  if (!cli || !(within(cli, cwd) || system.includes(cli)) || !isExecutableFile(cli) || realpathSync(cli) !== cli)
+    throw new AntigravityAcpError("Expected a canonical executable agy in a trusted bin directory or the turn vault");
+  const grants = within(cli, cwd) ? readOnly : [...readOnly, cli];
+  for (const path of grants) {
+    if (realpathSync(path) !== path || protectedPaths.some(p => overlaps(path, p)) || overlaps(path, owner) || overlaps(path, cwd))
+      throw new AntigravityAcpError("Unsafe ACP read-only grant");
+  }
+  const wrapper = join(root, "scripts", "landlock-exec.py");
+  if (realpathSync(wrapper) !== wrapper || !statSync(wrapper).isFile())
+    throw new AntigravityAcpError("Expected the installed Landlock wrapper");
+  const python = ["/usr/bin/python3", "/usr/local/bin/python3"].find(path => {
+    if (!isExecutableFile(path)) return false;
+    const target = realpathSync(path);
+    return dirname(target) === dirname(path) && /^python3(?:\.\d+)?$/u.test(basename(target));
+  });
+  if (!python) throw new AntigravityAcpError("Trusted python3 not found for Landlock launch");
+  return {
+    command: python,
+    args: ["-I", "-S", wrapper, "--rw", cwd, ...grants.flatMap(p => ["--ro", p]), "--", cli, ...args],
+    cwd,
+    // HOME supplies vault-local XDG/agy defaults. Never mkdir through vault links as the parent.
+    env: { PATH: "/usr/bin:/usr/local/bin", HOME: cwd, TMPDIR: cwd, ASSISTANT_VAULT_DIR: cwd },
+  };
 }
 
 // ─── Prompt Extraction ───────────────────────────────────────────────────────
@@ -1022,7 +1117,7 @@ class AcpProcess {
         this.failAll(
           new AntigravityAcpError(
             `Antigravity ACP server exited unexpectedly (code=${String(code)}, signal=${String(signal)})${suffix}`,
-            { retryable: true },
+            { code: code ?? undefined, retryable: code !== 126 },
           ),
         );
       }
@@ -1313,7 +1408,8 @@ class AcpProcess {
     } catch {
       /* ignore */
     }
-    if (this.exited) {
+    // A failed spawn (e.g. ENOENT) has no pid and will never emit `exit`.
+    if (this.exited || this.child.pid === undefined) {
       activeProcesses.delete(this);
       return;
     }
@@ -1684,24 +1780,12 @@ async function runAcpTurn(params: {
       modelOptions.permissions,
       inheritedEnv,
     );
-    const resolvedBinary = resolveAntigravityBinary(
-      inheritedEnv,
-      modelOptions.command,
-    );
-    if (modelOptions.scoped && !modelOptions.cwd)
-      throw new AntigravityAcpError("Scoped ACP requires a working directory");
-    const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
-    if (modelOptions.scoped && realpathSync(cwd) !== cwd)
-      throw new AntigravityAcpError("Scoped ACP working directory has been redirected");
-    const childEnv = buildAcpChildEnv(
-      inheritedEnv,
-      resolvedBinary.extraPathEntries,
-      modelOptions.scoped ? cwd : undefined,
-    );
+    const locked = inheritedEnv.IVA_LANDLOCK_SANDBOX === "1";
     const extracted = extractPromptParts(
       modelOptions.scoped ? scopedDelivery(callOptions.prompt) : callOptions.prompt,
     );
-    const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
+    const builtins = locked ? await modelOptions.landlockMcp?.() : undefined;
+    const mcpServers = await resolveMcpServers(locked ? builtins?.servers : modelOptions.mcpServers);
 
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -1725,11 +1809,12 @@ async function runAcpTurn(params: {
       modelOptions.disableDefaultCustomizations ?? false,
     );
 
+    const launch = locked
+      ? lockedLaunch(modelOptions, inheritedEnv, args, builtins?.readOnly ?? [])
+      : unlockedLaunch(modelOptions, inheritedEnv, args);
+    const { cwd } = launch;
     proc = new AcpProcess({
-      command: resolvedBinary.command,
-      args,
-      cwd,
-      env: childEnv,
+      ...launch,
       permissions,
       exitGraceMs,
     });

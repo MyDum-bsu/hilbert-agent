@@ -323,6 +323,16 @@ test("NUL does not mask credentials elsewhere in a text file", () => {
     ]);
 });
 
+test("one line reports each distinct rule, including after a NUL", () => {
+  const path = "docs/guide.md";
+  const bytes = Buffer.from(`note\0 scopes/dm-${id}/ CUSTOM_API_KEY=${opaque} Bearer ${opaque}`);
+  assert.deepEqual(scanBytes(path, bytes), [
+    `${path}:1 [text-nul]`,
+    `${path}:1 [telegram-id]`,
+    `${path}:1 [credential]`,
+  ]);
+});
+
 test("tracked release text contains no private identifiers, hosts or credentials", () => {
   const locations: string[] = [];
   for (const path of tracked)

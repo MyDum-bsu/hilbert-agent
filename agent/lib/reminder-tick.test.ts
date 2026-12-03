@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { beforeEach } from "node:test";
+import test, { beforeEach, type TestContext } from "node:test";
 import type {
   RunScheduledJobOptions,
   RunScheduledJobResult,
@@ -18,6 +18,8 @@ mkdirSync(process.env.ASSISTANT_DATA_DIR, { recursive: true });
 
 const {
   add,
+  commandFile,
+  fireDue,
   list,
   recordDelivery,
   recordTurnSession,
@@ -87,6 +89,108 @@ function logLines() {
   };
   return { lines, log };
 }
+
+const owner = "701";
+const guest = "42";
+const group = "-100777";
+function deliveryEnv(t: TestContext, digest = owner) {
+  t.mock.property(process, "env", {
+    ...process.env,
+    TELEGRAM_ALLOWED_USER_IDS: owner,
+    TELEGRAM_ALLOWED_GROUP_IDS: group,
+    TELEGRAM_DIGEST_CHAT_ID: digest,
+  });
+}
+
+function stored(
+  id: string,
+  chat: string | null,
+  file: string,
+  content: "text" | "task" = "text",
+  threadId: string | null = null,
+) {
+  return add(
+    {
+      id,
+      text: id,
+      content,
+      chat: chat === null ? null : { id: chat, threadId },
+      schedule: { kind: "at", atMs: 1 },
+    },
+    { file },
+  );
+}
+
+for (const command of [false, true]) {
+  const kind = command ? "command" : "reminder";
+  void test(`stored ${kind}: no group spawn; explicit and CLI owner jobs still run`, async (t) => {
+    deliveryEnv(t);
+    const file = command ? commandFile() : reminderFile();
+    await stored("group-topic", group, file, "text", "9");
+    await stored("owner", owner, file, "task");
+    await stored("cli", null, file, "task");
+    const stub = jobStub(() => ok());
+    await runReminderTick({ command, runJob: stub.runJob, log: () => {} });
+    assert.deepEqual(stub.calls.map((c) => c.argv[1]).sort(), ["cli", "owner"]);
+    assert.equal(
+      (await list(file)).find((row) => row.id === "group-topic")?.delivered,
+      false,
+    );
+  });
+
+  void test(`abandoned group ${kind} never spawns an alert child`, async (t) => {
+    deliveryEnv(t);
+    const file = command ? commandFile() : reminderFile();
+    await stored("lost", group, file);
+    assert.equal((await fireDue(1, 1, file)).length, 1); // Simulate a lost tick.
+    const stub = jobStub(() => ok());
+    await runReminderTick({ command, runJob: stub.runJob, log: () => {} });
+    assert.deepEqual(stub.calls, []);
+  });
+}
+
+void test("guest_dm dispatch requires current approval, personal DM and text content", async (t) => {
+  deliveryEnv(t);
+  const approved = new Set([guest]);
+  const stub = jobStub(() => ok());
+  const tick = {
+    runJob: stub.runJob,
+    log: () => {},
+    // The live registry is read at dispatch, not captured when a row is added.
+    allowedGuests: () => new Set(approved),
+  };
+  await stored("allowed", guest, reminderFile());
+  await stored("other-dm", "43", reminderFile());
+  await stored("topic", guest, reminderFile(), "text", "9");
+  await stored("task", guest, reminderFile(), "task");
+  await stored("shell", guest, commandFile());
+  await runReminderTick(tick);
+  await runReminderTick({ ...tick, command: true });
+  assert.deepEqual(
+    stub.calls.map((c) => c.argv[1]),
+    ["allowed"],
+  );
+
+  await stored("revoked", guest, reminderFile());
+  approved.delete(guest);
+  await runReminderTick(tick);
+  assert.deepEqual(
+    stub.calls.map((c) => c.argv[1]),
+    ["allowed"],
+  );
+  assert.equal(
+    (await list()).find((r) => r.id === "revoked")?.delivered,
+    false,
+  );
+});
+
+void test("CLI reminder cannot use a legacy group digest destination", async (t) => {
+  deliveryEnv(t, group);
+  await stored("cli", null, reminderFile());
+  const stub = jobStub(() => ok());
+  await runReminderTick({ runJob: stub.runJob, log: () => {} });
+  assert.deepEqual(stub.calls, []);
+});
 
 void test("созревшая строка уходит в fired, ребёнок запускается, пульс бьётся", async () => {
   const now = Date.now();

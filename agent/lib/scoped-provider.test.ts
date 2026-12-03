@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import {
+import fs, {
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { registerHooks } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
@@ -117,6 +117,7 @@ const loader = registerHooks({
   },
 });
 const { default: agent } = await import("../agent.ts");
+const { attachImagesMiddleware } = await import("../provider.ts");
 const { runTelegramInbound } = await import("./telegram-inbound.ts");
 const { noticeSender } = await import("./outbox.ts");
 const { default: custom } = await import("../skills/custom.ts");
@@ -134,6 +135,30 @@ const step = (
     };
   }
 ).events["step.started"];
+
+void test("image middleware reads the checked descriptor in each vault", async (t) => {
+  const scoped = join(root, "scopes", "pinned-test");
+  file(join(scoped, rel), "SCOPED");
+  const checked = t.mock.method(fs, "fstatSync");
+  const reads = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  for (const [vault, expected] of [[scoped, "SCOPED"], [undefined, "OWNER"]] as const) {
+    checked.mock.resetCalls();
+    reads.mock.resetCalls();
+    await attachImagesMiddleware(async () => true, vault).transformParams?.({
+      type: "generate", model: {} as never,
+      params: { prompt: [{ role: "user", content: [{ type: "text", text: rel }] }] },
+    });
+    const fd = checked.mock.calls.at(-1)?.arguments[0];
+    assert.equal(typeof fd, "number");
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [fd]);
+    assert.equal(reads.mock.calls[0].result?.toString(), expected);
+  }
+});
 
 for (const [role, chat, scope] of [
   ["guest_dm", "42", "dm-42"],

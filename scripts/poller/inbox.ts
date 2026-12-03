@@ -32,7 +32,8 @@ import {
   logPassiveGroupMessage,
 } from "#lib/telegram-group-passive.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
-import { BOT_USERNAME, DATA_DIR, ROOT, currentGroups, currentGuests, log } from "./config.ts";
+import { DATA_DIR, ROOT, currentGroups, currentGuests, log } from "./config.ts";
+import { groupMentionUsername } from "./transport.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
@@ -275,7 +276,7 @@ export async function admitTelegramUpdate(
     allowedUserIds = allowedTelegramUsers(),
     allowedGuestIds = currentGuests(),
     allowedGroupIds = currentGroups(),
-    botUsername = BOT_USERNAME,
+    botUsername,
     trustedLocal = false,
     enqueueImpl = (key: string, candidate: TelegramQueueUpdate) =>
       enqueueQueueFile(TELEGRAM_INBOX_FILE, key, candidate, {
@@ -307,7 +308,7 @@ export async function admitTelegramUpdate(
         allowedUserIds,
         allowedGroupIds,
         allowedGuestIds,
-        botUsername,
+        botUsername ?? await groupMentionUsername(update.message, allowedGroupIds),
         logImpl,
       );
   // Trace: мост принял апдейт или отбросил его своей политикой — первое звено цепочки

@@ -36,7 +36,6 @@ import {
 } from "#lib/telegram-acceptance.ts";
 import {
   ACCEPTANCE_ROUTE,
-  BOT_USERNAME,
   DATA_DIR,
   DIRECT_ACCEPTANCE_TIMEOUT_MS,
   currentGuests,
@@ -45,6 +44,7 @@ import {
   log,
 } from "./config.ts";
 import { chatKey } from "./offset.ts";
+import { groupMentionUsername } from "./transport.ts";
 import { pacedDeliver, type DeliverOptions } from "./deliver.ts";
 import {
   acknowledgeTelegramQueueItems,
@@ -269,7 +269,7 @@ export async function routeMessageUpdate(
     trImpl = tr,
     allowedUserIds = allowedTelegramUsers(),
     allowedGroupIds = currentGroups(),
-    botUsername = BOT_USERNAME,
+    botUsername,
     logImpl = log,
     resetPendingImpl = hasPrivateResetIntent,
   }: {
@@ -344,7 +344,7 @@ export async function routeMessageUpdate(
       queueCountImpl(queue, key) > 0 ||
       (turnPolicy === "queue" && runningImpl(key));
     if (mustQueue) {
-      if (!shouldQueueImpl(update, { allowedUserIds, allowedGroupIds, allowedGuestIds: currentGuests(), botUsername })) return "dropped";
+      if (!shouldQueueImpl(update, { allowedUserIds, allowedGroupIds, allowedGuestIds: currentGuests(), botUsername: botUsername ?? await groupMentionUsername(update.message, allowedGroupIds) })) return "dropped";
       let queued;
       try {
         queued = await enqueueImpl(key, update, arrivedAt, resetFence);

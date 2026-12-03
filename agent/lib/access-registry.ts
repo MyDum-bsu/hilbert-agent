@@ -139,7 +139,7 @@ export function readAccessRegistry(dataDir: string): AccessRegistry {
 // A false mutation is a no-op. The lock covers the entire read/decision/publish sequence.
 async function update<T extends boolean | string>(
   dataDir: string,
-  mutate: (registry: AccessRegistry) => T,
+  mutate: (registry: AccessRegistry) => T | Promise<T>,
 ): Promise<T> {
   const dir = checkedDirectory(dataDir);
   const file = join(dir, "access-registry.json");
@@ -147,7 +147,7 @@ async function update<T extends boolean | string>(
   if (!lock) throw new Error("Access registry lock timeout");
   try {
     const registry = readAccessRegistry(dir);
-    const result = mutate(registry);
+    const result = await mutate(registry);
     if (result !== false) {
       writeFileAtomicSync(file, JSON.stringify(registry), { mode: 0o600 });
     }
@@ -180,10 +180,11 @@ export async function claimInviteToken(
   token: string,
   uid: string,
   label?: string,
+  provision?: () => Promise<unknown> | void,
 ): Promise<boolean> {
   if (typeof token !== "string" || !tokenPattern.test(token)) return false;
   checkId("guests", uid);
-  return update(dataDir, ({ invites, guests }) => {
+  return update(dataDir, async ({ invites, guests }) => {
     const invite = invites[token];
     const guest = guests[uid];
     if (
@@ -193,6 +194,7 @@ export async function claimInviteToken(
       guest?.status === "revoked"
     )
       return false;
+    await provision?.();
     delete invites[token];
     guests[uid] = {
       status: "approved",

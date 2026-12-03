@@ -59,7 +59,7 @@ function update(updateId: number, text: string): TelegramQueueUpdate {
     message: {
       message_id: updateId,
       date: 1,
-      chat: { id: 1, type: "private" },
+      chat: { id: 42, type: "private" },
       from: { id: 42, is_bot: false },
       text,
     },
@@ -92,7 +92,7 @@ function callback(updateId: number, fromId = 42): TelegramQueueUpdate {
       from: { id: fromId, is_bot: false },
       message: {
         message_id: updateId - 1,
-        chat: { id: 1, type: "private" },
+        chat: { id: fromId, type: "private" },
       },
       data: "foreign_callback",
     },
@@ -114,12 +114,12 @@ function inlineCallback(updateId: number, fromId = 42): TelegramQueueUpdate {
 void test("durable inbox waits for quiet and then merges the owned burst", () => {
   const document = inboxDocument(update(101, "first"), update(102, "second"));
   assert.equal(
-    selectReadyInboxBatch("1::42", document.queues["1::42"], 899, {
+    selectReadyInboxBatch("42::42", document.queues["42::42"], 899, {
       quietMs: 800,
     }),
     null,
   );
-  const batch = selectReadyInboxBatch("1::42", document.queues["1::42"], 900, {
+  const batch = selectReadyInboxBatch("42::42", document.queues["42::42"], 900, {
     quietMs: 800,
   });
   assert.ok(batch?.update.message?.iva_parts);
@@ -146,8 +146,8 @@ void test("property: durable reconstruction returns the exact ready prefix", () 
           ...updateIds.map((updateId) => update(updateId, `part-${updateId}`)),
         );
         const batch = selectReadyInboxBatch(
-          "1::42",
-          document.queues["1::42"],
+          "42::42",
+          document.queues["42::42"],
           (updateIds.length - 1) * 100 + quietMs,
           { quietMs },
         );
@@ -164,14 +164,14 @@ void test("property: durable reconstruction returns the exact ready prefix", () 
 void test("callback inbox keys are stable passthrough keys and cannot collide with message collectors", () => {
   const message = update(101, "message");
   const callbackUpdate = callback(102);
-  assert.equal(inboxKeyFor(message), "1::42");
-  assert.equal(inboxKeyFor(callbackUpdate), "callback:1:");
+  assert.equal(inboxKeyFor(message), "42::42");
+  assert.equal(inboxKeyFor(callbackUpdate), "callback:42:");
   assert.notEqual(inboxKeyFor(message), inboxKeyFor(callbackUpdate));
 
   const document = inboxDocument(callbackUpdate);
   const batch = selectReadyInboxBatch(
-    "callback:1:",
-    document.queues["callback:1:"],
+    "callback:42:",
+    document.queues["callback:42:"],
     0,
     { quietMs: 800 },
   );
@@ -296,7 +296,7 @@ void test("promotion drops pre-reset items before merging the batch", async () =
   let document: TelegramQueueDocument = {
     version: 1,
     queues: {
-      "1::42": [
+      "42::42": [
         createQueueItem(update(101, "before /new"), 0),
         { ...createQueueItem(update(102, "after /new"), 100), resetFence: 7 },
       ],
@@ -309,7 +309,7 @@ void test("promotion drops pre-reset items before merging the batch", async () =
     now: () => 1_000,
     collectorOptions: { quietMs: 800 },
     loadImpl: () => Promise.resolve(document),
-    resetEpochImpl: (key) => (key === "1:" ? 7 : undefined),
+    resetEpochImpl: (key) => (key === "42:" ? 7 : undefined),
     routeImpl: (candidate, options) => {
       routed.push({
         updateId: candidate.update_id,
@@ -378,7 +378,7 @@ void test("rejected inbox promotion backs off the key until its next attempt", a
 void test("successful inbox promotion clears prior backoff state", async () => {
   let document = inboxDocument(update(101, "deliver me"));
   const backoff = promotionBackoff();
-  backoff.set("1::42", { failures: 2, nextAttemptAt: 1_000 });
+  backoff.set("42::42", { failures: 2, nextAttemptAt: 1_000 });
 
   assert.equal(
     await promoteReadyInbox({
@@ -394,7 +394,7 @@ void test("successful inbox promotion clears prior backoff state", async () => {
     }),
     0,
   );
-  assert.equal(backoff.has("1::42"), false);
+  assert.equal(backoff.has("42::42"), false);
 });
 
 void test("callback rejection and enqueue failure retain inbox ownership", async () => {
@@ -456,6 +456,7 @@ void test("property: terminal results never loop while transient results never l
             const candidate = update(200 + index, `part-${index}`);
             assert.ok(candidate.message);
             candidate.message.chat = { id: 200 + index, type: "private" };
+            candidate.message.from = { id: 200 + index, is_bot: false };
             const key = inboxKeyFor(candidate);
             assert.ok(key);
             return enqueueItem(accumulator, key, createQueueItem(candidate, 0))
@@ -534,12 +535,13 @@ void test("admission owns trusted input and drops group noise before any offset 
   assert.equal(
     await admitTelegramUpdate(noise, {
       allowedUserIds: new Set(["42"]),
+      allowedGroupIds: new Set(["-100"]),
       botUsername: "iva_bot",
       enqueueImpl: () => assert.fail("noise must not be persisted"),
     }),
     "terminal-drop",
   );
-  assert.deepEqual(owned, [["1::42", 101]]);
+  assert.deepEqual(owned, [["42::42", 101]]);
 });
 
 void test("trusted local synthetic input uses the canonical inbox despite group ingress policy", async () => {
@@ -585,7 +587,7 @@ void test("trusted local duplicate retry stays one canonical inbox item", async 
     "owned",
   );
   assert.deepEqual(added, [true, false]);
-  assert.equal(document.queues["1::42"].length, 1);
+  assert.equal(document.queues["42::42"].length, 1);
 });
 
 void test("trusted local inbox write fault fails ownership proof", async () => {
@@ -650,7 +652,7 @@ void test("callback admission owns allowed users, terminally drops known unautho
     }),
     "unownable",
   );
-  assert.deepEqual(owned, [["callback:1:", 101]]);
+  assert.deepEqual(owned, [["callback:42:", 101]]);
 });
 
 void test("Trace: мост пишет вердикт приёма своим ключом апдейта", async () => {
@@ -672,11 +674,11 @@ void test("Trace: мост пишет вердикт приёма своим к�
     ["bridge.admitted", "bridge.dropped"],
   );
   // Ключ апдейта — тот же, что напишет ядро: чат и сообщение, а не update_id.
-  assert.equal(added[0].turn, "tg:1:701");
+  assert.equal(added[0].turn, "tg:42:701");
   assert.equal(added[0].source, "bridge");
   assert.deepEqual(added[0].data, {
     updateId: 701,
-    chatId: 1,
+    chatId: 42,
     messageId: "701",
     kind: "message",
     decision: "owned",

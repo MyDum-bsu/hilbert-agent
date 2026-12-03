@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { LanguageModelV4Prompt } from "@ai-sdk/provider";
-import { resolveVaultDir } from "@iva/vault-dir";
+import { resolveVaultToolRoot } from "./vault-file-search.ts";
 import { resolveScopeVaultDir } from "./access-registry.ts";
 import { clampCore } from "./core-clamp.ts";
 import { readInstructionFile } from "./scoped-instruction-file.ts";
@@ -36,7 +36,7 @@ export function authorizedDelivery(prompt: LanguageModelV4Prompt, stamp?: string
 
 export function scopedGuidance(scope: { role: TelegramRole; id: string; vault: string }): string {
   if (!(scope.role === "guest_dm" && scope.id.startsWith("dm-") || scope.role === "group" && scope.id.startsWith("group-")) ||
-      scope.vault !== resolveScopeVaultDir(resolveVaultDir(process.cwd()), scope.id))
+      scope.vault !== resolveScopeVaultDir(resolveVaultToolRoot(), scope.id))
     throw new Error("Invalid restricted ACP vault");
   const [core, persona] = withDirectory(scope.vault, dir => ["CORE.md", "PERSONA.md"].map(name => {
     try { return readInstructionFile(join(dir, name), scope.role).trim(); }
@@ -44,7 +44,7 @@ export function scopedGuidance(scope: { role: TelegramRole; id: string; vault: s
   }));
   return [
     "You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.",
-    core && `## CORE — кто пользователь и что в работе\n${clampCore(core)}`,
+    core && `## CORE\n${clampCore(core)}`,
     persona && `## PERSONA\n${persona.slice(0, 800)}`,
   ].filter(Boolean).join("\n\n");
 }

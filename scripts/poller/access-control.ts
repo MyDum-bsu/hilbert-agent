@@ -1,4 +1,8 @@
-import { mkdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { saveJsonAtomic } from "#lib/json-store.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
 import { ownerChat } from "../../packages/notification-chat/index.ts";
 import {
@@ -24,14 +28,13 @@ import {
   type TelegramQueueUpdate,
 } from "../lib/telegram-queue.ts";
 import {
-  BOT_USERNAME,
-  CONFIGURED_BOT_USERNAME,
+  BOT_USER_ID,
   currentGuests,
   currentGroups,
   DATA_DIR,
   ROOT,
 } from "./config.ts";
-import { tg } from "./transport.ts";
+import { groupMentionUsername, resolveBotUsername, tg } from "./transport.ts";
 
 type Kind = "guests" | "groups";
 type Row = { label: string; status: AccessStatus };
@@ -46,19 +49,71 @@ function notice(chat: string, text: string, buttons: Button[] = []) {
 }
 
 type Notice = ReturnType<typeof notice>;
-// getUpdates processes one update at a time. If Telegram rejects a notice,
-// resume at that notice, not at token creation, redemption, or approval.
-let lastAction: { id: number; remaining: Notice[] } | undefined;
+const buttonSchema = z.strictObject({
+  text: z.string(),
+  callback_data: z.string(),
+});
+const receiptSchema = z.strictObject({
+  id: z.int().nonnegative(),
+  remaining: z.array(
+    z.strictObject({
+      chat_id: z.string().regex(/^[1-9]\d*$/u),
+      text: z.string(),
+      reply_markup: z
+        .strictObject({ inline_keyboard: z.array(z.array(buttonSchema)) })
+        .optional(),
+    }),
+  ),
+});
+
+// Only ENOENT means no checkpoint. Leave corrupt data in place: quarantining
+// it would make the next poll mistake a parse failure for a fresh action.
+async function readReceipt(file: string) {
+  const handle = await open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (!handle) return;
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || (st.mode & 0o077) !== 0)
+      throw new Error("Unsafe access notice receipt");
+    const raw = await handle.readFile("utf8");
+    // Do not include JSON parse diagnostics (potential invite secrets) in logs.
+    try {
+      return receiptSchema.parse(JSON.parse(raw));
+    } catch {
+      throw new Error("Invalid access notice receipt");
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+// getUpdates is serial. Keep one batch per configured bot; an empty suffix
+// also checkpoints completion until the next access action replaces it.
 async function publish(
   id: number,
   prepare: () => Notice[] | Promise<Notice[]>,
 ) {
-  if (lastAction?.id !== id) lastAction = { id, remaining: await prepare() };
-  const messages = lastAction.remaining;
+  if (!BOT_USER_ID || !Number.isSafeInteger(id) || id < 0)
+    throw new Error("Missing access notice identity");
+  const file = join(DATA_DIR, `access-notice-${BOT_USER_ID}.json`);
+  const checkpoint = (remaining: Notice[]) =>
+    saveJsonAtomic(file, { id, remaining }, { mode: 0o600 });
+  const receipt = await readReceipt(file);
+  const replay = receipt?.id === id;
+  const messages = replay ? receipt.remaining : await prepare();
+  if (!replay) await checkpoint(messages);
   while (messages.length) {
     const result = (await tg("sendMessage", messages[0])) as { ok?: boolean };
-    if (!result.ok) throw new Error("Telegram access message not delivered");
+    if (result.ok !== true)
+      throw new Error("Telegram access message not delivered");
     messages.shift();
+    await checkpoint(messages);
   }
 }
 
@@ -160,17 +215,25 @@ async function pending(kind: Kind, id: string, label: string) {
 }
 
 async function invite(owner: string, label: string) {
-  let username = CONFIGURED_BOT_USERNAME;
-  if (!username) {
-    const me = (await tg("getMe", {})) as { result?: { username?: string } };
-    username = me.result?.username;
-  }
+  const username = await resolveBotUsername();
   if (typeof username !== "string" || !/^\w{5,32}$/u.test(username))
     throw new Error("Cannot resolve Telegram bot username");
   const token = await createInviteToken(DATA_DIR, label);
   return [
     notice(owner, `Single-use invite: https://t.me/${username}?start=${token}`),
   ];
+}
+
+// Called only for an authorized owner DM, after the pending-input rules release it.
+export async function handleOwnerAccessCommand(id: number, owner: string, text: string) {
+  const cmd = extractTelegramCommand(text);
+  const arg = text.replace(/^\S+\s*/u, "");
+  if (cmd === "/access") await publish(id, () => accessList(owner));
+  else if (cmd === "/invite") await publish(id, () => invite(owner, shortLabel(arg)));
+  else if (cmd === "/start" && arg)
+    await publish(id, () => [notice(owner, "This invite is not available.")]);
+  else return false;
+  return true;
 }
 
 // Only "control" can enter the owner's out-of-band command/wizard dispatcher.
@@ -188,7 +251,6 @@ export async function accessIngress(
     ].filter(Boolean).length > 1
   )
     return "consumed";
-  if (lastAction?.id !== update.update_id) lastAction = undefined;
   const owners = allowedTelegramUsers();
   const member = update.my_chat_member;
   if (member) {
@@ -236,11 +298,9 @@ export async function accessIngress(
   const chat = String(msg.chat?.id);
   if (msg.from?.is_bot || !/^[1-9]\d*$/u.test(uid)) return "consumed";
   const text = (msg.text ?? msg.caption ?? "").trim();
-  const cmd = extractTelegramCommand(text);
-  const arg = text.replace(/^\S+\s*/u, "");
   if (isGroupChatType(msg.chat?.type)) {
     if (!currentGroups().has(chat)) {
-      if (/^-[1-9]\d*$/u.test(chat) && addressesGroupBot(msg, BOT_USERNAME))
+      if (/^-[1-9]\d*$/u.test(chat) && addressesGroupBot(msg, await groupMentionUsername(msg)))
         await publish(update.update_id, () =>
           pending("groups", chat, shortLabel(msg.chat?.title)),
         );
@@ -251,19 +311,14 @@ export async function accessIngress(
       : "inbox";
   }
   if (msg.chat?.type !== "private" || chat !== uid) return "consumed";
-  const owner = owners.has(uid);
-  if (cmd === "/invite" || cmd === "/access") {
-    if (owner)
-      await publish(update.update_id, () =>
-        cmd === "/invite" ? invite(uid, shortLabel(arg)) : accessList(uid),
-      );
-    return "consumed";
-  }
+  if (owners.has(uid)) return "control";
+  const cmd = extractTelegramCommand(text);
+  const arg = text.replace(/^\S+\s*/u, "");
+  if (cmd === "/invite" || cmd === "/access") return "consumed";
   if (cmd === "/start" && arg) {
     await publish(update.update_id, async () => {
-      if (owner || !(await claimInviteToken(DATA_DIR, arg, uid)))
+      if (!(await claimInviteToken(DATA_DIR, arg, uid, undefined, () => createVault("guests", uid))))
         return [notice(uid, "This invite is not available.")];
-      await createVault("guests", uid);
       const messages = [notice(uid, "Welcome! Your private chat is ready.")];
       const admin = ownerChat();
       if (admin)
@@ -274,7 +329,6 @@ export async function accessIngress(
     });
     return "consumed";
   }
-  if (owner) return "control";
   if (currentGuests().has(uid))
     return isOwnerOnlyTelegramCommand(text, "private") ? "consumed" : "inbox";
   await publish(update.update_id, () =>

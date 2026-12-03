@@ -9,7 +9,6 @@ import { tr } from "#lib/i18n.ts";
 import {
   ROUTE,
   ACCEPTANCE_ROUTE,
-  BOT_USERNAME,
   currentGuests,
   currentGroups,
   SECRET,
@@ -19,7 +18,7 @@ import {
   log,
 } from "./config.ts";
 import { traceBridgeDelivery } from "#lib/trace.ts";
-import { tg } from "./transport.ts";
+import { groupMentionUsername, tg } from "./transport.ts";
 import { chatKey } from "./offset.ts";
 import { replayableCallback, shouldQueueBusyUpdate, type TelegramQueueUpdate } from "../lib/telegram-queue.ts";
 
@@ -96,7 +95,7 @@ async function deliver(
     const authorized = update.callback_query
       ? !update.message && replayableCallback(update.callback_query)
       : shouldQueueBusyUpdate(update, {
-          botUsername: BOT_USERNAME,
+          botUsername: await groupMentionUsername(update.message, currentGroups()),
           allowedGuestIds: currentGuests(),
           allowedGroupIds: currentGroups(),
         });

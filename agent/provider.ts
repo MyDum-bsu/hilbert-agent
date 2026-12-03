@@ -4,7 +4,8 @@ import {
 } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
+import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
 import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
 import {
@@ -21,7 +22,7 @@ import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_IMAGE_BYTES,
 } from "./lib/attachment-ref.ts";
-import { resolveAttachmentPath } from "./lib/telegram-media-cache.ts";
+import { withAttachmentFile } from "./lib/telegram-media-cache.ts";
 import { makeClaudeCliModel } from "./lib/claude-cli.ts";
 import {
   makeAntigravityAcpModel,
@@ -472,14 +473,15 @@ function imageRefsInMessage(
   return refs;
 }
 
-function readVaultImage(rel: string, scopedVault?: string): Uint8Array {
-  // Путь на диске собирает и проверяет резолвер кэша медиа — единственное место, где
-  // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
-  const path = resolveAttachmentPath(rel, scopedVault);
-  // The attachments directory itself must not redirect outside a scoped vault.
-  if (!path || (scopedVault && !path.startsWith(join(scopedVault, "attachments") + sep))) throw new Error(`вложение недоступно: ${rel}`);
-  const file = readFileSync(path);
-  return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+function readVaultImage(rel: string, vault = resolveVaultToolRoot()): Uint8Array {
+  try {
+    return withAttachmentFile(rel, vault, (fd) => {
+      const file = readFileSync(fd);
+      return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+    });
+  } catch (cause) {
+    throw new Error(`вложение недоступно: ${rel}`, { cause });
+  }
 }
 
 /**

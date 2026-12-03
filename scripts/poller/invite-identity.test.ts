@@ -59,6 +59,8 @@ void test("unconfigured group mentions and invites share the authenticated getMe
   t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
     if (url === "https://api.telegram.org/bot990:fixture/getMe") {
       calls.push("getMe");
+      if (calls.length === 1) return Response.json({ ok: false });
+      if (calls.length === 2) return Response.json({ ok: true, result: { id: 991, is_bot: true, username: "other_bot" } });
       return Response.json({ ok: true, result: { id: 990, is_bot: true, username: "actual_bot" } });
     }
     assert.ok(url.endsWith("/sendMessage"));
@@ -67,7 +69,12 @@ void test("unconfigured group mentions and invites share the authenticated getMe
   });
   await accessIngress(message("quiet chatter", -99));
   assert.deepEqual(calls, []);
-  await accessIngress(message("@actual_bot hello", -99));
+  const mention = message("@actual_bot hello", -99);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(accessIngress(mention), /Cannot resolve Telegram bot username/u);
+    assert.equal(readAccessRegistry(root).groups[-99], undefined);
+  }
+  await accessIngress(mention);
   assert.equal(readAccessRegistry(root).groups[-99]?.status, "pending");
   await accessIngress(message("@my_bot hello", -98));
   assert.equal(readAccessRegistry(root).groups[-98], undefined);
@@ -77,7 +84,8 @@ void test("unconfigured group mentions and invites share the authenticated getMe
     assert.equal(await accessIngress(update), "inbox");
     assert.equal(await admitTelegramUpdate(update, { enqueueImpl: async () => {} }), expected);
   }
-  await accessIngress(message("/invite", 42));
+  const { handleControl } = await import("./control.ts");
+  await handleControl(message("/invite", 42));
   assert.match(notices.at(-1)!, /t\.me\/actual_bot\?start=/u);
-  assert.deepEqual(calls, ["getMe"]);
+  assert.equal(calls.length, 3, "two failed lookups retried, one success cached");
 });

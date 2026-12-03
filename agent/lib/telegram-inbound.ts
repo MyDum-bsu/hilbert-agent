@@ -51,6 +51,7 @@ import {
   TELEGRAM_MESSAGE_ENVELOPE_KEYS as envelope,
   type TelegramRawMessage,
 } from "./telegram-parts.ts";
+import { mayTargetUsername, ownBotUsername } from "./telegram-bot-identity.ts";
 import { traceInboundReceived } from "./trace.ts";
 import { appendDaily } from "./vault-daily.ts";
 import { buildTelegramReplyContext, isOwnTelegramBotReply } from "./telegram-reply-context.ts";
@@ -698,6 +699,13 @@ export async function runTelegramInbound(
   const singleLocationContext =
     partsRaw.length === 1 ? telegramLocationContext(raw) : null;
 
+  // The channel supplies the placeholder "my_bot" when the operator did not
+  // configure a username. Never use that placeholder to authorize a mention.
+  const configured = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/u, "");
+  const botUsername = configured || (effects.botUsername !== "my_bot" ? effects.botUsername : undefined) ||
+    (role === "group" && turnTexts.some(text => mayTargetUsername(text ?? ""))
+      ? await ownBotUsername(async () => (await effects.request("getMe")).body)
+      : undefined);
   // Passive group history never claims a turn or starts media processing.
   const shouldDispatchAny =
     partsRaw.length === 1
@@ -711,15 +719,15 @@ export async function runTelegramInbound(
                   ? [{}]
                   : [],
             },
-            effects.botUsername,
+            botUsername,
           )
         : media
-          ? shouldDispatchMedia(message, effects.botUsername)
+          ? shouldDispatchMedia(message, botUsername)
           : shouldDispatch(
               singleLocationContext === null
                 ? message
                 : messageViewForRaw(message, raw, carrierReading),
-              effects.botUsername,
+              botUsername,
             )
       : partsRaw.some((partRaw, partIndex) => {
           // Нечитаемая часть и одна хода не начала бы: в пачке тоже не начинает.
@@ -730,8 +738,8 @@ export async function runTelegramInbound(
             readings[partIndex],
           );
           return mediaFromRaw(partRaw)
-            ? shouldDispatchMedia(partMessage, effects.botUsername)
-            : shouldDispatch(partMessage, effects.botUsername);
+            ? shouldDispatchMedia(partMessage, botUsername)
+            : shouldDispatch(partMessage, botUsername);
         });
   if (!shouldDispatchAny) {
     if (forbiddenCommand) return null;

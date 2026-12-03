@@ -153,8 +153,9 @@ const queue = queueModule as QueueModule;
 const main = mainModule as MainModule;
 
 const CANCEL_ROUTE = "http://127.0.0.1:8723/eve/v1/telegram/cancel";
-const trustedFrom = { id: 42, is_bot: false };
 const chat = { id: 7, type: "private" };
+const trustedFrom = { id: chat.id, is_bot: false };
+const ownerFlowKey = [chat.id, String(trustedFrom.id)] as const;
 
 function runningTurn(overrides: Record<string, unknown> = {}) {
   status.setChatStatus("7:", {
@@ -638,27 +639,27 @@ test("/start is answered by the bridge and never becomes a model turn", async ()
   assert.ok(OUT_OF_BAND_COMMANDS.includes("/start"));
 });
 
-test("/start from an untrusted user is not answered by the bridge", async () => {
-  const { replies, deps } = recordingDeps();
-  const consumed = await handleControl(
-    {
-      update_id: 8,
-      message: {
-        message_id: 8,
-        date: 1,
-        chat,
-        from: { id: 999, is_bot: false },
-        text: "/start",
-      },
-    },
-    deps,
-  );
-
-  assert.equal(consumed, false); // дальше его молча уронит allowlist входного пайплайна
-  assert.deepEqual(replies, []);
+test("/start from a stranger requests approval without revealing owner controls", async () => {
+  await withBotApi(botOk, async (calls) => {
+    const { replies, deps } = recordingDeps();
+    const update = textUpdate(8, "/start", {
+      chat: { id: 999, type: "private" },
+      from: { id: 999, is_bot: false },
+    });
+    assert.equal(await handleControl(update, deps), true);
+    assert.deepEqual(replies, []);
+    assert.deepEqual(calls.map(({ method, body }) => [method, body.chat_id]), [
+      ["sendMessage", "42"], // approval card goes only to the notification owner
+      ["sendMessage", "999"],
+    ]);
+    assert.deepEqual(calls[1].body, {
+      chat_id: "999",
+      text: "Your access request is waiting for owner approval.",
+    });
+  });
 });
 
-test("non-private group-safe commands leave stale pending flows unchanged", async () => {
+test("unapproved chats cannot read help or consume pending input", async () => {
   const previousFetch = globalThis.fetch;
   const botApiMethods: string[] = [];
   globalThis.fetch = async (input) => {
@@ -673,7 +674,7 @@ test("non-private group-safe commands leave stale pending flows unchanged", asyn
   };
   try {
     for (const chatType of ["group", "supergroup", "channel", undefined]) {
-      const state = flows.start(7, "42", "menu", {
+      const state = flows.start(...ownerFlowKey, "menu", {
         screen: "srch",
         msgId: 701,
         awaitText: {
@@ -700,15 +701,15 @@ test("non-private group-safe commands leave stale pending flows unchanged", asyn
       );
 
       assert.equal(consumed, true, String(chatType));
-      assert.deepEqual(flows.get(7, "42"), before, String(chatType));
-      assert.equal(replies.length, 1, String(chatType));
+      assert.deepEqual(flows.get(...ownerFlowKey), before, String(chatType));
+      assert.deepEqual(replies, [], String(chatType));
     }
     assert.deepEqual(botApiMethods, []);
   } finally {
-    const stale = flows.get(7, "42");
+    const stale = flows.get(...ownerFlowKey);
     if (stale) {
       stale.createdAt = 0;
-      flows.get(7, "42");
+      flows.get(...ownerFlowKey);
     }
     globalThis.fetch = previousFetch;
   }
@@ -749,12 +750,8 @@ test("settings commands reject every non-private chat before state or Bot API ef
         );
 
         assert.equal(consumed, true, `${command}:${String(chatType)}`);
-        assert.equal(replies.length, 1, `${command}:${String(chatType)}`);
-        assert.match(
-          replies[0][1],
-          /private|личн/u,
-          `${command}:${String(chatType)}`,
-        );
+        assert.deepEqual(replies, [], `${command}:${String(chatType)}`);
+        assert.equal(flows.get(-800, String(trustedFrom.id)), null);
       }
     }
     assert.deepEqual(botApiMethods, []);
@@ -785,8 +782,8 @@ test("local callbacks reject non-private chats before cancellation or dispatch",
       const label = `${data}:${String(chatType)}`;
       assert.equal(await handleControl(update, deps), true, label);
       assert.deepEqual(cancels, [], label);
-      assert.equal(acks.length, 1, label);
-      assert.match(acks[0][1] ?? "", /private|личн/u, label);
+      assert.deepEqual(acks, [], label);
+      assert.equal(update.message, undefined, label);
     }
   }
 });
@@ -844,7 +841,7 @@ test("тап по кнопке модели уходит дальше обычн
     date: 1_700_000_000,
     message_thread_id: 5,
     chat,
-    from: { id: 42, is_bot: false },
+    from: trustedFrom,
     text: "Отложи на час\n\n(кнопка под сообщением Ивы: «Напомнить?»)",
     // Пометка тапа: слив очереди отдаёт его отдельным ходом, не склеивая с соседями.
     [TELEGRAM_BUTTON_TAP_FIELD]: true,
@@ -860,7 +857,7 @@ test("тап отвечает от нажавшего и в чат кнопки,
     update_id: 62,
     callback_query: {
       id: "cq-sender",
-      from: { id: 42, is_bot: false, username: "owner" },
+      from: { ...trustedFrom, username: "owner" },
       data: "Да",
       message: {
         message_id: 78,
@@ -875,7 +872,7 @@ test("тап отвечает от нажавшего и в чат кнопки,
     true,
   );
   const tap = update.message as Record<string, unknown>;
-  assert.deepEqual(tap.from, { id: 42, is_bot: false, username: "owner" });
+  assert.deepEqual(tap.from, { ...trustedFrom, username: "owner" });
   assert.deepEqual(tap.chat, { id: 7, type: "private", title: "bot chat" });
 });
 
@@ -929,9 +926,7 @@ test("незнакомый iva-колбэк остаётся в простран
   assert.deepEqual(acks, []);
 });
 
-// Чужому тапу — пустой ack без подсказок (наличие контрола знать нечего), а решение
-// по allowlist остаётся за admission: он же пишет отброс в журнал.
-test("чужой тап гасит спиннер и не становится сообщением", async () => {
+test("чужой тап молча поглощается и не становится сообщением", async () => {
   const { acks, deps } = recordingDeps();
   const update: ControlUpdate = {
     update_id: 65,
@@ -943,15 +938,13 @@ test("чужой тап гасит спиннер и не становится �
     },
   };
 
-  assert.equal(await handleControl(update, deps), false);
-  assert.deepEqual(acks, [["cq-stranger", undefined]]);
+  assert.equal(await handleControl(update, deps), true);
+  assert.deepEqual(acks, []);
   assert.equal(update.message, undefined);
-  assert.ok(update.callback_query, "allowlist судит admission, а не мост");
+  assert.ok(update.callback_query);
 });
 
-// В группе текст принимается только как упоминание, команда или reply боту, а нажатие
-// кнопки — ни то, ни другое: тап там не доедет, поэтому говорим про личку прямо.
-test("тап в группе отвечает подсказкой про личный чат", async () => {
+test("тап в неразрешённой группе не даёт ни подсказки, ни сообщения", async () => {
   const { acks, deps } = recordingDeps();
   const update: ControlUpdate = {
     update_id: 66,
@@ -968,10 +961,9 @@ test("тап в группе отвечает подсказкой про лич
   };
 
   assert.equal(await handleControl(update, deps), true, "тап проглочен");
-  assert.equal(acks.length, 1);
-  assert.match(acks[0][1] ?? "", /private|личн/u);
+  assert.deepEqual(acks, []);
   assert.equal(update.message, undefined);
-  assert.ok(update.callback_query, "подсказка — не доставка");
+  assert.ok(update.callback_query);
 });
 
 // Конверт без сообщения (inline_message_id) или без чата сообщением стать не может —
@@ -991,14 +983,13 @@ test("неполный конверт тапа не превращается в 
     const label = String(callback.id);
 
     assert.equal(await handleControl(update, deps), true, label);
-    assert.deepEqual(acks, [[String(callback.id), undefined]], label);
+    assert.deepEqual(acks, [], label);
     assert.equal(update.message, undefined, label);
     assert.ok(update.callback_query, label);
   }
 });
 
-// Тап без отправителя — не наш: allowlist судит admission по from, а его нет.
-test("тап без отправителя не подменяется, его снимает admission", async () => {
+test("тап без отправителя не подменяется и не передаётся в admission", async () => {
   const { acks, deps } = recordingDeps();
   const update: ControlUpdate = {
     update_id: 68,
@@ -1009,8 +1000,8 @@ test("тап без отправителя не подменяется, его �
     },
   };
 
-  assert.equal(await handleControl(update, deps), false);
-  assert.deepEqual(acks, [["cq-no-from", undefined]]);
+  assert.equal(await handleControl(update, deps), true);
+  assert.deepEqual(acks, []);
   assert.equal(update.message, undefined);
   assert.ok(update.callback_query);
 });
@@ -1160,7 +1151,7 @@ test("model keep callback is retained when only spinner ack succeeds", async () 
         message: {
           message_id: 11,
           date: 1,
-          chat: { id: 71, type: "private" },
+          chat,
           from: trustedFrom,
           text: "/model",
         },
@@ -1195,7 +1186,7 @@ test("model keep callback is retained when only spinner ack succeeds", async () 
         message: {
           message_id: 71,
           date: 1,
-          chat: { id: 71, type: "private" },
+          chat,
         },
         data: "iva_model:keep",
       },
@@ -1263,7 +1254,7 @@ test("a dead menu tap leaves the live menu's pending input alone", async () => {
     return Response.json({ ok: true, result: { message_id: 100 } });
   };
   try {
-    const live = flows.start(7, "42", "menu", {
+    const live = flows.start(...ownerFlowKey, "menu", {
       screen: "srch",
       page: 0,
       msgId: 100,
@@ -1284,7 +1275,7 @@ test("a dead menu tap leaves the live menu's pending input alone", async () => {
     );
 
     assert.equal(tapped, true);
-    assert.equal(flows.get(7, "42"), live, "живое меню не вытеснено");
+    assert.equal(flows.get(...ownerFlowKey), live, "живое меню не вытеснено");
     assert.equal(live.msgId, 100, "меню осталось за своим сообщением");
     assert.equal(live.awaitText, null, "ожидание ввода снято, а не перенесено");
     assert.ok(
@@ -1317,10 +1308,10 @@ test("a dead menu tap leaves the live menu's pending input alone", async () => {
       "обычное сообщение не удалено и не перехвачено",
     );
   } finally {
-    const stale = flows.get(7, "42");
+    const stale = flows.get(...ownerFlowKey);
     if (stale) {
       stale.createdAt = 0;
-      flows.get(7, "42");
+      flows.get(...ownerFlowKey);
     }
     globalThis.fetch = previousFetch;
   }
@@ -1353,7 +1344,7 @@ test("adoption drops a pending input the target screen cannot handle", async () 
   try {
     // Живое меню ждёт ключ поиска (texts.apikey есть только у srch), тап приходит по
     // кнопке экрана языка в ДРУГОМ сообщении.
-    const live = flows.start(7, "42", "menu", {
+    const live = flows.start(...ownerFlowKey, "menu", {
       screen: "srch",
       page: 0,
       msgId: 100,
@@ -1374,7 +1365,7 @@ test("adoption drops a pending input the target screen cannot handle", async () 
     );
 
     assert.equal(tapped, true);
-    assert.equal(flows.get(7, "42"), live, "живое меню не вытеснено");
+    assert.equal(flows.get(...ownerFlowKey), live, "живое меню не вытеснено");
     assert.equal(live.msgId, 100, "меню осталось за своим сообщением");
     assert.equal(live.awaitText, null, "ожидание ввода снято, а не перенесено");
     assert.ok(
@@ -1407,10 +1398,10 @@ test("adoption drops a pending input the target screen cannot handle", async () 
       "обычное сообщение не удалено и не перехвачено",
     );
   } finally {
-    const stale = flows.get(7, "42");
+    const stale = flows.get(...ownerFlowKey);
     if (stale) {
       stale.createdAt = 0;
-      flows.get(7, "42");
+      flows.get(...ownerFlowKey);
     }
     globalThis.fetch = previousFetch;
   }
@@ -1442,7 +1433,7 @@ test("a stale menu tap cannot take the pending key away from the /model wizard",
     return Response.json({ ok: true, result: { message_id: 100 } });
   };
   try {
-    const wizard = flows.start(7, "42", "model", {
+    const wizard = flows.start(...ownerFlowKey, "model", {
       provider: "custom",
       pendingBase: "https://api.example.test/v1",
       step: "awaiting_key",
@@ -1464,7 +1455,7 @@ test("a stale menu tap cannot take the pending key away from the /model wizard",
     );
 
     assert.equal(tapped, true);
-    assert.equal(flows.get(7, "42"), wizard, "слот визарда не вытеснен");
+    assert.equal(flows.get(...ownerFlowKey), wizard, "слот визарда не вытеснен");
     assert.equal(wizard.flow, "model");
     assert.deepEqual(
       wizard.awaitText,
@@ -1506,10 +1497,10 @@ test("a stale menu tap cannot take the pending key away from the /model wizard",
       "сообщение с ключом удалено из чата",
     );
   } finally {
-    const stale = flows.get(7, "42");
+    const stale = flows.get(...ownerFlowKey);
     if (stale) {
       stale.createdAt = 0;
-      flows.get(7, "42");
+      flows.get(...ownerFlowKey);
     }
     globalThis.fetch = previousFetch;
   }
@@ -1587,10 +1578,10 @@ function callbackUpdate(updateId: number, data: string): ControlUpdate {
 }
 
 function dropFlow() {
-  const stale = flows.get(7, "42");
+  const stale = flows.get(...ownerFlowKey);
   if (stale) {
     stale.createdAt = 0;
-    flows.get(7, "42");
+    flows.get(...ownerFlowKey);
   }
 }
 
@@ -1618,7 +1609,7 @@ test("a menu callback that throws is still consumed", async () => {
 
 test("a command while input is awaited ends the wait and still runs", async () => {
   await withBotApi(botOk, async (calls) => {
-    flows.start(7, "42", "menu", {
+    flows.start(...ownerFlowKey, "menu", {
       screen: "srch",
       msgId: 1003,
       awaitText: { kind: "apikey", secret: true, data: {} },
@@ -1626,7 +1617,7 @@ test("a command while input is awaited ends the wait and still runs", async () =
     const { replies, deps } = recordingDeps();
 
     assert.equal(await handleControl(textUpdate(1003, "/help"), deps), true);
-    assert.equal(flows.get(7, "42"), null, "ожидание снято");
+    assert.equal(flows.get(...ownerFlowKey), null, "ожидание снято");
     assert.match(sentTexts(calls), /Отменено/u);
     assert.equal(replies.length, 1, "/help ответил");
   });
@@ -1635,14 +1626,14 @@ test("a command while input is awaited ends the wait and still runs", async () =
 
 test("a menu screen claims the awaited text and never delivers it", async () => {
   await withBotApi(botOk, async (calls) => {
-    flows.start(7, "42", "menu", {
+    flows.start(...ownerFlowKey, "menu", {
       screen: "r",
       msgId: 1004,
       awaitText: { kind: "nothing-handles-this", secret: false },
     });
 
     assert.equal(await handleControl(textUpdate(1004, "hello")), true);
-    assert.equal(flows.get(7, "42"), null);
+    assert.equal(flows.get(...ownerFlowKey), null);
     assert.ok(!calls.some((call) => call.method === "deleteMessage"));
     assert.match(sentTexts(calls), /Обработчик ввода недоступен/u);
   });
@@ -1651,7 +1642,7 @@ test("a menu screen claims the awaited text and never delivers it", async () => 
 
 test("a failing menu capture still consumes the secret", async () => {
   await withBotApi(botDown, async () => {
-    flows.start(7, "42", "menu", {
+    flows.start(...ownerFlowKey, "menu", {
       screen: "srch",
       msgId: 1005,
       awaitText: { kind: "apikey", secret: true, data: {} },
@@ -1667,7 +1658,7 @@ test("a failing menu capture still consumes the secret", async () => {
 
 test("a failing wizard key intake still consumes the key", async () => {
   await withBotApi(botDown, async () => {
-    flows.start(7, "42", "model", {
+    flows.start(...ownerFlowKey, "model", {
       provider: "custom",
       step: "awaiting_key",
       msgId: 1006,
@@ -1684,7 +1675,7 @@ test("a failing wizard key intake still consumes the key", async () => {
 
 test("a photo while a secret is awaited is deleted and never reaches eve", async () => {
   await withBotApi(botOk, async (calls) => {
-    flows.start(7, "42", "menu", {
+    flows.start(...ownerFlowKey, "menu", {
       screen: "srch",
       msgId: 1007,
       awaitText: { kind: "apikey", secret: true, data: {} },
@@ -1706,7 +1697,7 @@ test("a photo while a secret is awaited is deleted and never reaches eve", async
 
 test("a photo during a non-secret wait goes on to eve untouched", async () => {
   await withBotApi(botOk, async (calls) => {
-    flows.start(7, "42", "menu", {
+    flows.start(...ownerFlowKey, "menu", {
       screen: "r",
       msgId: 1008,
       awaitText: { kind: "interview" },
@@ -1726,7 +1717,7 @@ test("/menu opens the menu in a private chat", async () => {
   await withBotApi(botOk, async (calls) => {
     assert.equal(await handleControl(textUpdate(1009, "/menu")), true);
     assert.ok(calls.length > 0, "экран меню отправлен");
-    assert.equal(flows.get(7, "42")?.flow, "menu");
+    assert.equal(flows.get(...ownerFlowKey)?.flow, "menu");
   });
   dropFlow();
 });
@@ -1943,38 +1934,35 @@ test("/restart says so when the service cannot restart", async () => {
 
 const groupChat = { id: -100, type: "group" };
 
-test("/new in a group without an addressed message names the problem", async () => {
+test("/new in an unapproved group neither resets nor discloses status", async () => {
   await withBotApi(botOk, async (calls) => {
-    const { resets, deps } = resetDeps();
+    const { resets, replies, deps } = resetDeps();
 
     assert.equal(
       await handleControl(textUpdate(1023, "/new", { chat: groupChat }), deps),
       true,
     );
     assert.deepEqual(resets, []);
-    assert.match(edits(calls)[0] ?? "", /Не удалось определить этот диалог/u);
+    assert.deepEqual(replies, []);
+    assert.deepEqual(calls, []);
   });
 });
 
-test("an unidentified /new whose status reply failed is retained", async () => {
-  const { resets, deps } = resetDeps();
-  deps.replyImpl = async (_chatId, text) => {
-    void text;
-    return null as unknown as { message_id: number };
-  };
-
-  assert.equal(
-    await handleControl(textUpdate(1024, "/new", { chat: groupChat }), deps),
-    false,
-  );
-  assert.deepEqual(resets, []);
+test("/new requires matching private IDs even when both IDs are owners", async () => {
+  idleSession();
+  await withBotApi(botOk, async (calls) => {
+    const { resets, replies, deps } = resetDeps();
+    const update = textUpdate(1024, "/new", { from: { id: 42, is_bot: false } });
+    assert.equal(await handleControl(update, deps), true);
+    assert.deepEqual(resets, []);
+    assert.deepEqual(replies, []);
+    assert.deepEqual(calls, []);
+  });
 });
 
-test("a failed group reset keeps the shared queue and is consumed", async () => {
+test("even a reply to the bot cannot reset an unapproved group", async () => {
   await withBotApi(botOk, async (calls) => {
-    const { resets, deps } = resetDeps(async () => {
-      throw new Error("cleanup failed");
-    });
+    const { resets, replies, deps } = resetDeps();
     const update = textUpdate(1025, "/new", {
       chat: groupChat,
       reply_to_message: {
@@ -1986,15 +1974,9 @@ test("a failed group reset keeps the shared queue and is consumed", async () => 
     });
 
     assert.equal(await handleControl(update, deps), true);
-    assert.equal(resets.length, 1);
-    assert.deepEqual(resets[0]?.[2], {
-      clearQueue: false,
-      discardThroughUpdateId: undefined,
-    });
-    assert.match(
-      edits(calls)[0] ?? "",
-      /Восстановление после сброса не завершено/u,
-    );
+    assert.deepEqual(resets, []);
+    assert.deepEqual(replies, []);
+    assert.deepEqual(calls, []);
   });
 });
 
@@ -2241,7 +2223,11 @@ test("a plugin proposal tap from the owner in a private chat reaches the install
 
 test("a plugin proposal tap from a stranger or from a group installs nothing and says nothing", async () => {
   for (const [label, update] of [
-    ["stranger", pluginTap({ from: { id: 999, is_bot: false } })],
+    ["stranger", pluginTap({
+      chat: { id: 999, type: "private" },
+      from: { id: 999, is_bot: false },
+    })],
+    ["mismatched owners", pluginTap({ from: { id: 42, is_bot: false } })],
     ["group", pluginTap({ chat: { id: -1001, type: "supergroup" } })],
     ["no sender", pluginTap({ from: undefined })],
   ] as const) {
@@ -2251,7 +2237,7 @@ test("a plugin proposal tap from a stranger or from a group installs nothing and
 
     assert.equal(await handleControl(update, deps), true, label);
     assert.deepEqual(taps, [], label);
-    assert.deepEqual(acks, [["cq-plugin", undefined]], label);
+    assert.deepEqual(acks, [], label);
     assert.deepEqual(replies, [], label);
     assert.equal(update.message, undefined, label);
   }
@@ -2569,12 +2555,13 @@ test("a stranger's tap and a group tap are neither marked nor remembered", async
     chat: { id: -1001, type: "supergroup" },
   });
 
-  assert.equal(await handleControl(stranger, deps), false);
+  assert.equal(await handleControl(stranger, deps), true);
   assert.equal(await handleControl(group, deps), true);
   await flush();
 
-  assert.deepEqual(acks[0], ["cq-381", undefined]);
-  assert.match(acks[1][1] ?? "", /личн/u);
+  assert.deepEqual(acks, []);
+  assert.equal(stranger.message, undefined);
+  assert.equal(group.message, undefined);
   assert.deepEqual(scheduled, []);
   assert.deepEqual(edits, []);
   // Ни один из них не оставил ключа: тап владельца по той же кнопке — свежий.
@@ -2901,7 +2888,7 @@ test("«Я в курсе» from a stranger or from a group deletes nothing and n
   assert.equal(await handleControl(update, stranger.deps), true);
   modelNotWoken(update);
   assert.deepEqual(stranger.deletes, []);
-  assert.deepEqual(stranger.acks, [["cq-731", undefined]]);
+  assert.deepEqual(stranger.acks, []);
 
   const group = gotItDeps();
   const inGroup = modelTap(732, 832, "Я в курсе: Иван", {
@@ -2911,9 +2898,7 @@ test("«Я в курсе» from a stranger or from a group deletes nothing and n
   assert.equal(await handleControl(inGroup, group.deps), true);
   modelNotWoken(inGroup);
   assert.deepEqual(group.deletes, []);
-  assert.deepEqual(group.acks, [
-    ["cq-732", "Открой личный чат со мной, чтобы использовать это управление."],
-  ]);
+  assert.deepEqual(group.acks, []);
 });
 
 test("the default deleteImpl calls deleteMessage on the wire; a refusal is the hint", async () => {

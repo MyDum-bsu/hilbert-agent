@@ -63,7 +63,7 @@ import {
   resetIntentRetryPending,
   type ResetIntentPhase,
 } from "../lib/telegram-reset-intent.ts";
-import { accessIngress } from "./access-control.ts";
+import { accessIngress, handleOwnerAccessCommand } from "./access-control.ts";
 import { deliverDirectUpdate } from "./routing.ts";
 import { parseUpdateCallbackData } from "./update-callback.ts";
 import {
@@ -1110,9 +1110,10 @@ async function handleMessage(
   if (!msg) return false;
   const text = messageText(msg);
   const captured = await capturePendingInput(msg, text);
-  return captured === UNCLAIMED
-    ? handleCommand(update, msg, text, io)
-    : captured;
+  if (captured !== UNCLAIMED) return captured;
+  if (await handleOwnerAccessCommand(update.update_id, senderId(msg.from), text))
+    return true;
+  return handleCommand(update, msg, text, io);
 }
 
 function messageText(msg: TelegramMessage): string {

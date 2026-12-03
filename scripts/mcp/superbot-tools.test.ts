@@ -131,6 +131,7 @@ test("query_second_brain works only when ENABLE_SECOND_BRAIN=1 and safely escape
   };
   const dispatcher = createSuperbotDispatcher({
     env: {
+      IVA_SCOPE_ROLE: "owner",
       ENABLE_SECOND_BRAIN: "1",
       SECOND_BRAIN_HOST: "cloud-worker",
     },
@@ -177,7 +178,7 @@ for (const fixture of [
 ]) {
   for (const tool of ["query_second_brain", "read_second_brain_radar"]) {
     test(`${tool} withholds the entire snippet on ${fixture.name}`, async (t) => {
-      const env: Record<string, string> = { ENABLE_SECOND_BRAIN: "1" };
+      const env: Record<string, string> = { IVA_SCOPE_ROLE: "owner", ENABLE_SECOND_BRAIN: "1" };
       if (tool === "read_second_brain_radar") {
         env.SECOND_BRAIN_DIR = makeScratchDir(t, "blocked-radar-");
         writeFileSync(join(env.SECOND_BRAIN_DIR, "MOC.md"), fixture.snippet);
@@ -328,6 +329,7 @@ test("generate_image calls Gemini image API and posts photo via Telegram sendPho
       GEMINI_API_KEY: "gemini-secret-key",
       IVA_CHAT_ID: "-100555",
       IMAGE_GEN_MODEL: "gemini-2.5-flash-image",
+      IVA_SCOPE_ROLE: "owner",
     },
     fetchImpl,
   });
@@ -793,13 +795,16 @@ test("loadSuperbotEnv loads IVA_ENV_FILE and GEMINI_API_ENV_FILE without clobber
   assert.ok(existsSync(envFile));
 });
 
-test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async () => {
+test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async (t) => {
+  const root = makeScratchDir(t, "mcp-env-");
+  const friendsEnv = join(root, "friends.env");
+  const geminiEnv = join(root, "gemini.env");
   const specs = await resolveAntigravityMcpServers(
     {
       ASSISTANT_DATA_DIR: "data",
       ASSISTANT_VAULT_DIR: "vault",
-      IVA_ENV_FILE: "/home/mydum/.local/state/iva-friends/.env",
-      GEMINI_API_ENV_FILE: "/home/mydum/.config/darkfactory/gemini-api.env",
+      IVA_ENV_FILE: friendsEnv,
+      GEMINI_API_ENV_FILE: geminiEnv,
       TELEGRAM_BOT_TOKEN: "999999:MUST_NEVER_LEAK",
       GEMINI_API_KEY: "AIza_MUST_NEVER_LEAK",
       ENABLE_SECOND_BRAIN: "0",
@@ -820,14 +825,8 @@ test("resolveAntigravityMcpServers attaches superbot-tools with turn chat contex
   assert.equal(envMap.IVA_CHAT_ID, "-1001234567890");
   assert.equal(envMap.IVA_MESSAGE_ID, "555");
   assert.equal(envMap.ENABLE_SECOND_BRAIN, "0");
-  assert.equal(
-    envMap.IVA_ENV_FILE,
-    "/home/mydum/.local/state/iva-friends/.env",
-  );
-  assert.equal(
-    envMap.GEMINI_API_ENV_FILE,
-    "/home/mydum/.config/darkfactory/gemini-api.env",
-  );
+  assert.equal(envMap.IVA_ENV_FILE, friendsEnv);
+  assert.equal(envMap.GEMINI_API_ENV_FILE, geminiEnv);
 });
 
 test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and reads mirrored radars when enabled", async (t) => {
@@ -862,6 +861,7 @@ test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and 
 
   const dispatcher = createSuperbotDispatcher({
     env: {
+      IVA_SCOPE_ROLE: "owner",
       ENABLE_SECOND_BRAIN: "1",
       SECOND_BRAIN_DIR: dir,
       NORTH_STAR_FILE: northStar,

@@ -15,7 +15,6 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
-import { resolveVaultDir } from "@iva/vault-dir";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { tr } from "./i18n.ts";
 
@@ -45,7 +44,7 @@ export type EraseUserMemoryOptions = {
   readonly displayName?: string;
   readonly isOwner: boolean;
   readonly confirmed: boolean;
-  readonly vaultDir?: string;
+  readonly vaultDir: string;
 };
 
 export type EraseUserMemoryResult =
@@ -272,7 +271,7 @@ export function eraseUserMemory(
     };
   }
 
-  const vaultDir = resolve(options.vaultDir ?? resolveVaultDir(process.cwd()));
+  const vaultDir = resolve(options.vaultDir);
   const removedUserDir = removeUserDirectory(vaultDir, safeUserId);
   const removedPeopleFiles = options.isOwner
     ? removeMatchingPeopleCards(

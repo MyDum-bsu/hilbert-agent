@@ -77,7 +77,7 @@ test("recent context reads the requested vault rather than the default", (t) => 
   for (const [dir, body] of [[ambient, "default history"], [vaultDir, "requested history"]]) {
     writeFileSync(join(dir, "daily", file), `## 12:00 [group:user:42]\n${body}\n`);
   }
-  assert.match(readRecentPassiveGroupContext() ?? "", /default history/u);
+  assert.match(readRecentPassiveGroupContext({ vaultDir: ambient }) ?? "", /default history/u);
   const options = { vaultDir, maxEntries: 2 };
   const context = readRecentPassiveGroupContext(options) ?? "";
   assert.match(context, /requested history/u);

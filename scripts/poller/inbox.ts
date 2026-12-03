@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { resolveScopeVaultDir } from "#lib/access-registry.ts";
 import {
   acknowledgeQueueItems,
   enqueueQueueFile,
@@ -8,6 +10,7 @@ import {
   quarantineQueueRecords,
   queueCount,
   queueKeys,
+  replayableCallback,
   shouldQueueBusyUpdate,
   type DamagedQueueRecord,
   type TelegramQueueItem,
@@ -21,6 +24,8 @@ import {
 } from "../lib/telegram-collect.ts";
 import {
   allowedTelegramGroups,
+  allowedTelegramGuests,
+  allowedTelegramUsers,
   isOwnerOnlyTelegramCommand,
   isTelegramAccessAllowed,
 } from "#lib/telegram-allowlist.ts";
@@ -29,7 +34,7 @@ import {
   logPassiveGroupMessage,
 } from "#lib/telegram-group-passive.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
-import { ALLOWED, BOT_USERNAME, DATA_DIR, log } from "./config.ts";
+import { BOT_USERNAME, DATA_DIR, ROOT, log } from "./config.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
@@ -126,6 +131,7 @@ function admissionPolicy(
   update: TelegramQueueUpdate,
   allowedUserIds: ReadonlySet<string>,
   allowedGroupIds: ReadonlySet<string>,
+  allowedGuestIds: ReadonlySet<string>,
   botUsername: unknown,
   logImpl: (...parts: unknown[]) => void,
 ): { action: "own"; key: string } | { action: "terminal-drop" | "unownable" } {
@@ -148,7 +154,9 @@ function admissionPolicy(
     );
     if (senderDecision !== "allowed") return { action: senderDecision };
     const key = inboxKeyFor(update);
-    return key === null ? { action: "unownable" } : { action: "own", key };
+    if (key === null) return { action: "unownable" };
+    return replayableCallback(update.callback_query!, allowedUserIds)
+      ? { action: "own", key } : { action: "terminal-drop" };
   }
 
   const message = update.message;
@@ -161,6 +169,7 @@ function admissionPolicy(
     chatType: message?.chat?.type,
     chatId: message?.chat?.id,
     allowedUsers: allowedUserIds,
+    allowedGuests: allowedGuestIds,
     allowedGroups: allowedGroupIds,
   });
   if (!access.allowed) return { action: "terminal-drop" };
@@ -169,7 +178,7 @@ function admissionPolicy(
   if (key === null) return { action: "unownable" };
 
   const rawText = (message?.text || message?.caption || "").trim();
-  if (!access.isOwner && rawText && isOwnerOnlyTelegramCommand(rawText)) {
+  if ((!access.isOwner || message?.chat?.type !== "private") && isOwnerOnlyTelegramCommand(rawText, message?.chat?.type)) {
     return { action: "terminal-drop" };
   }
 
@@ -177,6 +186,7 @@ function admissionPolicy(
     !shouldQueueBusyUpdate(update, {
       allowedUserIds,
       allowedGroupIds,
+      allowedGuestIds,
       botUsername,
     })
   ) {
@@ -188,6 +198,7 @@ function admissionPolicy(
           from: sender,
           text: rawText,
           allowedGroups: allowedGroupIds,
+          vaultDir: resolveScopeVaultDir(resolveVaultDir(ROOT), `group-${message?.chat?.id}`),
         });
       } catch (error) {
         logImpl(
@@ -263,7 +274,8 @@ const admitFenceFields = (candidate: TelegramQueueUpdate) => {
 export async function admitTelegramUpdate(
   update: TelegramQueueUpdate,
   {
-    allowedUserIds = ALLOWED,
+    allowedUserIds = allowedTelegramUsers(),
+    allowedGuestIds = allowedTelegramGuests(),
     allowedGroupIds = allowedTelegramGroups(),
     botUsername = BOT_USERNAME,
     trustedLocal = false,
@@ -275,6 +287,7 @@ export async function admitTelegramUpdate(
     logImpl = log,
   }: {
     allowedUserIds?: ReadonlySet<string>;
+    allowedGuestIds?: ReadonlySet<string>;
     allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
     /** Already-authorized local payload; bypasses external sender/group policy, never key validation. */
@@ -295,6 +308,7 @@ export async function admitTelegramUpdate(
         update,
         allowedUserIds,
         allowedGroupIds,
+        allowedGuestIds,
         botUsername,
         logImpl,
       );

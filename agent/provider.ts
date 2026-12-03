@@ -4,7 +4,8 @@ import {
 } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
+import type { TelegramRole } from "./lib/telegram-scope.ts";
 import {
   APICallError,
   wrapLanguageModel,
@@ -470,11 +471,12 @@ function imageRefsInMessage(
   return refs;
 }
 
-function readVaultImage(rel: string): Uint8Array {
+function readVaultImage(rel: string, scopedVault?: string): Uint8Array {
   // Путь на диске собирает и проверяет резолвер кэша медиа — единственное место, где
   // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
-  const path = resolveAttachmentPath(rel);
-  if (!path) throw new Error(`вложение недоступно: ${rel}`);
+  const path = resolveAttachmentPath(rel, scopedVault);
+  // The attachments directory itself must not redirect outside a scoped vault.
+  if (!path || (scopedVault && !path.startsWith(join(scopedVault, "attachments") + sep))) throw new Error(`вложение недоступно: ${rel}`);
   const file = readFileSync(path);
   return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
 }
@@ -572,6 +574,7 @@ export type ImageCapability = () => Promise<boolean>;
 
 export function attachImagesMiddleware(
   chatModelSeesImages: ImageCapability,
+  scopedVault?: string,
 ): LanguageModelMiddleware {
   return {
     async transformParams({ params }) {
@@ -586,7 +589,7 @@ export function attachImagesMiddleware(
       if (!(await chatModelSeesImages())) return params;
       return {
         ...params,
-        prompt: attachVaultImages(params.prompt, { readImage: readVaultImage }),
+        prompt: attachVaultImages(params.prompt, { readImage: rel => readVaultImage(rel, scopedVault) }),
       };
     },
   };
@@ -879,12 +882,9 @@ export function effortRouterMiddleware(
  * Текстовая модель активного провайдера. Общая для КАЖДОГО узла графа: корень и субагенты
  * обязаны говорить с одним провайдером, свои createOpenAICompatible/env в субагентах не заводим.
  */
-export function makeTextModel(options: {
+export function makeTextModel(options: AntigravityTurnContext & {
   model?: string;
   sessionId?: string;
-  chatId?: string;
-  threadId?: string;
-  messageId?: string;
   autoEffortRouter?: boolean;
   chatModelSeesImages: ImageCapability;
   // Чей шаг ведёт модель: расход компактации eve уходит в usage.jsonl под этим ходом.
@@ -897,15 +897,11 @@ export function makeTextModel(options: {
       options.model ?? providerConfig.textModel,
       options.sessionId,
       options.usage,
-      {
-        chatId: options.chatId,
-        threadId: options.threadId,
-        messageId: options.messageId,
-      },
+      options,
     ),
     middleware: [
       repeatGuardMiddleware,
-      attachImagesMiddleware(options.chatModelSeesImages),
+      attachImagesMiddleware(options.chatModelSeesImages, options.scope?.vault),
       toolSchemaRetryMiddleware,
       ...(providerName === "claude" || providerName === "antigravity"
         ? []
@@ -994,6 +990,9 @@ function antigravityDisableDefaultCustomizations(
 }
 
 export type AntigravityTurnContext = {
+  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string };
+  readonly userId?: string;
+  readonly reminderRequested?: boolean;
   readonly chatId?: string;
   readonly threadId?: string;
   readonly messageId?: string;
@@ -1015,6 +1014,12 @@ const SUPERBOT_FORWARDED_NONSECRET_ENV = [
   "SECOND_BRAIN_REMOTE_BIN",
 ] as const;
 
+const SCOPED_PROXY_ENV = [
+  "SECOND_BRAIN_PROXY_URL",
+  "SECOND_BRAIN_PROXY_TOKEN_FILE",
+  "GUEST_IMAGE_DAILY_CAP",
+] as const;
+
 export async function resolveAntigravityMcpServers(
   env: NodeJS.ProcessEnv,
   turnContext: AntigravityTurnContext = {},
@@ -1023,11 +1028,11 @@ export async function resolveAntigravityMcpServers(
   const root = process.cwd();
   const data = resolve(root, dataDir());
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const vault = resolve(root, rawVault || "vault");
-  const envFile = (env.IVA_ENV_FILE ?? "").trim();
-  const chatId = (turnContext.chatId ?? env.IVA_CHAT_ID ?? "").trim();
-  const threadId = (turnContext.threadId ?? env.IVA_THREAD_ID ?? "").trim();
-  const messageId = (turnContext.messageId ?? env.IVA_MESSAGE_ID ?? "").trim();
+  const scope = turnContext.scope;
+  const restricted = scope !== undefined && scope.role !== "owner";
+  const vault = scope?.vault ?? resolve(root, rawVault || "vault");
+  const envFile = restricted ? undefined : env.IVA_ENV_FILE?.trim();
+  const { chatId, threadId, messageId, userId } = turnContext;
 
   const sharedLocatorEnv = (): Array<{ name: string; value: string }> => {
     const entries: Array<{ name: string; value: string }> = [
@@ -1035,6 +1040,22 @@ export async function resolveAntigravityMcpServers(
       { name: "ASSISTANT_DATA_DIR", value: data },
       { name: "ASSISTANT_VAULT_DIR", value: vault },
     ];
+    if (scope) {
+      entries.push(
+        { name: "IVA_SCOPE_ROLE", value: scope.role },
+        { name: "IVA_SCOPE_ID", value: scope.id },
+        { name: "IVA_SCOPE_VAULT", value: vault },
+      );
+      if (userId) entries.push({ name: "IVA_USER_ID", value: userId });
+      if (scope.role === "guest_dm" && turnContext.reminderRequested === true)
+        entries.push({ name: "IVA_REMINDER_REQUESTED", value: "1" });
+      if (restricted) {
+        for (const name of SCOPED_PROXY_ENV) {
+          const value = env[name]?.trim();
+          if (value) entries.push({ name, value });
+        }
+      }
+    }
     if (envFile) entries.push({ name: "IVA_ENV_FILE", value: envFile });
     if (chatId) entries.push({ name: "IVA_CHAT_ID", value: chatId });
     if (threadId) entries.push({ name: "IVA_THREAD_ID", value: threadId });
@@ -1068,7 +1089,7 @@ export async function resolveAntigravityMcpServers(
   if (superbotEnabled && existsSync(superbotScript)) {
     const superbotEnv = sharedLocatorEnv();
     const seen = new Set(superbotEnv.map((e) => e.name));
-    for (const key of SUPERBOT_FORWARDED_NONSECRET_ENV) {
+    for (const key of restricted ? [] : SUPERBOT_FORWARDED_NONSECRET_ENV) {
       if (seen.has(key)) continue;
       const val = (env[key] ?? "").trim();
       if (val) {
@@ -1086,6 +1107,7 @@ export async function resolveAntigravityMcpServers(
       env: superbotEnv,
     });
   }
+  if (restricted) return specs;
   try {
     const state = await readPluginsState(data);
     for (const entry of state.plugins) {
@@ -1144,14 +1166,20 @@ export function makeAntigravityModel(
   const env = options.env ?? process.env;
   const root = process.cwd();
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const vault = resolve(root, rawVault || "vault");
+  const scope = options.turnContext?.scope;
+  const restricted = scope !== undefined && scope.role !== "owner";
+  const vault = scope?.vault ?? resolve(root, rawVault || "vault");
+  const data = resolve(root, dataDir());
   return makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
-    dataDir: resolve(root, dataDir()),
-    cwd: existsSync(vault) ? vault : root,
+    // Never consult pre-isolation mappings when resuming a scoped conversation.
+    dataDir: restricted ? join(data, "acp-scopes", scope.id) : data,
+    cwd: restricted || existsSync(vault) ? vault : root,
+    scoped: restricted,
+    maxEffort: restricted ? "medium" : undefined,
     thinkingEffort: antigravityThinkingEffort(env),
-    permissions: antigravityPermissions(env),
-    disableDefaultCustomizations: antigravityDisableDefaultCustomizations(env),
+    permissions: restricted ? "sandbox" : antigravityPermissions(env),
+    disableDefaultCustomizations: restricted || antigravityDisableDefaultCustomizations(env),
     env,
     mcpServers:
       options.withTools === false
@@ -1171,6 +1199,8 @@ function makeBareTextModel(
   // (stream-json), потому что API-адреса у неё нет вовсе.
   // Antigravity — официальный немодифицированный `agy acp` (ACP v1, ADR-0034).
   // Go выбирает провод явно; остальные API-ключи говорят chat/completions.
+  if (turnContext?.scope && turnContext.scope.role !== "owner" && providerName !== "antigravity")
+    throw new Error("Scoped Telegram turns require the sandboxed Antigravity ACP provider");
   if (providerName === "codex") return makeCodexModel(model, sessionId);
   if (providerName === "claude")
     return makeClaudeCliModel(model, {

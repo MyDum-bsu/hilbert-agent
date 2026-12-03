@@ -43,6 +43,7 @@ import * as queue from "./queue.ts";
 import * as routing from "./routing.ts";
 import * as updateFlow from "./update-flow.ts";
 import * as control from "./control.ts";
+import { accessIngress } from "./access.ts";
 import * as wizards from "./wizards.ts";
 
 /** Sleep/alert policy for consecutive getUpdates Conflict responses. Pure, no I/O. */
@@ -72,7 +73,11 @@ const {
 const { drainReadyQueueHeads, routeMessageUpdate } = routing;
 const { launchSelfUpdate, reconcileUpdateJobs, removeStaleUpdateJobs } =
   updateFlow;
-const { handleControl, registerBotCommands } = control;
+const { registerBotCommands } = control;
+async function handleControl(update: TelegramQueueUpdate) {
+  const policy = await accessIngress(update);
+  return policy === "control" ? control.handleControl(update) : policy === "consumed";
+}
 
 export { readCappedStream } from "./transport.ts";
 export const loadQueue = queue.loadQueue;
@@ -432,6 +437,7 @@ export async function main({
             "message",
             "callback_query",
             "stopped_message_generation",
+            "my_chat_member",
           ],
         },
         { timeoutMs: pollHttpTimeoutMs(pollSeconds) },

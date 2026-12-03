@@ -699,9 +699,11 @@ export async function add(
   input: ReminderInput,
   {
     refuse,
+    requireText = false,
     file = reminderFile(),
   }: {
     readonly refuse?: (rows: readonly Reminder[]) => string | null;
+    readonly requireText?: boolean;
     readonly file?: string;
   } = {},
 ): Promise<Reminder> {
@@ -715,26 +717,37 @@ export async function add(
     const reminder = assertReminder(file, row);
     if (file === reminderFile())
       await writeReminderContent(dirname(file), reminder.id, input.content);
+    // Never publish a guest row if an unreadable content map would turn it into a task.
+    if (requireText && reminderContent(reminder) !== "text")
+      throw new Error("Personal reminders require stored text content");
     rows.push(reminder);
     await saveTable(file, rows);
     return structuredClone(reminder);
   });
 }
 
-export async function list(file = reminderFile()): Promise<Reminder[]> {
+function visibleTo(chatId?: string): (row: Reminder) => boolean {
+  if (chatId === undefined) return () => true;
+  const texts = readReminderContents();
+  return (row) => row.chat?.id === chatId && row.chat.threadId === null && Object.hasOwn(texts, row.id);
+}
+
+export async function list(file = reminderFile(), personalChatId?: string): Promise<Reminder[]> {
   const rows = await loadTable(file);
-  return rows.sort(byDeadline).map((row) => structuredClone(row));
+  return rows.filter(visibleTo(personalChatId)).sort(byDeadline).map((row) => structuredClone(row));
 }
 
 export async function remove(
   id: string,
   file = reminderFile(),
+  personalChatId?: string,
 ): Promise<Reminder> {
   return mutate(file, async () => {
     const rows = await loadTable(file);
-    const index = rows.findIndex((row) => row.id === id);
+    const visible = visibleTo(personalChatId);
+    const index = rows.findIndex((row) => row.id === id && visible(row));
     if (index === -1) {
-      await sweepReminderData(file, rows);
+      if (personalChatId === undefined) await sweepReminderData(file, rows);
       throw new ReminderNotFoundError(
         `${file}: reminder ${JSON.stringify(id)} not found`,
       );

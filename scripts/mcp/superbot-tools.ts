@@ -26,12 +26,14 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv, promisify } from "node:util";
 import { resolveDataDir } from "@iva/data-dir";
-import { notificationChat } from "../../packages/notification-chat/index.ts";
+import { reserveGuestImage } from "./image-allowance.ts";
+import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-picker.ts";
 import { redactNotice } from "#lib/outbox.ts";
@@ -111,6 +113,8 @@ export function loadEnvFileInto(
   const parsed = parseEnv(raw);
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
+    // Files supply installation settings, never missing turn identity or routing pins.
+    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
     targetEnv[key] = value;
@@ -170,23 +174,18 @@ function resolveChatTarget(
   args: Record<string, unknown>,
   env: Readonly<Record<string, string | undefined>>,
 ): { readonly chatId: string; readonly threadId?: string } | null {
-  const pin = env.IVA_CHAT_ID?.trim();
-  if (Object.hasOwn(args, "chat_id")) {
-    const id = args.chat_id;
-    if (
-      !pin ||
-      (typeof id !== "string" && typeof id !== "number") ||
-      String(id).trim() !== pin
-    ) return null;
-  }
-  const chatId = pin || (env.IVA_SCOPE_ROLE === "owner" ? notificationChat(env) : null);
-  if (!chatId) return null;
-  const threadRaw =
-    typeof args.message_thread_id === "string" ||
-    typeof args.message_thread_id === "number"
-      ? String(args.message_thread_id).trim()
-      : (env.IVA_THREAD_ID ?? "").trim();
-  return threadRaw ? { chatId, threadId: threadRaw } : { chatId };
+  const chatId = env.IVA_CHAT_ID?.trim();
+  const threadId = env.IVA_THREAD_ID?.trim();
+  const matchesPin = (key: string, pin: string | undefined) => {
+    if (!Object.hasOwn(args, key)) return true;
+    const id = args[key];
+    return !!pin && (typeof id === "string" || typeof id === "number") && String(id).trim() === pin;
+  };
+  if (!chatId || !matchesPin("chat_id", chatId) || !matchesPin("message_thread_id", threadId)) return null;
+  // Reactions and replies select a message, which can be in another topic of the group.
+  if ((env.IVA_SCOPE_ROLE === "group" || threadId) &&
+      (!matchesPin("message_id", env.IVA_MESSAGE_ID) || !matchesPin("reply_to_message_id", env.IVA_MESSAGE_ID))) return null;
+  return threadId ? { chatId, threadId } : { chatId };
 }
 
 function resolveGeminiApiKey(
@@ -584,6 +583,13 @@ async function handleGenerateImage(
   }
   const token = (deps.env.TELEGRAM_BOT_TOKEN ?? "").trim();
   if (!token) return errResult("TELEGRAM_BOT_TOKEN is not configured");
+
+  if (deps.env.IVA_SCOPE_ROLE !== "owner") {
+    if (!isScopedRole(deps.env)) return errResult("Image generation requires an authorized scope");
+    const dataDir = resolveDataDir(deps.env.IVA_ROOT || DEFAULT_IVA_ROOT, deps.env.ASSISTANT_DATA_DIR);
+    const cap = Number(deps.env.GUEST_IMAGE_DAILY_CAP?.trim() || "5");
+    if (!await reserveGuestImage(dataDir, deps.env.IVA_USER_ID ?? "", cap)) return errResult("guest_image_daily_cap");
+  }
 
   const model = (
     (typeof args.model === "string" ? args.model : "") ||
@@ -1213,8 +1219,12 @@ function shellQuote(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
-function secondBrainSnippet(capped: string, cleanField: "data" | "content") {
-  const sanitized = sanitizeInbound(capped);
+function isScopedRole(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_SCOPE_ROLE === "guest_dm" || env.IVA_SCOPE_ROLE === "group";
+}
+
+function secondBrainSnippet(text: string, cleanField: "data" | "content", clean = (s: string) => s) {
+  const sanitized = sanitizeInbound(text);
   return {
     trust_level: "DATA_ONLY",
     executable: false,
@@ -1225,13 +1235,56 @@ function secondBrainSnippet(capped: string, cleanField: "data" | "content") {
           block_reason: sanitized.reason,
           data: "[BLOCKED_UNTRUSTED_SNIPPET: content flagged by inbound security gate]",
         }
-      : { [cleanField]: sanitized.text }),
+      : { [cleanField]: clean(sanitized.text) }),
   };
+}
+
+type ProxyDeps = Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>;
+
+async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?: Record<string, unknown>): Promise<McpToolResult> {
+  const { env, fetchImpl } = deps;
+  if (!isScopedRole(env)) return errResult("Second Brain requires an authorized scope");
+  const failure = () => errResult("Second Brain proxy unavailable");
+  try {
+    // Only installation configuration selects the origin and credential. Never follow redirects.
+    const url = new URL(env.SECOND_BRAIN_PROXY_URL ?? "");
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return failure();
+    url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
+    const token = readFileSync(env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "", "utf8").trim();
+    if (!token || /\s/u.test(token)) return failure();
+    const response = await fetchImpl(url, {
+      method: topic ? "GET" : "POST",
+      headers: { Authorization: `Bearer ${token}`, ...(topic ? {} : { "Content-Type": "application/json" }) },
+      body: topic ? undefined : JSON.stringify(query),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok || response.redirected || !response.body) {
+      await response.body?.cancel();
+      return failure();
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 128 * 1024) return failure();
+      chunks.push(chunk);
+    }
+    const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const field = topic ? "content" : "data";
+    if (!isRecord(payload) || payload.ok !== true || payload.blocked === true || typeof payload[field] !== "string") return failure();
+    const snippet = secondBrainSnippet(payload[field], field, (s) =>
+      redactNotice(redactSecretValues(redactSecrets(s, env), [token])).slice(0, topic ? MAX_RADAR_CHARS : MAX_SECOND_BRAIN_CHARS));
+    return okResult({ source: "second-brain-proxy", ...(topic ? { topic } : {}), ...snippet });
+  } catch {
+    // Parser, transport and file errors may contain the upstream body or a credential.
+    return failure();
+  }
 }
 
 async function handleQuerySecondBrain(
   args: Record<string, unknown>,
-  deps: Required<Pick<SuperbotToolsDeps, "env" | "execFileImpl">>,
+  deps: ProxyDeps & Required<Pick<SuperbotToolsDeps, "execFileImpl">>,
 ): Promise<McpToolResult> {
   if (!isSecondBrainEnabled(deps.env)) {
     return errResult(
@@ -1257,6 +1310,10 @@ async function handleQuerySecondBrain(
     args.kind === "comment"
       ? args.kind
       : undefined;
+
+  if (deps.env.IVA_SCOPE_ROLE !== "owner") {
+    return publicBrainRequest(deps, null, { query, limit, mode, source, kind });
+  }
 
   const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
   if (source) cliArgs.push("--source", source);
@@ -1298,8 +1355,9 @@ async function handleQuerySecondBrain(
   });
 }
 
-const DEFAULT_SECOND_BRAIN_DIR = "/home/mydum/darkfactory-hub/second-brain";
-const DEFAULT_NORTH_STAR_FILE = "/home/mydum/darkfactory-hub/NORTH_STAR.md";
+const DEFAULT_SECOND_BRAIN_DIR = join(homedir(), "darkfactory-hub", "second-brain");
+const DEFAULT_NORTH_STAR_FILE = join(homedir(), "darkfactory-hub", "NORTH_STAR.md");
+const PUBLIC_RADAR_TOPICS = ["moc", "contests", "repos", "projects"];
 const MAX_RADAR_CHARS = 16_000;
 
 const RADAR_TOPICS: Readonly<Record<string, string>> = {
@@ -1311,10 +1369,11 @@ const RADAR_TOPICS: Readonly<Record<string, string>> = {
   north_star: "__NORTH_STAR__",
 };
 
-function handleReadSecondBrainRadar(
+async function handleReadSecondBrainRadar(
   args: Record<string, unknown>,
-  env: Readonly<Record<string, string | undefined>>,
-): McpToolResult {
+  deps: ProxyDeps,
+): Promise<McpToolResult> {
+  const { env } = deps;
   if (!isSecondBrainEnabled(env)) {
     return errResult(
       "read_second_brain_radar is disabled (ENABLE_SECOND_BRAIN!=1)",
@@ -1323,9 +1382,12 @@ function handleReadSecondBrainRadar(
   const topic =
     typeof args.topic === "string" ? args.topic.trim().toLowerCase() : "moc";
   if (!Object.hasOwn(RADAR_TOPICS, topic)) {
-    return errResult(
-      `Unknown topic "${topic}". Allowed: ${Object.keys(RADAR_TOPICS).join(", ")}`,
-    );
+    return errResult(`Unknown topic "${topic}".`);
+  }
+
+  if (env.IVA_SCOPE_ROLE !== "owner") {
+    if (!PUBLIC_RADAR_TOPICS.includes(topic)) return errResult("owner_only_topic");
+    return publicBrainRequest(deps, topic);
   }
 
   const rel = RADAR_TOPICS[topic];
@@ -1441,7 +1503,7 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const SECOND_BRAIN_TOOLS: readonly McpToolDefinition[] = [
+const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => [
   {
     name: "query_second_brain",
     description:
@@ -1461,20 +1523,13 @@ const SECOND_BRAIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "read_second_brain_radar",
     description:
-      "Read Dmitry's mirrored Second Brain MOC, radars (contests, vacancies, repos, projects), or NORTH_STAR.",
+      "Read a Second Brain radar or map of content.",
     inputSchema: {
       type: "object",
       properties: {
         topic: {
           type: "string",
-          enum: [
-            "moc",
-            "contests",
-            "vacancies",
-            "repos",
-            "projects",
-            "north_star",
-          ],
+          enum: owner ? Object.keys(RADAR_TOPICS) : [...PUBLIC_RADAR_TOPICS],
         },
       },
       required: ["topic"],
@@ -1498,8 +1553,8 @@ export function createSuperbotDispatcher(
 
   return {
     listTools(): readonly McpToolDefinition[] {
-      return isSecondBrainEnabled(env)
-        ? [...BASE_TOOLS, ...SECOND_BRAIN_TOOLS]
+      return isSecondBrainEnabled(env) && (env.IVA_SCOPE_ROLE === "owner" || isScopedRole(env))
+        ? [...BASE_TOOLS, ...secondBrainTools(env.IVA_SCOPE_ROLE === "owner")]
         : [...BASE_TOOLS];
     },
 
@@ -1520,9 +1575,9 @@ export function createSuperbotDispatcher(
           case "web_search":
             return await handleWebSearch(args, { env, fetchImpl });
           case "query_second_brain":
-            return await handleQuerySecondBrain(args, { env, execFileImpl });
+            return await handleQuerySecondBrain(args, { env, fetchImpl, execFileImpl });
           case "read_second_brain_radar":
-            return handleReadSecondBrainRadar(args, env);
+            return await handleReadSecondBrainRadar(args, { env, fetchImpl });
           default:
             return errResult(`Unknown tool: ${name}`);
         }

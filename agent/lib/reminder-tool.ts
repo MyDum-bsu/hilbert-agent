@@ -9,6 +9,7 @@ import {
   type ReminderPhase,
 } from "./reminder-store.ts";
 import { readTickPulse, REMINDER_TICK_STALE_MS } from "./reminder-tick.ts";
+import { toolRole, type ToolActor } from "./tool-scope.ts";
 import { formatZoned } from "./zoned-time.ts";
 
 export interface ReminderView {
@@ -53,6 +54,18 @@ export function chatOfTurn(ctx: {
     id,
     threadId: typeof thread === "string" && thread !== "" ? thread : null,
   };
+}
+
+export function reminderAccess(ctx: {
+  readonly session?: { readonly auth?: { readonly current?: ToolActor | null } };
+}): { personalChatId?: string; requested: boolean } | null {
+  const actor = ctx.session?.auth?.current;
+  const role = toolRole(actor);
+  const requested = actor?.attributes?.iva_reminder_requested === "true";
+  if (role === "owner") return { requested };
+  if (role === "guest_dm" && typeof actor?.attributes?.chat_id === "string")
+    return { personalChatId: actor.attributes.chat_id, requested };
+  return null;
 }
 
 export function describeReminder(

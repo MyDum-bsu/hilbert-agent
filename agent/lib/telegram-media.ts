@@ -100,8 +100,8 @@ export async function processMediaPart(
   media: TelegramRawMedia,
   {
     dropSilent = false,
-    vaultDir,
-  }: { dropSilent?: boolean; vaultDir?: string } = {},
+    vaultDir, cacheDataDir,
+  }: { dropSilent?: boolean; vaultDir?: string; cacheDataDir?: string } = {},
 ): Promise<TelegramMediaPart> {
   const tag = `[${media.tag}]`;
   const failures: string[] = [];
@@ -122,13 +122,13 @@ export async function processMediaPart(
     if (media.fileUniqueId) {
       try {
         const entry = await getTelegramMediaCacheEntry(media.fileUniqueId, {
-          vaultDir: vaultRoot,
+          vaultDir: vaultRoot, dataDir: cacheDataDir,
         });
         // IDs share a cache file, and the same relative path may exist in two
         // vaults. Unscoped legacy entries belong only to the configured vault.
         if (
           entry && (entry.vaultDir === undefined
-            ? vaultDir === undefined
+            ? vaultRoot === resolveVaultDir(process.cwd())
             : entry.vaultDir === vaultRoot)
         ) {
           cached = entry;
@@ -285,7 +285,7 @@ export async function processMediaPart(
         at: Date.now(),
       };
       try {
-        await saveTelegramMediaCacheEntry(media.fileUniqueId, entry);
+        await saveTelegramMediaCacheEntry(media.fileUniqueId, entry, { dataDir: cacheDataDir });
       } catch (error) {
         console.error("[telegram] не смог записать кэш медиа:", error);
       }

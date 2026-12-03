@@ -7,7 +7,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveVaultDir } from "@iva/vault-dir";
+import { telegramScope } from "./telegram-scope.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import {
@@ -173,7 +173,8 @@ export function logPassiveGroupMessage(options: {
     options.maxChars ?? GROUP_PASSIVE_MAX_CHARS,
   );
   const senderTag = formatGroupSenderTag(options.from);
-  const path = appendDaily(`[group:${senderTag}]`, clipped, options.vaultDir);
+  const vaultDir = options.vaultDir ?? telegramScope("group", senderId(options.from), String(options.chatId)).vault;
+  const path = appendDaily(`[group:${senderTag}]`, clipped, vaultDir);
   return { logged: true, path, senderTag, text: clipped };
 }
 
@@ -185,11 +186,10 @@ const DAILY_ANY_HEADER_RE = /^## ((?:[01]\d|2[0-3]):[0-5]\d)\s+(.+)$/u;
  * Reads the recent tail of today's `[group:...]` entries from `daily/YYYY-MM-DD.md`
  * so the model has immediate banter context when mentioned in an allowed group.
  */
-export function readRecentPassiveGroupContext(options?: {
+export function readRecentPassiveGroupContext(options: {
   readonly maxEntries?: number;
   readonly maxChars?: number;
-  readonly cwd?: string;
-  readonly vaultDir?: string;
+  readonly vaultDir: string;
 }): string | null {
   const maxEntries = options?.maxEntries ?? RECENT_DEFAULT_MAX_ENTRIES;
   const maxChars = options?.maxChars ?? RECENT_DEFAULT_MAX_CHARS;
@@ -197,7 +197,7 @@ export function readRecentPassiveGroupContext(options?: {
   let raw: string;
   try {
     const file = join(
-      options?.vaultDir ?? resolveVaultDir(options?.cwd ?? process.cwd()),
+      options.vaultDir,
       "daily",
       `${date}.md`,
     );

@@ -47,7 +47,7 @@ async function api<K extends keyof Api>(...names: K[]): Promise<Pick<Api, K>> {
     existsSync(moduleUrl),
     "HILBERT-02 requires agent/lib/access-registry.ts",
   );
-  const mod = await import(moduleUrl.href);
+  const mod = (await import(moduleUrl.href)) as Api;
   for (const name of names) {
     assert.equal(
       typeof mod[name],
@@ -135,6 +135,32 @@ for (const target of ["scope leaf", "scopes parent"]) {
   });
 }
 
+void test("owner vault named scopes cannot contain guest or group vaults", async (t) => {
+  const { base } = fixture(t);
+  const { resolveScopeVaultDir: resolve } = await api("resolveScopeVaultDir");
+  const owner = join(dirname(base), "scopes");
+  mkdirSync(owner);
+  assert.equal(resolve(owner, "owner"), owner);
+  for (const id of ["dm-71", "group--71"]) refused(() => resolve(owner, id), id);
+});
+
+void test("registry symlinks and malformed files are never followed or replaced", async (t) => {
+  const { base, data } = fixture(t);
+  const { readAccessRegistry: read, setGuestStatus } = await import("./access-registry.ts");
+  const file = join(data, "access-registry.json");
+  await setGuestStatus(base, "71", "approved");
+  const other = join(base, "access-registry.json");
+  symlinkSync(other, file);
+  assert.throws(() => read(data));
+  await assert.rejects(setGuestStatus(data, "71", "revoked"));
+  assert.equal(read(base).guests["71"]?.status, "approved");
+  rmSync(file);
+  writeFileSync(file, "{}");
+  assert.throws(() => read(data));
+  await assert.rejects(setGuestStatus(data, "72", "approved"));
+  assert.equal(readFileSync(file, "utf8"), "{}");
+});
+
 void test("reads are synchronous and fresh; independent owner decisions persist in private JSON", async (t) => {
   const { data } = fixture(t);
   const {
@@ -155,7 +181,7 @@ void test("reads are synchronous and fresh; independent owner decisions persist 
     .filter((e) => e.isFile() && e.name.endsWith(".json"))
     .map((e) => join(e.parentPath, e.name))
     .find((p) => {
-      const json = JSON.parse(readFileSync(p, "utf8"));
+      const json = JSON.parse(readFileSync(p, "utf8")) as Partial<Registry> | null;
       return json?.guests && json?.groups && json?.invites;
     });
   assert.ok(file, "registry must persist guests/groups/invites in JSON");
@@ -245,6 +271,26 @@ void test(
     );
   },
 );
+
+void test("new requests cannot undo owner decisions or consume an invite on refusal", async (t) => {
+  const { data } = fixture(t);
+  const api = await import("./access-registry.ts");
+  const token = await api.createInviteToken(data, "Workshop");
+  for (const status of ["denied", "revoked"] as const) {
+    await api.setGuestStatus(data, "71", status, "First guest");
+    await api.setGroupStatus(data, "-71", status);
+    assert.equal(await api.recordPendingGroup(data, "-71"), false);
+    assert.equal(await api.recordPendingGuest(data, "71"), false);
+    assert.equal(await api.claimInviteToken(data, token, "71"), false);
+    const registry = api.readAccessRegistry(data);
+    assert.equal(registry.guests["71"].status, status);
+    assert.equal(registry.guests["71"].label, "First guest");
+    assert.equal(registry.groups["-71"].status, status);
+  }
+  assert.equal(await api.claimInviteToken(data, token, "72"), true);
+  assert.equal(api.readAccessRegistry(data).guests["72"].label, "Workshop");
+  assert.equal(await api.recordPendingGuest(data, "72"), false);
+});
 
 void test("pending guest and group notices have independent ten-minute cooldowns", async (t) => {
   const { data } = fixture(t);

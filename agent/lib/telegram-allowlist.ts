@@ -1,19 +1,8 @@
-// БЕЗОПАСНОСТЬ: личные сообщения (DM) открыты ТОЛЬКО доверенным Telegram user ID из
-// TELEGRAM_ALLOWED_USER_IDS (через запятую, fail-closed при пустом списке).
-//
-// Для выделенных групповых чатов (например, чат друзей) можно явно перечислить chat ID
-// групп/супергрупп в TELEGRAM_ALLOWED_GROUP_IDS (через запятую, например `-1001234567890`).
-// Инварианты групповой изоляции:
-//   1. Личные чаты (private) ВСЕГДА проверяются строго по TELEGRAM_ALLOWED_USER_IDS.
-//   2. В явно указанной группе (group/supergroup + chat.id ∈ TELEGRAM_ALLOWED_GROUP_IDS)
-//      любой живой участник (не бот) может общаться с ботом при явном триггере
-//      (@упоминание, ответ боту или безопасная /команда).
-//   3. Админские команды (/model, /settings, /plugins, /auth, /reset, /update, /stop и т.д.)
-//      ВСЕГДА доступны строго владельцам из TELEGRAM_ALLOWED_USER_IDS.
-//   4. Не перечисленные группы строго игнорируются (fail-closed).
-//
-// Списки читаются на каждой проверке, а не один раз на загрузке модуля: правка окружения
-// подхватывается сразу без устаревшего кэша.
+import { readAccessRegistry } from "./access-registry.ts";
+import { resolveDataDir } from "./data-dir.ts";
+
+// Owner IDs come from installation configuration. Guest grants and group overrides
+// come from the current registry, never from a cached snapshot or a guest env list.
 
 function parseIdSet(raw: string | undefined): ReadonlySet<string> {
   return new Set(
@@ -30,10 +19,21 @@ export function allowedTelegramUsers(
   return parseIdSet(env.TELEGRAM_ALLOWED_USER_IDS);
 }
 
-export function allowedTelegramGroups(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): ReadonlySet<string> {
-  return parseIdSet(env.TELEGRAM_ALLOWED_GROUP_IDS);
+type Env = Readonly<Record<string, string | undefined>>;
+
+export function allowedTelegramGuests(env: Env = process.env): ReadonlySet<string> {
+  const { guests } = readAccessRegistry(resolveDataDir(process.cwd(), env.ASSISTANT_DATA_DIR));
+  return new Set(Object.keys(guests).filter(id => guests[id].status === "approved"));
+}
+
+export function allowedTelegramGroups(env: Env = process.env): ReadonlySet<string> {
+  const { groups } = readAccessRegistry(resolveDataDir(process.cwd(), env.ASSISTANT_DATA_DIR));
+  const allowed = new Set([...parseIdSet(env.TELEGRAM_ALLOWED_GROUP_IDS)].filter(id => /^-[1-9]\d*$/u.test(id)));
+  for (const [id, row] of Object.entries(groups)) {
+    if (row.status === "approved") allowed.add(id);
+    else allowed.delete(id);
+  }
+  return allowed;
 }
 
 export function isGroupChatType(chatType: string | undefined): boolean {
@@ -46,8 +46,8 @@ export function isTelegramGroupAllowed(
   groups: ReadonlySet<string> = allowedTelegramGroups(),
 ): boolean {
   if (!isGroupChatType(chatType) || chatId === undefined) return false;
-  const id = String(chatId).trim();
-  return id.length > 0 && groups.size > 0 && groups.has(id);
+  const id = String(chatId);
+  return /^-[1-9]\d*$/u.test(id) && groups.has(id);
 }
 
 export type TelegramAccessDecision = {
@@ -62,36 +62,24 @@ export function isTelegramAccessAllowed(options: {
   readonly chatType: string | undefined;
   readonly chatId: string | number | undefined;
   readonly allowedUsers?: ReadonlySet<string>;
+  readonly allowedGuests?: ReadonlySet<string>;
   readonly allowedGroups?: ReadonlySet<string>;
 }): TelegramAccessDecision {
   if (options.isBot === true) {
     return { allowed: false, isOwner: false, isAllowedGroup: false };
   }
-  const userId =
-    options.userId !== undefined ? String(options.userId).trim() : "";
-  if (userId.length === 0) {
+  const userId = String(options.userId ?? "");
+  if (!/^[1-9]\d*$/u.test(userId)) {
     return { allowed: false, isOwner: false, isAllowedGroup: false };
   }
-  const users = options.allowedUsers ?? allowedTelegramUsers();
-  const groups = options.allowedGroups ?? allowedTelegramGroups();
-  const isOwner = users.size > 0 && users.has(userId);
-
   if (options.chatType === "private") {
-    return { allowed: isOwner, isOwner, isAllowedGroup: false };
+    const isOwner = (options.allowedUsers ?? allowedTelegramUsers()).has(userId);
+    const allowed = isOwner || (options.allowedGuests ?? allowedTelegramGuests()).has(userId);
+    return { allowed, isOwner, isAllowedGroup: false };
   }
-  if (isGroupChatType(options.chatType)) {
-    const chatId =
-      options.chatId !== undefined ? String(options.chatId).trim() : "";
-    const inGroupList =
-      chatId.length > 0 && groups.size > 0 && groups.has(chatId);
-    if (groups.size > 0) {
-      // Explicit group allowlist configured: fail-closed for any unlisted group.
-      return { allowed: inGroupList, isOwner, isAllowedGroup: inGroupList };
-    }
-    // Backwards-compatible single-owner mode when TELEGRAM_ALLOWED_GROUP_IDS is unset.
-    return { allowed: isOwner, isOwner, isAllowedGroup: false };
-  }
-  return { allowed: false, isOwner, isAllowedGroup: false };
+  const inGroup = isGroupChatType(options.chatType) &&
+    isTelegramGroupAllowed(options.chatType, options.chatId, options.allowedGroups);
+  return { allowed: inGroup, isOwner: false, isAllowedGroup: inGroup };
 }
 
 export const NON_OWNER_ALLOWED_DM_COMMANDS: ReadonlySet<string> =
@@ -117,7 +105,6 @@ export function isNonOwnerCommandAllowed(text: string, chatType: string | undefi
     : isGroupChatType(chatType) && NON_OWNER_ALLOWED_GROUP_COMMANDS.has(cmd);
 }
 
-// The poller and busy queue currently admit non-owners only in groups.
 export function isOwnerOnlyTelegramCommand(text: string, chatType = "group"): boolean {
   return text.trimStart().startsWith("/") && !isNonOwnerCommandAllowed(text, chatType);
 }

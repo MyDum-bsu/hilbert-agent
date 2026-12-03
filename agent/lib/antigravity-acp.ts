@@ -18,7 +18,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type {
@@ -120,6 +120,10 @@ export type AntigravityAcpModelOptions = {
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
   readonly thinkingEffort?: AcpThinkingEffort;
+  /** Hard bound after routing, explicit pins, and provider capability negotiation. */
+  readonly maxEffort?: AcpThinkingEffort;
+  /** Use a canonical scoped cwd and a credential-free child environment. */
+  readonly scoped?: boolean;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
   /** Working directory for `agy acp` sessions (defaults to `process.cwd()`). */
@@ -255,12 +259,14 @@ function isAllowlistedEnvKey(key: string): boolean {
 export function buildAcpChildEnv(
   inherited: Readonly<Record<string, string | undefined>> = process.env,
   extraPathEntries: readonly string[] = [],
+  scopedVault?: string,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(inherited)) {
     if (
       key !== "PATH" &&
-      isAllowlistedEnvKey(key) &&
+      (scopedVault === undefined ? isAllowlistedEnvKey(key) :
+        ["HOME", "USER", "LOGNAME", "LANG", "TERM"].includes(key) || key.startsWith("LC_")) &&
       typeof value === "string" &&
       value.length > 0
     ) {
@@ -268,6 +274,7 @@ export function buildAcpChildEnv(
     }
   }
 
+  if (scopedVault !== undefined) out.ASSISTANT_VAULT_DIR = scopedVault;
   const pathEntries: string[] = [];
   const pushPath = (entry: string | undefined): void => {
     const trimmed = (entry ?? "").trim();
@@ -1487,9 +1494,18 @@ function extractOfferedThoughtLevels(
 export function resolveAcpThoughtLevel(
   desired: AcpThinkingEffort | undefined,
   modelConfigResult: unknown,
+  maxEffort?: AcpThinkingEffort,
 ): string | undefined {
+  let offered = extractOfferedThoughtLevels(modelConfigResult);
+  if (maxEffort !== undefined) {
+    const allowed = THOUGHT_LEVEL_ORDER.slice(0, THOUGHT_LEVEL_ORDER.indexOf(maxEffort) + 1);
+    if (!desired || !allowed.includes(desired)) desired = maxEffort;
+    if (offered !== undefined) {
+      offered = offered.filter(level => allowed.some(candidate => candidate === level));
+      if (offered.length === 0) throw new AntigravityAcpError("Model offers no permitted thought level");
+    }
+  }
   if (desired === undefined) return undefined;
-  const offered = extractOfferedThoughtLevels(modelConfigResult);
   if (offered === undefined) return desired;
   if (offered.length === 0) return undefined;
   if (offered.includes(desired)) return desired;
@@ -1660,11 +1676,16 @@ async function runAcpTurn(params: {
       inheritedEnv,
       modelOptions.command,
     );
+    if (modelOptions.scoped && !modelOptions.cwd)
+      throw new AntigravityAcpError("Scoped ACP requires a working directory");
+    const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
+    if (modelOptions.scoped && realpathSync(cwd) !== cwd)
+      throw new AntigravityAcpError("Scoped ACP working directory has been redirected");
     const childEnv = buildAcpChildEnv(
       inheritedEnv,
       resolvedBinary.extraPathEntries,
+      modelOptions.scoped ? cwd : undefined,
     );
-    const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
     const extracted = extractPromptParts(callOptions.prompt);
     const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
 
@@ -1835,6 +1856,7 @@ async function runAcpTurn(params: {
     const resolvedThoughtLevel = resolveAcpThoughtLevel(
       thinkingEffort,
       modelConfigResult,
+      modelOptions.maxEffort,
     );
     if (resolvedThoughtLevel !== undefined) {
       try {
@@ -1848,7 +1870,7 @@ async function runAcpTurn(params: {
           controlTimeoutMs,
         );
       } catch (error) {
-        if (!isUnsupportedThoughtLevelError(error)) throw error;
+        if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
       }
     }
 

@@ -175,6 +175,7 @@ void test("guest MCP creates, lists and removes only its authenticated chat's re
   await seed("owner-default", null);
   await seed("owner-dm", owner);
   await seed("other-guest", "43");
+  process.env.IVA_REMINDER_REQUESTED = "1";
   const mcp = createIvaToolsDispatcher();
   const added = await mcp.callTool("remind", request);
   assert.ok(!added.isError, added.content[0]?.text);

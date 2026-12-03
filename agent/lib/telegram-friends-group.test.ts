@@ -208,6 +208,7 @@ test("Invariant 2 & 5: Allowed group members can trigger via @mention, reply, or
     ASSISTANT_DATA_DIR: data,
     TELEGRAM_ALLOWED_USER_IDS: "42",
     TELEGRAM_ALLOWED_GROUP_IDS: "-1001234567890, -100999",
+    TELEGRAM_BOT_TOKEN: "1:test-token",
     TELEGRAM_GROUP_PASSIVE_LOG: "0",
   });
 

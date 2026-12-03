@@ -4,6 +4,8 @@ import {
 } from "../packages/context-window/index.ts";
 import { isAutoEffortRouterEnabled } from "./lib/effort-router.ts";
 import { usesHelperModel } from "./lib/eve-auth.ts";
+import { instructionScope } from "./lib/telegram-scope.ts";
+import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
 import { defineAgent, defineDynamic } from "eve";
 // Провайдер и его модели — единый источник в provider.ts (тот же конфиг у agent/vision.ts
@@ -15,6 +17,7 @@ import {
   providerConfig as cfg,
   withReplayableReasoning,
   makeTextModel,
+  type AntigravityTurnContext,
 } from "./provider.js";
 import { stepUsageLabel } from "./lib/usage-tap.js";
 import { compactionThresholdPercent } from "./lib/compaction.js";
@@ -22,15 +25,18 @@ import { chatModelSeesImages } from "./vision.js";
 
 function extractTurnChatContext(
   ctx: Parameters<typeof usesHelperModel>[0],
-): {
-  readonly chatId?: string;
-  readonly threadId?: string;
-  readonly messageId?: string;
-} {
-  const attrs =
-    ctx?.session?.auth?.current?.attributes ??
-    ctx?.session?.auth?.initiator?.attributes;
-  if (!attrs || typeof attrs !== "object") return {};
+): AntigravityTurnContext {
+  const auth = ctx?.session?.auth;
+  const actor = auth?.current;
+  const attrs = actor?.attributes;
+  if (actor?.authenticator !== "telegram-webhook") {
+    if (auth?.initiator?.authenticator === "telegram-webhook" || attrs?.iva_role !== undefined)
+      throw new Error("Missing authenticated Telegram scope for this turn");
+    return {};
+  }
+  const scope = instructionScope(ctx ?? undefined, resolveVaultToolRoot());
+  if (!scope || typeof attrs?.user_id !== "string" || typeof attrs.chat_id !== "string")
+    throw new Error("Invalid authenticated Telegram scope for this turn");
   const chatId =
     typeof attrs.chat_id === "string" && attrs.chat_id.trim()
       ? attrs.chat_id.trim()
@@ -45,6 +51,9 @@ function extractTurnChatContext(
       ? attrs.message_id.trim()
       : undefined;
   return {
+    scope,
+    userId: attrs.user_id,
+    reminderRequested: scope.role === "guest_dm" && attrs.iva_reminder_requested === "true",
     ...(chatId ? { chatId } : {}),
     ...(threadId ? { threadId } : {}),
     ...(messageId ? { messageId } : {}),

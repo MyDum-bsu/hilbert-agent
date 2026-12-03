@@ -27,7 +27,7 @@ import {
   type ChatRecordExpected,
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
-import { allowedTelegramGroups } from "#lib/telegram-allowlist.ts";
+import { allowedTelegramGroups, allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
 import { tr } from "#lib/i18n.ts";
 import { traceBridgeQueued } from "#lib/trace.ts";
 import {
@@ -36,7 +36,6 @@ import {
 } from "#lib/telegram-acceptance.ts";
 import {
   ACCEPTANCE_ROUTE,
-  ALLOWED,
   BOT_USERNAME,
   DATA_DIR,
   DIRECT_ACCEPTANCE_TIMEOUT_MS,
@@ -266,7 +265,7 @@ export async function routeMessageUpdate(
     alertDataDir = DATA_DIR,
     now = Date.now,
     trImpl = tr,
-    allowedUserIds = ALLOWED,
+    allowedUserIds = allowedTelegramUsers(),
     allowedGroupIds = allowedTelegramGroups(),
     botUsername = BOT_USERNAME,
     logImpl = log,
@@ -342,15 +341,7 @@ export async function routeMessageUpdate(
       queueCountImpl(queue, key) > 0 ||
       (turnPolicy === "queue" && runningImpl(key));
     if (mustQueue) {
-      if (
-        !shouldQueueImpl(update, {
-          allowedUserIds,
-          allowedGroupIds,
-          botUsername,
-        })
-      ) {
-        return "dropped";
-      }
+      if (!shouldQueueImpl(update, { allowedUserIds, allowedGroupIds, botUsername })) return "dropped";
       let queued;
       try {
         queued = await enqueueImpl(key, update, arrivedAt, resetFence);
@@ -445,7 +436,7 @@ export async function drainReadyQueueHeads({
       timeoutMs,
     }),
   acknowledgeImpl = acknowledgeTelegramQueueItems,
-  legacyAllowedUserIds = ALLOWED,
+  legacyAllowedUserIds = allowedTelegramUsers(),
   now = Date.now,
   settleUntil = queueSettleUntil,
   inFlight = queueInFlight,

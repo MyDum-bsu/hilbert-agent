@@ -1,6 +1,7 @@
 import { isHelperTurn } from "../lib/eve-auth.ts";
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { readFileSync } from "node:fs";
+import { readInstructionFile } from "../lib/scoped-instruction-file.ts";
+import { instructionScope } from "../lib/telegram-scope.ts";
 import { join } from "node:path";
 import {
   vaultDirErrorText,
@@ -16,24 +17,27 @@ import { resolveVaultDir } from "@iva/vault-dir";
 // турне). Самодостаточна — только eve + node fs/path (гоча eve 0.11.4).
 const MAX_CHARS = 800; // жёсткий лимит персоны — держим always-on пол плоским.
 
-function personaMarkdown(): string {
+const SCOPED_GUIDANCE = "You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.";
+
+function personaMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
+  let guidance = "";
   let persona: string;
   try {
-    persona = readFileSync(
-      join(resolveVaultDir(process.cwd()), "PERSONA.md"),
-      "utf8",
-    ).trim();
+    const scope = instructionScope(ctx, resolveVaultDir(process.cwd()));
+    if (!scope) return SCOPED_GUIDANCE;
+    if (scope.role !== "owner") guidance = SCOPED_GUIDANCE;
+    persona = readInstructionFile(join(scope.vault, "PERSONA.md"), scope.role).trim();
   } catch (error) {
     // Неверная настройка — блок с причиной владельцу; отсутствие файла — тишина.
     if (vaultDirErrorText(error) !== null)
       return vaultMisconfiguredMarkdown(error);
-    return ""; // нет файла (квиз не пройден) — молча ничего не инжектим.
+    return guidance;
   }
-  if (!persona) return ""; // пустой файл — тоже ничего не инжектим.
+  if (!persona) return guidance;
   if (persona.length > MAX_CHARS) {
     persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
   }
-  return `## PERSONA — стиль общения (настроен тестом /menu)\n${persona}`;
+  return [`## PERSONA\n${persona}`, guidance].filter(Boolean).join("\n\n");
 }
 
 export default defineDynamic({
@@ -43,6 +47,6 @@ export default defineDynamic({
     "turn.started": (_event, ctx) =>
       isHelperTurn(ctx)
         ? null
-        : defineInstructions({ markdown: personaMarkdown() }),
+        : defineInstructions({ markdown: personaMarkdown(ctx) }),
   },
 });

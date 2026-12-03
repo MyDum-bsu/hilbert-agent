@@ -75,18 +75,17 @@ void test("default delivery and MCP status connect directly despite process-wide
 });
 
 void test("status accepts loopback ports that Fetch forbids", async t => {
+  let origin: string | undefined;
   for (const port of [6000, 6666, 6667, 6668, 6669, 6697, 10080]) {
-    let origin: string;
     try {
       origin = await listen(t, createServer((_req, res) => res.end("{}")), port);
+      break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
-      continue; // Never contact a listener we don't own.
     }
-    assert.deepEqual(await fetchFactoryStatus(await config(t, origin)), {});
-    return;
   }
-  assert.fail("No unoccupied Fetch-forbidden loopback port");
+  assert.ok(origin, "No unoccupied Fetch-forbidden loopback port");
+  assert.deepEqual(await fetchFactoryStatus(await config(t, origin)), {});
 });
 
 void test("status bounds the streamed body even without Content-Length or EOF", async t => {

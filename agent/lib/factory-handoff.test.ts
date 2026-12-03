@@ -466,16 +466,15 @@ void test("factory handoff store and loopback client", async (t) => {
         () => Promise.reject(new Error(`upstream echoed ${c.secret}`)),
       ]) {
         for (const send of [c.deliver, c.status]) {
-          await assert.rejects(
-            () => send(respond),
-            (err: unknown) => {
-              assert.ok(
-                !format(err).includes(c.secret),
-                "bearer exposed in error",
-              );
-              return true;
-            },
-          );
+          const result = send(respond);
+          // Check for leaks before assert.rejects can print a mismatch.
+          await result.catch((err: unknown) => {
+            assert.ok(!format(err).includes(c.secret), "bearer exposed in error");
+          });
+          await assert.rejects(result, {
+            name: "Error",
+            message: "Factory handoff request failed",
+          });
         }
       }
       assert.ok(!logs.some((line) => line.includes(c.secret)), "bearer logged");

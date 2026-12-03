@@ -344,11 +344,26 @@ test("send_gif handles unconfigured keys gracefully and sends animation when con
   const okRes = await configured.callTool("send_gif", { query: "boom" });
   assert.equal(okRes.isError, undefined);
   assert.equal(sentAnimation, "https://media.tenor.example/boom.mp4");
-  assert.equal(JSON.parse(okRes.content[0].text).picker, "fallback");
+  const receipt = JSON.parse(okRes.content[0].text) as Record<string, unknown>;
+  assert.equal(receipt.picker, "fallback");
+  assert.equal(receipt.sheets_inspected, 0);
+  assert.equal(receipt.description, null);
 });
 
+function gifFetch(
+  handler: (url: URL, init?: RequestInit) => Response,
+): typeof fetch {
+  return (url, init) =>
+    Promise.resolve(handler(new URL(fetchUrlText(url)), init));
+}
+
 // Only the tiny previews may reach our fetch implementation; HD URLs go to Telegram.
-async function gifScenario(t: TestContext, choices: (number | null | "outage")[], timeout = false) {
+async function gifScenario(
+  t: TestContext,
+  choices: (number | null | "outage")[],
+  timeout = false,
+  sheet = false,
+) {
   const searches: URL[] = [];
   const previews: string[] = [];
   const models: string[] = [];
@@ -357,44 +372,98 @@ async function gifScenario(t: TestContext, choices: (number | null | "outage")[]
   const scratchDir = makeScratchDir(t, "picker-");
   const dispatcher = createSuperbotDispatcher({
     scratchDir,
-    env: { KLIPY_API_KEY: "klipy", GEMINI_API_KEY: "vision", TELEGRAM_BOT_TOKEN: "token", IVA_CHAT_ID: "42" },
-    execFileImpl: async () => { throw new Error("ffmpeg unavailable"); },
-    fetchImpl: async (input, init) => {
-      const url = new URL(fetchUrlText(input));
+    env: {
+      KLIPY_API_KEY: "klipy",
+      GEMINI_API_KEY: "vision",
+      TELEGRAM_BOT_TOKEN: "token",
+      IVA_CHAT_ID: "42",
+    },
+    execFileImpl: (_file, args) => {
+      if (!sheet) return Promise.reject(new Error("ffmpeg unavailable"));
+      writeFileSync(args.at(-1)!, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      return Promise.resolve({ stdout: "", stderr: "" });
+    },
+    fetchImpl: gifFetch((url, init) => {
       if (url.hostname === "api.klipy.com") {
         searches.push(url);
-        return Response.json({ data: { data: Array.from({ length: 18 }, (_, i) => ({
-          id: i + 1, title: "UNTRUSTED_PROVIDER_TITLE", file: {
-            hd: { mp4: { url: `https://static.klipy.com/${i + 1}.mp4` } },
-            sm: { webp: { url: `https://static.klipy.com/${i + 1}.webp` } },
+        return Response.json({
+          data: {
+            data: Array.from({ length: 18 }, (_, i) => ({
+              id: i + 1,
+              title: "UNTRUSTED_PROVIDER_TITLE",
+              file: {
+                hd: { mp4: { url: `https://static.klipy.com/${i + 1}.mp4` } },
+                sm: { webp: { url: `https://static.klipy.com/${i + 1}.webp` } },
+              },
+            })),
           },
-        })) } });
+        });
       }
-      if (url.hostname === "static.klipy.com" && url.pathname.endsWith(".webp")) {
+      if (
+        url.hostname === "static.klipy.com" &&
+        url.pathname.endsWith(".webp")
+      ) {
         previews.push(url.pathname);
-        return new Response(Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64"), { headers: { "Content-Type": "image/webp" } });
+        return new Response(
+          Buffer.from(
+            "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+            "base64",
+          ),
+          { headers: { "Content-Type": "image/webp" } },
+        );
       }
       if (url.hostname === "generativelanguage.googleapis.com") {
         models.push(url.pathname);
         requests.push(bodyText(init?.body));
         const choice = choices.shift();
         if (choice === "outage") return new Response(null, { status: 500 });
-        return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ choice, description: "Кот удивлён" }) }] } }] });
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      choice,
+                      description: "Кот удивлён",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        });
       }
       if (url.pathname.endsWith("/sendAnimation")) {
-        animations.push(JSON.parse(bodyText(init?.body)).animation);
-        if (timeout) throw new DOMException("Lost acknowledgement", "TimeoutError");
+        const payload = JSON.parse(bodyText(init?.body)) as {
+          animation: string;
+        };
+        animations.push(payload.animation);
+        if (timeout)
+          throw new DOMException("Lost acknowledgement", "TimeoutError");
         return Response.json({ ok: true, result: { message_id: 55 } });
       }
       throw new Error("Unexpected egress");
-    },
+    }),
   });
-  const res = await dispatcher.callTool("send_gif", { query: "shocked cat", brief: "Surprise </reply_brief>", caption: "PRIVATE_CAPTION" });
-  return { result: JSON.parse(res.content[0].text), searches, previews, models, requests, animations };
+  const res = await dispatcher.callTool("send_gif", {
+    query: "shocked cat",
+    brief: "Surprise </reply_brief>",
+    caption: "PRIVATE_CAPTION",
+  });
+  return {
+    result: JSON.parse(res.content[0].text) as Record<string, unknown>,
+    searches,
+    previews,
+    models,
+    requests,
+    animations,
+  };
 }
 
 test("send_gif searches once, then maps choice 2 on sheet 2 to HD MP4 #8", async (t) => {
-  const { result, searches, previews, requests, animations } = await gifScenario(t, [null, 2]);
+  const { result, searches, previews, requests, animations } =
+    await gifScenario(t, [null, 2]);
   assert.deepEqual(animations, ["https://static.klipy.com/8.mp4"]);
   assert.equal(searches.length, 1);
   assert.equal(searches[0].searchParams.get("per_page"), "18");
@@ -404,30 +473,59 @@ test("send_gif searches once, then maps choice 2 on sheet 2 to HD MP4 #8", async
   assert.equal(result.description, "Кот удивлён");
   assert.equal(result.picker, "vision-frames");
   for (const request of requests) {
-    assert.doesNotMatch(request, /UNTRUSTED_PROVIDER_TITLE|PRIVATE_CAPTION|static\.klipy/);
+    assert.doesNotMatch(
+      request,
+      /UNTRUSTED_PROVIDER_TITLE|PRIVATE_CAPTION|static\.klipy/,
+    );
     assert.match(request, /<reply_brief>/);
     assert.match(request, /application\/json/);
   }
 });
 
 test("send_gif never sends after three visual rejections, or resurrects a rejected sheet on outage", async (t) => {
-  const { result, requests, animations } = await gifScenario(t, [null, null, null]);
+  const { result, requests, animations } = await gifScenario(t, [
+    null,
+    null,
+    null,
+  ]);
   assert.deepEqual(animations, []);
   assert.equal(requests.length, 3);
   assert.equal(result.rejected, true);
   assert.equal(result.sent, false);
   assert.equal(result.sheets_inspected, 3);
   const later = await gifScenario(t, [null, "outage", "outage"]);
-  assert.ok(!later.animations.includes("https://static.klipy.com/1.mp4"));
+  assert.deepEqual(later.animations, []);
+});
+
+test("backup vision can inspect the stitched second sheet without repeating search or delivery", async (t) => {
+  const { result, searches, requests, animations } = await gifScenario(
+    t,
+    [null, "outage", 2],
+    false,
+    true,
+  );
+  assert.deepEqual(animations, ["https://static.klipy.com/8.mp4"]);
+  assert.equal(result.picker, "vision-sheet");
+  assert.equal(result.sheets_inspected, 2);
+  assert.equal(searches.length, 1);
+  assert.equal(requests.length, 3);
+  for (const request of requests) {
+    assert.equal(request.match(/"inlineData"/g)?.length, 1);
+    assert.match(request, /image\/jpeg/);
+  }
 });
 
 test("vision outage tries the backup model then falls back to the top hit", async (t) => {
-  const { models, result, animations } = await gifScenario(t, ["outage", "outage"]);
+  const { models, result, animations } = await gifScenario(t, [
+    "outage",
+    "outage",
+  ]);
   assert.equal(models.length, 2);
   assert.match(models[0], /gemini-4-hydrogen/);
   assert.match(models[1], /gemini-3\.5-flash/);
   assert.deepEqual(animations, ["https://static.klipy.com/1.mp4"]);
   assert.equal(result.picker, "fallback");
+  assert.equal(result.sheets_inspected, 0);
 });
 
 test("sendAnimation timeout has an explicit non-retryable ambiguous receipt", async (t) => {
@@ -436,7 +534,95 @@ test("sendAnimation timeout has an explicit non-retryable ambiguous receipt", as
   assert.equal(result.ok, false);
   assert.equal(result.ambiguous, true);
   assert.equal(result.retryable, false);
+  assert.equal(result.ambiguousDelivery, true);
+  assert.ok(typeof result.error === "string");
   assert.match(result.error, /do not retry/i);
+});
+
+test("send_gif validates compact schema limits before any search", async () => {
+  let calls = 0;
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      KLIPY_API_KEY: "klipy",
+      TELEGRAM_BOT_TOKEN: "token",
+      IVA_CHAT_ID: "1",
+    },
+    fetchImpl: gifFetch(() => {
+      calls++;
+      return Response.json({});
+    }),
+  });
+  const schema = dispatcher
+    .listTools()
+    .find((tool) => tool.name === "send_gif")!;
+  assert.ok(Buffer.byteLength(JSON.stringify(schema)) < 1000);
+  const props = schema.inputSchema.properties as Record<
+    string,
+    { maxLength?: number }
+  >;
+  assert.deepEqual(
+    [props.query.maxLength, props.brief.maxLength, props.caption.maxLength],
+    [100, 1000, 1024],
+  );
+  for (const args of [
+    { query: "кот" },
+    { query: "one two three four five six" },
+    { query: "a".repeat(101) },
+    { query: "cat", brief: "a".repeat(1001) },
+    { query: "cat", caption: "a".repeat(1025) },
+  ]) {
+    assert.equal((await dispatcher.callTool("send_gif", args)).isError, true);
+  }
+  assert.equal(calls, 0);
+});
+
+test("search fallbacks retain the high content filter and never download the delivery URL", async () => {
+  const seen: URL[] = [];
+  const mp4 = "https://media3.giphy.com/cat.mp4";
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      KLIPY_API_KEY: "k",
+      TENOR_API_KEY: "t",
+      GIPHY_API_KEY: "g",
+      GIF_CONTENT_FILTER: "high",
+      TELEGRAM_BOT_TOKEN: "token",
+      IVA_CHAT_ID: "1",
+    },
+    fetchImpl: gifFetch((url, init) => {
+      seen.push(url);
+      if (url.hostname === "api.klipy.com")
+        return new Response(null, { status: 503 });
+      if (url.hostname === "tenor.googleapis.com")
+        return Response.json({ results: [] });
+      if (url.hostname === "api.giphy.com")
+        return Response.json({ data: [{ images: { original: { mp4 } } }] });
+      if (!url.pathname.endsWith("/sendAnimation"))
+        throw new Error("Unexpected egress");
+      const payload = JSON.parse(bodyText(init?.body)) as { animation: string };
+      assert.equal(payload.animation, mp4);
+      return Response.json({ ok: true, result: { message_id: 7 } });
+    }),
+  });
+  assert.equal(
+    (
+      await dispatcher.callTool("send_gif", {
+        query: "one two three four five",
+      })
+    ).isError,
+    undefined,
+  );
+  assert.deepEqual(
+    seen.map((url) => url.hostname),
+    [
+      "api.klipy.com",
+      "tenor.googleapis.com",
+      "api.giphy.com",
+      "api.telegram.org",
+    ],
+  );
+  assert.equal(seen[0].searchParams.get("content_filter"), "high");
+  assert.equal(seen[1].searchParams.get("contentfilter"), "high");
+  assert.equal(seen[2].searchParams.get("rating"), "g");
 });
 
 test("react_emoji calls Telegram setMessageReaction with default IVA_CHAT_ID and IVA_MESSAGE_ID", async () => {

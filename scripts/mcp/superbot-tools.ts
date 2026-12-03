@@ -33,6 +33,7 @@ import { parseEnv, promisify } from "node:util";
 import { resolveDataDir } from "@iva/data-dir";
 import { notificationChat } from "../../packages/notification-chat/index.ts";
 import { isRecord } from "../../packages/guards/index.ts";
+import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-picker.ts";
 import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
 
@@ -83,7 +84,6 @@ export type SuperbotToolsDeps = {
   readonly fetchImpl?: typeof fetch;
   readonly execFileImpl?: ExecFileLike;
   readonly scratchDir?: string;
-  readonly randomIndex?: (length: number) => number;
 };
 
 export type SuperbotDispatcher = {
@@ -159,9 +159,9 @@ function okResult(payload: Record<string, unknown>): McpToolResult {
   };
 }
 
-function errResult(error: string): McpToolResult {
+function errResult(error: string, details?: Record<string, unknown>): McpToolResult {
   return {
-    content: [{ type: "text", text: JSON.stringify({ ok: false, error }) }],
+    content: [{ type: "text", text: JSON.stringify({ ok: false, error, ...details }) }],
     isError: true,
   };
 }
@@ -268,15 +268,10 @@ function getScratchDir(
   env: Readonly<Record<string, string | undefined>>,
   override?: string,
 ): string {
-  if (override) {
-    mkdirSync(override, { recursive: true, mode: 0o700 });
-    return override;
-  }
+  if (override) return override;
   const ivaRoot = resolve(env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT);
   const data = resolveDataDir(ivaRoot, env.ASSISTANT_DATA_DIR);
-  const dir = join(data, "superbot-scratch");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return dir;
+  return join(data, "superbot-scratch");
 }
 
 function defaultEdgeVoice(
@@ -703,155 +698,221 @@ async function handleGenerateImage(
   });
 }
 
-async function searchGifUrl(
-  query: string,
-  env: Readonly<Record<string, string | undefined>>,
-  fetchImpl: typeof fetch,
-  randomIndex: (length: number) => number,
-): Promise<{ readonly url: string; readonly provider: string } | { readonly error: string }> {
-  const klipyKey = (env.KLIPY_API_KEY ?? "").trim();
-  const tenorKey = (env.TENOR_API_KEY ?? "").trim();
-  const giphyKey = (env.GIPHY_API_KEY ?? "").trim();
+type GifProvider = "klipy" | "tenor" | "giphy";
+type Rendition = { url?: string; mp4?: string; webp?: string };
+type SearchHit = {
+  id?: number | string;
+  title?: string;
+  content_description?: string;
+  file?: Record<string, Record<string, Rendition>>;
+  media_formats?: Record<string, Rendition>;
+  images?: Record<string, Rendition>;
+};
 
-  if (klipyKey) {
-    const res = await fetchImpl(
-      `https://api.klipy.com/api/v1/${encodeURIComponent(klipyKey)}/gifs/search?q=${encodeURIComponent(query)}&per_page=8`,
-      { signal: AbortSignal.timeout(15_000) },
-    );
-    if (!res.ok) return { error: `Klipy HTTP ${res.status}` };
-    const json = (await res.json()) as {
-      data?: {
-        data?: Array<{
-          file?: {
-            hd?: { mp4?: { url?: string }; gif?: { url?: string } };
-            md?: { mp4?: { url?: string }; gif?: { url?: string } };
-          };
-        }>;
-      };
-    };
-    const items = (json.data?.data ?? [])
-      .map(
-        (item) =>
-          item.file?.md?.mp4?.url ??
-          item.file?.hd?.mp4?.url ??
-          item.file?.md?.gif?.url ??
-          item.file?.hd?.gif?.url,
-      )
-      .filter((u): u is string => typeof u === "string" && u.length > 0);
-    if (items.length > 0) {
-      return {
-        url: items[randomIndex(Math.min(items.length, 5))],
-        provider: "klipy",
-      };
-    }
-    return { error: `No GIFs found on Klipy for "${query}"` };
+function gifCandidate(
+  hit: SearchHit,
+  provider: GifProvider,
+): GifCandidate | null {
+  let url: string | undefined;
+  let preview: string | undefined;
+  if (provider === "klipy") {
+    const { hd, md, sm, xs } = hit.file ?? {};
+    url = hd?.mp4?.url ?? hd?.gif?.url ?? md?.mp4?.url ?? md?.gif?.url;
+    preview = xs?.webp?.url ?? sm?.webp?.url ?? xs?.gif?.url ?? sm?.gif?.url;
+  } else if (provider === "tenor") {
+    const m = hit.media_formats;
+    url = m?.mp4?.url ?? m?.gif?.url;
+    preview = m?.tinywebp?.url ?? m?.tinygif?.url ?? m?.nanogif?.url;
+  } else {
+    const m = hit.images;
+    url = m?.original?.mp4 ?? m?.original?.url ?? m?.downsized_medium?.url;
+    preview =
+      m?.preview_webp?.url ??
+      m?.fixed_width_small?.webp ??
+      m?.fixed_height_small?.webp ??
+      m?.fixed_width_small?.url ??
+      m?.preview_gif?.url;
   }
-
-  if (tenorKey) {
-    const res = await fetchImpl(
-      `https://tenor.googleapis.com/v2/search?q=${encodeURIComponent(query)}&key=${encodeURIComponent(tenorKey)}&limit=8&media_filter=mp4,gif`,
-      { signal: AbortSignal.timeout(15_000) },
-    );
-    if (!res.ok) return { error: `Tenor HTTP ${res.status}` };
-    const json = (await res.json()) as {
-      results?: Array<{
-        media_formats?: {
-          mp4?: { url?: string };
-          gif?: { url?: string };
-        };
-      }>;
-    };
-    const items = (json.results ?? [])
-      .map((r) => r.media_formats?.mp4?.url ?? r.media_formats?.gif?.url)
-      .filter((u): u is string => typeof u === "string" && u.length > 0);
-    if (items.length > 0) {
-      return {
-        url: items[randomIndex(Math.min(items.length, 5))],
-        provider: "tenor",
-      };
-    }
-    return { error: `No GIFs found on Tenor for "${query}"` };
-  }
-
-  if (giphyKey) {
-    const res = await fetchImpl(
-      `https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(giphyKey)}&q=${encodeURIComponent(query)}&limit=8&rating=pg-13`,
-      { signal: AbortSignal.timeout(15_000) },
-    );
-    if (!res.ok) return { error: `Giphy HTTP ${res.status}` };
-    const json = (await res.json()) as {
-      data?: Array<{
-        images?: {
-          downsized_medium?: { url?: string };
-          original?: { mp4?: string; url?: string };
-        };
-      }>;
-    };
-    const items = (json.data ?? [])
-      .map(
-        (item) =>
-          item.images?.original?.mp4 ??
-          item.images?.downsized_medium?.url ??
-          item.images?.original?.url,
-      )
-      .filter((u): u is string => typeof u === "string" && u.length > 0);
-    if (items.length > 0) {
-      return {
-        url: items[randomIndex(Math.min(items.length, 5))],
-        provider: "giphy",
-      };
-    }
-    return { error: `No GIFs found on Giphy for "${query}"` };
-  }
-
+  if (
+    typeof url !== "string" ||
+    !URL.canParse(url) ||
+    new URL(url).protocol !== "https:"
+  )
+    return null;
   return {
-    error:
-      "GIF search is not configured: set KLIPY_API_KEY, TENOR_API_KEY, or GIPHY_API_KEY in .env",
+    id: String(hit.id ?? url),
+    title: hit.title ?? hit.content_description ?? "",
+    url,
+    previewImageUrl: preview ?? "",
   };
+}
+
+async function searchGifs(
+  query: string,
+  env: NodeJS.ProcessEnv,
+  fetchImpl: typeof fetch,
+) {
+  const filter = env.GIF_CONTENT_FILTER?.trim() || "medium";
+  if (filter !== "medium" && filter !== "high")
+    throw new Error("Invalid GIF_CONTENT_FILTER: expected medium or high");
+  const high = filter === "high";
+  const searches: {
+    provider: GifProvider;
+    endpoint: string;
+    params: Record<string, string>;
+  }[] = [];
+  if (env.KLIPY_API_KEY?.trim())
+    searches.push({
+      provider: "klipy",
+      endpoint: `https://api.klipy.com/api/v1/${encodeURIComponent(env.KLIPY_API_KEY.trim())}/gifs/search`,
+      params: { per_page: "18", content_filter: filter },
+    });
+  if (env.TENOR_API_KEY?.trim())
+    searches.push({
+      provider: "tenor",
+      endpoint: "https://tenor.googleapis.com/v2/search",
+      params: {
+        key: env.TENOR_API_KEY.trim(),
+        limit: "18",
+        media_filter: "mp4,gif,tinywebp,tinygif,nanogif",
+        contentfilter: filter,
+      },
+    });
+  if (env.GIPHY_API_KEY?.trim())
+    searches.push({
+      provider: "giphy",
+      endpoint: "https://api.giphy.com/v1/gifs/search",
+      params: {
+        api_key: env.GIPHY_API_KEY.trim(),
+        limit: "18",
+        rating: high ? "g" : "pg-13",
+      },
+    });
+  if (!searches.length)
+    throw new Error(
+      "GIF search is not configured: set KLIPY_API_KEY, TENOR_API_KEY, or GIPHY_API_KEY",
+    );
+  for (const { provider, endpoint, params } of searches) {
+    try {
+      const res = await fetchImpl(
+        `${endpoint}?${new URLSearchParams({ q: query, ...params })}`,
+        {
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      if (!res.ok) {
+        await res.body?.cancel();
+        continue;
+      }
+      const json: unknown = await res.json();
+      if (!isRecord(json)) continue;
+      const hits =
+        provider === "tenor"
+          ? json.results
+          : provider === "klipy" && isRecord(json.data)
+            ? json.data.data
+            : json.data;
+      if (!Array.isArray(hits)) continue;
+      const candidates = hits
+        .slice(0, 18)
+        .filter(isRecord)
+        .map((hit) => gifCandidate(hit, provider))
+        .filter((c) => c !== null);
+      if (candidates.length) return { provider, candidates };
+    } catch {
+      /* Try the next configured search provider, never a different chat. */
+    }
+  }
+  throw new Error("No GIF candidates available from configured providers");
 }
 
 async function handleSendGif(
   args: Record<string, unknown>,
-  deps: Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl" | "randomIndex">>,
+  deps: Required<
+    Pick<SuperbotToolsDeps, "env" | "fetchImpl" | "execFileImpl" | "scratchDir">
+  >,
 ): Promise<McpToolResult> {
   const query = typeof args.query === "string" ? args.query.trim() : "";
-  if (!query) return errResult("query is required");
-  const found = await searchGifUrl(
-    query,
-    deps.env,
-    deps.fetchImpl,
-    deps.randomIndex,
-  );
-  if ("error" in found) return errResult(found.error);
+  if (
+    query.length > 100 ||
+    !/^[a-z]+(?:['-][a-z]+)*(?: +[a-z]+(?:['-][a-z]+)*){0,4}$/i.test(query)
+  )
+    return errResult("query requires 1-5 English words (max 100 characters)");
+  if (
+    args.brief !== undefined &&
+    (typeof args.brief !== "string" || args.brief.length > 1000)
+  )
+    return errResult("brief must be a string of at most 1000 characters");
+  if (
+    args.caption !== undefined &&
+    (typeof args.caption !== "string" || args.caption.length > 1024)
+  )
+    return errResult("caption must be a string of at most 1024 characters");
 
   const token = (deps.env.TELEGRAM_BOT_TOKEN ?? "").trim();
   if (!token) return errResult("TELEGRAM_BOT_TOKEN is not configured");
   const target = resolveChatTarget(args, deps.env);
   if (!target) return errResult("No target chat_id available");
 
+  const { provider, candidates } = await searchGifs(
+    query,
+    deps.env,
+    deps.fetchImpl,
+  );
+  const { selected, picker, sheetsInspected, description, rejected } =
+    await selectBestGifVisually(candidates, {
+      brief: args.brief?.trim() || query,
+      apiKey: resolveGeminiApiKey(deps.env),
+      model: deps.env.GIF_VISION_MODEL,
+      fetchImpl: deps.fetchImpl,
+      execFileImpl: deps.execFileImpl,
+      scratchDir: deps.scratchDir,
+    });
+  const receipt = {
+    provider,
+    picker,
+    sheets_inspected: sheetsInspected,
+    description,
+  };
+  if (!selected) return okResult({ ...receipt, sent: false, rejected });
   const payload: Record<string, unknown> = {
     chat_id: target.chatId,
-    animation: found.url,
+    animation: selected.url,
   };
   if (target.threadId) payload.message_thread_id = target.threadId;
   if (typeof args.caption === "string" && args.caption.trim()) {
     payload.caption = redactNotice(args.caption.trim()).slice(0, 1024);
   }
 
-  const res = await deps.fetchImpl(
-    `https://api.telegram.org/bot${token}/sendAnimation`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(25_000),
-    },
-  );
-  const body = (await res.json().catch(() => null)) as {
+  let res: Response;
+  let body: {
     ok?: unknown;
     description?: unknown;
     result?: { message_id?: unknown };
   } | null;
+  try {
+    res = await deps.fetchImpl(
+      `https://api.telegram.org/bot${token}/sendAnimation`,
+      {
+        method: "POST",
+        redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(25_000),
+      },
+    );
+    body = (await res.json()) as typeof body;
+  } catch {
+    return errResult(
+      "Telegram sendAnimation delivery is ambiguous; do not retry.",
+      {
+        ambiguousDelivery: true,
+        ambiguous: true,
+        retryable: false,
+      },
+    );
+  }
   if (!res.ok || body?.ok !== true) {
     const desc =
       typeof body?.description === "string"
@@ -860,8 +921,9 @@ async function handleSendGif(
     return errResult(`Telegram sendAnimation failed: ${desc}`);
   }
   return okResult({
-    provider: found.provider,
-    url: found.url,
+    ...receipt,
+    sent: true,
+    url: selected.url,
     message_id:
       typeof body.result?.message_id === "number"
         ? body.result.message_id
@@ -1324,8 +1386,9 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
-        caption: { type: "string" },
+        query: { type: "string", description: "1-5 English search words", maxLength: 100 },
+        brief: { type: "string", description: "Desired emotion or reply context", maxLength: 1000 },
+        caption: { type: "string", maxLength: 1024 },
         chat_id: { type: "string" },
       },
       required: ["query"],
@@ -1415,8 +1478,6 @@ export function createSuperbotDispatcher(
         timeout: options?.timeout,
         maxBuffer: options?.maxBuffer,
       }));
-  const randomIndex =
-    deps.randomIndex ?? ((length: number) => Math.floor(Math.random() * length));
 
   return {
     listTools(): readonly McpToolDefinition[] {
@@ -1429,17 +1490,15 @@ export function createSuperbotDispatcher(
       const args = isRecord(rawArgs) ? rawArgs : {};
       try {
         switch (name) {
-          case "send_voice_reply":
-            return await handleSendVoiceReply(args, {
-              env,
-              fetchImpl,
-              execFileImpl,
-              scratchDir: getScratchDir(env, deps.scratchDir),
-            });
+          case "send_voice_reply": {
+            const scratchDir = getScratchDir(env, deps.scratchDir);
+            mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+            return await handleSendVoiceReply(args, { env, fetchImpl, execFileImpl, scratchDir });
+          }
           case "generate_image":
             return await handleGenerateImage(args, { env, fetchImpl });
           case "send_gif":
-            return await handleSendGif(args, { env, fetchImpl, randomIndex });
+            return await handleSendGif(args, { env, fetchImpl, execFileImpl, scratchDir: getScratchDir(env, deps.scratchDir) });
           case "react_emoji":
             return await handleReactEmoji(args, { env, fetchImpl });
           case "web_search":

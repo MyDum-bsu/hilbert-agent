@@ -14,6 +14,7 @@ const root = tempDir("iva-reminder-consent-");
 const vault = join(root, "vault");
 const scope = `dm-${guest}`;
 const scopeVault = join(root, "scopes", scope);
+mkdirSync(vault);
 mkdirSync(scopeVault, { recursive: true });
 Object.assign(process.env, {
   MODEL_PROVIDER: "antigravity", ASSISTANT_DATA_DIR: root, ASSISTANT_VAULT_DIR: vault,
@@ -133,7 +134,7 @@ const forged = { ...add, iva_reminder_requested: "true", IVA_REMINDER_REQUESTED:
 function guestMcp(bit?: string) {
   Object.assign(process.env, {
     IVA_SCOPE_ROLE: "guest_dm", IVA_SCOPE_ID: scope, IVA_SCOPE_VAULT: scopeVault,
-    IVA_USER_ID: guest, IVA_CHAT_ID: guest,
+    IVA_USER_ID: guest, IVA_CHAT_ID: guest, ASSISTANT_VAULT_DIR: scopeVault,
   });
   if (bit !== undefined) process.env.IVA_REMINDER_REQUESTED = bit;
   return createIvaToolsDispatcher();
@@ -154,8 +155,9 @@ void test("native Eve remind cannot substitute tool arguments or an old grant fo
   const ctx = { abortSignal: new AbortController().signal, session: {
     auth: { current: actor("false"), initiator: actor("true") },
   } };
-  const result = await remind.execute(forged, ctx as Parameters<typeof remind.execute>[1]);
+  const result = await remind.execute(forged, ctx as unknown as Parameters<typeof remind.execute>[1]);
   assert.deepEqual(await store.list(), []);
+  assert.ok("ok" in result);
   assert.equal(result.ok, false);
 });
 

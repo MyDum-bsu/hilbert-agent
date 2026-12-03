@@ -198,6 +198,19 @@ test("detectors flag plausible private values, even beside a placeholder or insi
     assert.ok(sensitive(sample, "scripts/fixtures/probe.env"));
 });
 
+const scopeId = [76, 214, 859].join("");
+const tableKey = ["q7Vn", "2Lp9", "Cs4M", "x8Rz"].join("");
+for (const [label, sample, path] of [
+  ["DM vault", `scopes/dm-${scopeId}/notes.md`, "docs/vault.md"],
+  ["group vault", `scopes/group--${scopeId}/`, "scripts/probe.ts"],
+  ["Markdown key cell", `| \`OLLAMA_API_KEY\` | \`${tableKey}\` | Notes |`, "docs/config.md"],
+  ["short URL host", `ASSISTANT_HOST=http://${["rack", "five"].join("-")}:8080`, ".env.example"],
+  ["private key header", ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" "), "deploy/probe.conf"],
+  ["NUL in documentation", "apparently benign\0text", "docs/guide.md"],
+]) {
+  test(`detectors flag ${label}`, () => assert.ok(sensitive(sample, path), label));
+}
+
 test("detectors accept references, synthetic IDs, reserved examples and loopback", () => {
   for (const sample of [
     "TELEGRAM_ALLOWED_USER_IDS=123456789",
@@ -206,6 +219,14 @@ test("detectors accept references, synthetic IDs, reserved examples and loopback
     'API_KEY="${PROVIDER_KEY}"',
     'BOT_TOKEN="<redacted>"',
     "CUSTOM_API_KEY=your-api-key",
+    "scopes/dm-123456789/notes.md",
+    "scopes/group-<group-id>/notes.md",
+    "| `OLLAMA_API_KEY` | _(empty)_ | Key from the provider. |",
+    "| `OLLAMA_API_KEY` | — | `generated` by the provider. |",
+    "| `OLLAMA_API_KEY` | See provider documentation | Notes |",
+    "ASSISTANT_HOST=http://localhost:8080",
+    "ASSISTANT_HOST=https://service.example:8080",
+    "The Compose service `ollama` listens at `http://ollama:11434`.",
     "endpoint=http://localhost:8080",
     "endpoint=http://127.0.0.1",
     "endpoint=https://192.0.2.1",

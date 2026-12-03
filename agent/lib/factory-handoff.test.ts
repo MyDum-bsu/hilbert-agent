@@ -467,7 +467,6 @@ void test("factory handoff store and loopback client", async (t) => {
       ]) {
         for (const send of [c.deliver, c.status]) {
           const result = send(respond);
-          // Check for leaks before assert.rejects can print a mismatch.
           await result.catch((err: unknown) => {
             assert.ok(!format(err).includes(c.secret), "bearer exposed in error");
           });

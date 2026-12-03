@@ -81,19 +81,6 @@ void test("owner keeps the base vault; each guest and group gets its canonical s
   }
 });
 
-// Invalid input must never yield a path; do not couple callers to an error message.
-function refused(resolve: () => unknown, id: string) {
-  let value;
-  try {
-    value = resolve();
-  } catch {
-    return;
-  }
-  assert.ok(
-    value == null,
-    `unsafe scope ${JSON.stringify(id)} resolved to ${String(value)}`,
-  );
-}
 void test("non-owner scope IDs require strict DM-positive / group-negative syntax and cannot traverse", async (t) => {
   const { base } = fixture(t);
   const { resolveScopeVaultDir: resolve } = await api("resolveScopeVaultDir");
@@ -117,7 +104,7 @@ void test("non-owner scope IDs require strict DM-positive / group-negative synta
     "dm-1\\..\\owner",
     join(base, "dm-1"),
   ]) {
-    refused(() => resolve(base, id), id);
+    assert.throws(() => resolve(base, id), new Error("Invalid vault scope ID"), JSON.stringify(id));
   }
 });
 for (const target of ["scope leaf", "scopes parent"]) {
@@ -125,13 +112,10 @@ for (const target of ["scope leaf", "scopes parent"]) {
     const { base } = fixture(t);
     const { resolveScopeVaultDir: resolve } = await api("resolveScopeVaultDir");
     const parent = join(dirname(base), "scopes");
-    if (target === "scope leaf") {
-      mkdirSync(parent);
-      symlinkSync(base, join(parent, "dm-71"), "dir");
-    } else {
-      symlinkSync(base, parent, "dir");
-    }
-    refused(() => resolve(base, "dm-71"), "dm-71");
+    const link = target === "scope leaf" ? join(parent, "dm-71") : parent;
+    if (target === "scope leaf") mkdirSync(parent);
+    symlinkSync(base, link, "dir");
+    assert.throws(() => resolve(base, "dm-71"), new Error(`Not a plain directory: ${link}`));
   });
 }
 
@@ -141,7 +125,9 @@ void test("owner vault named scopes cannot contain guest or group vaults", async
   const owner = join(dirname(base), "scopes");
   mkdirSync(owner);
   assert.equal(resolve(owner, "owner"), owner);
-  for (const id of ["dm-71", "group--71"]) refused(() => resolve(owner, id), id);
+  for (const id of ["dm-71", "group--71"]) {
+    assert.throws(() => resolve(owner, id), new Error("Scope vault overlaps owner vault"), id);
+  }
 });
 
 void test("registry symlinks and malformed files are never followed or replaced", async (t) => {

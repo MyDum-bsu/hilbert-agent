@@ -173,7 +173,7 @@ test("scanAndRedactInboundSecrets leaves benign messages, git SHAs, URLs, and sh
   }
 });
 
-test("runTelegramInbound redacts secrets before writing daily/YYYY-MM-DD.md and warns user in Russian", async (t) => {
+test("a secret-bearing text turn is abandoned, archived safely and warned about in Russian", async (t) => {
   const dirs = makeTestDirs(t);
   withEnv(t, {
     ASSISTANT_VAULT_DIR: dirs.vault,
@@ -187,20 +187,17 @@ test("runTelegramInbound redacts secrets before writing daily/YYYY-MM-DD.md and 
   const leakedTgToken = "987654321:AAH_FakeTelegramBotTokenSecret1234567";
   const { sent, effects } = makeHarness();
 
+  const abandon = t.mock.fn(effects.onAbandoned);
   const turn = await runTelegramInbound(
     makePrivateMessage(
       777,
       `Вот мой ключ ${leakedGoogleKey} и бот ${leakedTgToken}`,
     ),
-    effects,
+    { ...effects, onAbandoned: abandon },
   );
 
-  assert.ok(turn !== null);
-  assert.ok(Array.isArray(turn.context));
-  const combinedContext = turn.context.join("\n");
-  assert.equal(combinedContext.includes(leakedGoogleKey), false);
-  assert.equal(combinedContext.includes(leakedTgToken), false);
-  assert.equal(combinedContext.includes(REDACTED_SECRET_TOKEN), true);
+  assert.equal(turn, null, "even a context override leaves eve the original message");
+  assert.equal(abandon.mock.callCount(), 1);
 
   // Verify daily file NEVER contains raw secrets!
   const dailyFile = join(dirs.vault, "daily", `${localStamp().date}.md`);
@@ -213,6 +210,33 @@ test("runTelegramInbound redacts secrets before writing daily/YYYY-MM-DD.md and 
   assert.equal(sent.length, 1);
   assert.equal(sent[0], inboundSecretWarningNotice());
   assert.match(sent[0], /парол|токен|ключ/iu);
+});
+
+test("a secret in any command, rich, caption, buffered or batch text drops the entire turn", async (t) => {
+  const dirs = makeTestDirs(t);
+  withEnv(t, {
+    ASSISTANT_VAULT_DIR: dirs.vault,
+    ASSISTANT_DATA_DIR: dirs.data,
+    TELEGRAM_ALLOWED_USER_IDS: "777",
+  });
+  const token = `ghp_${"x".repeat(36)}`;
+  const clean = makePrivateMessage(777, "hello");
+  const empty = makePrivateMessage(777, "");
+  const messages = [
+    ...["/task", "/tasks", "/digest"].map((cmd) => makePrivateMessage(777, `${cmd} ${token}`)),
+    { ...empty, raw: { ...empty.raw, rich_message: { blocks: [{ type: "paragraph", text: token }] } } },
+    { ...clean, caption: token, raw: { ...clean.raw, caption: token } },
+    { ...clean, raw: { ...clean.raw, iva_buffered: [token] } },
+    { ...clean, raw: { ...clean.raw, iva_parts: [clean.raw, { text: token }] } },
+    { ...makePrivateMessage(777, token), raw: { iva_parts: [clean.raw, clean.raw] } },
+  ];
+  for (const message of messages) {
+    const { sent, effects } = makeHarness();
+    const abandon = t.mock.fn(effects.onAbandoned);
+    assert.equal(await runTelegramInbound(message, { ...effects, onAbandoned: abandon }), null);
+    assert.deepEqual(sent, [inboundSecretWarningNotice()]);
+    assert.equal(abandon.mock.callCount(), 1);
+  }
 });
 
 test("logPassiveGroupMessage redacts secrets before appending to daily log", (t) => {

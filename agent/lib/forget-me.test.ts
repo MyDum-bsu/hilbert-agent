@@ -103,7 +103,7 @@ test("parseForgetMeCommand recognizes bare, bot-addressed, and confirmed variant
   assert.equal(parseForgetMeCommand("hello /forget_me"), null);
 });
 
-test("eraseUserMemory erases only the requesting non-owner user's folder, person card, and daily entries", (t) => {
+test("eraseUserMemory erases only the requesting non-owner user's folder and ID-attributed daily entries, never shared person cards", (t) => {
   const { vault } = makeTestVault(t);
   withEnv(t, { AGENT_LANGUAGE: "ru" });
 
@@ -115,7 +115,7 @@ test("eraseUserMemory erases only the requesting non-owner user's folder, person
   writeFileSync(
     join(vault, "daily", "2026-12-03.md"),
     [
-      "## 10:00 [group:@alex_dev]",
+      "## 10:00 [group:@alex_dev#501]",
       "Моё сообщение от Алекса",
       "",
       "## 10:05 [group:@bob]",
@@ -138,14 +138,14 @@ test("eraseUserMemory erases only the requesting non-owner user's folder, person
   assert.equal(res.status, "erased");
   if (res.status === "erased") {
     assert.equal(res.removedUserDir, true);
-    assert.deepEqual(res.removedPeopleFiles, ["friend-alex_dev.md"]);
+    assert.deepEqual(res.removedPeopleFiles, []);
     assert.deepEqual(res.scrubbedDailyFiles, ["2026-12-03.md"]);
     assert.equal(res.scrubbedDailyEntries, 2);
   }
 
   // User 501 artifacts are gone
   assert.equal(existsSync(join(vault, "users", "501")), false);
-  assert.equal(existsSync(join(vault, "people", "friend-alex_dev.md")), false);
+  assert.equal(existsSync(join(vault, "people", "friend-alex_dev.md")), true);
 
   // Other users' data and owner CORE.md remain untouched
   assert.equal(existsSync(join(vault, "CORE.md")), true);
@@ -169,7 +169,7 @@ test("eraseUserMemory protects owner personal vault unless explicitly confirmed 
   writeFileSync(join(vault, "users", "10", "scratch.md"), "owner user dir");
   writeFileSync(
     join(vault, "daily", "2026-12-03.md"),
-    "## 09:00 [text]\nСекретная заметка владельца\n\n## 09:05 [group:@bob]\nРеплика Боба\n",
+    "## 09:00 [user:10]\nСекретная заметка владельца\n\n## 09:05 [group:@bob]\nРеплика Боба\n\n## 09:10 [text]\nUnattributed entry\n",
   );
 
   // Path traversal attempt is rejected
@@ -220,9 +220,10 @@ test("eraseUserMemory protects owner personal vault unless explicitly confirmed 
   );
   assert.equal(dailyAfter.includes("Секретная заметка владельца"), false);
   assert.equal(dailyAfter.includes("Реплика Боба"), true);
+  assert.equal(dailyAfter.includes("Unattributed entry"), true);
 });
 
-test("runTelegramInbound handles /forget_me directly without calling LLM even when user is rate-limited", async (t) => {
+test("runTelegramInbound refuses /forget_me without erasing data when the sender is rate-limited", async (t) => {
   const { vault, data } = makeTestVault(t);
   resetDefaultUserRateLimiter();
   t.after(() => resetDefaultUserRateLimiter());
@@ -267,7 +268,7 @@ test("runTelegramInbound handles /forget_me directly without calling LLM even wh
   assert.ok(turn1 !== null);
   assert.equal(getAccepted(), 1);
 
-  // /forget_me MUST still execute cleanly without hitting LLM or rate limit
+  // The rate-limit decision must precede any erasure I/O.
   const forgetTurn = await runTelegramInbound(
     makeGroupMsg("/forget_me@friends_iva_bot"),
     effects,
@@ -275,7 +276,7 @@ test("runTelegramInbound handles /forget_me directly without calling LLM even wh
   assert.equal(forgetTurn, null);
   assert.equal(getAccepted(), 1);
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /Готово/u);
-  assert.equal(existsSync(join(vault, "people", "alex_dev.md")), false);
-  assert.equal(existsSync(join(vault, "users", "501")), false);
+  assert.match(sent[0], /Слишком много запросов|Too many requests/iu);
+  assert.equal(existsSync(join(vault, "people", "alex_dev.md")), true);
+  assert.equal(existsSync(join(vault, "users", "501")), true);
 });

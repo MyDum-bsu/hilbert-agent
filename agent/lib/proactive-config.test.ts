@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 // Настройки Watch, Brief и Insight: разбор ключа `proactive` из settings.json и вход
 // `iva proactive set`. Мусор не валит разбор и не просачивается в значения; нет ключа —
-// установка работает как включённая. Сид печатается в имени теста, повтор — FC_SEED.
+// установка не пишет сама. Сид печатается в имени теста, повтор — FC_SEED.
 import assert from "node:assert/strict";
 import test from "node:test";
 import fc from "fast-check";
@@ -18,7 +18,7 @@ import {
 
 const SEED = Number(process.env.FC_SEED ?? Date.now() % 2 ** 31);
 
-test("no proactive key, no field or not an object: the defaults, Watch on", () => {
+test("no proactive key, no field or not an object: Watch, Brief and Insight are opt-in", () => {
   for (const settings of [
     {},
     null,
@@ -35,8 +35,8 @@ test("no proactive key, no field or not an object: the defaults, Watch on", () =
     );
     assert.deepEqual(logs, []);
   }
-  assert.equal(PROACTIVE_DEFAULTS.enabled, true);
-  assert.deepEqual(PROACTIVE_DEFAULTS.briefTimes, ["08:30", "14:00"]);
+  assert.equal(PROACTIVE_DEFAULTS.enabled, false);
+  assert.deepEqual(PROACTIVE_DEFAULTS.briefTimes, []);
   // Insight выключен по умолчанию (ADR-0022: согласие, а не терпение).
   assert.deepEqual(PROACTIVE_DEFAULTS.insightTimes, []);
 });
@@ -209,17 +209,18 @@ test("quiet hours: 23→8 across midnight, an ordinary window, equal bounds — 
 });
 
 test("a failed Iva job waits for the morning Brief only with the toggle on and in a quiet hour; toggle off — reported at once", () => {
+  const scheduled = { ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: ["08:30"] };
   for (let hour = 0; hour < 24; hour += 1) {
-    const quiet = isQuietHour(PROACTIVE_DEFAULTS, hour);
-    assert.equal(failureWaitsForBrief(PROACTIVE_DEFAULTS, hour), quiet);
+    const quiet = isQuietHour(scheduled, hour);
+    assert.equal(failureWaitsForBrief(scheduled, hour), quiet);
     // Brief при выключенном тумблере не идёт: отложенный провал не дошёл бы никогда (ADR-0020).
     assert.equal(
-      failureWaitsForBrief({ ...PROACTIVE_DEFAULTS, enabled: false }, hour),
+      failureWaitsForBrief({ ...scheduled, enabled: false }, hour),
       false,
     );
     // Слотов Brief нет — Brief не придёт никогда: провал сообщается сразу.
     assert.equal(
-      failureWaitsForBrief({ ...PROACTIVE_DEFAULTS, briefTimes: [] }, hour),
+      failureWaitsForBrief({ ...scheduled, briefTimes: [] }, hour),
       false,
     );
   }

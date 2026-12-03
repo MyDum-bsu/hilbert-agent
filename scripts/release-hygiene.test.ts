@@ -26,7 +26,7 @@ const text = (path: string) => trackedBytes(path).toString("utf8");
 
 // Never include source text, captured values, or a JSON parser's input excerpt in TAP.
 function report(locations: string[]) {
-  if (locations.length) assert.fail([...new Set(locations)].join("\n"));
+  assert.ok(locations.length === 0, [...new Set(locations)].join("\n"));
 }
 
 const idContext =
@@ -50,75 +50,76 @@ function demoId(raw: string) {
 // Excuse a value, never a whole fixture, comment, example file, or line. In
 // particular, a placeholder followed by a second live list entry is still red.
 function demoKey(value: string, fixture: boolean) {
-  if (
+  const placeholder =
     /^(?:[\w-]*\.\.\.|(?:[\w-]+-)?your-[a-z-]+|(?:change|replace)[_-]?me|placeholder|redacted)$/i.test(
       value,
-    )
-  )
-    return true;
-  // Keyless adapters still have to satisfy an SDK's required apiKey field.
-  if (/^(?:[a-z]+-subscription|codex-local-auth)$/.test(value)) return true;
-  if (!fixture) return false;
+    );
+  const keylessAdapter = /^(?:[a-z]+-subscription|codex-local-auth)$/.test(
+    value,
+  );
   const body = value.replace(/^(?:bot)?\d+:/, "");
-  if (
-    /^(.{1,16})\1{2,}$/.test(body) ||
-    /^(?:refresh|token)-\d{1,3}$/i.test(body)
-  )
-    return true;
-  // Human-readable dummy credentials and generated sequence probes, not
-  // arbitrary opaque strings just because the *file* or key says "test".
-  return (
+  const fixtureLabel =
     /^[a-z]+(?:[-_][a-z]+)+(?:[-_]?(?:\d|123456))?$/i.test(body) &&
     /(?:^|[-_])(?:dummy|fake|test|fixture|sentinel|key|secret|token|bearer|refresh|access|stale|smoke|mock)(?:[-_]|$)/i.test(
       body,
-    )
+    );
+  return (
+    placeholder ||
+    keylessAdapter ||
+    (fixture &&
+      (/^(.{1,16})\1{2,}$/.test(body) ||
+        /^(?:refresh|token)-\d{1,3}$/i.test(body) ||
+        fixtureLabel))
   );
 }
 
 function privateIP(ip: string) {
   const family = isIP(ip);
-  if (family === 6) return /^(?:f[cd]|fe[89ab])/i.test(ip);
-  if (family !== 4) return false;
   const [a, b] = ip.split(".").map(Number);
   return (
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254)
+    (family === 6 && /^(?:f[cd]|fe[89ab])/i.test(ip)) ||
+    (family === 4 &&
+      (a === 10 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254)))
   );
 }
 
 const dnsSuffix = /\.(?:local|lan|internal|corp|home\.arpa|ts\.net)$/i;
 function privateHost(host: string) {
-  if (
-    /^(?:localhost|example|host|hostname|server|your[-_][a-z_-]+)$/i.test(host)
-  )
-    return false;
-  return dnsSuffix.test(host) || !host.includes(".");
+  return (
+    !/^(?:localhost|example|host|hostname|server|your[-_][a-z_-]+)$/i.test(
+      host,
+    ) &&
+    (dnsSuffix.test(host) || !host.includes("."))
+  );
 }
 
-// Return only the rule name; the matched text must never reach a diagnostic.
-function sensitive(line: string, path: string) {
-  if (line.includes("\0")) return "text-nul";
+// Keep rule names, never matched values, in diagnostics.
+function sensitiveRules(line: string, path: string) {
+  const rules = new Set<string>();
+  if (line.includes("\0")) rules.add("text-nul");
   const fixture =
     /(?:\.test\.|\/test_|\/(?:__tests__|fixtures|tests|smoke)\/)/.test(path);
   const doc = /\.(?:md|txt|rst|html?)$/i.test(path);
   for (const m of line.matchAll(/\bscopes\/(?:dm-(\d+)|group-(-\d+))\b/g))
-    if (!demoId(m[1] ?? m[2])) return "telegram-id";
+    if (!demoId(m[1] ?? m[2])) rules.add("telegram-id");
   for (const m of line.matchAll(idContext)) {
     for (const [id] of m[1].matchAll(/-?\d{5,16}(?!\d)/g))
-      if (!demoId(id)) return "telegram-id";
+      if (!demoId(id)) rules.add("telegram-id");
   }
   for (const [id] of line.matchAll(/(?<!\w)-100\d{8,13}\b/g))
-    if (!demoId(id)) return "telegram-id";
+    if (!demoId(id)) rules.add("telegram-id");
 
   for (const [ip] of line.matchAll(
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi,
   )) {
-    if (!privateIP(ip) || ip === "169.254.169.254") continue; // well-known cloud metadata endpoint
-    if (/\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`)) continue;
-    return "private-ip";
+    const subnet =
+      /\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`);
+    if (privateIP(ip) && ip !== "169.254.169.254" && !subnet)
+      rules.add("private-ip");
   }
   // A short SSH alias can leak even without a DNS suffix (including in a
   // nullish-coalescing default). Do not mistake JS member access for DNS.
@@ -126,26 +127,31 @@ function sensitive(line: string, path: string) {
     /(?:\b[A-Z_]*HOST(?:NAME)?["']?\s*(?:[:=]|\?\?|\|\|)\s*(?:["'`]([a-z\d-]+(?:\.[a-z\d-]+)*)["'`]|([a-z\d-]+(?:\.[a-z\d-]+)*)(?=\s*(?:#|$)))|(?:\bssh\s+[\w.-]+@|(?:^\s*|[`$]\s*)ssh\s+)([a-zA-Z\d][\w.-]*)(?=[\s`'";]|$))/g,
   )) {
     const host = m[1] ?? m[2] ?? m[3];
-    if (m[3] === "iva") continue; // installer-defined portable SSH alias, not its target
-    if (!isIP(host) && privateHost(host)) return "private-host";
+    if (m[3] !== "iva" && !isIP(host) && privateHost(host))
+      rules.add("private-host");
   }
   // Require the entire single-label HTTP authority (not a DNS prefix or userinfo).
   for (const m of line.matchAll(
     /\bhttps?:\/\/([a-z\d][a-z\d-]*)(?::\d+)?(?=[/?#\s"'`)\]]|$)/gi,
   )) {
     const host = m[1].toLowerCase();
-    if (!privateHost(host) || /^(?:invalid|test)$/.test(host)) continue;
-    if (fixture && /^(?:local|fixture|h|x)$/.test(host)) continue;
-    if (doc && line.toLowerCase().includes(`compose service \`${host}\``))
-      continue;
-    return "private-host";
+    const fixtureHost = fixture && /^(?:local|fixture|h|x)$/.test(host);
+    const composeService =
+      doc && line.toLowerCase().includes(`compose service \`${host}\``);
+    if (
+      privateHost(host) &&
+      !/^(?:invalid|test)$/.test(host) &&
+      !fixtureHost &&
+      !composeService
+    )
+      rules.add("private-host");
   }
   for (const m of line.matchAll(/(?:\/\/|@|\bssh\s+)([\w-]+(?:\.[\w-]+)+)/gi)) {
     if (
       dnsSuffix.test(m[1]) &&
       !(fixture && /^(?:test|db|cache|proxy)\.(?:local|internal)$/.test(m[1]))
     )
-      return "private-host";
+      rules.add("private-host");
   }
   if (
     doc &&
@@ -153,19 +159,22 @@ function sensitive(line: string, path: string) {
       line,
     )
   )
-    return "private-host";
+    rules.add("private-host");
 
   if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(line))
-    return "private-key";
+    rules.add("private-key");
   for (const [key] of line.matchAll(keyShape))
-    if (!demoKey(key, fixture)) return "credential";
+    if (!demoKey(key, fixture)) rules.add("credential");
   // Only the adjacent default cell, never the Notes column or a prose fragment.
   if (/\.md$/i.test(path)) {
     for (const m of line.matchAll(
       /\|\s*`?[\w-]*api[_-]?key`?\s*\|\s*`?([\w+/.=~-]{8,})`?\s*(?=\||$)/gi,
     )) {
-      if (/^(?:optional|required|generated)$/i.test(m[1])) continue;
-      if (!demoKey(m[1], fixture)) return "credential";
+      if (
+        !/^(?:optional|required|generated)$/i.test(m[1]) &&
+        !demoKey(m[1], fixture)
+      )
+        rules.add("credential");
     }
   }
   for (const m of line.matchAll(secretField)) {
@@ -178,31 +187,30 @@ function sensitive(line: string, path: string) {
         path,
       );
     // Cloudflare's browser beacon identifies a public site; it is not an API token.
-    if (
+    const publicBeacon =
       /data-cf-beacon=['"]\{\s*"$/.test(line.slice(0, m.index)) &&
-      /^token"\s*:/.test(m[0])
-    )
-      continue;
-    if (quote === "`" && line.slice(m.index + m[0].length).startsWith("${"))
-      continue;
+      /^token"\s*:/.test(m[0]);
+    const templatePrefix =
+      quote === "`" && line.slice(m.index + m[0].length).startsWith("${");
     // In test code short arbitrary labels are used as map keys / mock return
     // values. Provider-shaped keys were checked independently above.
-    if (
+    const fixtureLabel =
       fixture &&
       /^[a-z]+(?:[-_][a-z]+)*(?:[-_]\d{1,3})?$/.test(m[1]) &&
-      m[1].length < 16
-    )
-      continue;
+      m[1].length < 16;
     if (
+      !publicBeacon &&
+      !templatePrefix &&
+      !fixtureLabel &&
       (quoted || config) &&
       /^[\w+/=~-]{8,}$/.test(m[1]) &&
       !demoKey(m[1], fixture)
     )
-      return "credential";
+      rules.add("credential");
   }
   for (const m of line.matchAll(/\bBearer\s+([\w.+/~=-]{16,})/gi))
-    if (!demoKey(m[1], fixture)) return "credential";
-  return undefined;
+    if (!demoKey(m[1], fixture)) rules.add("credential");
+  return rules;
 }
 
 const id = [76, 214, 859].join("");
@@ -231,7 +239,7 @@ test("detectors flag plausible private values, even beside a placeholder or insi
     `refresh_token: "rt-${opaque}"`,
     `apiKey: "ABCDEF${opaque}"`,
   ])
-    assert.ok(sensitive(sample, "scripts/fixtures/probe.env"));
+    assert.ok(sensitiveRules(sample, "scripts/fixtures/probe.env").size > 0);
 });
 
 for (const [label, sample, path, rule] of [
@@ -263,7 +271,7 @@ for (const [label, sample, path, rule] of [
   ],
 ]) {
   test(`detectors flag ${label}`, () =>
-    assert.equal(sensitive(sample, path), rule));
+    assert.deepEqual(sensitiveRules(sample, path), new Set([rule])));
 }
 
 test("detectors accept references, synthetic IDs, reserved examples and loopback", () => {
@@ -294,23 +302,27 @@ test("detectors accept references, synthetic IDs, reserved examples and loopback
     ".env.local",
     "${credentials.local}",
   ])
-    assert.ok(!sensitive(sample, "docs/config.md"));
-  assert.ok(
-    !sensitive('apiKey: "fake-test-token"', "scripts/fixtures/setup.ts"),
+    assert.equal(sensitiveRules(sample, "docs/config.md").size, 0);
+  assert.equal(
+    sensitiveRules('apiKey: "fake-test-token"', "scripts/fixtures/setup.ts")
+      .size,
+    0,
   );
 });
 
 function scanBytes(path: string, bytes: Buffer) {
   const locations: string[] = [];
-  if (bytes.includes(0) && /\.(?:ico|jpe?g|png|webp)$/i.test(path))
-    return locations;
-  bytes
-    .toString("utf8")
-    .split("\n")
-    .forEach((line, i) => {
-      const rule = sensitive(line, path);
-      if (rule) locations.push(`${path}:${i + 1} [${rule}]`);
-    });
+  const binaryImage =
+    bytes.includes(0) && /\.(?:ico|jpe?g|png|webp)$/i.test(path);
+  if (!binaryImage) {
+    bytes
+      .toString("utf8")
+      .split("\n")
+      .forEach((line, i) => {
+        for (const rule of sensitiveRules(line, path))
+          locations.push(`${path}:${i + 1} [${rule}]`);
+      });
+  }
   return locations;
 }
 
@@ -325,7 +337,9 @@ test("NUL does not mask credentials elsewhere in a text file", () => {
 
 test("one line reports each distinct rule, including after a NUL", () => {
   const path = "docs/guide.md";
-  const bytes = Buffer.from(`note\0 scopes/dm-${id}/ CUSTOM_API_KEY=${opaque} Bearer ${opaque}`);
+  const bytes = Buffer.from(
+    `note\0 scopes/dm-${id}/ CUSTOM_API_KEY=${opaque} Bearer ${opaque}`,
+  );
   assert.deepEqual(scanBytes(path, bytes), [
     `${path}:1 [text-nul]`,
     `${path}:1 [telegram-id]`,
@@ -349,25 +363,27 @@ test("MIT grant, conditions, disclaimer and both 2026 attributions are intact", 
   const header = license.split(/\s+Permission is hereby granted,/)[0];
   const copyright = /^Copyright\s+(?:(?:\(c\)|©)\s*)?2026\s+(.+?)\s*$/gim;
   const names = [...header.matchAll(copyright)].map((m) => m[1]);
+  const locations: string[] = [];
   if (!names.includes("smixs") || !names.includes("Dmitry Mayorov (MyDum-bsu)"))
-    report(["LICENSE:3"]);
+    locations.push("LICENSE:3 [attributions]");
   if (
     header.replace(copyright, "").trim() !== "MIT License" ||
     license.slice(header.length).trim().replace(/\s+/g, " ") !==
       mit.replace(/\s+/g, " ")
   )
-    report(["LICENSE:1"]);
+    locations.push("LICENSE:1 [mit-license]");
+  report(locations);
 });
 
 test("release notices credit smixs/iva-agent under MIT and the community", () => {
   const path = "THIRD_PARTY_NOTICES.md";
   const notice = tracked.has(path) ? text(path) : "";
-  if (
-    !/\bsmixs\/iva-agent\b/i.test(notice) ||
-    !/\bMIT\b/.test(notice) ||
-    !/\bcommunity\b/i.test(notice)
-  )
-    report([`${path}:1`]);
+  assert.ok(
+    /\bsmixs\/iva-agent\b/i.test(notice) &&
+      /\bMIT\b/.test(notice) &&
+      /\bcommunity\b/i.test(notice),
+    `${path}:1 [upstream-notice]`,
+  );
 });
 
 test("package identifies the Hilbert fork and ships Hilbert and compatibility CLI aliases", () => {
@@ -381,13 +397,13 @@ test("package identifies the Hilbert fork and ships Hilbert and compatibility CL
   try {
     pkg = record(JSON.parse(source));
   } catch {
-    assert.fail(`${path}:1`);
+    assert.fail(`${path}:1 [json]`);
   }
   const locations: string[] = [];
   function check(ok: boolean, field: string) {
     if (!ok)
       locations.push(
-        `${path}:${Math.max(1, source.split("\n").findIndex((l) => l.includes(`"${field}"`)) + 1)}`,
+        `${path}:${Math.max(1, source.split("\n").findIndex((l) => l.includes(`"${field}"`)) + 1)} [${field}]`,
       );
   }
   const repository =

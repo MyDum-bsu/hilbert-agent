@@ -5,6 +5,8 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import type { OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
 import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
@@ -1000,6 +1002,13 @@ export type AntigravityTurnContext = {
   readonly messageId?: string;
 };
 
+function isPinnedOwnerDm(turn?: AntigravityTurnContext): boolean {
+  return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
+    !!turn.userId && /^[1-9]\d*$/u.test(turn.userId) && turn.chatId === turn.userId;
+}
+
+const FACTORY_LOCATORS = ["FACTORY_HANDOFF_URL", "FACTORY_HANDOFF_TOKEN_FILE"] as const;
+
 const SUPERBOT_FORWARDED_NONSECRET_ENV = [
   "IVA_ENV_FILE",
   "SUPERBOT_TTS_VENV",
@@ -1111,6 +1120,12 @@ export async function resolveAntigravityMcpServers(
   );
   if (superbotEnabled && existsSync(superbotScript)) {
     const superbotEnv = sharedLocatorEnv();
+    if (!locked && isPinnedOwnerDm(turnContext)) {
+      for (const name of FACTORY_LOCATORS) {
+        const value = env[name]?.trim();
+        if (value) superbotEnv.push({ name, value });
+      }
+    }
     const seen = new Set(superbotEnv.map((e) => e.name));
     for (const key of privateConfig ? SUPERBOT_FORWARDED_NONSECRET_ENV : []) {
       if (seen.has(key)) continue;
@@ -1197,7 +1212,28 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
       s.env.some(e => e.name === "SECOND_BRAIN_PROXY_TOKEN_FILE" && e.value === PUBLIC_PROXY_TOKEN))) {
     readOnly.push(PUBLIC_PROXY_TOKEN);
   }
-  return { servers, readOnly };
+  const superbot = servers.find(s => s.name === "superbot-tools");
+  if (!superbot || !isPinnedOwnerDm(context)) return { servers, readOnly };
+
+  // Eve compiles this provider into its cache. Load the operational dispatcher
+  // from the checked release, in the parent only. Never copy inherited IVA_*.
+  const entrypoint = superbot.args[0];
+  const { createSuperbotDispatcher, loadEnvFileInto } = createRequire(entrypoint)(entrypoint) as {
+    createSuperbotDispatcher: (deps: { env: NodeJS.ProcessEnv }) => { callTool: OwnerFactoryCall };
+    loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
+  };
+  const parentEnv: NodeJS.ProcessEnv = Object.fromEntries(superbot.env.map(({ name, value }) => [name, value]));
+  for (const key of [...FACTORY_LOCATORS, "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "AGENT_LANGUAGE"]) {
+    if (env[key]) parentEnv[key] = env[key];
+  }
+  loadEnvFileInto(join(HILBERT_RELEASE, ".env"), parentEnv);
+  const dispatcher = createSuperbotDispatcher({ env: parentEnv });
+  const ownerFactoryCall: OwnerFactoryCall = async (name, args) => {
+    if (name !== "prepare_factory_handoff" && name !== "read_factory_status")
+      throw new Error("Not an owner factory tool");
+    return dispatcher.callTool(name, args);
+  };
+  return { servers, readOnly, ownerFactoryCall };
 }
 
 export function makeAntigravityModel(

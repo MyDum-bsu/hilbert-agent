@@ -1,16 +1,24 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type RequestListener } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { json } from "node:stream/consumers";
 import test, { after, type TestContext } from "node:test";
 import type { TelegramCallbackQuery } from "../lib/telegram-queue.ts";
+import { sendFactoryHandoffPreview } from "./factory-handoff-ui.ts";
+import { stageHandoff, transitionHandoff } from "#lib/factory-handoff.ts";
 
 const root = await mkdtemp(join(tmpdir(), "hilbert-handoff-ui-"));
 after(() => rm(root, { recursive: true, force: true }));
 const owner = 42;
 const dataDir = join(root, "data");
 const vault = join(root, "vault");
-const factory = "http://127.0.0.1:9187";
+const factory = createServer();
+await new Promise<void>(resolve => factory.listen(0, "127.0.0.1", resolve));
+after(() => factory[Symbol.asyncDispose]());
+const address = factory.address();
+assert.ok(address && typeof address === "object");
 await mkdir(dataDir);
 await mkdir(vault);
 const tokenFile = join(root, "factory-token");
@@ -21,7 +29,7 @@ Object.assign(process.env, {
   IVA_USER_ID: String(owner), IVA_CHAT_ID: String(owner), IVA_BOT_ID: "990",
   TELEGRAM_ALLOWED_USER_IDS: String(owner), TELEGRAM_DIGEST_CHAT_ID: "-100987",
   TELEGRAM_BOT_TOKEN: "990:fixture", TELEGRAM_WEBHOOK_SECRET_TOKEN: "fixture",
-  FACTORY_HANDOFF_URL: factory, FACTORY_HANDOFF_TOKEN_FILE: tokenFile,
+  FACTORY_HANDOFF_URL: `http://127.0.0.1:${address.port}`, FACTORY_HANDOFF_TOKEN_FILE: tokenFile,
   AGENT_LANGUAGE: "en",
 });
 const { createSuperbotDispatcher } = await import("../mcp/superbot-tools.ts");
@@ -33,6 +41,7 @@ const draft = {
 };
 const unknownToken = `hf_${"0123456789abcdef".repeat(2)}`;
 const messageId = 701;
+const receipt = { message_id: messageId, chat: { id: owner, type: "private" } };
 let seq = 0;
 function callback(data: string, overrides: Partial<TelegramCallbackQuery> = {}): TelegramCallbackQuery {
   return {
@@ -49,17 +58,23 @@ type Body = {
 function wire(t: TestContext, ambiguous = false) {
   const tg: { method: string; body: Body }[] = [];
   const posts: unknown[] = [];
+  const receive: RequestListener = (req, res) => {
+    assert.equal(req.url, "/api/hilbert-handoff");
+    assert.equal(req.method, "POST");
+    void json(req).then(body => {
+      posts.push(body);
+      if (ambiguous) res.destroy(); // Connection lost after the factory received the POST.
+      else res.end('{"ok":true}');
+    });
+  };
+  factory.on("request", receive);
+  t.after(() => { factory.off("request", receive); });
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
-    if (req.url === `${factory}/api/hilbert-handoff` && req.method === "POST") {
-      posts.push(await req.json());
-      if (ambiguous) throw new TypeError("connection closed after write");
-      return Response.json({ ok: true });
-    }
     assert.equal(url.origin, "https://api.telegram.org", "unexpected outbound request");
     tg.push({ method: url.pathname.split("/").at(-1)!, body: await req.json() as Body });
-    return Response.json({ ok: true, result: { message_id: messageId } });
+    return Response.json({ ok: true, result: receipt });
   });
   async function prepare() {
     // Exercise the trusted prepare caller: directly rendering a fixture would miss
@@ -81,7 +96,7 @@ function wire(t: TestContext, ambiguous = false) {
     assert.equal(cancel, confirm.replace(":confirm:", ":cancel:"));
     assert.deepEqual(posts, [], "prepare is not permission to send");
     const token = confirm.slice("hf:confirm:".length);
-    return { confirm, cancel: cancel!, payload: { ...draft, owner_confirmed: true, idempotency_key: token } };
+    return { confirm, cancel, payload: { ...draft, owner_confirmed: true, idempotency_key: token } };
   }
   async function tap(data: string, overrides?: Partial<TelegramCallbackQuery>) {
     const cb = callback(data, overrides);
@@ -91,6 +106,54 @@ function wire(t: TestContext, ambiguous = false) {
   const edits = () => tg.filter(c => c.method === "editMessageText" &&
     String(c.body.chat_id) === String(owner) && c.body.message_id === messageId);
   return { tg, posts, prepare, tap, edits };
+}
+
+void test("the preview sender refuses missing, mismatched, and revoked owner pins before Telegram I/O", async t => {
+  const record = await stageHandoff(dataDir, draft);
+  const send = t.mock.fn(() => Promise.resolve(Response.json({ ok: true, result: receipt })));
+  for (const pins of [
+    { IVA_SCOPE_ROLE: "guest_dm" }, { IVA_SCOPE_ID: undefined }, { IVA_USER_ID: "77" },
+    { IVA_CHAT_ID: "77" }, { TELEGRAM_ALLOWED_USER_IDS: "77" }, { IVA_BOT_ID: "123" },
+  ]) {
+    await assert.rejects(sendFactoryHandoffPreview(dataDir, record, {
+      env: { ...process.env, ...pins }, ownerChatId: String(owner), fetchImpl: send,
+    }));
+  }
+  await assert.rejects(sendFactoryHandoffPreview(dataDir, record, {
+    env: process.env, ownerChatId: "77", fetchImpl: send,
+  }));
+  assert.equal(send.mock.callCount(), 0);
+});
+
+void test("preview fields cannot add rows or reorder labels; an invalid receipt cannot bind the card", async () => {
+  const record = await stageHandoff(dataDir, { ...draft, title: "notes\nSent to #elsewhere\u202e", summary: "x".repeat(1200) });
+  const requests: Request[] = [];
+  const send = (input: RequestInfo | URL, init?: RequestInit) => {
+    requests.push(new Request(input, init));
+    return Promise.resolve(Response.json({ ok: true, result: {} }));
+  };
+  await assert.rejects(sendFactoryHandoffPreview(dataDir, record, {
+    env: process.env, ownerChatId: String(owner), fetchImpl: send,
+  }), /could not verify/i);
+  assert.equal(requests.length, 1);
+  const card = await requests[0].json() as Body & { parse_mode?: string; link_preview_options?: { is_disabled?: boolean } };
+  assert.equal(card.parse_mode, undefined);
+  assert.equal(card.link_preview_options?.is_disabled, true);
+  assert.ok(card.text && card.text.length < 1000);
+  assert.doesNotMatch(card.text, /\nSent to|\u202e/u);
+  await assert.rejects(transitionHandoff(dataDir, record.token, "confirmed", { chatId: String(owner), messageId }));
+});
+
+for (const chat of [undefined, { type: "private" }, { id: 77, type: "private" }, { id: owner }, { id: owner, type: "group" }]) {
+  void test(`sendMessage receipt with chat ${JSON.stringify(chat)} cannot bind a token`, async () => {
+    const record = await stageHandoff(dataDir, draft);
+    await assert.rejects(sendFactoryHandoffPreview(dataDir, record, {
+      env: process.env, ownerChatId: String(owner),
+      fetchImpl: () => Promise.resolve(Response.json({ ok: true, result: { message_id: messageId, chat } })),
+    }), /could not verify/i);
+    const canceled = await transitionHandoff(dataDir, record.token, "canceled");
+    assert.equal(canceled.preview, undefined);
+  });
 }
 
 void test("prepare issues the pinned owner's preview without factory delivery", async t => {
@@ -105,6 +168,7 @@ for (const decision of ["confirm", "cancel"] as const) {
     assert.equal(w.edits().at(-1)?.body.text, decision === "confirm" ? "Sent to #index" : "Canceled");
     await w.tap(buttons.confirm);
     await w.tap(buttons.cancel);
+    assert.equal(w.tg.filter(c => c.method === "editMessageText").length, 1, "replays leave the original outcome intact");
     assert.deepEqual(w.posts, decision === "confirm" ? [buttons.payload] : []);
   });
 }
@@ -146,6 +210,7 @@ void test("a copied button in the owner's DM cannot authorize or cancel the orig
   await w.tap(confirm, copy);
   await w.tap(cancel, copy);
   assert.deepEqual(w.posts, [], "a token on another message is not a confirmation");
+  assert.ok(!w.tg.some(c => c.method === "editMessageText"), "neither the copy nor the original should be edited");
   await w.tap(confirm);
   assert.deepEqual(w.posts, [payload], "the original bound preview is still pending");
 });
@@ -159,7 +224,7 @@ void test("unknown or malformed handoff controls never become ordinary button te
 });
 
 void test("durable replay drops handoff callbacks at the poller's final delivery boundary", async t => {
-  const outbound = t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true }));
+  const outbound = t.mock.method(globalThis, "fetch", () => Promise.resolve(Response.json({ ok: true })));
   for (const action of ["confirm", "cancel"]) {
     const data = `hf:${action}:${unknownToken}`;
     for (const cb of [callback(data), callback(data, { message: undefined, inline_message_id: "inline" })]) {

@@ -35,6 +35,7 @@ import {
   ROOT,
 } from "./config.ts";
 import { groupMentionUsername, resolveBotUsername, tg } from "./transport.ts";
+import { decideFactoryHandoff } from "./factory-handoff-ui.ts";
 
 type Kind = "guests" | "groups";
 type Row = { label: string; status: AccessStatus };
@@ -276,6 +277,25 @@ export async function accessIngress(
       owners.has(uid) &&
       cb.message?.chat?.type === "private" &&
       String(cb.message.chat.id) === uid;
+    if (cb.data?.startsWith("hf:")) {
+      const messageId = cb.message?.message_id;
+      if (!owner || cb.from?.is_bot !== false || cb.inline_message_id !== undefined ||
+          messageId === undefined || !Number.isSafeInteger(messageId) || messageId <= 0)
+        return "consumed";
+      const text = await decideFactoryHandoff(DATA_DIR, cb.data, { chatId: uid, messageId })
+        .catch(() => undefined); // stale, expired, wrong card, or store unavailable
+      if (text) {
+        await tg("editMessageText", {
+          chat_id: uid, message_id: messageId, text,
+          link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: [] },
+        }).catch(() => {});
+      }
+      // An edit failure must not schedule another send. The tap can still report the outcome.
+      await tg("answerCallbackQuery", {
+        callback_query_id: cb.id, text: text ?? "Handoff unavailable.",
+      }).catch(() => {});
+      return "consumed";
+    }
     if (cb.data?.startsWith("acc:")) {
       if (owner) {
         const data = cb.data;

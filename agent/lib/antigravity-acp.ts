@@ -41,6 +41,7 @@ import { resolveVaultToolRoot } from "./vault-file-search.ts";
 import type { TelegramRole } from "./telegram-scope.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
+import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ANTIGRAVITY_PROVIDER_ID = "iva-antigravity";
@@ -133,6 +134,7 @@ export type AntigravityAcpModelOptions = {
   readonly landlockMcp?: () => Promise<{
     readonly servers: readonly AcpMcpServer[];
     readonly readOnly: readonly string[];
+    readonly ownerFactoryCall?: OwnerFactoryCall;
   }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
@@ -1713,7 +1715,7 @@ function buildCallWarnings(
 
 async function resolveMcpServers(
   option: AcpMcpServersOption | undefined,
-): Promise<JsonRecord[]> {
+) {
   if (option === undefined) return [];
   const list = typeof option === "function" ? await option() : option;
   return list.map((server) => ({
@@ -1725,6 +1727,16 @@ async function resolveMcpServers(
       value: entry.value,
     })),
   }));
+}
+
+// Only consult the installation-built MCP spec, never inherited env or prompt data.
+function hasOwnerDmPins(server: AcpMcpServer, vault: string): boolean {
+  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
+  const user = pins.get("IVA_USER_ID") ?? "";
+  return pins.size === server.env.length && pins.get("IVA_SCOPE_ROLE") === "owner" &&
+    pins.get("IVA_SCOPE_ID") === "owner" && pins.get("IVA_SCOPE_VAULT") === vault &&
+    /^[1-9]\d*$/u.test(user) && pins.get("IVA_CHAT_ID") === user &&
+    !pins.has("IVA_FACTORY_RELAY_URL") && !pins.has("IVA_FACTORY_RELAY_TOKEN");
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -1768,6 +1780,7 @@ async function runAcpTurn(params: {
     : undefined;
 
   let proc: AcpProcess | undefined;
+  let relay: Awaited<ReturnType<typeof startFactoryHandoffRelay>> | undefined;
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -1852,6 +1865,7 @@ async function runAcpTurn(params: {
     });
 
     const triggerAbort = (): void => {
+      void relay?.close();
       if (proc === undefined) return;
       if (acpSessionId !== undefined) {
         proc.notify("session/cancel", { sessionId: acpSessionId });
@@ -1889,6 +1903,18 @@ async function runAcpTurn(params: {
       isDurable && store !== undefined
         ? store.get(normalizedSessionId)
         : undefined;
+
+    if (locked && modelOptions.scope?.role === "owner" && builtins?.ownerFactoryCall) {
+      const targets = mcpServers.filter(s => s.name === "superbot-tools");
+      if (targets.length === 1 && hasOwnerDmPins(targets[0], cwd)) {
+        relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall);
+        if (signal.aborted) throw abortReasonOf(signal);
+        targets[0].env.push(
+          { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
+          { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
+        );
+      }
+    }
 
     const createNewSession = async (): Promise<string> => {
       const newParams: JsonRecord = { cwd, mcpServers };
@@ -2026,6 +2052,7 @@ async function runAcpTurn(params: {
       : undefined;
     const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
 
+    if (relay) await relay.close();
     if (!isDurable && !proc.isExited) {
       await proc
         .request(
@@ -2064,6 +2091,14 @@ async function runAcpTurn(params: {
       },
     });
     controller.close();
+  } catch (error) {
+    // RPC errors and stderr from the child can quote the entire MCP spec.
+    if (relay && error instanceof AntigravityAcpError) {
+      throw new AntigravityAcpError("Antigravity ACP owner turn failed", {
+        code: error.code, authRequired: error.authRequired, retryable: error.isRetryable,
+      });
+    }
+    throw error;
   } finally {
     if (cancelGraceTimer !== undefined) {
       clearTimeout(cancelGraceTimer);
@@ -2072,6 +2107,7 @@ async function runAcpTurn(params: {
       signal.removeEventListener("abort", onAbort);
     }
     try {
+      if (relay) await relay.close();
       await proc?.close();
     } finally {
       releaseLock?.();

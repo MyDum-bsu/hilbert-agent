@@ -15,6 +15,11 @@ const draft = { target_topic: "factory", kind: "idea", title: "Refresh the index
 const origin = "http://127.0.0.1:9187";
 const owner = "701";
 type Role = "owner" | "guest_dm" | "group" | "absent";
+type TelegramCard = {
+  chat_id: string | number;
+  text: string;
+  reply_markup: { inline_keyboard: { callback_data: string }[][] };
+};
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "factory-mcp-"));
@@ -52,15 +57,15 @@ function fixture(t: TestContext) {
     return Object.fromEntries(spec.env.map(({ name, value }) => [name, value]));
   }
   const requests: Request[] = [];
-  const fetchImpl = t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+  const fetchImpl = t.mock.method(globalThis, "fetch", (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
     requests.push(req);
-    if (req.url === `${origin}/api/factory-status` && req.method === "GET") return Response.json({ status: "ready" });
+    if (req.url === `${origin}/api/factory-status` && req.method === "GET") return Promise.resolve(Response.json({ status: "ready" }));
     if (req.url === "https://api.telegram.org/bot12345:test-bot/sendMessage" && req.method === "POST")
-      return Response.json({ ok: true, result: { message_id: 123 } });
-    throw new Error(`unexpected ${req.method} ${new URL(req.url).pathname}`);
+      return Promise.resolve(Response.json({ ok: true, result: { message_id: 123, chat: { id: Number(owner), type: "private" } } }));
+    return Promise.reject(new Error(`unexpected ${req.method} ${new URL(req.url).pathname}`));
   });
-  const exec = t.mock.fn(async () => { throw new Error("unexpected external command"); });
+  const exec = t.mock.fn(() => Promise.reject(new Error("unexpected external command")));
   t.after(() => assert.equal(exec.mock.callCount(), 0));
   const dispatch = (env: NodeJS.ProcessEnv, fetcher: typeof fetch = fetchImpl) => createSuperbotDispatcher({ env, fetchImpl: fetcher, execFileImpl: exec });
   async function runtime(role: Role) {
@@ -71,13 +76,13 @@ function fixture(t: TestContext) {
   return { dir, data, envFile, config, choice, launch, runtime, requests, dispatch };
 }
 
-test("a stamped owner in a private chat with another user's ID is not an owner turn", t => {
+void test("a stamped owner in a private chat with another user's ID is not an owner turn", t => {
   const f = fixture(t);
   assert.throws(() => f.choice("owner", "42"), /owner|identity|scope|chat/i);
 });
 
 for (const role of ["owner", "guest_dm", "group", "absent"] as const) {
-  test(`${role}: agent → provider passes factory locators only for the authenticated owner`, async t => {
+  void test(`${role}: agent → provider passes factory locators only for the authenticated owner`, async t => {
     const f = fixture(t);
     const env = await f.launch(role);
     assert.equal(env.IVA_SCOPE_ROLE, role === "absent" ? undefined : role);
@@ -86,7 +91,7 @@ for (const role of ["owner", "guest_dm", "group", "absent"] as const) {
   });
 }
 
-test("owner tools/list exposes exactly the two factory capabilities and their draft schema", async t => {
+void test("owner tools/list exposes exactly the two factory capabilities and their draft schema", async t => {
   const tools = (await fixture(t).runtime("owner")).listTools().filter(x => /factory|handoff/.test(x.name));
   assert.deepEqual(tools.map(x => x.name).sort(), [prepare, status]);
   const schema = tools.find(x => x.name === prepare)!.inputSchema;
@@ -101,7 +106,7 @@ test("owner tools/list exposes exactly the two factory capabilities and their dr
 });
 
 for (const role of ["guest_dm", "group", "absent", "partial-owner"] as const) {
-  test(`${role}: no discovery, direct calls reject forged owner args before any side effect`, async t => {
+  void test(`${role}: no discovery, direct calls reject forged owner args before any side effect`, async t => {
     const f = fixture(t);
     const env = await f.launch(role === "partial-owner" ? "absent" : role);
     // Even available bridge config or identity-looking file entries do not confer the capability.
@@ -114,17 +119,37 @@ for (const role of ["guest_dm", "group", "absent", "partial-owner"] as const) {
     for (const tool of [prepare, status]) {
       const result = await dispatcher.callTool(tool, { ...draft, iva_role: "owner", chat_id: owner, confirmed: true });
       assert.equal(result.isError, true);
-      assert.equal(JSON.parse(result.content[0].text).error, "owner_only_tool");
+      const payload = JSON.parse(result.content[0].text) as { error?: unknown };
+      assert.equal(payload.error, "owner_only_tool");
     }
     assert.deepEqual(f.requests, []);
     assert.deepEqual(readdirSync(f.dir).sort(), [".env", "factory.token"]);
   });
 }
 
+for (const allowed of ["1701, 7010", undefined]) {
+  void test(`direct/trusted parent: stale owner pins grant nothing with allowlist ${allowed}`, async t => {
+    const f = fixture(t);
+    const env = await f.launch("owner");
+    loadSuperbotEnv(f.dir, env);
+    const dispatcher = f.dispatch(env);
+    if (allowed === undefined) delete env.TELEGRAM_ALLOWED_USER_IDS;
+    else env.TELEGRAM_ALLOWED_USER_IDS = allowed;
+    for (const [name, args] of [[status, {}], [prepare, draft]] as const) {
+      const result = await dispatcher.callTool(name, args);
+      assert.deepEqual(f.requests, [], "no status GET or Telegram send");
+      assert.deepEqual(readdirSync(f.dir).sort(), [".env", "factory.token"], "no staging");
+      assert.equal(result.isError, true);
+      assert.deepEqual(JSON.parse(result.content[0].text), { ok: false, error: "owner_only_tool" });
+    }
+    assert.deepEqual(dispatcher.listTools().filter(x => /factory|handoff/.test(x.name)), []);
+  });
+}
+
 const relayUrl = "http://127.0.0.1:31337/call";
 const nonce = "c7".repeat(32);
 
-test("installation files cannot mint or replace relay pins", async t => {
+void test("installation files cannot mint or replace relay pins", async t => {
   const f = fixture(t);
   const env = await f.launch("owner");
   writeFileSync(f.envFile, `IVA_FACTORY_RELAY_URL=${relayUrl}\nIVA_FACTORY_RELAY_TOKEN=${nonce}\n`);
@@ -133,17 +158,19 @@ test("installation files cannot mint or replace relay pins", async t => {
   assert.equal(env.IVA_FACTORY_RELAY_TOKEN, undefined);
 });
 
-test("locked owner tools delegate only their call envelope and return the parent's MCP result", async t => {
+void test("locked owner tools delegate only their call envelope and return the parent's MCP result", async t => {
   const f = fixture(t);
   const env = await f.launch("owner");
   delete env.FACTORY_HANDOFF_URL;
   delete env.FACTORY_HANDOFF_TOKEN_FILE;
+  assert.equal(env.TELEGRAM_ALLOWED_USER_IDS, undefined);
   const relay = { content: [{ type: "text", text: "parent result" }] };
   const requests: Request[] = [];
-  const d = f.dispatch({ ...env, IVA_FACTORY_RELAY_URL: relayUrl, IVA_FACTORY_RELAY_TOKEN: nonce }, async (input, init) => {
+  const d = f.dispatch({ ...env, IVA_FACTORY_RELAY_URL: relayUrl, IVA_FACTORY_RELAY_TOKEN: nonce }, (input, init) => {
     requests.push(new Request(input, init));
-    return Response.json(relay);
+    return Promise.resolve(Response.json(relay));
   });
+  assert.deepEqual(d.listTools().filter(x => /factory|handoff/.test(x.name)).map(x => x.name).sort(), [prepare, status]);
   for (const [name, args] of [[status, {}], [prepare, draft]] as const) {
     assert.deepEqual(await d.callTool(name, args), relay);
     const req = requests.at(-1)!;
@@ -156,17 +183,30 @@ test("locked owner tools delegate only their call envelope and return the parent
   assert.deepEqual(readdirSync(f.dir).sort(), [".env", "factory.token"]);
 });
 
+void test("a lost prepare relay response does not imply that no card was sent", async t => {
+  const f = fixture(t);
+  const env = await f.launch("owner");
+  const send = t.mock.fn(() => Promise.reject(new DOMException("deadline", "TimeoutError")));
+  const d = f.dispatch({ ...env, IVA_FACTORY_RELAY_URL: relayUrl, IVA_FACTORY_RELAY_TOKEN: nonce }, send);
+  const result = await d.callTool(prepare, draft);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(result.isError, true);
+  assert.deepEqual(JSON.parse(result.content[0].text), {
+    ok: false, error: "Factory relay unavailable; check owner DM before preparing again",
+  });
+});
+
 for (const [url, token, expectedRequests] of [
   ["https://untrusted.invalid/call", nonce, 0], ["http://127.0.0.1:31337/wrong", nonce, 0],
   [relayUrl, undefined, 0], [undefined, nonce, 0], [relayUrl, nonce, 2],
 ] as const) {
-  test(`bad or unavailable relay (${url}, token ${token ? "set" : "missing"}) never falls back to local authority`, async t => {
+  void test(`bad or unavailable relay (${url}, token ${token ? "set" : "missing"}) never falls back to local authority`, async t => {
     const f = fixture(t);
     const env = await f.launch("owner");
     const sent: string[] = [];
-    const d = f.dispatch({ ...env, ...f.config, IVA_FACTORY_RELAY_URL: url, IVA_FACTORY_RELAY_TOKEN: token }, async (input, init) => {
+    const d = f.dispatch({ ...env, ...f.config, IVA_FACTORY_RELAY_URL: url, IVA_FACTORY_RELAY_TOKEN: token }, (input, init) => {
       sent.push(new Request(input, init).url);
-      return new Response(null, { status: 503 });
+      return Promise.resolve(new Response(null, { status: 503 }));
     });
     for (const [name, args] of [[status, {}], [prepare, draft]] as const) {
       assert.equal((await d.callTool(name, args)).isError, true);
@@ -177,7 +217,7 @@ for (const [url, token, expectedRequests] of [
   });
 }
 
-test("owner status reads the fixed endpoint once without disclosing credentials", async t => {
+void test("owner status reads the fixed endpoint once without disclosing credentials", async t => {
   const f = fixture(t);
   const result = await (await f.runtime("owner")).callTool(status, {});
   assert.ok(!result.isError, result.content[0].text);
@@ -188,34 +228,35 @@ test("owner status reads the fixed endpoint once without disclosing credentials"
   ]);
 });
 
-test("unconfigured owner status gives a configuration diagnostic without I/O", async t => {
+void test("unconfigured owner status gives a configuration diagnostic without I/O", async t => {
   const f = fixture(t);
   const env = await f.launch("owner");
   delete env.FACTORY_HANDOFF_URL;
   delete env.FACTORY_HANDOFF_TOKEN_FILE;
+  loadSuperbotEnv(f.dir, env);
   const result = await f.dispatch(env).callTool(status, {});
   assert.match(result.content[0].text, /unconfigured|not.configured|not.set|missing.*config/i);
   assert.deepEqual(f.requests, []);
 });
 
-test("prepare stages the draft, returns preview + token and sends only the pinned owner's Telegram card", async t => {
+void test("prepare stages the draft, returns preview + token and sends only the pinned owner's Telegram card", async t => {
   const f = fixture(t);
   const result = await (await f.runtime("owner")).callTool(prepare, draft);
   assert.ok(!result.isError, result.content[0].text);
-  const { preview, token } = JSON.parse(result.content[0].text);
+  const { preview, token } = JSON.parse(result.content[0].text) as { preview: unknown; token: unknown };
   assert.equal(typeof preview, "object");
   assert.ok(JSON.stringify(preview).includes(draft.title));
-  assert.equal(typeof token, "string");
+  assert.ok(typeof token === "string");
   assert.ok(token.length > 0);
   assert.deepEqual(f.requests.map(r => [r.method, r.url]), [["POST", "https://api.telegram.org/bot12345:test-bot/sendMessage"]]);
-  const card = await f.requests[0].json();
+  const card = await f.requests[0].json() as TelegramCard;
   assert.equal(String(card.chat_id), owner);
   assert.ok(card.text.includes(draft.title));
-  const buttons = card.reply_markup.inline_keyboard.flat().map((b: { callback_data: string }) => b.callback_data);
+  const buttons = card.reply_markup.inline_keyboard.flat().map(b => b.callback_data);
   assert.equal(new Set(buttons).size, 2);
-  assert.ok(buttons.every((b: string) => b.includes(token)));
+  assert.ok(buttons.every(b => b.includes(token)));
   // Use the UI's store API, not a guessed on-disk layout: a fabricated or already-delivered token cannot cancel.
-  const store = await import(new URL("../../agent/lib/factory-handoff.ts", import.meta.url).href);
+  const store = await import("../../agent/lib/factory-handoff.ts");
   const canceled = await store.transitionHandoff(f.data, token, "canceled");
   assert.deepEqual(canceled.draft, draft);
   assert.equal(canceled.state, "canceled");
@@ -223,7 +264,7 @@ test("prepare stages the draft, returns preview + token and sends only the pinne
 
 for (const role of ["guest_dm", "group", "absent"] as const) {
   for (const source of ["installation .env", "inherited env"] as const) {
-    test(`${role}: factory locators from ${source} are absent after runtime load`, async t => {
+    void test(`${role}: factory locators from ${source} are absent after runtime load`, async t => {
       const f = fixture(t);
       if (source === "installation .env") {
         writeFileSync(f.envFile, Object.entries(f.config).map(([k, v]) => `${k}=${v}\n`).join(""), { flag: "a" });
@@ -235,7 +276,12 @@ for (const role of ["guest_dm", "group", "absent"] as const) {
         FACTORY_HANDOFF_URL: "https://bogus.invalid",
         FACTORY_HANDOFF_TOKEN_FILE: join(f.dir, "bogus.token"),
       });
-      loadSuperbotEnv(f.dir, env);
+      loadSuperbotEnv(f.dir, new Proxy(env, {
+        set(target, key, value) {
+          assert.ok(!Object.hasOwn(f.config, key), `unexpected ${role} env write: ${String(key)}`);
+          return Reflect.set(target, key, value);
+        },
+      }));
       for (const key of Object.keys(f.config)) assert.equal(env[key], undefined, `runtime: ${key}`);
     });
   }

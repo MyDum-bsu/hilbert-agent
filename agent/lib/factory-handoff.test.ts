@@ -3,52 +3,26 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import {
+import fs, {
   chmod,
   link,
+  mkdir,
   mkdtemp,
   readFile,
   rm,
   stat,
+  utimes,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { format } from "node:util";
+import type { Draft, Handoff, transitionHandoff } from "./factory-handoff.ts";
 
-type Draft = {
-  target_topic: string;
-  kind: "idea" | "spec_draft" | "context_note" | "cto_brief";
-  title: string;
-  summary: string;
-  body: string;
-  source_refs?: string[];
-};
-type Decision = "confirmed" | "canceled";
-type Handoff<S extends Decision | "pending" | "expired"> = {
-  token: string;
-  state: S;
-  draft: Draft;
-  expiresAt: number; // Unix milliseconds; exclusive
-};
-interface FactoryHandoff {
-  stageHandoff(dir: string, draft: Draft): Promise<Handoff<"pending">>;
-  transitionHandoff<S extends Decision>(
-    dir: string,
-    token: string,
-    next: S,
-  ): Promise<Handoff<S>>;
-  deliverConfirmedHandoff(
-    record: Handoff<"confirmed">,
-    env?: NodeJS.ProcessEnv,
-    fetchImpl?: typeof fetch,
-  ): Promise<unknown>;
-  fetchFactoryStatus(
-    env?: NodeJS.ProcessEnv,
-    fetchImpl?: typeof fetch,
-  ): Promise<unknown>;
-}
+type Decision = Parameters<typeof transitionHandoff>[2];
+const preview = { chatId: "1234", messageId: 42 };
 
 const source = new URL("./factory-handoff.ts", import.meta.url);
 const draft: Draft = {
@@ -73,12 +47,12 @@ function contender(t: TestContext, dir: string, token: string, next: Decision) {
       "--input-type=module",
       "-e",
       `
-    const [url, dir, token, next] = process.argv.slice(1);
+    const [url, dir, token, next, pin] = process.argv.slice(1);
     const { transitionHandoff } = await import(url);
     process.stdout.write('ready');
     for await (const _ of process.stdin) break;
     try {
-      const record = await transitionHandoff(dir, token, next);
+      const record = await transitionHandoff(dir, token, next, JSON.parse(pin));
       process.exitCode = record.state === next && record.token === token ? 0 : 2;
     } catch { process.exitCode = 1; }
   `,
@@ -86,6 +60,7 @@ function contender(t: TestContext, dir: string, token: string, next: Decision) {
       dir,
       token,
       next,
+      JSON.stringify(preview),
     ],
     { stdio: ["pipe", "pipe", "inherit"], timeout: 8000 },
   );
@@ -109,7 +84,9 @@ void test("factory handoff store and loopback client", async (t) => {
     existsSync(source),
     "missing planned module: agent/lib/factory-handoff.ts",
   );
-  const api: FactoryHandoff = await import(source.href);
+  const api = await import("./factory-handoff.ts");
+  const bindCard = (dir: string, token: string) =>
+    api.bindHandoffPreview(dir, token, preview.chatId, preview.messageId);
 
   await t.test(
     "only the exact pending token can make one terminal transition; updates replace a private JSON snapshot",
@@ -135,6 +112,7 @@ void test("factory handoff store and loopback client", async (t) => {
           expiresAt: Date.now() + 15 * 60_000,
         });
         assert.equal((await stat(file)).mode & 0o7777, 0o600);
+        await bindCard(dir, pending.token);
         const before = await readFile(file, "utf8");
         const staged = JSON.stringify(JSON.parse(before));
         assert.ok(staged.includes(JSON.stringify(pending.token)));
@@ -145,14 +123,15 @@ void test("factory handoff store and loopback client", async (t) => {
             dir,
             `hf_${randomBytes(16).toString("hex")}`,
             next,
+            preview,
           ),
         );
         t.mock.timers.setTime(pending.expiresAt - 1);
         await assert.rejects(() =>
-          api.transitionHandoff(dir, `sub/../${pending.token}`, next),
+          api.transitionHandoff(dir, `sub/../${pending.token}`, next, preview),
         );
-        const record = await api.transitionHandoff(dir, pending.token, next);
-        assert.deepEqual(record, { ...pending, state: next });
+        const record = await api.transitionHandoff(dir, pending.token, next, preview);
+        assert.deepEqual(record, { ...pending, preview, state: next });
         assert.equal(
           await readFile(snapshot, "utf8"),
           before,
@@ -163,9 +142,115 @@ void test("factory handoff store and loopback client", async (t) => {
         assert.ok(after.includes(JSON.stringify(next)));
         for (const replay of ["confirmed", "canceled"] as const) {
           await assert.rejects(() =>
-            api.transitionHandoff(dir, pending.token, replay),
+            api.transitionHandoff(dir, pending.token, replay, preview),
           );
         }
+      }
+    },
+  );
+
+  await t.test(
+    "first use creates the missing data directory and a private snapshot",
+    async (t) => {
+      const dir = join(await tempDir(t), "new", "data");
+      const pending = await api.stageHandoff(dir, draft);
+      const file = join(dir, "pending-handoffs.json");
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [pending]);
+      assert.equal((await stat(file)).mode & 0o7777, 0o600);
+    },
+  );
+
+  await t.test("an unbound draft can be cleaned up but cannot be confirmed", async (t) => {
+    const dir = await tempDir(t);
+    const { token } = await api.stageHandoff(dir, draft);
+    await assert.rejects(api.transitionHandoff(dir, token, "confirmed"));
+    for (const next of ["confirmed", "canceled"] as const) {
+      await assert.rejects(api.transitionHandoff(dir, token, next, preview));
+    }
+    assert.equal((await api.transitionHandoff(dir, token, "canceled")).state, "canceled");
+  });
+
+  await t.test("confirmation requires the actual bound chat and message", async (t) => {
+    const dir = await tempDir(t);
+    const { token } = await api.stageHandoff(dir, draft);
+    await bindCard(dir, token);
+    await assert.rejects(api.transitionHandoff(dir, token, "confirmed"));
+    for (const next of ["confirmed", "canceled"] as const) {
+      for (const wrong of [{ ...preview, chatId: "5678" }, { ...preview, messageId: 43 }]) {
+        await assert.rejects(api.transitionHandoff(dir, token, next, wrong));
+      }
+    }
+    assert.equal((await api.transitionHandoff(dir, token, "confirmed", preview)).state, "confirmed");
+  });
+
+  await t.test("even an old lock is never taken over", async (t) => {
+    const dir = await tempDir(t);
+    const pending = await api.stageHandoff(dir, draft);
+    const file = join(dir, "pending-handoffs.json");
+    const bound = await bindCard(dir, pending.token);
+    const lock = `${file}.lock`;
+    for (const legacyDirectory of [false, true]) {
+      if (legacyDirectory) await mkdir(lock);
+      else await writeFile(lock, "", { flag: "wx" });
+      await utimes(lock, new Date(0), new Date(0));
+      await assert.rejects(
+        () => api.transitionHandoff(dir, pending.token, "confirmed", preview),
+        /busy/,
+      );
+      assert.ok(existsSync(lock));
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [bound]);
+      await rm(lock, { recursive: true });
+    }
+  });
+
+  await t.test(
+    "corrupt snapshots and filesystem failures reject without exposing drafts or paths",
+    async (t) => {
+      const dir = await tempDir(t);
+      const file = join(dir, "pending-handoffs.json");
+      const unavailable = {
+        name: "Error",
+        message: "Handoff store unavailable",
+      };
+      for (const contents of [
+        draft.body,
+        JSON.stringify([{ [draft.body]: true }]),
+      ]) {
+        await writeFile(file, contents);
+        await assert.rejects(() => api.stageHandoff(dir, draft), unavailable);
+        assert.equal(await readFile(file, "utf8"), contents);
+      }
+      await assert.rejects(
+        () => api.stageHandoff(join(file, "data"), draft),
+        unavailable,
+      );
+    },
+  );
+
+  await t.test(
+    "a failed atomic publish never grants a confirmed handoff",
+    async (t) => {
+      const dir = await tempDir(t);
+      const pending = await api.stageHandoff(dir, draft);
+      const file = join(dir, "pending-handoffs.json");
+      const bound = await bindCard(dir, pending.token);
+      const rename = t.mock.method(fs, "rename", () =>
+        Promise.reject(new Error(`Cannot publish ${file}`)),
+      );
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          () => api.transitionHandoff(dir, pending.token, "confirmed", preview),
+          {
+            name: "Error",
+            message: "Handoff store unavailable",
+          },
+        );
+        assert.equal(rename.mock.callCount(), 1);
+        assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [bound]);
+      } finally {
+        rename.mock.restore();
+        syncBuiltinESMExports();
       }
     },
   );
@@ -175,6 +260,7 @@ void test("factory handoff store and loopback client", async (t) => {
     async (t) => {
       const dir = await tempDir(t);
       const { token } = await api.stageHandoff(dir, draft);
+      await bindCard(dir, token);
       const workers = (["confirmed", "canceled"] as const).map((s) =>
         contender(t, dir, token, s),
       );
@@ -185,7 +271,7 @@ void test("factory handoff store and loopback client", async (t) => {
         [0, 1],
       );
       await assert.rejects(() =>
-        api.transitionHandoff(dir, token, "confirmed"),
+        api.transitionHandoff(dir, token, "confirmed", preview),
       );
     },
   );
@@ -197,11 +283,12 @@ void test("factory handoff store and loopback client", async (t) => {
       for (const next of ["confirmed", "canceled"] as const) {
         const dir = await tempDir(t);
         const pending = await api.stageHandoff(dir, draft);
+        await bindCard(dir, pending.token);
         t.mock.timers.setTime(pending.expiresAt);
         await assert.rejects(() =>
-          api.transitionHandoff(dir, pending.token, next),
+          api.transitionHandoff(dir, pending.token, next, preview),
         );
-        const stored = JSON.parse(
+        const stored: unknown = JSON.parse(
           await readFile(join(dir, "pending-handoffs.json"), "utf8"),
         );
         assert.ok(JSON.stringify(stored).includes('"expired"'));
@@ -225,10 +312,12 @@ void test("factory handoff store and loopback client", async (t) => {
     const input = { ...draft, source_refs: ["notes/index"] };
     const pending = await api.stageHandoff(dir, input);
     assert.deepEqual(pending.draft, input);
+    await bindCard(dir, pending.token);
     const confirmed = await api.transitionHandoff(
       dir,
       pending.token,
       "confirmed",
+      preview,
     );
     const deliver = (f: typeof fetch) =>
       api.deliverConfirmedHandoff(confirmed, env, f);
@@ -236,9 +325,12 @@ void test("factory handoff store and loopback client", async (t) => {
     return { env, file, secret, rotate, input, confirmed, deliver, status };
   }
 
-  await t.test("non-confirmed states cannot send a request", async (t) => {
+  await t.test("only bound confirmed rows can send a request", async (t) => {
     const { env, confirmed } = await client(t);
-    const network = t.mock.fn(async () => Response.json({ ok: true }));
+    const network = t.mock.fn(() => Promise.resolve(Response.json({ ok: true })));
+    const unbound = { ...confirmed };
+    delete unbound.preview;
+    await assert.rejects(api.deliverConfirmedHandoff(unbound, env, network));
     for (const state of ["pending", "canceled", "expired"] as const) {
       const invalid = {
         ...confirmed,
@@ -255,12 +347,19 @@ void test("factory handoff store and loopback client", async (t) => {
     "fixed IPv4 and IPv6 routes use the current bearer and confirmed payload",
     async (t) => {
       const c = await client(t);
-      for (const origin of [c.env.FACTORY_HANDOFF_URL, "http://[::1]:9187"]) {
+      for (const origin of [
+        c.env.FACTORY_HANDOFF_URL,
+        "http://[::1]:9187",
+        "http://127.0.0.1:80",
+        "http://[::1]:42317",
+        "http://127.0.0.1:1",
+        "http://[::1]:65535",
+      ]) {
         c.env.FACTORY_HANDOFF_URL = origin;
         const requests: Request[] = [];
-        const network: typeof fetch = async (input, init) => {
+        const network: typeof fetch = (input, init) => {
           requests.push(new Request(input, init));
-          return Response.json({ ok: true });
+          return Promise.resolve(Response.json({ ok: true }));
         };
         const postSecret = await c.rotate();
         await c.deliver(network);
@@ -269,8 +368,8 @@ void test("factory handoff store and loopback client", async (t) => {
         assert.deepEqual(
           requests.map((r) => [r.method, r.url]),
           [
-            ["POST", `${origin}/api/hilbert-handoff`],
-            ["GET", `${origin}/api/factory-status`],
+            ["POST", new URL("/api/hilbert-handoff", origin).href],
+            ["GET", new URL("/api/factory-status", origin).href],
           ],
         );
         assert.deepEqual(await requests[0].json(), {
@@ -284,7 +383,7 @@ void test("factory handoff store and loopback client", async (t) => {
             r.headers.get("authorization") === `Bearer ${expected}`,
             "wrong bearer",
           );
-          assert.notEqual(r.redirect, "follow");
+          assert.equal(r.redirect, "error");
         }
       }
     },
@@ -294,13 +393,14 @@ void test("factory handoff store and loopback client", async (t) => {
     "invalid endpoint or token file fails before fetch",
     async (t) => {
       const c = await client(t);
-      const network = t.mock.fn(async () => Response.json({ ok: true }));
+      const network = t.mock.fn(() => Promise.resolve(Response.json({ ok: true })));
       const denied = async () => {
         for (const send of [c.deliver, c.status])
           await assert.rejects(() => send(network));
         assert.equal(network.mock.callCount(), 0);
       };
       const origin = c.env.FACTORY_HANDOFF_URL;
+      const loopbackHex = Buffer.from([127, 0, 0, 1]).toString("hex");
       for (const url of [
         "https://127.0.0.1:9187",
         "http://localhost:9187",
@@ -308,6 +408,13 @@ void test("factory handoff store and loopback client", async (t) => {
         "http://outside.invalid:9187",
         "http://user:pass@127.0.0.1:9187",
         "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://[::1]:65536",
+        "http://127.0.0.1:+80",
+        "http://127.0.0.1:8e1",
+        `http://0x${loopbackHex}:80`,
+        origin + "\n",
+        origin + "/",
         origin + "/other",
         origin + "?route=other",
         origin + "#other",
@@ -336,22 +443,31 @@ void test("factory handoff store and loopback client", async (t) => {
         );
       }
       for (const send of [c.deliver, c.status]) {
-        await send(async () => Response.json({ ok: true }));
-        const redirect = t.mock.fn(async () =>
-          Response.redirect("https://outside.invalid/", 307),
+        await send(() => Promise.resolve(Response.json({ ok: true })));
+        const redirect = t.mock.fn(() =>
+          Promise.resolve(Response.redirect("https://outside.invalid/", 307)),
         );
         await assert.rejects(() => send(redirect));
         assert.equal(redirect.mock.callCount(), 1);
       }
+      // An HTTP 200 is still untrusted, even when an echo is JSON-escaped.
+      const escaped = `\\u${c.secret.charCodeAt(0).toString(16).padStart(4, "0")}${c.secret.slice(1)}`;
+      for (const json of [
+        `{"nested":[{"auth":"Bearer ${escaped}"}]}`,
+        `{"${escaped}":true}`,
+      ]) {
+        await assert.rejects(() => c.status(() => Promise.resolve(new Response(json))), {
+          name: "Error",
+          message: "Factory handoff request failed",
+        });
+      }
       for (const respond of [
-        () => new Response(c.secret, { status: 503 }),
-        () => {
-          throw new Error(`upstream echoed ${c.secret}`);
-        },
+        () => Promise.resolve(new Response(c.secret, { status: 503 })),
+        () => Promise.reject(new Error(`upstream echoed ${c.secret}`)),
       ]) {
         for (const send of [c.deliver, c.status]) {
           await assert.rejects(
-            () => send(async () => respond()),
+            () => send(respond),
             (err: unknown) => {
               assert.ok(
                 !format(err).includes(c.secret),
@@ -388,7 +504,7 @@ void test("factory handoff store and loopback client", async (t) => {
         const { signal } = new Request(input, init);
         started(signal);
         return new Promise((_resolve, reject) =>
-          signal.addEventListener("abort", () => reject(signal.reason), {
+          signal.addEventListener("abort", () => reject(signal.reason as Error), {
             once: true,
           }),
         );

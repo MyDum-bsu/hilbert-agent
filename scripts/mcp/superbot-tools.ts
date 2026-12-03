@@ -38,6 +38,7 @@ import { isRecord } from "../../packages/guards/index.ts";
 import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-picker.ts";
 import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
+import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -114,9 +115,10 @@ export function loadEnvFileInto(
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
     // Files supply installation settings, never missing turn identity or routing pins.
-    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED)$/u.test(key)) continue;
+    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
+    if ((key === "FACTORY_HANDOFF_URL" || key === "FACTORY_HANDOFF_TOKEN_FILE") && targetEnv.IVA_SCOPE_ROLE !== "owner") continue;
     targetEnv[key] = value;
     loaded += 1;
   }
@@ -133,6 +135,12 @@ export function loadSuperbotEnv(
   const geminiEnvFile = targetEnv.GEMINI_API_ENV_FILE?.trim();
   if (geminiEnvFile) {
     loadEnvFileInto(geminiEnvFile, targetEnv);
+  }
+  if (!factoryOwnerChat(targetEnv)) {
+    delete targetEnv.FACTORY_HANDOFF_URL;
+    delete targetEnv.FACTORY_HANDOFF_TOKEN_FILE;
+    delete targetEnv.IVA_FACTORY_RELAY_URL;
+    delete targetEnv.IVA_FACTORY_RELAY_TOKEN;
   }
 }
 
@@ -1505,6 +1513,109 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+const FACTORY_PREPARE = "prepare_factory_handoff";
+const FACTORY_STATUS = "read_factory_status";
+const factoryTools: readonly McpToolDefinition[] = [
+  {
+    name: FACTORY_PREPARE,
+    description: "Stage a factory draft and send the owner a confirmation card. Does not submit it.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        target_topic: { type: "string" },
+        kind: { type: "string", enum: ["idea", "spec_draft", "context_note", "cto_brief"] },
+        title: { type: "string" }, summary: { type: "string" }, body: { type: "string" },
+        source_refs: { type: "array", items: { type: "string" } },
+      },
+      required: ["target_topic", "kind", "title", "summary", "body"],
+    },
+  },
+  {
+    name: FACTORY_STATUS,
+    description: "Read a bounded status snapshot from the configured factory.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+];
+
+function usesFactoryRelay(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_FACTORY_RELAY_URL !== undefined || env.IVA_FACTORY_RELAY_TOKEN !== undefined;
+}
+
+function factoryOwnerChat(env: NodeJS.ProcessEnv): string | undefined {
+  const chat = env.IVA_CHAT_ID;
+  return env.IVA_SCOPE_ROLE === "owner" && env.IVA_SCOPE_ID === "owner" &&
+    !!env.IVA_SCOPE_VAULT && env.IVA_SCOPE_VAULT === env.ASSISTANT_VAULT_DIR &&
+    chat && /^[1-9]\d*$/u.test(chat) && chat === env.IVA_USER_ID &&
+    // The locked child only delegates; its trusted parent owns the installer allowlist.
+    (usesFactoryRelay(env) || allowedTelegramUsers(env).has(chat)) ? chat : undefined;
+}
+
+function isToolResult(value: unknown): value is McpToolResult {
+  return isRecord(value) && Object.keys(value).every(k => k === "content" || k === "isError") &&
+    Array.isArray(value.content) && value.content.length > 0 && value.content.every(item =>
+      isRecord(item) && Object.keys(item).length === 2 && item.type === "text" && typeof item.text === "string") &&
+    (value.isError === undefined || typeof value.isError === "boolean");
+}
+
+async function relayFactoryCall(name: string, args: unknown, { env, fetchImpl }: ProxyDeps): Promise<McpToolResult> {
+  const url = env.IVA_FACTORY_RELAY_URL ?? "";
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/call$/u.exec(url)?.[1];
+  const token = env.IVA_FACTORY_RELAY_TOKEN ?? "";
+  if (!port || Number(port) > 65535 || !/^[0-9a-f]{64}$/u.test(token)) return errResult("Factory relay unavailable");
+  const unavailable = () => errResult(name === FACTORY_PREPARE
+    ? "Factory relay unavailable; check owner DM before preparing again"
+    : "Factory relay unavailable");
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }), redirect: "error", signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok || response.redirected || !response.body) {
+      await response.body?.cancel();
+      return unavailable();
+    }
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (bytes > 64 * 1024) return unavailable();
+      chunks.push(chunk);
+    }
+    const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return isToolResult(result) ? result : unavailable();
+  } catch {
+    return unavailable(); // No diagnostics from transport, no local fallback.
+  }
+}
+
+async function handleFactory(name: string, rawArgs: unknown, deps: ProxyDeps, statusFetchImpl?: typeof fetch): Promise<McpToolResult> {
+  const { env, fetchImpl } = deps;
+  const ownerChatId = factoryOwnerChat(env);
+  if (!ownerChatId) return errResult("owner_only_tool");
+  const args = rawArgs === undefined ? {} : rawArgs;
+  if (!isRecord(args) || (name === FACTORY_STATUS && Object.keys(args).length))
+    return errResult("Invalid factory arguments");
+  if (usesFactoryRelay(env)) return relayFactoryCall(name, args, deps);
+  if (!env.FACTORY_HANDOFF_URL || !env.FACTORY_HANDOFF_TOKEN_FILE) return errResult("Factory handoff not configured");
+
+  const { fetchFactoryStatus, stageHandoff, transitionHandoff } = await import("../../agent/lib/factory-handoff.ts");
+  if (name === FACTORY_STATUS) return okResult({ status: await fetchFactoryStatus(env, statusFetchImpl) });
+  if (!env.TELEGRAM_BOT_TOKEN) return errResult("Telegram preview not configured");
+  // Poller UI is trusted parent/unlocked code, outside the locked child's grants.
+  const { sendFactoryHandoffPreview } = await import("../poller/factory-handoff-ui.ts");
+  const dir = resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+  const record = await stageHandoff(dir, args);
+  try {
+    await sendFactoryHandoffPreview(dir, record, { env, ownerChatId, fetchImpl });
+  } catch {
+    // A send or a bind may have failed. Never leave this card actionable or retry the send.
+    await transitionHandoff(dir, record.token, "canceled");
+    return errResult("Factory preview could not be verified");
+  }
+  const { target_topic, kind, title, summary } = record.draft;
+  return okResult({ token: record.token, preview: { target_topic, kind, title, summary } });
+}
+
 const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => [
   {
     name: "query_second_brain",
@@ -1555,15 +1666,20 @@ export function createSuperbotDispatcher(
 
   return {
     listTools(): readonly McpToolDefinition[] {
-      return isSecondBrainEnabled(env) && (env.IVA_SCOPE_ROLE === "owner" || isScopedRole(env))
-        ? [...BASE_TOOLS, ...secondBrainTools(env.IVA_SCOPE_ROLE === "owner")]
-        : [...BASE_TOOLS];
+      const tools = [...BASE_TOOLS];
+      if (isSecondBrainEnabled(env) && (env.IVA_SCOPE_ROLE === "owner" || isScopedRole(env)))
+        tools.push(...secondBrainTools(env.IVA_SCOPE_ROLE === "owner"));
+      if (factoryOwnerChat(env)) tools.push(...factoryTools);
+      return tools;
     },
 
     async callTool(name: string, rawArgs: unknown): Promise<McpToolResult> {
       const args = isRecord(rawArgs) ? rawArgs : {};
       try {
         switch (name) {
+          case FACTORY_PREPARE:
+          case FACTORY_STATUS:
+            return await handleFactory(name, rawArgs, { env, fetchImpl }, deps.fetchImpl);
           case "send_voice_reply": {
             const scratchDir = getScratchDir(env, deps.scratchDir);
             return await handleSendVoiceReply(args, { env, fetchImpl, execFileImpl, scratchDir });
@@ -1739,5 +1855,6 @@ export async function runStdioServer(): Promise<void> {
 }
 
 if (isExecutedAsMain(import.meta.url)) {
-  await runStdioServer();
+  // Keep the module synchronously loadable by the compiled Eve parent's createRequire.
+  void runStdioServer().catch(() => { process.exitCode = 1; });
 }

@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
-import type { IvaToolsDispatcher } from "../../scripts/iva-acp-tools-mcp.ts";
 
-type Relay = { url: string; token: string; close(): Promise<void> };
-type Start = (callTool: IvaToolsDispatcher["callTool"]) => Promise<Relay>;
 const source = new URL("./factory-handoff-relay.ts", import.meta.url);
 
 void test("one turn's capability delegates only prepare and status to its pinned dispatcher", { timeout: 8000 }, async (t) => {
   assert.ok(existsSync(source), "missing planned parent broker: agent/lib/factory-handoff-relay.ts");
-  const { startFactoryHandoffRelay: start }: { startFactoryHandoffRelay: Start } = await import(source.href);
+  const { startFactoryHandoffRelay: start } = await import("./factory-handoff-relay.ts");
   const calls: unknown[] = [];
   const result = { content: [{ type: "text", text: "prepared" }] } as const;
   const secret = "test-only-parent-credential";
@@ -21,13 +21,13 @@ void test("one turn's capability delegates only prepare and status to its pinned
     t.mock.method(console, key, (...args: unknown[]) => logs.push(args.join(" ")));
   }
   let fail = false;
-  const relay = await start(async (name, args) => {
+  const relay = await start((name, args) => {
     calls.push([name, args]);
-    if (fail) throw new Error(secret);
-    return result;
+    if (fail) return Promise.reject(new Error(secret));
+    return Promise.resolve(result);
   });
   t.after(() => relay.close());
-  const other = await start(async () => assert.fail("wrong turn's dispatcher"));
+  const other = await start(() => Promise.resolve().then(() => assert.fail("wrong turn's dispatcher")));
   t.after(() => other.close());
   assert.match(relay.url, /^http:\/\/127\.0\.0\.1:[1-9]\d*\/call$/u);
   assert.notEqual(other.url, relay.url);
@@ -76,4 +76,29 @@ void test("one turn's capability delegates only prepare and status to its pinned
   } finally {
     socket.destroy();
   }
+});
+
+void test("relay and direct stage accept a 64 KiB prepare envelope but not one byte more", async (t) => {
+  const { startFactoryHandoffRelay } = await import("./factory-handoff-relay.ts");
+  const { stageHandoff } = await import("./factory-handoff.ts");
+  const dir = await mkdtemp(join(tmpdir(), "factory-handoff-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const relay = await startFactoryHandoffRelay(() => Promise.resolve({ content: [{ type: "text", text: "ok" }] }));
+  t.after(() => relay.close());
+
+  const draft = {
+    target_topic: "CTO", kind: "idea", title: "Note", summary: "",
+    body: "界".repeat(16_384), source_refs: Array.from({ length: 10 }, () => "界".repeat(512)),
+  };
+  const envelope = () => JSON.stringify({ name: "prepare_factory_handoff", arguments: draft });
+  const post = () => fetch(relay.url, {
+    method: "POST", headers: { authorization: `Bearer ${relay.token}`, "content-type": "application/json" }, body: envelope(),
+  });
+  draft.summary = "x".repeat(64 * 1024 - Buffer.byteLength(envelope()));
+  assert.equal((await post()).status, 200);
+  assert.deepEqual((await stageHandoff(dir, draft)).draft, draft);
+
+  draft.summary += "x";
+  assert.equal((await post()).status, 413);
+  await assert.rejects(stageHandoff(dir, draft), /Invalid handoff draft/u);
 });

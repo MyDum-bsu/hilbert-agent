@@ -37,6 +37,8 @@ function extractTurnChatContext(
   const scope = instructionScope(ctx ?? undefined, resolveVaultToolRoot());
   if (!scope || typeof attrs?.user_id !== "string" || typeof attrs.chat_id !== "string")
     throw new Error("Invalid authenticated Telegram scope for this turn");
+  if (scope.role === "owner" && attrs.chat_id !== attrs.user_id)
+    throw new Error("Authenticated owner chat must match the Telegram user ID");
   const chatId =
     typeof attrs.chat_id === "string" && attrs.chat_id.trim()
       ? attrs.chat_id.trim()

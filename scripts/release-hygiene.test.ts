@@ -1,0 +1,325 @@
+/* eslint-disable @typescript-eslint/no-floating-promises -- node:test owns registrations. */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { isIP } from "node:net";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const tracked = new Set(
+  execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" })
+    .split("\0")
+    .filter(Boolean),
+);
+const text = (path: string) => readFileSync(join(root, path), "utf8");
+
+// Never include source text, captured values, or a JSON parser's input excerpt in TAP.
+function report(locations: string[]) {
+  if (locations.length) assert.fail([...new Set(locations)].join("\n"));
+}
+
+const idContext =
+  /(?:\b(?:[a-z_]*(?:chat|user|group|owner|admin|telegram)[ _-]?ids?|tg|chat|from|user|owner|chat_id|TELEGRAM_ALLOWLIST)\b["'`]?\s*(?:[=:|]|\bis\b)\s*|\btg:\/\/user\?id=|\bt\.me\/c\/)([\s["'`]*(?:(?:<[^>\s]+>|\$\{[\w]+\})[\s,"'`]+)*-?\d+(?:[\s,"'`]+-?\d+)*)/gi;
+const keyShape =
+  /(?<![\w-])(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|github_pat_[\w]{20,}|AIza[\w-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abprs]-[\w-]{10,}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+)|(?:bot)?\d{5,16}:[\w-]{20,}/g;
+const secretField =
+  /\b(?:[a-z\d_]*(?:api[_-]?key|api[_-]?hash|(?:access|bot|auth|secret|refresh)[_-]?token|_token|_bearer)|token|bearer)["'`]?\s*(?:[:=]|\?\?|\|\|)\s*["'`]?([\w+/:.=~-]+)/gi;
+
+function demoId(raw: string) {
+  const id = raw.replace(/^-100(?=\d)|^-/, "");
+  return (
+    (raw.startsWith("-100") && id.length <= 3) ||
+    /^(?:(\d)\1\1)+$/.test(id) ||
+    /^(\d)\1+$/.test(id) ||
+    "01234567890123456789".includes(id) ||
+    "98765432109876543210".includes(id)
+  );
+}
+
+// Excuse a value, never a whole fixture, comment, example file, or line. In
+// particular, a placeholder followed by a second live list entry is still red.
+function demoKey(value: string, fixture: boolean) {
+  if (
+    /^(?:[\w-]*\.\.\.|(?:[\w-]+-)?your-[a-z-]+|(?:change|replace)[_-]?me|placeholder|redacted)$/i.test(
+      value,
+    )
+  )
+    return true;
+  // Keyless adapters still have to satisfy an SDK's required apiKey field.
+  if (/^(?:[a-z]+-subscription|codex-local-auth)$/.test(value)) return true;
+  if (!fixture) return false;
+  const body = value.replace(/^(?:bot)?\d+:/, "");
+  if (
+    /^(.{1,16})\1{2,}$/.test(body) ||
+    /^(?:refresh|token)-\d{1,3}$/i.test(body)
+  )
+    return true;
+  // Human-readable dummy credentials and generated sequence probes, not
+  // arbitrary opaque strings just because the *file* or key says "test".
+  return (
+    /^[a-z]+(?:[-_][a-z]+)+(?:[-_]?(?:\d|123456))?$/i.test(body) &&
+    /(?:^|[-_])(?:dummy|fake|test|fixture|sentinel|key|secret|token|bearer|refresh|access|stale|smoke|mock)(?:[-_]|$)/i.test(
+      body,
+    )
+  );
+}
+
+function privateIP(ip: string) {
+  const family = isIP(ip);
+  if (family === 6) return /^(?:f[cd]|fe[89ab])/i.test(ip);
+  if (family !== 4) return false;
+  const [a, b] = ip.split(".").map(Number);
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254)
+  );
+}
+
+const dnsSuffix = /\.(?:local|lan|internal|corp|home\.arpa|ts\.net)$/i;
+function privateHost(host: string) {
+  if (
+    /^(?:localhost|example|host|hostname|server|your[-_][a-z_-]+)$/i.test(host)
+  )
+    return false;
+  return dnsSuffix.test(host) || !host.includes(".");
+}
+
+function sensitive(line: string, path: string): boolean {
+  const fixture =
+    /(?:\.test\.|\/test_|\/(?:__tests__|fixtures|tests|smoke)\/)/.test(path);
+  const doc = /\.(?:md|txt|rst|html?)$/i.test(path);
+  for (const m of line.matchAll(idContext)) {
+    for (const [id] of m[1].matchAll(/-?\d{5,16}(?!\d)/g))
+      if (!demoId(id)) return true;
+  }
+  for (const [id] of line.matchAll(/(?<!\w)-100\d{8,13}\b/g))
+    if (!demoId(id)) return true;
+
+  for (const [ip] of line.matchAll(
+    /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi,
+  )) {
+    if (!privateIP(ip) || ip === "169.254.169.254") continue; // well-known cloud metadata endpoint
+    if (/\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`)) continue;
+    return true;
+  }
+  // A short SSH alias can leak even without a DNS suffix (including in a
+  // nullish-coalescing default). Do not mistake JS member access for DNS.
+  for (const m of line.matchAll(
+    /(?:\b[A-Z_]*HOST(?:NAME)?["']?\s*(?:[:=]|\?\?|\|\|)\s*(?:["'`]([a-z\d-]+(?:\.[a-z\d-]+)*)["'`]|([a-z\d-]+(?:\.[a-z\d-]+)*)(?=\s*(?:#|$)))|(?:\bssh\s+[\w.-]+@|(?:^\s*|[`$]\s*)ssh\s+)([a-zA-Z\d][\w.-]*)(?=[\s`'";]|$))/g,
+  )) {
+    const host = m[1] ?? m[2] ?? m[3];
+    if (m[3] === "iva") continue; // installer-defined portable SSH alias, not its target
+    if (!isIP(host) && privateHost(host)) return true;
+  }
+  for (const m of line.matchAll(/(?:\/\/|@|\bssh\s+)([\w-]+(?:\.[\w-]+)+)/gi)) {
+    if (
+      dnsSuffix.test(m[1]) &&
+      !(fixture && /^(?:test|db|cache|proxy)\.(?:local|internal)$/.test(m[1]))
+    )
+      return true;
+  }
+  if (
+    doc &&
+    /(?<![\w./${-])[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|corp|home\.arpa|ts\.net)\b/i.test(
+      line,
+    )
+  )
+    return true;
+
+  for (const [key] of line.matchAll(keyShape))
+    if (!demoKey(key, fixture)) return true;
+  for (const m of line.matchAll(secretField)) {
+    // In code an unquoted identifier/expression is not a literal. In dotenv,
+    // shell, YAML and documentation an unquoted literal is quite normal.
+    const quote = m[0].at(-m[1].length - 1);
+    const quoted = quote === '"' || quote === "'" || quote === "`";
+    const config =
+      /(?:^|\/)\.env(?:\.|$)|\.(?:sh|ya?ml|service|conf|cfg|toml|ini|env|example|txt|md)$/i.test(
+        path,
+      );
+    // Cloudflare's browser beacon identifies a public site; it is not an API token.
+    if (
+      /data-cf-beacon=['"]\{\s*"$/.test(line.slice(0, m.index)) &&
+      /^token"\s*:/.test(m[0])
+    )
+      continue;
+    if (quote === "`" && line.slice(m.index + m[0].length).startsWith("${"))
+      continue;
+    // In test code short arbitrary labels are used as map keys / mock return
+    // values. Provider-shaped keys were checked independently above.
+    if (
+      fixture &&
+      /^[a-z]+(?:[-_][a-z]+)*(?:[-_]\d{1,3})?$/.test(m[1]) &&
+      m[1].length < 16
+    )
+      continue;
+    if (
+      (quoted || config) &&
+      /^[\w+/=~-]{8,}$/.test(m[1]) &&
+      !demoKey(m[1], fixture)
+    )
+      return true;
+  }
+  for (const m of line.matchAll(/\bBearer\s+([\w.+/~=-]{16,})/gi))
+    if (!demoKey(m[1], fixture)) return true;
+  return false;
+}
+
+test("detectors flag plausible private values, even beside a placeholder or inside a fixture", () => {
+  const id = [76, 214, 859].join("");
+  const opaque = "q7Vn2Lp9Cs4Mx8Rz";
+  for (const sample of [
+    `TELEGRAM_ALLOWED_USER_IDS="123456789,${id}"`,
+    `TELEGRAM_ALLOWED_USER_IDS=<owner>,${id}`,
+    `Telegram user ID: ${id}`,
+    `tg:-100${id}`,
+    `https://t.me/c/${id}/1`,
+    `{"chatId": "${id}"}`,
+    `tg://user?id=${id}`,
+    `CUSTOM_API_KEY=${opaque}`,
+    `https://api.telegram.org/bot${id}:${opaque.repeat(2)}/getMe`,
+    `key: ${"sk-" + opaque.repeat(2)}`,
+    `apiKey: "${opaque}"`,
+    `GH_TOKEN=${"ghp_" + opaque.repeat(2)}`,
+    `ssh ${["node", "03"].join("-")}`,
+    `Authorization: Bearer ${opaque}`,
+    `https://${[172, 31, 51, 7].join(".")}/`,
+    `https://[${["fd35", "", "8"].join(":")}]/`,
+    `https://rack-5.${"internal"}/`,
+    `deps.env.SSH_HOST ?? "${["rack", "five"].join("-")}"`,
+    `refresh_token: "rt-${opaque}"`,
+    `apiKey: "ABCDEF${opaque}"`,
+  ])
+    assert.ok(sensitive(sample, "scripts/fixtures/probe.env"));
+});
+
+test("detectors accept references, synthetic IDs, reserved examples and loopback", () => {
+  for (const sample of [
+    "TELEGRAM_ALLOWED_USER_IDS=123456789",
+    "chat_id=<telegram-id>",
+    "timeout=76492581",
+    'API_KEY="${PROVIDER_KEY}"',
+    'BOT_TOKEN="<redacted>"',
+    "CUSTOM_API_KEY=your-api-key",
+    "endpoint=http://localhost:8080",
+    "endpoint=http://127.0.0.1",
+    "endpoint=https://192.0.2.1",
+    "ssh -L 8000:localhost:8000 <host>",
+    "ssh root@<IP>",
+    "ssh user@example.org",
+    "endpoint=http://[::1]",
+    ".env.local",
+    "${credentials.local}",
+  ])
+    assert.ok(!sensitive(sample, "docs/config.md"));
+  assert.ok(
+    !sensitive('apiKey: "fake-test-token"', "scripts/fixtures/setup.ts"),
+  );
+});
+
+test("tracked release text contains no private identifiers, hosts or credentials", () => {
+  const locations: string[] = [];
+  for (const path of tracked) {
+    const file = join(root, path);
+    // Review link text, not an untracked (possibly external) symlink target.
+    const bytes = lstatSync(file).isSymbolicLink()
+      ? Buffer.from(readlinkSync(file))
+      : readFileSync(file);
+    if (bytes.includes(0)) continue;
+    bytes
+      .toString("utf8")
+      .split("\n")
+      .forEach((line, i) => {
+        if (sensitive(line, path)) locations.push(`${path}:${i + 1}`);
+      });
+  }
+  report(locations);
+});
+
+const mit = `Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.`;
+
+test("MIT grant, conditions, disclaimer and both 2026 attributions are intact", () => {
+  const license = tracked.has("LICENSE") ? text("LICENSE").trim() : "";
+  const header = license.split(/\s+Permission is hereby granted,/)[0];
+  const copyright = /^Copyright\s+(?:(?:\(c\)|©)\s*)?2026\s+(.+?)\s*$/gim;
+  const names = [...header.matchAll(copyright)].map((m) => m[1]);
+  if (!names.includes("smixs") || !names.includes("Dmitry Mayorov (MyDum-bsu)"))
+    report(["LICENSE:3"]);
+  if (
+    header.replace(copyright, "").trim() !== "MIT License" ||
+    license.slice(header.length).trim().replace(/\s+/g, " ") !==
+      mit.replace(/\s+/g, " ")
+  )
+    report(["LICENSE:1"]);
+});
+
+test("release notices credit smixs/iva-agent under MIT and the community", () => {
+  const path = "THIRD_PARTY_NOTICES.md";
+  const notice = tracked.has(path) ? text(path) : "";
+  if (
+    !/\bsmixs\/iva-agent\b/i.test(notice) ||
+    !/\bMIT\b/.test(notice) ||
+    !/\bcommunity\b/i.test(notice)
+  )
+    report([`${path}:1`]);
+});
+
+test("package identifies the Hilbert fork and ships Hilbert and compatibility CLI aliases", () => {
+  const path = "package.json";
+  const source = tracked.has(path) ? text(path) : "";
+  const record = (v: unknown): Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : {};
+  let pkg: Record<string, unknown>;
+  try {
+    pkg = record(JSON.parse(source));
+  } catch {
+    assert.fail(`${path}:1`);
+  }
+  const locations: string[] = [];
+  function check(ok: boolean, field: string) {
+    if (!ok)
+      locations.push(
+        `${path}:${Math.max(1, source.split("\n").findIndex((l) => l.includes(`"${field}"`)) + 1)}`,
+      );
+  }
+  const repository =
+    /^(?:(?:git\+)?https:\/\/github\.com\/|git@github\.com:|git\+ssh:\/\/git@github\.com\/|github:)?MyDum-bsu\/hilbert-agent(?:\.git)?\/?$/;
+  const url = "https://github.com/MyDum-bsu/hilbert-agent";
+  const repo =
+    typeof pkg.repository === "string"
+      ? pkg.repository
+      : record(pkg.repository).url;
+  check(pkg.name === "hilbert-agent", "name");
+  check(typeof repo === "string" && repository.test(repo), "repository");
+  check(pkg.homepage === url || pkg.homepage === `${url}#readme`, "homepage");
+  check(
+    (typeof pkg.bugs === "string" ? pkg.bugs : record(pkg.bugs).url) ===
+      `${url}/issues`,
+    "bugs",
+  );
+  check(
+    typeof pkg.description === "string" &&
+      /\bHilbert\b/i.test(pkg.description) &&
+      pkg.description.trim().split(/\s+/).length > 1,
+    "description",
+  );
+  check(pkg.license === "MIT", "license");
+  const { hilbert, iva } = record(pkg.bin);
+  check(
+    typeof hilbert === "string" &&
+      hilbert === iva &&
+      tracked.has(hilbert.replace(/^\.\//, "")) &&
+      lstatSync(join(root, hilbert)).isFile(),
+    "bin",
+  );
+  report(locations);
+});

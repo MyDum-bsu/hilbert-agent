@@ -147,7 +147,7 @@ test("transcribe falls back cleanly to Deepgram when LOCAL_ASR_URL is unset", as
 });
 
 test("telegram-media invokes transcribe when LOCAL_ASR_URL is set even without DEEPGRAM_API_KEY", async (t) => {
-  const scratchBase = join(REPO_ROOT, ".scratch");
+  const scratchBase = process.env.IVA_TEST_SCRATCH_DIR ?? (process.env.HOME === "/tmp" ? "/tmp/iva-test-scratch" : join(REPO_ROOT, ".scratch"));
   mkdirSync(scratchBase, { recursive: true });
   const root = mkdtempSync(join(scratchBase, "local-asr-media-"));
   const vault = join(root, "vault");

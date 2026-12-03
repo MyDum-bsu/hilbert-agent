@@ -36,7 +36,7 @@ function makeTestDirs(t: TestContext): {
   readonly vault: string;
   readonly data: string;
 } {
-  const scratchBase = join(REPO_ROOT, ".scratch");
+  const scratchBase = process.env.IVA_TEST_SCRATCH_DIR ?? (process.env.HOME === "/tmp" ? "/tmp/iva-test-scratch" : join(REPO_ROOT, ".scratch"));
   mkdirSync(scratchBase, { recursive: true });
   const root = mkdtempSync(join(scratchBase, "friends-group-"));
   const vault = join(root, "vault");

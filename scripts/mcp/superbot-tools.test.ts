@@ -36,7 +36,7 @@ function bodyText(body: RequestInit["body"]): string {
 }
 
 function makeScratchDir(t: TestContext, prefix: string): string {
-  const base = join(REPO_ROOT, ".scratch");
+  const base = process.env.IVA_TEST_SCRATCH_DIR ?? (process.env.HOME === "/tmp" ? "/tmp/iva-test-scratch" : join(REPO_ROOT, ".scratch"));
   mkdirSync(base, { recursive: true });
   const dir = mkdtempSync(join(base, prefix));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

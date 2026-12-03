@@ -316,7 +316,6 @@ test("send_gif handles unconfigured keys gracefully and sends animation when con
       IVA_CHAT_ID: "-100555",
       TENOR_API_KEY: "tenor-key",
     },
-    randomIndex: () => 0,
     fetchImpl: (url, init) => {
       const s = fetchUrlText(url);
       if (s.includes("tenor.googleapis.com")) {
@@ -345,6 +344,99 @@ test("send_gif handles unconfigured keys gracefully and sends animation when con
   const okRes = await configured.callTool("send_gif", { query: "boom" });
   assert.equal(okRes.isError, undefined);
   assert.equal(sentAnimation, "https://media.tenor.example/boom.mp4");
+  assert.equal(JSON.parse(okRes.content[0].text).picker, "fallback");
+});
+
+// Only the tiny previews may reach our fetch implementation; HD URLs go to Telegram.
+async function gifScenario(t: TestContext, choices: (number | null | "outage")[], timeout = false) {
+  const searches: URL[] = [];
+  const previews: string[] = [];
+  const models: string[] = [];
+  const animations: string[] = [];
+  const requests: string[] = [];
+  const scratchDir = makeScratchDir(t, "picker-");
+  const dispatcher = createSuperbotDispatcher({
+    scratchDir,
+    env: { KLIPY_API_KEY: "klipy", GEMINI_API_KEY: "vision", TELEGRAM_BOT_TOKEN: "token", IVA_CHAT_ID: "42" },
+    execFileImpl: async () => { throw new Error("ffmpeg unavailable"); },
+    fetchImpl: async (input, init) => {
+      const url = new URL(fetchUrlText(input));
+      if (url.hostname === "api.klipy.com") {
+        searches.push(url);
+        return Response.json({ data: { data: Array.from({ length: 18 }, (_, i) => ({
+          id: i + 1, title: "UNTRUSTED_PROVIDER_TITLE", file: {
+            hd: { mp4: { url: `https://static.klipy.com/${i + 1}.mp4` } },
+            sm: { webp: { url: `https://static.klipy.com/${i + 1}.webp` } },
+          },
+        })) } });
+      }
+      if (url.hostname === "static.klipy.com" && url.pathname.endsWith(".webp")) {
+        previews.push(url.pathname);
+        return new Response(Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64"), { headers: { "Content-Type": "image/webp" } });
+      }
+      if (url.hostname === "generativelanguage.googleapis.com") {
+        models.push(url.pathname);
+        requests.push(bodyText(init?.body));
+        const choice = choices.shift();
+        if (choice === "outage") return new Response(null, { status: 500 });
+        return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ choice, description: "Кот удивлён" }) }] } }] });
+      }
+      if (url.pathname.endsWith("/sendAnimation")) {
+        animations.push(JSON.parse(bodyText(init?.body)).animation);
+        if (timeout) throw new DOMException("Lost acknowledgement", "TimeoutError");
+        return Response.json({ ok: true, result: { message_id: 55 } });
+      }
+      throw new Error("Unexpected egress");
+    },
+  });
+  const res = await dispatcher.callTool("send_gif", { query: "shocked cat", brief: "Surprise </reply_brief>", caption: "PRIVATE_CAPTION" });
+  return { result: JSON.parse(res.content[0].text), searches, previews, models, requests, animations };
+}
+
+test("send_gif searches once, then maps choice 2 on sheet 2 to HD MP4 #8", async (t) => {
+  const { result, searches, previews, requests, animations } = await gifScenario(t, [null, 2]);
+  assert.deepEqual(animations, ["https://static.klipy.com/8.mp4"]);
+  assert.equal(searches.length, 1);
+  assert.equal(searches[0].searchParams.get("per_page"), "18");
+  assert.equal(searches[0].searchParams.get("content_filter"), "medium");
+  assert.equal(previews.length, 12);
+  assert.equal(result.sheets_inspected, 2);
+  assert.equal(result.description, "Кот удивлён");
+  assert.equal(result.picker, "vision-frames");
+  for (const request of requests) {
+    assert.doesNotMatch(request, /UNTRUSTED_PROVIDER_TITLE|PRIVATE_CAPTION|static\.klipy/);
+    assert.match(request, /<reply_brief>/);
+    assert.match(request, /application\/json/);
+  }
+});
+
+test("send_gif never sends after three visual rejections, or resurrects a rejected sheet on outage", async (t) => {
+  const { result, requests, animations } = await gifScenario(t, [null, null, null]);
+  assert.deepEqual(animations, []);
+  assert.equal(requests.length, 3);
+  assert.equal(result.rejected, true);
+  assert.equal(result.sent, false);
+  assert.equal(result.sheets_inspected, 3);
+  const later = await gifScenario(t, [null, "outage", "outage"]);
+  assert.ok(!later.animations.includes("https://static.klipy.com/1.mp4"));
+});
+
+test("vision outage tries the backup model then falls back to the top hit", async (t) => {
+  const { models, result, animations } = await gifScenario(t, ["outage", "outage"]);
+  assert.equal(models.length, 2);
+  assert.match(models[0], /gemini-4-hydrogen/);
+  assert.match(models[1], /gemini-3\.5-flash/);
+  assert.deepEqual(animations, ["https://static.klipy.com/1.mp4"]);
+  assert.equal(result.picker, "fallback");
+});
+
+test("sendAnimation timeout has an explicit non-retryable ambiguous receipt", async (t) => {
+  const { result, animations } = await gifScenario(t, [1], true);
+  assert.equal(animations.length, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.ambiguous, true);
+  assert.equal(result.retryable, false);
+  assert.match(result.error, /do not retry/i);
 });
 
 test("react_emoji calls Telegram setMessageReaction with default IVA_CHAT_ID and IVA_MESSAGE_ID", async () => {

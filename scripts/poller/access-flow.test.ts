@@ -176,6 +176,20 @@ void test("owner invite deep link is redeemable once; welcome, vault and revoke 
   await assertAccess(guest, false);
 });
 
+for (const [target, id] of [["guest", 73], ["group", -1008001]] as const) {
+  void test(`exact access callback data for a ${target}`, async (t) => {
+    const send = bridge(t);
+    const request = target === "guest"
+      ? message(id, "hello")
+      : message(75, `@${username} hello`, id);
+    const cards = (await send(request)).to(owner);
+    assert.equal(action(cards, /approve|allow/i), `acc:approve_${target}:${id}`);
+    assert.equal(action(cards, /deny|reject/i), `acc:deny_${target}:${id}`);
+    const approved = await send(tap(`acc:approve_${target}:${id}`));
+    assert.equal(action(approved.to(owner), /revoke|remove/i), `acc:revoke_${target}:${id}`);
+  });
+}
+
 for (const decision of ["approve", "deny"] as const) {
   void test(`pending DM is notified once; owner can ${decision} from live /access`, async (t) => {
     const send = bridge(t);

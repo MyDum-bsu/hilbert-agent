@@ -192,8 +192,9 @@ function sensitiveRules(line: string, path: string) {
       /^token"\s*:/.test(m[0]);
     const templatePrefix =
       quote === "`" && line.slice(m.index + m[0].length).startsWith("${");
-    // In test code short arbitrary labels are used as map keys / mock return
-    // values. Provider-shaped keys were checked independently above.
+    // In fixtures, the secret-field check skips labels under 16 characters made of
+    // lowercase words separated by '-' or '_', optionally followed by either separator
+    // and 1–3 digits. The provider-key shape check above runs independently.
     const fixtureLabel =
       fixture &&
       /^[a-z]+(?:[-_][a-z]+)*(?:[-_]\d{1,3})?$/.test(m[1]) &&

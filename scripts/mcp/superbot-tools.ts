@@ -1212,6 +1212,22 @@ function shellQuote(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
+function secondBrainSnippet(capped: string, cleanField: "data" | "content") {
+  const sanitized = sanitizeInbound(capped);
+  return {
+    trust_level: "DATA_ONLY",
+    executable: false,
+    blocked: sanitized.blocked,
+    security_flags: sanitized.flags,
+    ...(sanitized.blocked
+      ? {
+          block_reason: sanitized.reason,
+          data: "[BLOCKED_UNTRUSTED_SNIPPET: content flagged by inbound security gate]",
+        }
+      : { [cleanField]: sanitized.text }),
+  };
+}
+
 async function handleQuerySecondBrain(
   args: Record<string, unknown>,
   deps: Required<Pick<SuperbotToolsDeps, "env" | "execFileImpl">>,
@@ -1277,7 +1293,7 @@ async function handleQuerySecondBrain(
       : trimmed;
   return okResult({
     source: localBin ? "local-tg-vault" : "remote-tg-vault",
-    data: sanitizeInbound(capped).text,
+    ...secondBrainSnippet(capped, "data"),
   });
 }
 
@@ -1343,7 +1359,7 @@ function handleReadSecondBrainRadar(
   return okResult({
     topic,
     path: targetPath,
-    content: sanitizeInbound(capped).text,
+    ...secondBrainSnippet(capped, "content"),
   });
 }
 

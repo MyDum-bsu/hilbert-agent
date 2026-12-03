@@ -763,6 +763,53 @@ test("second turn on same eveSessionId resumes via session/resume, sends only ne
   }
 });
 
+for (const stale of [false, true]) {
+  test(`scoped ${stale ? "failed resume" : "fresh session"} sends only current delivery to ACP`, async (t) => {
+    const harness = createHarness({ failResumeCount: 1 });
+    t.after(harness.cleanup);
+    const sessionId = "isolated-chat";
+    if (stale) new AcpSessionStore(join(harness.dataDir, ACP_SESSIONS_FILENAME)).set(sessionId, {
+      acpSessionId: "expired", model: "gemini",
+    });
+    const model = makeAntigravityAcpModel("gemini", {
+      scoped: true, permissions: "sandbox", sessionId, cwd: harness.dir, dataDir: harness.dataDir,
+      command: process.execPath, baseArgs: [harness.serverPath, harness.configPath],
+    });
+    await model.doGenerate({ prompt: [
+      { role: "system", content: "legacy-owner-system" },
+      { role: "user", content: [{ type: "text", text: "legacy-owner-user" }] },
+      { role: "assistant", content: [{ type: "text", text: "legacy-owner-reply" }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "old", toolName: "read",
+        output: { type: "text", value: "legacy-owner-tool" } }] },
+      { role: "user", content: [{ type: "text", text: "current scoped context" }] },
+      { role: "user", content: [{ type: "text", text: "current question" }, {
+        type: "file", mediaType: "image/png", data: { type: "data", data: Uint8Array.of(1) },
+      }] },
+    ] });
+    const requests = harness.readLogs().filter(entry => entry.event === "request");
+    assert.equal(requests.some(r => r.method === "session/resume"), stale);
+    assert.ok(requests.some(r => r.method === "session/new"));
+    const wire = JSON.stringify(requests);
+    assert.doesNotMatch(wire, /legacy-owner|<conversation_history>/u);
+    assert.match(wire, /current scoped context/u);
+    assert.match(wire, /current question/u);
+    assert.match(wire, /AQ==/u);
+  });
+}
+
+test("scoped ACP cannot use an orphan tool result as a new user delivery", async (t) => {
+  const harness = createHarness();
+  t.after(harness.cleanup);
+  const model = makeAntigravityAcpModel("gemini", {
+    scoped: true, permissions: "sandbox", cwd: harness.dir, dataDir: harness.dataDir,
+    command: process.execPath, baseArgs: [harness.serverPath, harness.configPath],
+  });
+  await assert.rejects(model.doGenerate({ prompt: [{ role: "tool", content: [{
+    type: "tool-result", toolCallId: "old", toolName: "read", output: { type: "text", value: "private" },
+  }] }] }), /user|delivery/iu);
+  assert.ok(!harness.readLogs().some(r => r.method === "session/prompt"));
+});
+
 // ─── 3. Stale session/resume falls back automatically to fresh session/new with history ───
 
 test("stale session/resume failure triggers automatic fallback to fresh session/new with history context", async () => {

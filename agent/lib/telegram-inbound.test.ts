@@ -595,6 +595,36 @@ await test("scope: forgetting a group member does not scrub the same id in owner
   assert.doesNotMatch(dailyText(post.auth.attributes.iva_scope_vault), /erase-this-marker/u);
 });
 
+for (const role of ["guest_dm", "group"] as const) {
+  await test(`scope: ${role} saves a non-inline image without calling owner vision`, async (t) => {
+    const { setGuestStatus } = await import("./access-registry.ts");
+    const data = process.env.ASSISTANT_DATA_DIR!;
+    const caption = "@iva_bot look at this drawing";
+    // A capable model still can't inline HEIC. The group case covers a blind model.
+    const { effects, calls } = harness({ chatModelSeesImages: async () => role === "guest_dm" });
+    stubDownload(t, calls);
+    if (role === "guest_dm") {
+      await setGuestStatus(data, "643", "approved");
+      t.after(() => setGuestStatus(data, "643", "revoked"));
+    }
+    const input = role === "group"
+      ? groupMessage(-77, { caption, photo: [{ file_id: "group-photo" }] }, 42)
+      : message({ caption, chat: { id: 643, type: "private" },
+          document: { file_id: "guest-image", mime_type: "image/heic", file_name: "drawing.heic" },
+        }, { from: { id: "643", isBot: false } });
+    const turn = await inbound.runTelegramInbound(input, effects);
+    assert.equal(turn?.auth?.attributes.iva_role, role);
+    assert.equal(calls.vision, 0);
+    const context = turn!.context!.join("\n");
+    assert.ok(context.includes(caption));
+    assert.match(context, /inline.*unavailable/iu);
+    const vault = turn!.auth!.attributes.iva_scope_vault;
+    const attachment = Array.from(context.matchAll(/saved: (\S+)/gu))[0]?.[1]?.replace(/\.$/u, "");
+    assert.ok(attachment?.startsWith(`${vault}/attachments/`));
+    assert.deepEqual(readFileSync(attachment!), Buffer.from([1, 2, 3]));
+  });
+}
+
 await test("scope: a cached photo stays inside the chat that receives it", async (t) => {
   const { effects, calls } = harness();
   stubDownload(t, calls);

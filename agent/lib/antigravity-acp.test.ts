@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import test, { afterEach, type TestContext } from "node:test";
 import type {
@@ -1451,10 +1451,23 @@ for (const path of ${JSON.stringify(probes)}) {
 for (const role of ["unscoped", "owner", "guest_dm", "group"] as const) {
   test(`Landlock ${role}: only the turn vault is granted on the provider → ACP spawn wire`, async (t) => {
     const { generate, readLogs, spawn, vault, home, command } = landlockWire(t, role);
-    const error: unknown = await generate().then(() => undefined, e => e);
+    // The kernel, not the outcome of generate(), determines which contract applies.
+    const probe = childProcess.spawnSync("python3", ["-I", "-S", "-c", `
+import ctypes as c, platform
+assert platform.system() == 'Linux' and platform.machine() in ('x86_64', 'aarch64', 'riscv64')
+abi = c.CDLL(None, use_errno=True).syscall(444, None, 0, 1)
+print(abi if abi >= 0 else -c.get_errno())
+`], { encoding: "utf8" });
+    assert.ifError(probe.error);
+    assert.equal(probe.status, 0, probe.stderr);
+    const abi = Number(probe.stdout.trim());
+    if (abi === -constants.errno.ENOSYS) {
+      await assert.rejects(generate, /code=126\b/u);
+    } else {
+      assert.ok(Number.isInteger(abi) && abi >= 1, `Landlock ABI probe returned ${probe.stdout.trim()}`);
+      await assert.doesNotReject(generate);
+    }
     const logs = readLogs();
-    const probes = logs.filter(e => e.event === "read-probe").map(e => e.code);
-    if (error === undefined) assert.deepEqual(probes, ["EACCES", "EACCES"], "sibling and HOME reads by agy");
 
     assert.equal(spawn.mock.callCount(), 1, "never retry with bare agy");
     const [python, args, options] = spawn.mock.calls[0].arguments;
@@ -1480,23 +1493,19 @@ for (const role of ["unscoped", "owner", "guest_dm", "group"] as const) {
       for (const key of Object.keys(landlockCanaries)) assert.ok(!Object.hasOwn(env, key), `inherited ${key}`);
     };
     assertClean(options.env!);
-    if (error !== undefined) {
-      // Accept a fail-closed refusal ONLY if an independent ABI query confirms
-      // the syscall is unavailable; never turn a broken wrapper into a skip.
-      const abi = childProcess.spawnSync(python, ["-I", "-S", "-c",
-        "import ctypes as c, platform; assert platform.machine() in ('x86_64','aarch64','riscv64'); print(c.CDLL(None, use_errno=True).syscall(444, None, 0, 1) or 0)"], { encoding: "utf8" });
-      if (abi.status !== 0 || abi.stdout.trim() !== "-1") throw error;
-      assert.match(String(error), /code=126\b/u);
-      assert.deepEqual(logs, []);
-      return;
+    if (abi === -constants.errno.ENOSYS) {
+      assert.deepEqual(logs, [], "refused before agy started");
+    } else {
+      const probes = logs.filter(e => e.event === "read-probe").map(e => e.code);
+      assert.deepEqual(probes, ["EACCES", "EACCES"], "sibling and HOME reads by agy");
+      const boot = logs.find(e => e.event === "boot");
+      assert.equal(boot?.cwd, vault);
+      assert.deepEqual(boot.argv, args.slice(split + 2));
+      assertClean(boot.env as object);
+      assert.equal((logs.find(e => e.method === "session/new")?.params as { cwd?: string } | undefined)?.cwd, vault);
     }
-    const boot = logs.find(e => e.event === "boot");
-    assert.equal(boot?.cwd, vault);
-    assert.deepEqual(boot.argv, args.slice(split + 2));
-    assertClean(boot.env as object);
     const wire = JSON.stringify([args, logs]);
     for (const value of Object.values(landlockCanaries)) assert.ok(!wire.includes(value), "credential value on wire");
-    assert.equal((logs.find(e => e.method === "session/new")?.params as { cwd?: string } | undefined)?.cwd, vault);
   });
 }
 

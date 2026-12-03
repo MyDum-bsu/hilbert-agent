@@ -57,17 +57,17 @@ os.execvp(sys.argv[1], sys.argv[1:])
 await test("unsupported Landlock exits 126 without executing the command", () => {
   const rw = tempDir("landlock-unsupported-");
   const marker = join(rw, "executed");
-  // Without the wrapper the base command really runs and leaves a marker.
-  const launcher = existsSync(wrapper)
-    ? [python, wrapper, "--rw", rw, "--"]
-    : [];
   const child = run(
     python,
     [
       ...isolated,
       "-c",
       withoutLandlock,
-      ...launcher,
+      python,
+      wrapper,
+      "--rw",
+      rw,
+      "--",
       "/bin/sh",
       "-c",
       'echo ran > "$1"',
@@ -84,7 +84,7 @@ await test("unsupported Landlock exits 126 without executing the command", () =>
   assert.equal(existsSync(marker), false);
 });
 
-await test("Landlock permits scope writes but returns EACCES outside the scope", (t) => {
+await test("native Landlock enforces scope permissions or refuses exec on ENOSYS", (t) => {
   const root = tempDir("landlock-scopes-");
   const probe = run(
     python,
@@ -104,13 +104,8 @@ print(os.path.realpath(sys.executable))
   assert.equal(probe.status, 0, probe.stderr);
   const [rawAbi, stdlib, executable] = probe.stdout.trim().split("\n");
   const abi = Number(rawAbi);
-  if (abi === -constants.errno.ENOSYS)
-    return t.skip("independent Landlock syscall returned ENOSYS");
-  assert.ok(
-    Number.isInteger(abi) && abi >= 1,
-    `Landlock ABI probe returned ${rawAbi}`,
-  );
-  t.diagnostic(`independent kernel ABI: ${abi}`);
+  const unavailable = abi === -constants.errno.ENOSYS;
+  assert.ok(unavailable || (Number.isInteger(abi) && abi >= 1), `Landlock ABI probe returned ${rawAbi}`);
 
   const rw = join(root, "scope A");
   const sibling = join(root, "scope B");
@@ -151,34 +146,26 @@ for operation in (lambda: open(canary).close(), lambda: os.unlink(canary), lambd
     "unwrapped operations must succeed",
   );
   writeFileSync(canary, "private");
-  unlinkSync(join(rw, "result"));
-  // At base the control is the observed behavior: compare actual errno values
-  // instead of letting a missing script dominate the failure.
-  const child = existsSync(wrapper)
-    ? run(
-        python,
-        [
-          wrapper,
-          "--rw",
-          rw,
-          "--ro",
-          ro,
-          "--ro",
-          executable,
-          "--ro",
-          stdlib,
-          "--",
-          ...command,
-        ],
-        rw,
-      )
-    : base;
-  assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(
-    child.stdout.trim().split("\n"),
-    Array<string>(3).fill(String(constants.errno.EACCES)),
-    "sibling read/unlink and RO write must each return kernel EACCES",
-  );
-  assert.equal(readFileSync(join(rw, "result"), "utf8"), "ok");
+  const marker = join(rw, "result");
+  assert.equal(readFileSync(marker, "utf8"), "ok");
+  unlinkSync(marker);
+  const child = run(python, [
+    wrapper, "--rw", rw, "--ro", ro, "--ro", executable, "--ro", stdlib, "--", ...command,
+  ], rw);
+  if (unavailable) {
+    assert.equal(child.status, 126, child.stderr);
+    assert.match(child.stderr, new RegExp(`landlock-exec: \\[Errno ${constants.errno.ENOSYS}\\]`, "u"));
+    assert.equal(existsSync(marker), false, "refused command must not run");
+    t.diagnostic("Native ABI probe returned ENOSYS: refusal verified; kernel EACCES cannot be measured.");
+  } else {
+    t.diagnostic(`independent kernel ABI: ${abi}`);
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(
+      child.stdout.trim().split("\n"),
+      Array<string>(3).fill(String(constants.errno.EACCES)),
+      "sibling read/unlink and RO write must each return kernel EACCES",
+    );
+    assert.equal(readFileSync(marker, "utf8"), "ok");
+  }
   assert.equal(readFileSync(canary, "utf8"), "private");
 });

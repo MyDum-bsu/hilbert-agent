@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -50,15 +50,20 @@ function fixture(t: TestContext) {
 
 // Deployment binds 127.0.0.1:8739. Tests request port 0 and discover the actual
 // port from the post-listen stdout URL; never probe or occupy a deployment port.
-async function start(t: TestContext, f: ReturnType<typeof fixture>, overrides: NodeJS.ProcessEnv = {}) {
-  const child = spawn(process.execPath, [executable], {
+function proxyOptions(f: ReturnType<typeof fixture>, overrides: NodeJS.ProcessEnv) {
+  return {
     cwd: f.root,
     env: {
       HOME: f.root, PATH: f.root, SECOND_BRAIN_PROXY_PORT: "0",
       SECOND_BRAIN_PROXY_TOKEN_FILE: f.tokenFile, SECOND_BRAIN_BIN: f.bin,
       SECOND_BRAIN_DIR: f.mirror, NORTH_STAR_FILE: f.north, ...overrides,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+  };
+}
+
+async function start(t: TestContext, f: ReturnType<typeof fixture>, overrides: NodeJS.ProcessEnv = {}) {
+  const child = spawn(process.execPath, [executable], {
+    ...proxyOptions(f, overrides), stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (s: string) => { stderr += s; });
@@ -74,8 +79,7 @@ async function start(t: TestContext, f: ReturnType<typeof fixture>, overrides: N
   const timer = setTimeout(() => child.kill("SIGKILL"), 5_000);
   try {
     return await Promise.race([ready, closed.then((code) => {
-      assert.ok(code !== null && code !== 0, `no loopback readiness URL before termination: ${stderr}`);
-      return null; // An unsafe credential configuration may fail closed at startup.
+      assert.fail(`proxy terminated (code ${code}) before loopback readiness: ${stderr}`);
     })]);
   } finally {
     clearTimeout(timer);
@@ -209,15 +213,23 @@ await test("Second Brain proxy HTTP contract", async (t) => {
   });
 
   for (const bad of ["shared bearer", "group-readable owner file", "group-readable public file"]) {
-    await t.test(`fails closed with ${bad}`, async (t) => {
+    await t.test(`rejects ${bad} before listening`, (t) => {
       const f = fixture(t);
       if (bad === "shared bearer") writeFileSync(f.ownerFile, `${guest}\n`);
       else chmodSync(bad === "group-readable owner file" ? f.ownerFile : f.tokenFile, 0o640);
-      const port = await start(t, f, { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
-      if (port === null) return;
-      if (bad === "shared bearer") ownerOnly(await http(port, "GET", "/radar/north_star", guest, "owner"));
-      else if (bad === "group-readable owner file") denied(await http(port, "GET", "/radar/north_star", owner, "owner"), 401);
-      else denied(await http(port, "GET", "/health", guest), 401);
+      // Observe even a transient listen attempt that never prints a readiness URL.
+      const observeListen = `import { tracingChannel } from 'node:diagnostics_channel';
+        tracingChannel('net.server.listen').asyncStart.subscribe(() => console.log('listen attempted'));`;
+      const child = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(observeListen)}`, executable], {
+        ...proxyOptions(f, { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile }),
+        encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+      });
+      assert.ifError(child.error);
+      assert.equal(child.signal, null);
+      assert.equal(child.status, 1, child.stderr);
+      assert.equal(child.stderr.trim(), "Invalid Second Brain proxy configuration");
+      assert.equal(child.stdout, "", "invalid credentials must produce neither a listener nor a readiness URL");
+      assert.deepEqual(f.calls(), []);
     });
   }
 });

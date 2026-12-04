@@ -107,20 +107,34 @@ async function seed(id: string, chatId: string | null) {
   });
 }
 
-void test("guest MCP advertises personal text reminders, not task reminders", async () => {
+void test("guest MCP advertises the scholar toolset and personal text reminders only after an explicit request", async () => {
+  delete process.env.IVA_REMINDER_REQUESTED;
+  assert.deepEqual((await createIvaToolsDispatcher().listTools()).map((entry) => entry.name).sort(), [
+    "memory_search",
+    "web_search",
+  ]);
+  process.env.IVA_REMINDER_REQUESTED = "1";
   const tools = await createIvaToolsDispatcher().listTools();
+  assert.deepEqual(tools.map((entry) => entry.name).sort(), [
+    "memory_search",
+    "remind",
+    "web_search",
+  ]);
   const tool = tools.find((entry) => entry.name === "remind");
   assert.ok(tool, "a guest DM can request a personal text reminder");
   assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"task"/);
+  for (const privileged of ["bash", "schedule", "tasks", "goal", "helper", "write_card", "send_file"]) {
+    assert.ok(!tools.some((entry) => entry.name === privileged), privileged);
+  }
 });
 
 for (const role of ["guest_dm", "group"] as const) {
   void test(`${role}: MCP does not advertise privileged tools`, async () => {
     if (role === "group") asGroup();
-    const forbidden =
-      role === "group"
-        ? ["remind", "schedule", "send_file"]
-        : ["schedule", "send_file"];
+    const forbidden = [
+      "bash", "schedule", "tasks", "goal", "helper", "write_card", "send_file",
+      ...(role === "group" ? ["remind"] : []),
+    ];
     const names = (await createIvaToolsDispatcher().listTools()).map(
       (tool) => tool.name,
     );
@@ -128,6 +142,9 @@ for (const role of ["guest_dm", "group"] as const) {
       names.filter((name) => forbidden.includes(name)),
       [],
     );
+    for (const required of ["memory_search", "web_search"]) {
+      assert.ok(names.includes(required), `${role} is missing ${required}`);
+    }
   });
 
   void test(`${role}: send_file is denied before the Telegram sender checks credentials`, async () => {

@@ -247,6 +247,19 @@ for (const [role, chat, scope] of [
         );
         assert.ok(args.includes("--include-default-customizations=false"));
         assert.ok(!args.includes("--dangerously-skip-permissions"));
+        const settingsIndex = args.indexOf("--settings");
+        assert.ok(settingsIndex >= 0, `missing scoped tool pruning settings: ${args.join(" ")}`);
+        const settings = JSON.parse(args[settingsIndex + 1]) as {
+          permissions?: { deny?: string[]; allow?: string[] };
+        };
+        for (const rule of ["command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "execute_url(*)"]) {
+          assert.ok(settings.permissions?.deny?.includes(rule), `missing deny ${rule}`);
+        }
+        const allow = settings.permissions?.allow?.join(" ") ?? "";
+        for (const allowed of ["memory_search", "web_search", "query_second_brain", "generate_image", "send_voice_reply", "react_emoji"]) {
+          assert.ok(allow.includes(allowed), `missing MCP allow ${allowed}`);
+        }
+        assert.ok(!allow.includes("write_card") && !allow.includes("schedule"));
       },
     );
     await t.test("only scoped pixels reach the model", () => {

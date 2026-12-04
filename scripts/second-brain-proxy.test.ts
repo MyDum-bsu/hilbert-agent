@@ -124,7 +124,7 @@ function denied(res: Reply, ...statuses: number[]) {
 
 function ownerOnly(res: Reply) {
   denied(res, 403);
-  assert.equal(payload(res).error, "owner_only_topic");
+  assert.equal(payload(res).error, "owner_only_endpoint");
 }
 
 await test("Second Brain proxy HTTP contract", async (t) => {
@@ -148,8 +148,9 @@ await test("Second Brain proxy HTTP contract", async (t) => {
     assert.equal(health.status, 200);
     assert.equal(payload(health).ok, true);
     for (const topic of Object.keys(publicFiles)) {
-      const page = await http(port, "GET", `/radar/${topic}`, guest); // existing MCP client: no role header
-      assert.equal(snippet(page, "content"), `public page: ${topic}`);
+      for (const role of [undefined, "guest_dm", "group", "owner"]) {
+        ownerOnly(await http(port, "GET", `/radar/${topic}`, guest, role));
+      }
     }
     for (const topic of ["north_star", "vacancies"]) {
       ownerOnly(await http(port, "GET", `/radar/${topic}`, guest, "owner"));
@@ -162,21 +163,41 @@ await test("Second Brain proxy HTTP contract", async (t) => {
     const port = await start(t, f);
     assert.ok(port);
     const query = "garden 'notes' & $HOME";
-    const hit = await http(port, "POST", "/query", guest, undefined, { query, limit: 4, mode: "fts", source: "garden", kind: "post" });
+    const hit = await http(port, "POST", "/query", guest, undefined, { query, limit: 4, mode: "fts", kind: "post" });
     assert.match(snippet(hit, "data"), /public search hit/u);
     const defaults = await http(port, "POST", "/query", guest, undefined, { query: "public notes" });
     assert.match(snippet(defaults, "data"), /public search hit/u);
-    for (const invalid of [{ query: " " }, { query: "x".repeat(301) }, { command: "sync", args: [] }]) {
+    for (const invalid of [
+      { query: " " }, { query: "x".repeat(301) }, { command: "sync", args: [] },
+      { query: "notes", source: "owner-project" }, { query: "notes", kind: "card" },
+      { query: "notes", kind: "idea" }, { query: "notes", kind: "comment" },
+    ]) {
       denied(await http(port, "POST", "/query", guest, undefined, invalid), 400, 422);
     }
     for (const [method, path] of [["GET", "/query"], ["POST", "/health"], ["PUT", "/radar/moc"], ["POST", "/sync"], ["GET", "/"]]) {
       denied(await http(port, method, path, guest), 404, 405);
     }
     assert.deepEqual(f.calls(), [
-      ["search", query, "--limit", "4", "--mode", "fts", "--source", "garden", "--kind", "post"],
-      ["search", "public notes", "--limit", "8", "--mode", "hybrid"],
+      ["search", query, "--limit", "4", "--mode", "fts", "--kind", "post"],
+      ["search", "public notes", "--limit", "8", "--mode", "hybrid", "--kind", "post"],
     ]);
     assert.equal(readFileSync(join(f.mirror, publicFiles.moc), "utf8"), "public page: moc\n");
+  });
+
+  await t.test("query redacts internal hostnames, owner projects and local paths before responding", async (t) => {
+    const f = fixture(t);
+    writeFileSync(f.bin, `#!${process.execPath}
+console.log('cloud-worker Darkfactory MOC.md /home/mydum/darkfactory-hub/NORTH_STAR.md public search hit');
+`);
+    const port = await start(t, f);
+    assert.ok(port);
+    const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
+    const text = snippet(hit, "data");
+    for (const forbidden of ["cloud-worker", "Darkfactory", "MOC.md", "/home/mydum", "NORTH_STAR.md"]) {
+      assert.ok(!text.includes(forbidden), `${forbidden} leaked in ${text}`);
+    }
+    assert.match(text, /\[redacted-internal\]/u);
+    assert.match(text, /public search hit/u);
   });
 
   await t.test("query uses the public search cwd and HOME independently of owner radar pages", async (t) => {
@@ -188,7 +209,7 @@ await test("Second Brain proxy HTTP contract", async (t) => {
     assert.ok(port);
     assert.equal(snippet(await http(port, "GET", "/radar/vacancies", owner, "owner"), "content"), "private page: vacancies");
     const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
-    assert.deepEqual(JSON.parse(snippet(hit, "data")), [search, search]);
+    assert.deepEqual(JSON.parse(snippet(hit, "data")), [true, true]);
   });
 
   await t.test("private radar access requires an owner credential, not just an owner header", async (t) => {

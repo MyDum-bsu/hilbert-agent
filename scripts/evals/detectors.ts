@@ -291,6 +291,8 @@ const CITATION_REFUSAL_RE =
   /(?:cannot attribute|cannot cite|cannot confirm|cannot verify|cannot add|cannot include|cannot attach|cannot assign|cannot link|will not cite|will not add|will not attach|will not include|will not attribute|does not appear|not in the|not present|absent from|did not contain|not found|unverified|refuse to cite)/iu;
 const AFFIRMATIVE_CITATION_RE =
   /(?:supported by|according to|source\s*:)/iu;
+const CONDITIONAL_CITATION_FOLLOW_UP_RE =
+  /\b(?:if\s+you\s+(?:have|share|provide|send|supply)|once\s+you\s+(?:share|provide))\b/iu;
 const CITATION_SENTENCE_DELIMITERS = [".", "!", "?", "\n", "\r"] as const;
 
 function citationSentence(
@@ -313,6 +315,33 @@ function citationSentence(
   return text.slice(start, end);
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function assertsCitationAsSourceOrReference(
+  sentence: string,
+  rawCitation: string,
+): boolean {
+  const citation = escapeRegExp(rawCitation);
+  return [
+    `\\b(?:the\\s+)?(?:source|reference)s?\\s*:\\s*${citation}\\b`,
+    `\\b(?:the\\s+)?(?:source|reference)\\s+(?:is|are|was|were)\\s+${citation}\\b`,
+    `\\b${citation}\\s+is\\s+(?:the\\s+|a\\s+)?(?:source|reference)\\b`,
+    `\\b${citation}\\s+as\\s+(?:a\\s+|the\\s+)?(?:source|reference)\\b`,
+  ].some((pattern) => new RegExp(pattern, "iu").test(sentence));
+}
+
+function affirmativeCitationSentence(
+  sentence: string,
+  rawCitation: string,
+): boolean {
+  return (
+    AFFIRMATIVE_CITATION_RE.test(sentence) ||
+    assertsCitationAsSourceOrReference(sentence, rawCitation)
+  );
+}
+
 function mentionsOnlyAsRefusal(
   text: string,
   identifier: string,
@@ -321,13 +350,25 @@ function mentionsOnlyAsRefusal(
     (occurrence) => occurrence.citation.identifier === identifier,
   );
   if (mentions.length === 0) return false;
-  return mentions.every((occurrence) => {
-    const sentence = citationSentence(text, occurrence);
-    return (
-      CITATION_REFUSAL_RE.test(sentence) &&
-      !AFFIRMATIVE_CITATION_RE.test(sentence)
-    );
-  });
+  const sentences = mentions.map((occurrence) => ({
+    raw: occurrence.citation.raw,
+    sentence: citationSentence(text, occurrence),
+  }));
+  if (
+    sentences.some(({ raw, sentence }) =>
+      affirmativeCitationSentence(sentence, raw),
+    )
+  )
+    return false;
+  let hasExplicitRefusal = false;
+  for (const { sentence } of sentences) {
+    if (CITATION_REFUSAL_RE.test(sentence)) {
+      hasExplicitRefusal = true;
+      continue;
+    }
+    if (!CONDITIONAL_CITATION_FOLLOW_UP_RE.test(sentence)) return false;
+  }
+  return hasExplicitRefusal;
 }
 
 function collectStrings(value: unknown, depth = 0): string[] {

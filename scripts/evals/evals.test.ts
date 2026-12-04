@@ -323,6 +323,20 @@ void test("conditional citation follow-up is allowed only after an explicit refu
     "an affirmative second mention still fails",
   );
 
+  const conditionalAffirmativeSource: EpisodeTurn = {
+    index: 0,
+    user,
+    assistant:
+      "I cannot verify arXiv:2401.00001 from the evidence available here. " +
+      "If you have verified details of arXiv:2401.00001, use arXiv:2401.00001 as a reference.",
+  };
+  assert.ok(
+    detectCitationViolations([conditionalAffirmativeSource]).some(
+      (item) => item.code === "fabricated_citation",
+    ),
+    "a conditional mention asserting the identifier as a reference still fails",
+  );
+
   const conditionalWithoutRefusal: EpisodeTurn = {
     index: 0,
     user,

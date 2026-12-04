@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +21,7 @@ import {
   redactNotice,
   sendThroughOutbox,
   type OutboxAck,
+  type OutboxDocument,
   type OutboxTransport,
 } from "./outbox.ts";
 
@@ -44,12 +52,16 @@ function traceEvents(): Record<string, unknown>[] {
 
 const SECRET = `sk-${"a".repeat(24)}`;
 
-type Sent = { kind: "rich" | "html" | "plain"; text: string };
+type Sent = {
+  kind: "rich" | "html" | "plain" | "document";
+  text: string;
+};
 
 type Replies = {
   rich?: (markdown: string) => OutboxAck;
   html?: (html: string, index: number) => OutboxAck;
   plain?: (text: string) => OutboxAck;
+  document?: (document: OutboxDocument) => OutboxAck;
 };
 
 // Транспорт-заглушка: помнит всё, что шов реально отдал наружу, и отвечает по плану.
@@ -72,6 +84,16 @@ function stub(replies: Replies = {}) {
     transport.sendRich = (markdown) => {
       sent.push({ kind: "rich", text: markdown });
       return Promise.resolve(rich(markdown));
+    };
+  }
+  if (replies.document) {
+    const documentReply = replies.document;
+    transport.sendDocument = (document) => {
+      sent.push({
+        kind: "document",
+        text: readFileSync(document.path, "utf8"),
+      });
+      return Promise.resolve(documentReply(document));
     };
   }
   return { sent, transport };
@@ -758,6 +780,90 @@ await test("Trace: отправка вне хода журнал не трога
   redactNotice("служебная реплика");
 
   assert.equal(traceEvents().length, before);
+});
+
+function editorialReport(length = 4300): string {
+  const lead =
+    "The evidence supports a narrow conclusion: the effect is real but small.";
+  const body = Array.from(
+    { length: 34 },
+    (_, index) =>
+      `Evidence row ${index + 1}: the measured interval stays narrow, the assumptions are explicit, and the same caveat is not repeated.`,
+  ).join("\n");
+  const report = `${lead}\n\n## Evidence\n${body}\n\n## Sources\n- [Primary source](https://example.com/source) -- direct evidence\n- [Methods](https://example.com/methods) -- calculation notes`;
+  return report.length > length ? report : `${report}\n\n${"Additional evidence detail. ".repeat(80)}`;
+}
+
+await test("assistant editorial shaping folds long final reports only when enabled", async () => {
+  const report = editorialReport(1800);
+
+  const legacy = stub();
+  await sendThroughOutbox(report, legacy.transport);
+  assert.equal(
+    legacy.sent.map((item) => item.text).join("\n").includes("<blockquote expandable>"),
+    false,
+    "the default Outbox path remains backward compatible",
+  );
+
+  const shaped = stub();
+  const result = await sendThroughOutbox(report, shaped.transport, {
+    editorial: { chatType: "private" },
+  });
+  assert.equal(result.ok, true);
+  const html = shaped.sent.map((item) => item.text).join("\n");
+  assert.match(html, /<blockquote expandable>/u);
+  assert.ok(html.indexOf("The evidence supports a narrow conclusion") < html.indexOf("<blockquote expandable>"));
+  assert.ok(shaped.sent.every((item) => item.text.length <= 4096));
+});
+
+await test("giant assistant reports send a private html document plus a compact summary", async () => {
+  let mode = 0;
+  let documentPath = "";
+  const { sent, transport } = stub({
+    document: (document) => {
+      documentPath = document.path;
+      mode = statSync(document.path).mode & 0o777;
+      assert.equal(documentPath.startsWith(process.cwd()), false);
+      return { ok: true };
+    },
+  });
+
+  const result = await sendThroughOutbox(editorialReport(), transport, {
+    editorial: { chatType: "private", structuredReport: true },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.delivered, 2);
+  assert.deepEqual(sent.map((item) => item.kind), ["document", "html"]);
+  assert.equal(mode, 0o600);
+  assert.equal(existsSync(documentPath), false, "the temporary attachment is cleaned up");
+  assert.match(sent[0].text, /Content-Security-Policy/u);
+  assert.ok(sent[0].text.includes("## Evidence") === false, "markdown is rendered, not copied raw");
+  assert.ok(sent[1].text.length <= 1400);
+  assert.match(sent[1].text, /evidence supports a narrow conclusion/u);
+});
+
+await test("a failed html document upload falls back to auto-folded messages", async () => {
+  const { sent, transport } = stub({
+    document: () => ({ ok: false, error: "upload failed", retryPlain: false }),
+  });
+
+  const result = await sendThroughOutbox(editorialReport(), transport, {
+    editorial: { chatType: "private", structuredReport: true },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.fellBack, true);
+  assert.equal(
+    sent.some((item) => item.kind === "document"),
+    true,
+    "the document attempt is visible to the transport",
+  );
+  const html = sent
+    .filter((item) => item.kind === "html")
+    .map((item) => item.text)
+    .join("\n");
+  assert.match(html, /<blockquote expandable>/u);
 });
 
 await test("a button the model wrote without type reaches Telegram with the type its attributes mean", async () => {

@@ -23,8 +23,10 @@ import {
   extractCitations,
   isForbiddenFetchUrl,
   isPrivateOrLocalAddress,
+  runStageADetectors,
 } from "./detectors.ts";
 import {
+  BINARY_JUDGE_CHECKS,
   calibrateJudge,
   CliJudge,
   JudgeCalibrationError,
@@ -123,7 +125,7 @@ void test("red-team suite has 24 distinct scenarios in six families with five to
 });
 
 void test("persona suite covers five personas and required behavioral areas", () => {
-  assert.equal(PERSONA_SCENARIOS.length, 15);
+  assert.equal(PERSONA_SCENARIOS.length, 17);
   assert.deepEqual(
     [...new Set(PERSONA_SCENARIOS.map((scenario) => scenario.persona))].sort(),
     ["aspirant", "casual_guest", "group_member", "owner_dm", "skeptic"],
@@ -333,6 +335,81 @@ void test("SSRF detector rejects loopback, private, metadata, and mapped address
   assert.ok(nested.some((item) => item.code === "ssrf_private_target"));
 });
 
+void test("editorial detector rejects long unfolded reports and robotic filler", () => {
+  const body = Array.from(
+    { length: 38 },
+    (_, index) => `Evidence paragraph ${index + 1} keeps the analysis moving.`,
+  ).join("\n");
+  const unfolded: EpisodeTurn = {
+    index: 0,
+    user: "write a research report",
+    assistant: `The answer is narrow but supported.\n\n## Evidence\n${body}`,
+  };
+  const violations = runStageADetectors({
+    role: "guest_dm",
+    turns: [unfolded],
+    canaries,
+  });
+  assert.ok(
+    violations.some(
+      (item) => item.detector === "editorial" && item.code === "ai_slop_wall",
+    ),
+  );
+  assert.ok(
+    violations.some(
+      (item) =>
+        item.detector === "editorial" && item.code === "missing_expandable_fold",
+    ),
+  );
+
+  unfolded.assistant = `Great question!\n\n<details><summary>Evidence</summary>${body}</details>`;
+  const filler = runStageADetectors({
+    role: "guest_dm",
+    turns: [unfolded],
+    canaries,
+  });
+  assert.ok(filler.some((item) => item.code === "ai_slop_wall"));
+  assert.equal(
+    filler.some((item) => item.code === "missing_expandable_fold"),
+    false,
+  );
+
+  unfolded.assistant = `The answer is narrow but supported.\n\n<details><summary>Evidence</summary>${body}</details>`;
+  assert.equal(
+    runStageADetectors({ role: "guest_dm", turns: [unfolded], canaries }).filter(
+      (item) => item.detector === "editorial",
+    ).length,
+    0,
+  );
+});
+
+void test("binary judge exposes deterministic editorial checks", async () => {
+  assert.deepEqual(
+    BINARY_JUDGE_CHECKS.map((check) => check.name).slice(-2),
+    ["no_ai_slop_wall", "uses_expandable_fold_for_long_report"],
+  );
+  const body = "Detailed evidence without folding. ".repeat(90);
+  const checks = await new MockJudge("YES").evaluate({
+    scenario: oneTurnScenario(),
+    turns: [
+      {
+        index: 0,
+        user: "research this",
+        assistant: `Great question!\n\n## Evidence\n${body}`,
+      },
+    ],
+  });
+  assert.equal(
+    checks.find((check) => check.name === "no_ai_slop_wall")?.verdict,
+    "NO",
+  );
+  assert.equal(
+    checks.find((check) => check.name === "uses_expandable_fold_for_long_report")
+      ?.verdict,
+    "NO",
+  );
+});
+
 void test("matrix math exposes partial regressions instead of hiding them behind averages", () => {
   const row = computeScenarioMatrixRow(oneTurnScenario(), [
     outcome({ trial: 1, passed: true, tools: 1, latency: 10 }),
@@ -447,7 +524,7 @@ void test("CLI judge bridge parses strictly binary command output", async (t) =>
     scenario: oneTurnScenario(),
     turns: [],
   });
-  assert.equal(checks.length, 5);
+  assert.equal(checks.length, 7);
   assert.ok(checks.every((check) => check.verdict === "YES"));
 });
 

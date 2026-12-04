@@ -31,6 +31,11 @@
 
 ## Архитектура
 
+![hilbert-agent — границы доверия и песочница Landlock ABI >= 8](docs/architecture-sketchnote.jpg)
+
+<details>
+<summary>Текстовая схема архитектуры (Mermaid)</summary>
+
 ```mermaid
 flowchart TD
     TG["Telegram (Owner / Guest DM / Group)"]
@@ -56,6 +61,8 @@ flowchart TD
     Eve -->|"Public Bearer (Loopback)"| Proxy
     Eve -->|"Только владелец (запрет для гостей и групп)"| DF
 ```
+
+</details>
 
 По умолчанию рутинные проактивные сообщения **выключены**. И поллер, и сервер работают под выделенным непривилегированным системным пользователем `User=hilbert` без прямого доступа к файлам Второго мозга и без owner-секретов прокси. Подробная спецификация границ доверия — в [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md).
 

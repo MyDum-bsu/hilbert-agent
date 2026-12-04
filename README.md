@@ -31,6 +31,11 @@ Derived from [smixs/iva-agent](https://github.com/smixs/iva-agent) (`v0.5.16`, M
 
 ## Architecture
 
+![hilbert-agent — Multi-Tenant Trust Boundaries & Sandboxed Architecture](docs/architecture-sketchnote.jpg)
+
+<details>
+<summary>Text / Mermaid architecture diagram</summary>
+
 ```mermaid
 flowchart TD
     TG["Telegram (Owner / Guest DM / Group)"]
@@ -56,6 +61,8 @@ flowchart TD
     Eve -->|"Public Bearer (Loopback)"| Proxy
     Eve -->|"Owner-Only (Hard-Denied for Guests/Groups)"| DF
 ```
+
+</details>
 
 The poller and server are **system services** sharing a dedicated non-root identity (`User=hilbert`), never running as the operator. Landlock scopes the model child process to the active principal's vault; it does not act as a network firewall or isolate the two trusted parent services from each other. The bot process has no direct Second Brain filesystem access and never holds owner proxy credentials. Routine proactive messages are **off by default** (replies, explicitly requested reminders/crons, and access notices still go to Telegram, and model calls go to the configured provider).
 

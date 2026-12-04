@@ -127,6 +127,21 @@ async function collectScientificRadar(
     .map(citationToItem);
 }
 
+function sanitizeGuestText(text: string): string {
+  // Independent boundary even for injected/test collectors: external digest text can
+  // never carry shaped secrets or operational internals into a guest chat.
+  return sanitizeNonOwnerOutput(redactNotice(redact(text, []))).text;
+}
+
+function sanitizeGuestDigestItem(item: CronDigestItem): CronDigestItem {
+  return {
+    ...item,
+    title: sanitizeGuestText(item.title),
+    excerpt: sanitizeGuestText(item.excerpt),
+    ...(item.url === undefined ? {} : { url: sanitizeGuestText(item.url) }),
+  };
+}
+
 async function collectItems(
   cron: CustomCron,
   deps: CronExecDeps,
@@ -137,7 +152,8 @@ async function collectItems(
     return collectScientificRadar(cron, deps.fetchImpl ?? globalThis.fetch, now);
   }
   if (cron.kind === "brain_posts_digest") {
-    return deps.brainSearch ? deps.brainSearch(cron.query, MAX_DIGEST_ITEMS, role) : [];
+    const items = deps.brainSearch ? await deps.brainSearch(cron.query, MAX_DIGEST_ITEMS, role) : [];
+    return role === "owner" ? items : items.map(sanitizeGuestDigestItem);
   }
   return deps.radarDigestItems ? deps.radarDigestItems(cron.query) : [];
 }

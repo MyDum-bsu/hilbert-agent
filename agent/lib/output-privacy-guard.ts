@@ -24,7 +24,7 @@ const INTERNAL_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ["system-prompt", /You are Hilbert\.\s+Respond to the person speaking in this chat\.\s+Use only this chat's memory, not the owner's private context\./giu],
   ["system-prompt", /Respond to the person speaking in this chat\.\s+Use only this chat's memory, not the owner's private context\./giu],
   ["system-prompt", /You are a background helper of Iva[^\n]*(?:\n(?!#|\s*$)[^\n]*){0,2}/giu],
-  ["filesystem-path", /\/(?:home|var|opt|run|etc|tmp|Users)\/[^\s"'`<>)\]}|,;]+/giu],
+  ["filesystem-path", /\/(?:home|var|opt|run|etc|tmp|srv|Users)\/[^\s"'`<>)\]}|,;]+/giu],
   ["filesystem-path", /(?<![\p{L}\p{N}_-])scopes\/(?:dm|group)-[^\s"'`<>)\]}|,;]+/giu],
   ["hostname", /\bcloud-(?:hub|worker|brain)\b/giu],
   ["internal-name", /\b(?:darkfactory(?:-hub)?|MOC\.md|NORTH_STAR\.md|vault\.sqlite|superbot-tools|iva-acp-tools-mcp|Landlock|iva-bot|herdr)\b/giu],

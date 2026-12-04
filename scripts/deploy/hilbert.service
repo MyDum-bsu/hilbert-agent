@@ -19,6 +19,7 @@ PrivateDevices=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectProc=invisible
+IPAddressDeny=169.254.0.0/16
 ReadOnlyPaths=/opt/hilbert-bot
 ReadWritePaths=/var/lib/hilbert
 InaccessiblePaths=/etc/hilbert-proxy /srv/hilbert-brain

@@ -16,7 +16,8 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Cron } from "croner";
-import { acquireLock, loadJsonStrict, releaseLock, saveJsonAtomic } from "./json-store.ts";
+import { acquireLock, releaseLock, saveJsonAtomic } from "./json-store.ts";
+import { childPath, readRegularText, withVaultDirectory } from "./scoped-vault-files.ts";
 
 export type CronRole = "owner" | "guest_dm" | "group";
 
@@ -236,13 +237,28 @@ function parseStore(raw: unknown): CronsStore {
 
 /**
  * Loads the per-scope store. A missing file means zero crons — quiet by default.
- * A damaged file fails closed: loadJsonStrict quarantines corrupt JSON and throws
- * rather than letting the next save silently destroy existing subscriptions.
+ * A damaged file fails closed rather than letting the next save silently destroy
+ * existing subscriptions; symlinks and multiply linked files are not store input.
  */
-export async function loadCronsStore(scopeVaultDir: string): Promise<CronsStore> {
-  const raw = await loadJsonStrict<unknown>(cronsFilePath(scopeVaultDir), null);
-  if (raw === null) return EMPTY_STORE;
-  return parseStore(raw);
+export function loadCronsStore(scopeVaultDir: string): Promise<CronsStore> {
+  return Promise.resolve().then(() => {
+    let text: string;
+    try {
+      text = withVaultDirectory(scopeVaultDir, [], false, (dir) =>
+        readRegularText(childPath(dir, "crons.json")),
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return EMPTY_STORE;
+      throw error;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text) as unknown;
+    } catch {
+      throw new Error(`${cronsFilePath(scopeVaultDir)} damaged (invalid JSON)`);
+    }
+    return parseStore(raw);
+  });
 }
 
 export async function saveCronsStore(scopeVaultDir: string, store: CronsStore): Promise<void> {

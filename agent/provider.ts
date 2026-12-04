@@ -1206,7 +1206,10 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
     code.push("scripts/iva-acp-tools-mcp.ts", "agent/tools", "node_modules/eve", "node_modules/zod", "node_modules/croner");
   }
   if (servers.some(s => s.name === "superbot-tools")) {
-    code.push("scripts/mcp/superbot-tools.ts", "scripts/mcp/image-allowance.ts");
+    code.push("scripts/mcp/superbot-tools.ts", "scripts/mcp/image-allowance.ts", "scripts/mcp/deep-search.ts");
+    if (existsSync(join(HILBERT_RELEASE, "knowledge-packs", "index.sqlite"))) {
+      code.push("knowledge-packs/index.sqlite");
+    }
   }
   const readOnly = code.map(path => join(HILBERT_RELEASE, path));
   if (servers.some(s => s.name === "superbot-tools" && s.env.some(e => e.name === "ENABLE_SECOND_BRAIN" && e.value === "1") &&

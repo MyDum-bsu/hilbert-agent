@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns test registration; async doubles preserve the I/O boundary. */
+/* eslint-disable @typescript-eslint/no-floating-promises -- Node owns test registration; async doubles preserve the I/O boundary. */
 import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -41,15 +41,15 @@ test("owner can add, list, pause, resume and delete a scientific_radar cron", as
   let store = await crons.loadCronsStore(dir);
   assert.equal(store.crons.length, 1);
 
-  await crons.setCronActive(dir, added.id, false);
+  await crons.setCronActive(dir, added.id, false, "owner");
   store = await crons.loadCronsStore(dir);
   assert.equal(store.crons[0].active, false);
 
-  await crons.setCronActive(dir, added.id, true);
+  await crons.setCronActive(dir, added.id, true, "owner");
   store = await crons.loadCronsStore(dir);
   assert.equal(store.crons[0].active, true);
 
-  await crons.deleteCron(dir, added.id);
+  await crons.deleteCron(dir, added.id, "owner");
   store = await crons.loadCronsStore(dir);
   assert.equal(store.crons.length, 0);
 });
@@ -83,9 +83,9 @@ test("guest_dm is capped at 3 active crons, paused crons do not count", async ()
     /cap|limit|3/iu,
   );
   // Pausing one frees the slot; resume beyond the cap fails too.
-  await crons.setCronActive(dir, third.id, false);
+  await crons.setCronActive(dir, third.id, false, "guest_dm");
   await crons.addCron(dir, "guest_dm", { ...DAILY_INPUT, query: "d" });
-  await assert.rejects(crons.setCronActive(dir, third.id, true), /cap|limit|3/iu);
+  await assert.rejects(crons.setCronActive(dir, third.id, true, "guest_dm"), /cap|limit|3/iu);
 });
 
 test("group role is hard-denied for every cron operation", async () => {
@@ -109,7 +109,7 @@ test("schedule validation rejects malformed input", async () => {
     { ...DAILY_INPUT, kind: "shell_exec" },
   ];
   for (const input of bad) {
-    await assert.rejects(crons.addCron(dir, "owner", input as never), undefined, JSON.stringify(input));
+    await assert.rejects(crons.addCron(dir, "owner", input as never), Error, JSON.stringify(input));
   }
 });
 

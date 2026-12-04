@@ -114,7 +114,7 @@ async function plantCron(
     schedule: { type: "daily", time: "09:30" },
     timezone: "Europe/Berlin",
     ...input,
-  } as never);
+  });
 }
 
 // 2026-12-04 is a Thursday. 09:30 Europe/Berlin = 08:30 UTC.
@@ -179,7 +179,9 @@ test("quiet hours defer delivery until the window ends", async () => {
 });
 
 test("guest_dm scope delivers at most once per day across crons", async () => {
-  const ownerVault = tempDir("cron-owner-vault-g-");
+  // Production layout: <base>/vault is the owner vault, <base>/scopes/dm-<id> the guest scopes.
+  const base = tempDir("cron-base-g-");
+  const ownerVault = join(base, "vault");
   const dataDir = tempDir("cron-data-g-");
   mkdirSync(ownerVault, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
@@ -191,8 +193,7 @@ test("guest_dm scope delivers at most once per day across crons", async () => {
       invites: {},
     }),
   );
-  const scopesDir = join(ownerVault, "..", "scopes");
-  const guestVault = join(scopesDir, "dm-555");
+  const guestVault = join(base, "scopes", "dm-555");
   mkdirSync(guestVault, { recursive: true });
   await plantCron(guestVault, "guest_dm", { query: "topic a" });
   await plantCron(guestVault, "guest_dm", { query: "topic b" });
@@ -205,7 +206,8 @@ test("guest_dm scope delivers at most once per day across crons", async () => {
 });
 
 test("group scope vaults are never scanned — zero automated group pushes", async () => {
-  const ownerVault = tempDir("cron-owner-vault-gr-");
+  const base = tempDir("cron-base-gr-");
+  const ownerVault = join(base, "vault");
   const dataDir = tempDir("cron-data-gr-");
   mkdirSync(ownerVault, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
@@ -217,7 +219,7 @@ test("group scope vaults are never scanned — zero automated group pushes", asy
       invites: {},
     }),
   );
-  const groupVault = join(ownerVault, "..", "scopes", "group--777");
+  const groupVault = join(base, "scopes", "group--777");
   mkdirSync(groupVault, { recursive: true });
   // Even a hand-planted store in a group scope must never execute.
   writeFileSync(
@@ -275,7 +277,7 @@ test("owner_radar_digest is available to the owner scope", async () => {
 test("a paused cron never fires", async () => {
   const h = harness({ now: JUST_AFTER_SLOT });
   const cron = await plantCron(h.ownerVault, "owner", {});
-  await cronsLib!.setCronActive(h.ownerVault, cron.id, false);
+  await cronsLib!.setCronActive(h.ownerVault, cron.id, false, "owner");
   const result = await runner.runDueCronsOnce(h.deps);
   assert.equal(result.delivered, 0);
 });

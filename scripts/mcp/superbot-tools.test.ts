@@ -88,6 +88,8 @@ test("MCP handshake lists compact tools (<1000 bytes each) and hides/blocks quer
       "send_gif",
       "react_emoji",
       "web_search",
+      "deep_scientific_search",
+      "search_knowledge_packs",
     ],
   );
   for (const tool of tools) {

@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns test registration; async doubles preserve the I/O boundary. */
+/* eslint-disable @typescript-eslint/no-floating-promises -- Node owns test registration; async doubles preserve the I/O boundary. */
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -252,7 +252,7 @@ test("superbot search_knowledge_packs tool is available to owner, guest_dm and g
         IVA_SCOPE_ID: role === "owner" ? "owner" : "dm-123",
         KNOWLEDGE_PACKS_INDEX: out,
         IVA_ROOT: repoRoot,
-      } as NodeJS.ProcessEnv,
+      },
     });
     const names = dispatcher.listTools().map((t) => t.name);
     assert.ok(names.includes("search_knowledge_packs"), `${role}: ${names.join(",")}`);

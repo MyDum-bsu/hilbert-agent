@@ -1,0 +1,140 @@
+{
+  "entries": [
+    {
+      "domain": "machine_learning_ai",
+      "topic": "Transformer architecture and self-attention",
+      "key_concepts": [
+        "scaled dot-product attention",
+        "positional encoding",
+        "multi-head attention",
+        "layer normalization"
+      ],
+      "canonical_theorems_or_laws": [
+        "Attention(Q,K,V) = softmax(QK^T/√d_k)V",
+        "Transformers are universal sequence function approximators"
+      ],
+      "classic_and_modern_references": [
+        "Vaswani et al., Attention Is All You Need (2017)",
+        "Bahdanau et al., Neural Machine Translation by Jointly Learning to Align (2014)",
+        "Anthropic, Transformer Circuits (2022)"
+      ],
+      "verified_urls": [
+        "https://arxiv.org/abs/1706.03762",
+        "https://en.wikipedia.org/wiki/Transformer_(deep_learning)"
+      ]
+    },
+    {
+      "domain": "machine_learning_ai",
+      "topic": "Backpropagation and gradient-based learning",
+      "key_concepts": [
+        "chain rule",
+        "computational graph",
+        "vanishing gradients",
+        "automatic differentiation"
+      ],
+      "canonical_theorems_or_laws": [
+        "The gradient of a composite function factorizes as a product of Jacobian matrices (chain rule)"
+      ],
+      "classic_and_modern_references": [
+        "Rumelhart, Hinton & Williams, Learning representations by back-propagating errors (1986)",
+        "Werbos, Beyond Regression (1974)",
+        "Baydin et al., Automatic Differentiation in Machine Learning: a Survey (2018)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Backpropagation",
+        "https://arxiv.org/abs/1502.05767"
+      ]
+    },
+    {
+      "domain": "machine_learning_ai",
+      "topic": "Scaling laws for neural language models",
+      "key_concepts": [
+        "power-law loss scaling",
+        "compute-optimal training",
+        "Chinchilla ratio",
+        "emergent capabilities"
+      ],
+      "canonical_theorems_or_laws": [
+        "Loss scales as a power law in parameters, data and compute",
+        "Compute-optimal scaling allocates roughly equal marginal capacity to model size and tokens"
+      ],
+      "classic_and_modern_references": [
+        "Kaplan et al., Scaling Laws for Neural Language Models (2020)",
+        "Hoffmann et al., Training Compute-Optimal Large Language Models (Chinchilla, 2022)"
+      ],
+      "verified_urls": [
+        "https://arxiv.org/abs/2001.08361",
+        "https://arxiv.org/abs/2203.15556"
+      ]
+    },
+    {
+      "domain": "machine_learning_ai",
+      "topic": "Regularization and overfitting",
+      "key_concepts": [
+        "bias-variance tradeoff",
+        "L1/L2 penalties",
+        "dropout",
+        "early stopping"
+      ],
+      "canonical_theorems_or_laws": [
+        "Expected test error decomposes into bias, variance and irreducible noise",
+        "L2 regularization corresponds to a Gaussian weight prior (MAP)"
+      ],
+      "classic_and_modern_references": [
+        "Vapnik, Statistical Learning Theory (1998)",
+        "Srivastava et al., Dropout (2014)",
+        "Bishop, Pattern Recognition and Machine Learning (2006)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Regularization_(mathematics)",
+        "https://en.wikipedia.org/wiki/Overfitting"
+      ]
+    },
+    {
+      "domain": "machine_learning_ai",
+      "topic": "Reinforcement learning from human feedback",
+      "key_concepts": [
+        "reward model",
+        "policy optimization",
+        "PPO",
+        "preference learning"
+      ],
+      "canonical_theorems_or_laws": [
+        "The policy gradient theorem: ∇J(θ) = E[∇log π(a|s) Q(s,a)]",
+        "Bradley–Terry models parameterize pairwise preference probabilities"
+      ],
+      "classic_and_modern_references": [
+        "Christiano et al., Deep RL from Human Preferences (2017)",
+        "Ouyang et al., Training language models to follow instructions (InstructGPT, 2022)",
+        "Schulman et al., PPO (2017)"
+      ],
+      "verified_urls": [
+        "https://arxiv.org/abs/1706.03741",
+        "https://arxiv.org/abs/2203.02155"
+      ]
+    },
+    {
+      "domain": "machine_learning_ai",
+      "topic": "Mechanistic interpretability of neural networks",
+      "key_concepts": [
+        "circuits",
+        "induction heads",
+        "superposition",
+        "sparse autoencoders"
+      ],
+      "canonical_theorems_or_laws": [
+        "Features can be superposed: networks represent more features than dimensions in non-orthogonal directions",
+        "Induction heads implement a prefix-matching copy mechanism in transformers"
+      ],
+      "classic_and_modern_references": [
+        "Olah et al., Zoom In: An Introduction to Circuits (2020)",
+        "Elhage et al., A Mathematical Framework for Transformer Circuits (2021)",
+        "Anthropic, Scaling Monosemanticity (2024)"
+      ],
+      "verified_urls": [
+        "https://arxiv.org/abs/2309.10823",
+        "https://transformer-circuits.pub/2022/in-context-learning-and-induction-heads/index.html"
+      ]
+    }
+  ]
+}

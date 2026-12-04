@@ -52,9 +52,11 @@ for (const role of ["guest_dm", "group"]) {
   await test(`${role} MCP discovery advertises only the pruned scholar toolset`, (t) => {
     const tools = scoped(t, context).dispatcher.listTools();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+      "deep_scientific_search",
       "generate_image",
       query,
       "react_emoji",
+      "search_knowledge_packs",
       "send_voice_reply",
       "web_search",
     ]);

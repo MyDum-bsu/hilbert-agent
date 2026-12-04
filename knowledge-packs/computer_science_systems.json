@@ -1,0 +1,138 @@
+{
+  "entries": [
+    {
+      "domain": "computer_science_systems",
+      "topic": "P vs NP and computational complexity",
+      "key_concepts": [
+        "polynomial time",
+        "NP-completeness",
+        "reductions",
+        "Cook-Levin theorem"
+      ],
+      "canonical_theorems_or_laws": [
+        "SAT is NP-complete (Cook–Levin)",
+        "If P ≠ NP then no NP-complete problem admits a polynomial algorithm"
+      ],
+      "classic_and_modern_references": [
+        "Cook, The Complexity of Theorem-Proving Procedures (1971)",
+        "Karp, Reducibility among Combinatorial Problems (1972)",
+        "Arora & Barak, Computational Complexity (2009)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/P_versus_NP_problem",
+        "https://en.wikipedia.org/wiki/NP-completeness"
+      ]
+    },
+    {
+      "domain": "computer_science_systems",
+      "topic": "CAP theorem and distributed consensus",
+      "key_concepts": [
+        "consistency",
+        "availability",
+        "partition tolerance",
+        "quorum replication"
+      ],
+      "canonical_theorems_or_laws": [
+        "In the presence of a network partition, a system cannot be both consistent and available",
+        "FLP impossibility: deterministic consensus cannot guarantee termination in an asynchronous system with one crash failure"
+      ],
+      "classic_and_modern_references": [
+        "Brewer, Towards Robust Distributed Systems (2000)",
+        "Fischer, Lynch & Paterson, Impossibility of Distributed Consensus (1985)",
+        "Lamport, Paxos Made Simple (2001)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/CAP_theorem",
+        "https://en.wikipedia.org/wiki/Paxos_(computer_science)"
+      ]
+    },
+    {
+      "domain": "computer_science_systems",
+      "topic": "TCP congestion control",
+      "key_concepts": [
+        "slow start",
+        "additive increase multiplicative decrease",
+        "congestion window",
+        "RTT estimation"
+      ],
+      "canonical_theorems_or_laws": [
+        "AIMD converges to fair bandwidth sharing among flows",
+        "TCP throughput scales inversely with round-trip time and the square root of loss rate"
+      ],
+      "classic_and_modern_references": [
+        "Jacobson, Congestion Avoidance and Control (1988)",
+        "Postel, Transmission Control Protocol (RFC 793, 1981)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/TCP_congestion_control"
+      ]
+    },
+    {
+      "domain": "computer_science_systems",
+      "topic": "Databases: ACID and MVCC",
+      "key_concepts": [
+        "atomicity",
+        "isolation levels",
+        "multiversion concurrency control",
+        "write-ahead logging"
+      ],
+      "canonical_theorems_or_laws": [
+        "Transactions obeying the two-phase commit protocol preserve atomicity across nodes",
+        "MVCC allows readers and writers to proceed without mutual blocking"
+      ],
+      "classic_and_modern_references": [
+        "Gray & Reuter, Transaction Processing (1992)",
+        "Bernstein et al., Concurrency Control and Recovery (1987)",
+        "Kleppmann, Designing Data-Intensive Applications (2017)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/ACID",
+        "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+      ]
+    },
+    {
+      "domain": "computer_science_systems",
+      "topic": "Virtual memory and demand paging",
+      "key_concepts": [
+        "page table",
+        "translation lookaside buffer",
+        "page faults",
+        "working set"
+      ],
+      "canonical_theorems_or_laws": [
+        "LRU is an optimal-offline-approximating replacement within the working-set model",
+        "Thrashing occurs when the multiprogramming level exceeds the memory frame support"
+      ],
+      "classic_and_modern_references": [
+        "Denning, The Working Set Model (1968)",
+        "Silberschatz et al., Operating System Concepts"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Virtual_memory"
+      ]
+    },
+    {
+      "domain": "computer_science_systems",
+      "topic": "Public-key cryptography and RSA",
+      "key_concepts": [
+        "trapdoor one-way functions",
+        "modular exponentiation",
+        "digital signatures",
+        "Diffie-Hellman exchange"
+      ],
+      "canonical_theorems_or_laws": [
+        "RSA: (m^e)^d ≡ m (mod n) when ed ≡ 1 (mod φ(n))",
+        "Security reduces to the hardness of integer factorization / discrete logarithms"
+      ],
+      "classic_and_modern_references": [
+        "Rivest, Shamir & Adleman (1978)",
+        "Diffie & Hellman, New Directions in Cryptography (1976)",
+        "Katz & Lindell, Introduction to Modern Cryptography"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/RSA_(cryptosystem)",
+        "https://en.wikipedia.org/wiki/Diffie%E2%80%93Hellman_key_exchange"
+      ]
+    }
+  ]
+}

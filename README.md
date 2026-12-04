@@ -25,6 +25,26 @@ A self-hosted Telegram assistant with a Markdown memory vault for the owner, a s
 - **Without an invite:** message the bot. For a group, add the bot or mention it in the group. An ordinary guest or group request waits for one-click owner approval in the owner's DM. Joining a group does not grant a private vault or access to the owner's notes.
 - **Once admitted:** ask the bot to remember a decision, then ask what was decided. Use a DM for personal notes; use the group for decisions other members should be able to recall.
 
+## Scientific search, knowledge packs and custom crons
+
+- **`deep_scientific_search`** (MCP tool, all scopes): parallel deep search across arXiv, OpenAlex, Crossref and Wikipedia REST with per-source timeouts, graceful partial degradation, deduplication by DOI / arXiv ID / normalized title, and ranking by relevance, citation impact and recency. Citations are verbatim source metadata — never fabricated. Every fetch passes a fail-closed SSRF guard (http/https only; loopback, RFC1918, link-local and cloud-metadata addresses blocked) and there is no shell execution anywhere in the path.
+- **`search_knowledge_packs`** (MCP tool, all scopes): offline BM25 search over curated multi-domain science knowledge packs (mathematics, machine learning & AI, physics, computer-science systems, optimization & statistics, biology & neuroscience, economics & game theory) backed by a read-only `node:sqlite` FTS5 index. Rebuild the index after editing `knowledge-packs/*.json`:
+
+  ```sh
+  node scripts/build-knowledge-packs.ts
+  ```
+
+- **`/crons`** — opt-in custom information crons, quiet by default: nothing is scheduled until you create one, and a digest with nothing new sends nothing. Supported kinds are declarative and shell-free: `scientific_radar` (arXiv + OpenAlex topic watch), `brain_posts_digest` (public Second Brain posts) and the owner-only `owner_radar_digest`.
+
+  ```text
+  /crons add scientific_radar daily 09:30 mechanistic interpretability
+  /crons add brain_posts_digest weekly mon 08:00 transformer circuits
+  /crons add scientific_radar cron 15 8 * * 1-5 sparse autoencoders
+  /crons list | pause <id> | resume <id> | delete <id> | run <id>
+  ```
+
+  Schedules fire in the scope timezone with a quiet-hours guard (23:00–08:00 defers, never cancels), `seen_ids` deduplication, and an idempotent per-slot anti-storm lock. Caps are enforced server-side: owners manage all kinds; guests manage at most 3 active personal subscriptions (`scientific_radar` / `brain_posts_digest` only) with at most 1 delivery per day; groups get zero automated crons — `/crons` there is an explicit refusal.
+
 ## Architecture
 
 ```text

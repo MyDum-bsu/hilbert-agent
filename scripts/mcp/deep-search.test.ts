@@ -331,7 +331,7 @@ test("include_web=false excludes the web adapter", async () => {
   const seen: string[] = [];
   const spy = (async (input: unknown) => {
     seen.push(String(input));
-    return fullMockFetch()(input as never, undefined as never);
+    return fullMockFetch()(input as never, undefined);
   }) as typeof fetch;
   await deep.deepScientificSearch(
     { query: "attention", include_web: false, max_results: 3 },
@@ -362,7 +362,7 @@ test("superbot dispatcher exposes deep_scientific_search to all roles", async ()
         IVA_SCOPE_ROLE: role,
         IVA_SCOPE_ID: role === "owner" ? "owner" : "dm-123",
         TELEGRAM_BOT_TOKEN: "x",
-      } as NodeJS.ProcessEnv,
+      },
       fetchImpl: fullMockFetch(),
     });
     const names = dispatcher.listTools().map((t) => t.name);
@@ -373,7 +373,7 @@ test("superbot dispatcher exposes deep_scientific_search to all roles", async ()
 test("superbot deep_scientific_search call returns verified citations offline", async () => {
   const { createSuperbotDispatcher } = await import("./superbot-tools.ts");
   const dispatcher = createSuperbotDispatcher({
-    env: { IVA_SCOPE_ROLE: "owner", IVA_SCOPE_ID: "owner" } as NodeJS.ProcessEnv,
+    env: { IVA_SCOPE_ROLE: "owner", IVA_SCOPE_ID: "owner" },
     fetchImpl: fullMockFetch(),
   });
   const result = await dispatcher.callTool("deep_scientific_search", {

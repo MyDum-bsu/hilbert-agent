@@ -106,6 +106,11 @@ export const COMMANDS: ReadonlyArray<Command> = [
     ru: "настроить уровень размышлений",
   },
   {
+    command: "crons",
+    en: "custom information crons (quiet by default)",
+    ru: "личные информационные кроны (по умолчанию тишина)",
+  },
+  {
     command: "usage",
     en: "token usage",
     ru: "расход токенов",

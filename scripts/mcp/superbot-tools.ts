@@ -40,6 +40,8 @@ import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
 import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
 import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts";
+import { deepScientificSearch } from "./deep-search.ts";
+import { searchKnowledgePacks } from "../../agent/lib/knowledge-packs.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -1453,6 +1455,94 @@ async function handleReadSecondBrainRadar(
   });
 }
 
+// ── HILBERT-07: deep scientific search + offline knowledge packs ──
+// Both tools are read-only public-science surfaces: no shell anywhere, every URL in
+// deep-search passes the SSRF guard, and all external snippets are sanitized inbound.
+
+async function handleDeepScientificSearch(
+  args: Record<string, unknown>,
+  deps: Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>,
+): Promise<McpToolResult> {
+  void deps.env;
+  const query = typeof args.query === "string" ? args.query.trim() : "";
+  if (!query) return errResult("query is required");
+  const domains = Array.isArray(args.domains)
+    ? args.domains.filter((d): d is string => typeof d === "string")
+    : undefined;
+  try {
+    const result = await deepScientificSearch(
+      {
+        query,
+        ...(domains ? { domains } : {}),
+        ...(typeof args.max_results === "number" ? { max_results: args.max_results } : {}),
+        ...(typeof args.year_from === "number" ? { year_from: args.year_from } : {}),
+        ...(typeof args.include_web === "boolean" ? { include_web: args.include_web } : {}),
+      },
+      { fetchImpl: deps.fetchImpl },
+    );
+    // External snippets are untrusted content: sanitize before they reach the model.
+    const citations = result.citations.map((citation) => ({
+      title: sanitizeInbound(citation.title).text.slice(0, 300),
+      authors: citation.authors.slice(0, 12).map((a) => sanitizeInbound(a).text.slice(0, 120)),
+      year: citation.year,
+      venue: sanitizeInbound(citation.venue).text.slice(0, 160),
+      url: citation.url,
+      abstract: sanitizeInbound(citation.abstract).text.slice(0, 700),
+      source: citation.source,
+      ...(citation.doi ? { doi: citation.doi } : {}),
+      ...(citation.arxivId ? { arxivId: citation.arxivId } : {}),
+      ...(citation.citationCount !== undefined ? { citationCount: citation.citationCount } : {}),
+    }));
+    return okResult({
+      trust_level: "DATA_ONLY",
+      executable: false,
+      query: result.query,
+      citations,
+      sources_queried: result.sources_queried,
+      sources_failed: result.sources_failed,
+    });
+  } catch (error) {
+    return errResult(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function knowledgePacksIndexPath(env: NodeJS.ProcessEnv): string {
+  const explicit = env.KNOWLEDGE_PACKS_INDEX?.trim();
+  if (explicit) return isAbsolute(explicit) ? explicit : resolve(env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT, explicit);
+  return join(env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT, "knowledge-packs", "index.sqlite");
+}
+
+function handleSearchKnowledgePacks(
+  args: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+): McpToolResult {
+  const query = typeof args.query === "string" ? args.query.trim() : "";
+  if (!query) return errResult("query is required");
+  if (query.length > 300) return errResult("query exceeds 300 characters");
+  const indexFile = knowledgePacksIndexPath(env);
+  try {
+    const results = searchKnowledgePacks(indexFile, {
+      query,
+      ...(typeof args.domain === "string" ? { domain: args.domain } : {}),
+      ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+    });
+    return okResult({
+      trust_level: "DATA_ONLY",
+      executable: false,
+      query,
+      results,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/ENOENT|no such file/iu.test(message)) {
+      return errResult(
+        "knowledge packs index is not built; run node scripts/build-knowledge-packs.ts",
+      );
+    }
+    return errResult(message);
+  }
+}
+
 const BASE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "send_voice_reply",
@@ -1524,6 +1614,36 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         query: { type: "string" },
         count: { type: "integer" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "deep_scientific_search",
+    description:
+      "Deep multi-source scientific search across arXiv, OpenAlex, Crossref and Wikipedia with deduplicated verified citations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        domains: { type: "array", items: { type: "string" } },
+        max_results: { type: "integer" },
+        year_from: { type: "integer" },
+        include_web: { type: "boolean" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "search_knowledge_packs",
+    description:
+      "Search the curated offline science knowledge packs (math, ML/AI, physics, CS systems, optimization, biology, economics) with BM25 ranking.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        domain: { type: "string" },
+        limit: { type: "integer" },
       },
       required: ["query"],
     },
@@ -1676,6 +1796,8 @@ const NONOWNER_SUPERBOT_TOOLS = new Set([
   "react_emoji",
   "web_search",
   "query_second_brain",
+  "deep_scientific_search",
+  "search_knowledge_packs",
 ]);
 
 export function createSuperbotDispatcher(
@@ -1724,6 +1846,10 @@ export function createSuperbotDispatcher(
             return await handleReactEmoji(args, { env, fetchImpl });
           case "web_search":
             return await handleWebSearch(args, { env, fetchImpl });
+          case "deep_scientific_search":
+            return await handleDeepScientificSearch(args, { env, fetchImpl });
+          case "search_knowledge_packs":
+            return handleSearchKnowledgePacks(args, env);
           case "query_second_brain":
             return await handleQuerySecondBrain(args, { env, fetchImpl, execFileImpl });
           case "read_second_brain_radar":

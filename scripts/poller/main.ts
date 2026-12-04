@@ -19,6 +19,7 @@ import { tr } from "#lib/i18n.ts";
 import {
   ACCEPTANCE_ROUTE,
   DATA_DIR,
+  ROOT,
   ROUTE,
   SECRET,
   TOKEN,
@@ -43,6 +44,13 @@ import * as queue from "./queue.ts";
 import * as routing from "./routing.ts";
 import * as updateFlow from "./update-flow.ts";
 import * as control from "./control.ts";
+import {
+  defaultBrainSearch,
+  defaultRadarDigestItems,
+  runDueCronsOnce,
+  shouldRunCronTick,
+} from "./cron-runner.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
 import * as wizards from "./wizards.ts";
 
 /** Sleep/alert policy for consecutive getUpdates Conflict responses. Pure, no I/O. */
@@ -404,6 +412,27 @@ export async function main({
       await reapStaleRuns();
     } catch (error) {
       log("stale run reaper failed:", errorMessage(error));
+    }
+    // Custom information crons (HILBERT-07): quiet by default — with zero crons
+    // anywhere this pass is two small reads per scope per minute. The bridge task
+    // slot serializes overlapping ticks; the minute throttle keeps long-poll
+    // cycles from re-entering execution.
+    if (shouldRunCronTick()) {
+      scheduleBridgeTask("custom-crons", async () => {
+        const summary = await runDueCronsOnce({
+          dataDir: DATA_DIR,
+          ownerVaultDir: resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR),
+          ownerChatId: notificationChat(),
+          timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
+          deliver: async (chatId, text) => Boolean(await reply(chatId, text)),
+          brainSearch: (query, limit) => defaultBrainSearch(query, limit),
+          radarDigestItems: (query) =>
+            Promise.resolve(defaultRadarDigestItems(query)),
+          logImpl: log,
+        });
+        if (summary.errors > 0)
+          log(`custom crons pass: ${summary.delivered} delivered, ${summary.errors} error(s)`);
+      });
     }
     scheduleBridgeTask("deferred-command", async () => {
       await reconcileDeferred(DATA_DIR, {

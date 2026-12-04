@@ -49,6 +49,7 @@ import {
   ENV_PATH,
   ROOT,
   SECRET,
+  currentGuests,
   log,
 } from "./config.ts";
 import { downloadTelegramFile, edit, reply, sc, tg } from "./transport.ts";
@@ -94,6 +95,15 @@ import {
   type PluginTap,
   type PluginTapOutcome,
 } from "./plugin-proposal-tap.ts";
+import {
+  cronsRoleFor,
+  defaultBrainSearch,
+  defaultRadarDigestItems,
+  handleCronsCommand,
+} from "./cron-runner.ts";
+import { resolveScopeVaultDir } from "#lib/access-registry.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { extractTelegramCommand } from "#lib/telegram-allowlist.ts";
 
 type ControlCallbackQuery = TelegramCallbackQuery & { data: string };
 type PendingFlow = {
@@ -1113,7 +1123,60 @@ async function handleMessage(
   if (captured !== UNCLAIMED) return captured;
   if (await handleOwnerAccessCommand(update.update_id, senderId(msg.from), text))
     return true;
+  if (extractTelegramCommand(text) === "/crons") {
+    const handled = await handleCronsInControl(msg, text, io);
+    if (handled) return true;
+  }
   return handleCommand(update, msg, text, io);
+}
+
+// /crons — opt-in custom information crons (HILBERT-07). Role is recomputed here from
+// authenticated update attributes, never from message content: owner runs full
+// management, approved guests manage their own capped subscriptions in their own DM,
+// groups get the explicit hard denial. A stranger (neither owner nor approved guest)
+// falls through to normal ingress handling untouched.
+async function handleCronsInControl(
+  msg: TelegramMessage,
+  text: string,
+  io: ControlIo,
+): Promise<boolean> {
+  const userId = senderId(msg.from);
+  const chatId = chatIdOf(msg);
+  if (!/^[1-9]\d*$/u.test(userId) || chatId === undefined) return false;
+  const role = cronsRoleFor({
+    chatType: msg.chat?.type,
+    userId,
+    chatId: String(chatId),
+    ownerIds: ALLOWED,
+    guestIds: currentGuests(),
+  });
+  if (role === null) return false;
+  const ownerVault = resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR);
+  const scopeVaultDir =
+    role === "owner"
+      ? ownerVault
+      : role === "guest_dm"
+        ? resolveScopeVaultDir(ownerVault, `dm-${userId}`)
+        : null;
+  await handleCronsCommand({
+    role,
+    scopeVaultDir,
+    chatId: String(chatId),
+    timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
+    text,
+    reply: async (replyText) => {
+      await io.replyImpl(chatId, replyText);
+    },
+    execDeps: {
+      deliver: async (target, replyText) => {
+        const sent = await io.replyImpl(Number(target), replyText).catch(() => null);
+        return sent !== null;
+      },
+      brainSearch: (query, limit) => defaultBrainSearch(query, limit),
+      radarDigestItems: (query) => Promise.resolve(defaultRadarDigestItems(query)),
+    },
+  });
+  return true;
 }
 
 function messageText(msg: TelegramMessage): string {

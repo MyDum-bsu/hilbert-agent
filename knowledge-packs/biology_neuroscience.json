@@ -1,0 +1,135 @@
+{
+  "entries": [
+    {
+      "domain": "biology_neuroscience",
+      "topic": "Central dogma of molecular biology",
+      "key_concepts": [
+        "DNA replication",
+        "transcription",
+        "translation",
+        "genetic code"
+      ],
+      "canonical_theorems_or_laws": [
+        "Information flows DNA → RNA → protein in cellular life",
+        "The genetic code is degenerate and nearly universal"
+      ],
+      "classic_and_modern_references": [
+        "Watson & Crick (1953)",
+        "Crick, Central Dogma of Molecular Biology (1970)",
+        "Alberts et al., Molecular Biology of the Cell"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Central_dogma_of_molecular_biology"
+      ]
+    },
+    {
+      "domain": "biology_neuroscience",
+      "topic": "Action potentials and the Hodgkin–Huxley model",
+      "key_concepts": [
+        "ion channels",
+        "membrane potential",
+        "refractory period",
+        "spike propagation"
+      ],
+      "canonical_theorems_or_laws": [
+        "The sodium and potassium conductances suffice to reproduce the action potential waveform",
+        "The all-or-none spike fires once the threshold voltage is crossed"
+      ],
+      "classic_and_modern_references": [
+        "Hodgkin & Huxley, A quantitative description of membrane current (1952)",
+        "Kandel et al., Principles of Neural Science"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Hodgkin%E2%80%93Huxley_model",
+        "https://en.wikipedia.org/wiki/Action_potential"
+      ]
+    },
+    {
+      "domain": "biology_neuroscience",
+      "topic": "Natural selection and population genetics",
+      "key_concepts": [
+        "fitness",
+        "allele frequencies",
+        "genetic drift",
+        "Hardy–Weinberg equilibrium"
+      ],
+      "canonical_theorems_or_laws": [
+        "Without mutation, migration, selection or drift, allele frequencies remain constant (Hardy–Weinberg)",
+        "Selection changes allele frequencies at a rate proportional to their fitness differences"
+      ],
+      "classic_and_modern_references": [
+        "Darwin, On the Origin of Species (1859)",
+        "Fisher, The Genetical Theory of Natural Selection (1930)",
+        "Crow & Kimura, An Introduction to Population Genetics Theory (1970)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Natural_selection",
+        "https://en.wikipedia.org/wiki/Hardy%E2%80%93Weinberg_principle"
+      ]
+    },
+    {
+      "domain": "biology_neuroscience",
+      "topic": "Long-term potentiation and synaptic plasticity",
+      "key_concepts": [
+        "Hebbian learning",
+        "NMDA receptors",
+        "dendritic spines",
+        "memory consolidation"
+      ],
+      "canonical_theorems_or_laws": [
+        "Neurons that fire together wire together — coincident activity strengthens synapses",
+        "LTP induction is associative, input-specific and cooperative"
+      ],
+      "classic_and_modern_references": [
+        "Hebb, The Organization of Behavior (1949)",
+        "Bliss & Lomo (1973)",
+        "Bear, Connors & Paradiso, Neuroscience: Exploring the Brain"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Long-term_potentiation",
+        "https://en.wikipedia.org/wiki/Synaptic_plasticity"
+      ]
+    },
+    {
+      "domain": "biology_neuroscience",
+      "topic": "CRISPR-Cas9 genome editing",
+      "key_concepts": [
+        "guide RNA",
+        "protospacer adjacent motif",
+        "double-strand break repair",
+        "off-target effects"
+      ],
+      "canonical_theorems_or_laws": [
+        "Cas9 cleavage specificity is determined by the guide RNA spacer sequence adjacent to a PAM site"
+      ],
+      "classic_and_modern_references": [
+        "Doudna & Charpentier, Science (2014)",
+        "Jinek et al., A programmable dual-RNA-guided DNA endonuclease (2012)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/CRISPR_gene_editing"
+      ]
+    },
+    {
+      "domain": "biology_neuroscience",
+      "topic": "Free-energy principle and predictive processing",
+      "key_concepts": [
+        "prediction errors",
+        "generative models",
+        "Bayesian brain",
+        "active inference"
+      ],
+      "canonical_theorems_or_laws": [
+        "Brains minimize variational free energy by updating generative models or acting to change sensory input",
+        "Perception approximates Bayesian inference on the causes of sensations"
+      ],
+      "classic_and_modern_references": [
+        "Friston, The free-energy principle: a unified brain theory? (2010)",
+        "Clark, Surfing Uncertainty (2016)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Free_energy_principle"
+      ]
+    }
+  ]
+}

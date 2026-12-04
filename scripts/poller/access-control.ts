@@ -326,6 +326,9 @@ export async function accessIngress(
         );
       return "consumed";
     }
+    // /crons reaches control so the server-side group denial is an explicit reply
+    // instead of a silent drop; every other owner-only command stays consumed.
+    if (extractTelegramCommand(text) === "/crons") return "control";
     return isOwnerOnlyTelegramCommand(text, msg.chat?.type)
       ? "consumed"
       : "inbox";
@@ -349,8 +352,12 @@ export async function accessIngress(
     });
     return "consumed";
   }
-  if (currentGuests().has(uid))
+  if (currentGuests().has(uid)) {
+    // Guests manage their own capped /crons subscriptions out-of-band; the command
+    // handler recomputes the role from authenticated attributes before touching anything.
+    if (extractTelegramCommand(text) === "/crons") return "control";
     return isOwnerOnlyTelegramCommand(text, "private") ? "consumed" : "inbox";
+  }
   await publish(update.update_id, () =>
     pending(
       "guests",

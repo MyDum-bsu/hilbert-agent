@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
 import { tmpdir } from "node:os";
@@ -87,7 +88,6 @@ function wire(t: TestContext, ambiguous = false) {
     assert.equal(String(card.chat_id), String(owner), "never send the preview to the digest group");
     for (const value of [draft.target_topic, draft.kind, draft.title, draft.summary])
       assert.ok(card.text?.includes(value), `preview missing ${value}`);
-    assert.ok(!card.text?.includes(draft.body));
     const buttons = card.reply_markup?.inline_keyboard.flat() ?? [];
     assert.equal(buttons.length, 2);
     const confirm = buttons.find(b => b.text === "Confirm Send")?.callback_data;
@@ -96,7 +96,12 @@ function wire(t: TestContext, ambiguous = false) {
     assert.equal(cancel, confirm.replace(":confirm:", ":cancel:"));
     assert.deepEqual(posts, [], "prepare is not permission to send");
     const token = confirm.slice("hf:confirm:".length);
-    return { confirm, cancel, payload: { ...draft, owner_confirmed: true, idempotency_key: token } };
+    const payload = { ...draft, owner_confirmed: true, idempotency_key: token };
+    const sha256 = createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+    assert.ok(card.text?.includes("Body: Full body for the factory only."), "preview missing bounded body excerpt");
+    assert.ok(card.text?.includes(`SHA-256: ${sha256}`), "preview missing payload binding");
+    assert.ok((card.text ?? "").length < 1000);
+    return { confirm, cancel, payload };
   }
   async function tap(data: string, overrides?: Partial<TelegramCallbackQuery>) {
     const cb = callback(data, overrides);

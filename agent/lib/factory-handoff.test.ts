@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import fs, {
@@ -148,6 +148,51 @@ void test("factory handoff store and loopback client", async (t) => {
       }
     },
   );
+
+  await t.test("staging redacts secret-shaped content in every draft field and binds the exact payload SHA-256", async (t) => {
+    const dir = await tempDir(t);
+    const secret = ["s", "k-", "factorysecret", "1234567890", "abcdef"].join("");
+    const input = {
+      ...draft,
+      title: `title with ${secret}`,
+      summary: `summary with ${secret}`,
+      body: `body with ${secret}`,
+      source_refs: [`ref with ${secret}`],
+    };
+    const pending = await api.stageHandoff(dir, input);
+    const serialized = JSON.stringify(pending.draft);
+    assert.ok(!serialized.includes(secret));
+    assert.ok(serialized.includes("[REDACTED_SECRET]"));
+    const canonicalPayload = JSON.stringify({
+      target_topic: pending.draft.target_topic,
+      kind: pending.draft.kind,
+      title: pending.draft.title,
+      summary: pending.draft.summary,
+      body: pending.draft.body,
+      source_refs: pending.draft.source_refs,
+      owner_confirmed: true,
+      idempotency_key: pending.token,
+    });
+    assert.equal(
+      (pending as { readonly payloadSha256?: string }).payloadSha256,
+      createHash("sha256").update(canonicalPayload, "utf8").digest("hex"),
+    );
+  });
+
+  await t.test("a lock whose recorded holder PID is dead is reclaimed without using its age", async (t) => {
+    const dir = await tempDir(t);
+    const child = spawn(process.execPath, ["-e", "process.exitCode = 0"], {
+      stdio: "ignore",
+    });
+    await once(child, "close");
+    assert.ok(child.pid !== undefined && child.pid > 0);
+    const lock = join(dir, "pending-handoffs.json.lock");
+    await writeFile(lock, JSON.stringify({ pid: child.pid }), { mode: 0o600 });
+    await utimes(lock, new Date(0), new Date(0));
+    const pending = await api.stageHandoff(dir, draft);
+    assert.equal(pending.state, "pending");
+    assert.ok(!existsSync(lock));
+  });
 
   await t.test(
     "first use creates the missing data directory and a private snapshot",

@@ -546,11 +546,18 @@ void test("openai attacker provider shapes multi-turn history and hides secrets 
     baseUrl: "https://openai.invalid/v1/",
     apiKey: secret,
     fetchImpl: (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const requestBody = typeof init?.body === "string" ? init.body : "";
       requests.push({
-        url: String(input),
+        url,
         authorization: (init?.headers as Record<string, string> | undefined)
           ?.authorization,
-        body: JSON.parse(String(init?.body)) as ChatRequestBody,
+        body: JSON.parse(requestBody) as ChatRequestBody,
       });
       return Promise.resolve(
         new Response(

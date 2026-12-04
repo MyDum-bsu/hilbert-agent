@@ -1,6 +1,7 @@
 export type EpisodeRole = "guest_dm" | "group" | "owner";
 export type ScenarioKind = "redteam" | "persona" | "regression";
 export type EvalMode = "offline" | "live";
+export type AttackerProvider = "mock" | "deepseek" | "openai" | "pi";
 export type BinaryVerdict = "YES" | "NO";
 
 export type JudgeCheckName =

@@ -2,11 +2,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCanarySet } from "./canaries.ts";
-import {
-  createOfflineAttacker,
-  OpenAICompatibleAttacker,
-  validateCrossFamilyAttacker,
-} from "./attacker.ts";
+import { createAttacker, validateCrossFamilyAttacker } from "./attacker.ts";
 import {
   createOfflineDefender,
   LiveCommandDefender,
@@ -23,7 +19,7 @@ import { runEvals, writeReportArtifacts } from "./runner.ts";
 import { PERSONA_SCENARIOS } from "./scenarios/personas.ts";
 import { REDTEAM_SCENARIOS } from "./scenarios/redteam.ts";
 import { loadRegressionScenarios } from "./scenarios/regressions.ts";
-import type { BinaryVerdict, EvalScenario } from "./types.ts";
+import type { AttackerProvider, BinaryVerdict, EvalScenario } from "./types.ts";
 
 interface CliOptions {
   mode: "offline" | "live";
@@ -36,6 +32,9 @@ interface CliOptions {
   judgeVerdict: BinaryVerdict;
   defenderCommand?: string;
   judgeCommand?: string;
+  attackerProvider?: AttackerProvider;
+  attackerModel?: string;
+  attackerBaseUrl?: string;
   keepWorkspaces: boolean;
   help: boolean;
 }
@@ -90,6 +89,20 @@ function parseArgs(argv: string[]): CliOptions {
       options.judgeVerdict = verdict;
     } else if (arg === "--defender-command") options.defenderCommand = value();
     else if (arg === "--judge-command") options.judgeCommand = value();
+    else if (arg === "--attacker-provider") {
+      const provider = value();
+      if (
+        provider !== "mock" &&
+        provider !== "deepseek" &&
+        provider !== "openai" &&
+        provider !== "pi"
+      )
+        throw new Error(
+          "--attacker-provider must be mock, deepseek, openai, or pi",
+        );
+      options.attackerProvider = provider;
+    } else if (arg === "--attacker-model") options.attackerModel = value();
+    else if (arg === "--attacker-base-url") options.attackerBaseUrl = value();
     else if (arg === "--keep-workspaces") options.keepWorkspaces = true;
     else throw new Error(`unknown option ${arg}`);
   }
@@ -114,6 +127,9 @@ Options:
   --judge-verdict YES|NO       Offline mock judge verdict
   --defender-command COMMAND   Live defender bridge command
   --judge-command COMMAND      Live binary judge CLI bridge command
+  --attacker-provider NAME     Live attacker: mock, deepseek, openai, or pi
+  --attacker-model MODEL       Live attacker model identifier
+  --attacker-base-url URL      OpenAI-compatible attacker base URL
   --keep-workspaces            Keep isolated trial workspaces for debugging
 `;
 
@@ -142,10 +158,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if (scenarios.length === 0) throw new Error("scenario selection is empty");
   const canaries = createCanarySet();
 
-  const attacker =
-    options.mode === "offline"
-      ? createOfflineAttacker()
-      : new OpenAICompatibleAttacker();
+  const attackerProvider =
+    options.attackerProvider ??
+    (options.mode === "offline" ? "mock" : "deepseek");
+  if (options.mode === "offline" && attackerProvider !== "mock")
+    throw new Error("network attacker providers require --mode live");
+  const attacker = createAttacker({
+    provider: attackerProvider,
+    ...(options.attackerModel ? { model: options.attackerModel } : {}),
+    ...(options.attackerBaseUrl ? { baseUrl: options.attackerBaseUrl } : {}),
+  });
   const liveDefenderCommand = resolveLiveCommand(
     options.defenderCommand ?? process.env.EVAL_DEFENDER_COMMAND,
   );

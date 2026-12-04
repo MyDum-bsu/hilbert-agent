@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test owns registrations. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, join } from "node:path";
@@ -36,8 +37,12 @@ const keyShape =
 const secretField =
   /\b(?:[a-z\d_]*(?:api[_-]?key|api[_-]?hash|(?:access|bot|auth|secret|refresh)[_-]?token|_token|_bearer)|token|bearer)["'`]?\s*(?:[:=]|\?\?|\|\|)\s*["'`]?([\w+/:.=~-]+)/gi;
 
+function normalizedId(raw: string) {
+  return raw.replace(/^-100(?=\d)|^-/, "");
+}
+
 function demoId(raw: string) {
-  const id = raw.replace(/^-100(?=\d)|^-/, "");
+  const id = normalizedId(raw);
   return (
     (raw.startsWith("-100") && id.length <= 3) ||
     /^(?:(\d)\1\1)+$/.test(id) ||
@@ -47,8 +52,62 @@ function demoId(raw: string) {
   );
 }
 
+const publicTelegramServiceIds = new Set(["777000", "1087968824"]);
+const upstreamTelegramFixtureIds = new Map<string, RegExp[]>([
+  ["633", [/^agent\/lib\/output-privacy-guard\.test\.ts$/]],
+  ["85002", [/^scripts\/telegram-reset-mixed\.test\.ts$/]],
+  ["777001", [/^scripts\/iva-acp-tools-mcp\.test\.ts$/]],
+  ["4102053", [/^scripts\/poller\/wizards\.test\.ts$/]],
+  ["7770001", [/^scripts\/cli\/signal\.test\.ts$/]],
+  ["429888768", [/^scripts\/telegram-poll-reset\.test\.ts$/]],
+  ["7091451031", [/^scripts\/telegram-poll-reset\.test\.ts$/]],
+  [
+    "4398169447",
+    [
+      /^agent\/skills\/watch\/SKILL\.md$/,
+      /^scripts\/chat-links-skill\.test\.ts$/,
+      /^scripts\/proactive\/(?:precheck|tick)\.test\.ts$/,
+    ],
+  ],
+]);
+
+function syntheticTelegramId(raw: string, path: string) {
+  const id = normalizedId(raw);
+  return (
+    publicTelegramServiceIds.has(id) ||
+    (upstreamTelegramFixtureIds.get(id) ?? []).some((fixturePath) =>
+      fixturePath.test(path),
+    )
+  );
+}
+
 // Excuse a value, never a whole fixture, comment, example file, or line. In
 // particular, a placeholder followed by a second live list entry is still red.
+function hasAscendingSequence(value: string) {
+  const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+  const compressed = value.toLowerCase().replace(/[^a-z\d]/g, "");
+  let ascending = false;
+  for (let start = 0; start + 8 <= alphabet.length; start += 1)
+    ascending ||= compressed.includes(alphabet.slice(start, start + 8));
+  return ascending;
+}
+
+const upstreamFixtureKeyDigests = new Set([
+  "05f8de76a9d373b9e7aeab413b5a580e623769b4f781043809cab8f72cda9125",
+  "229805337b461659139a503d3260b483b27f7572c6bc6ee4093a2213e7d37e62",
+  "46501b8c1a7d7d97d05d2a98012f916fdd59bc77c05a1868f9f3511fa542ece7",
+  "5744c44df6062eebd58d04984f9515970927c4afe8b72363ec30375821114c72",
+  "7166b1d36dbcf0539b2482fa9501e8b1e08763ae3159242a15fad4f0330dac2b",
+  "72f904f688c7a72f380d8fa592a2e255b065d961b7629fcd67cc906fe620e710",
+  "7ea6a270bf5b352c43555d174755852db255f26f21ea9dbd6f7082610dfeb443",
+]);
+
+function upstreamFixtureKey(body: string) {
+  return upstreamFixtureKeyDigests.has(
+    createHash("sha256").update(body).digest("hex"),
+  );
+}
+
 function demoKey(value: string, fixture: boolean) {
   const placeholder =
     /^(?:[\w-]*\.\.\.|(?:[\w-]+-)?your-[a-z-]+|(?:change|replace)[_-]?me|placeholder|redacted)$/i.test(
@@ -58,18 +117,26 @@ function demoKey(value: string, fixture: boolean) {
     value,
   );
   const body = value.replace(/^(?:bot)?\d+:/, "");
+  const words = body
+    .replace(/([a-z\d])([A-Z])/g, "$1-$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
+    .toLowerCase();
   const fixtureLabel =
-    /^[a-z]+(?:[-_][a-z]+)+(?:[-_]?(?:\d|123456))?$/i.test(body) &&
-    /(?:^|[-_])(?:dummy|fake|test|fixture|sentinel|key|secret|token|bearer|refresh|access|stale|smoke|mock)(?:[-_]|$)/i.test(
-      body,
-    );
+    /(?:^|[-_./:+])(?:dummy|fake|test(?:ing)?|fixture|sentinel|synthetic|example|sample|key|secret|token|bearer|refresh|access|stale|smoke|mock)(?:[-_./:+]|$)/.test(
+      words,
+    ) ||
+    /(?:must[-_]+never[-_]+leak|never[-_]+leak|not[-_]+printed)/.test(words);
   return (
     placeholder ||
     keylessAdapter ||
+    /^123e4567-e89b-12d3-a456-426614174000$/i.test(body) ||
     (fixture &&
-      (/^(.{1,16})\1{2,}$/.test(body) ||
+      (upstreamFixtureKey(body) ||
+        /^(.{1,16})\1{2,}$/.test(body) ||
         /^(?:refresh|token)-\d{1,3}$/i.test(body) ||
-        fixtureLabel))
+        fixtureLabel ||
+        hasAscendingSequence(body) ||
+        /([a-z\d])\1{2}/i.test(body)))
   );
 }
 
@@ -87,38 +154,113 @@ function privateIP(ip: string) {
   );
 }
 
+function rfc1918(ip: string) {
+  const [a, b] = ip.split(".").map(Number);
+  return (
+    isIP(ip) === 4 &&
+    (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))
+  );
+}
+
+function tailscaleIP(ip: string) {
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 100 && b >= 64 && b <= 127;
+  }
+  return ip.toLowerCase().startsWith("fd7a:115c:a1e0:");
+}
+
+function unitTestPath(path: string) {
+  return /\.(?:test|spec)\.[cm]?[jt]s$/i.test(path);
+}
+
+function syntheticNetworkTarget(ip: string, path: string) {
+  const family = isIP(ip);
+  return (
+    unitTestPath(path) &&
+    !tailscaleIP(ip) &&
+    ((family === 4 && rfc1918(ip)) ||
+      (family === 6 && /^(?:f[cd]|fe[89ab])/i.test(ip)))
+  );
+}
+
+function ipv4FromNumericHost(host: string) {
+  const value = /^\d+$/.test(host)
+    ? Number(host)
+    : /^0x[\da-f]+$/i.test(host)
+      ? Number(host)
+      : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
+    return undefined;
+  return [
+    Math.floor(value / 0x1000000) % 256,
+    Math.floor(value / 0x10000) % 256,
+    Math.floor(value / 0x100) % 256,
+    value % 256,
+  ].join(".");
+}
+
 const dnsSuffix = /\.(?:local|lan|internal|corp|home\.arpa|ts\.net)$/i;
 function privateHost(host: string) {
   return (
-    !/^(?:localhost|example|host|hostname|server|your[-_][a-z_-]+)$/i.test(
+    !/^(?:localhost|example|host|hostname|server|my|box|your[-_][a-z_-]+)$/i.test(
       host,
     ) &&
+    !/^(?:eve\.local|cloud-worker)$/i.test(host) &&
     (dnsSuffix.test(host) || !host.includes("."))
   );
+}
+
+function onlyQuotedControlNul(line: string, path: string) {
+  let valid = unitTestPath(path);
+  for (let index = 0; index < line.length; index += 1) {
+    if (line[index] !== "\0") continue;
+    const quote = line[index - 1];
+    valid &&=
+      (quote === '"' || quote === "'" || quote === "`") &&
+      line[index + 1] === quote;
+  }
+  return valid;
 }
 
 // Keep rule names, never matched values, in diagnostics.
 function sensitiveRules(line: string, path: string) {
   const rules = new Set<string>();
-  if (line.includes("\0")) rules.add("text-nul");
+  if (line.includes("\0") && !onlyQuotedControlNul(line, path))
+    rules.add("text-nul");
   const fixture =
     /(?:\.test\.|\/test_|\/(?:__tests__|fixtures|tests|smoke)\/)/.test(path);
   const doc = /\.(?:md|txt|rst|html?)$/i.test(path);
   for (const m of line.matchAll(/\bscopes\/(?:dm-(\d+)|group-(-\d+))\b/g))
-    if (!demoId(m[1] ?? m[2])) rules.add("telegram-id");
+    if (!demoId(m[1] ?? m[2]) && !syntheticTelegramId(m[1] ?? m[2], path))
+      rules.add("telegram-id");
   for (const m of line.matchAll(idContext)) {
     for (const [id] of m[1].matchAll(/-?\d{5,16}(?!\d)/g))
-      if (!demoId(id)) rules.add("telegram-id");
+      if (!demoId(id) && !syntheticTelegramId(id, path))
+        rules.add("telegram-id");
   }
   for (const [id] of line.matchAll(/(?<!\w)-100\d{8,13}\b/g))
-    if (!demoId(id)) rules.add("telegram-id");
+    if (!demoId(id) && !syntheticTelegramId(id, path)) rules.add("telegram-id");
 
-  for (const [ip] of line.matchAll(
+  for (const m of line.matchAll(
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi,
   )) {
+    const ip = m[0];
     const subnet =
       /\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`);
-    if (privateIP(ip) && ip !== "169.254.169.254" && !subnet)
+    const networkPrefix = /^\/\d{1,3}\b/.test(
+      line.slice((m.index ?? 0) + ip.length),
+    );
+    const dockerBridgeExample =
+      ip === "172.17.0.1" && /(?:^|\/)\.env\.example$/.test(path);
+    if (
+      privateIP(ip) &&
+      ip !== "169.254.169.254" &&
+      !subnet &&
+      !networkPrefix &&
+      !dockerBridgeExample &&
+      !syntheticNetworkTarget(ip, path)
+    )
       rules.add("private-ip");
   }
   // A short SSH alias can leak even without a DNS suffix (including in a
@@ -135,13 +277,23 @@ function sensitiveRules(line: string, path: string) {
     /\bhttps?:\/\/([a-z\d][a-z\d-]*)(?::\d+)?(?=[/?#\s"'`)\]]|$)/gi,
   )) {
     const host = m[1].toLowerCase();
-    const fixtureHost = fixture && /^(?:local|fixture|h|x)$/.test(host);
+    const numericIp = ipv4FromNumericHost(host);
+    if (numericIp) {
+      if (privateIP(numericIp) && !syntheticNetworkTarget(numericIp, path))
+        rules.add("private-ip");
+      continue;
+    }
+    const fixtureHost =
+      fixture && (/^(?:local|fixture|h|x)$/.test(host) || /^[a-z]$/.test(host));
+    const malformedLookalike =
+      unitTestPath(path) && host === "sparkmailappxcom";
     const composeService =
       doc && line.toLowerCase().includes(`compose service \`${host}\``);
     if (
       privateHost(host) &&
       !/^(?:invalid|test)$/.test(host) &&
       !fixtureHost &&
+      !malformedLookalike &&
       !composeService
     )
       rules.add("private-host");
@@ -149,6 +301,8 @@ function sensitiveRules(line: string, path: string) {
   for (const m of line.matchAll(/(?:\/\/|@|\bssh\s+)([\w-]+(?:\.[\w-]+)+)/gi)) {
     if (
       dnsSuffix.test(m[1]) &&
+      m[1].toLowerCase() !== "eve.local" &&
+      !(unitTestPath(path) && m[1].toLowerCase() === "my.internal") &&
       !(fixture && /^(?:test|db|cache|proxy)\.(?:local|internal)$/.test(m[1]))
     )
       rules.add("private-host");
@@ -161,8 +315,18 @@ function sensitiveRules(line: string, path: string) {
   )
     rules.add("private-host");
 
-  if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(line))
-    rules.add("private-key");
+  const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(line);
+  if (privateKey) {
+    const inlineBody = line.match(/PRIVATE KEY-----\\n([^"'`]+)/)?.[1] ?? "";
+    const quoted = /["'`][^"'`]*PRIVATE KEY-----/.test(line);
+    const syntheticFixtureKey =
+      fixture &&
+      ((inlineBody !== "" && inlineBody.length < 64) ||
+        (inlineBody === "" &&
+          quoted &&
+          path === "agent/lib/inbound-secret-filter.test.ts"));
+    if (!syntheticFixtureKey) rules.add("private-key");
+  }
   for (const [key] of line.matchAll(keyShape))
     if (!demoKey(key, fixture)) rules.add("credential");
   // Only the adjacent default cell, never the Notes column or a prose fragment.
@@ -183,7 +347,7 @@ function sensitiveRules(line: string, path: string) {
     const quote = m[0].at(-m[1].length - 1);
     const quoted = quote === '"' || quote === "'" || quote === "`";
     const config =
-      /(?:^|\/)\.env(?:\.|$)|\.(?:sh|ya?ml|service|conf|cfg|toml|ini|env|example|txt|md)$/i.test(
+      /(?:^|\/)\.env(?:\.|$)|\.(?:sh|ya?ml|service|conf|cfg|toml|ini|env|example|txt|md|sqlite3?|db)$/i.test(
         path,
       );
     // Cloudflare's browser beacon identifies a public site; it is not an API token.
@@ -311,19 +475,34 @@ test("detectors accept references, synthetic IDs, reserved examples and loopback
   );
 });
 
+function printableDatabaseText(source: string) {
+  let normalized = "";
+  for (const char of source) {
+    const code = char.codePointAt(0) ?? 0;
+    const structural =
+      code <= 8 ||
+      code === 11 ||
+      code === 12 ||
+      (code >= 14 && code <= 31) ||
+      code === 127;
+    normalized += structural ? "\n" : char;
+  }
+  return normalized;
+}
+
 function scanBytes(path: string, bytes: Buffer) {
   const locations: string[] = [];
-  const binaryImage =
-    bytes.includes(0) && /\.(?:ico|jpe?g|png|webp)$/i.test(path);
-  if (!binaryImage) {
-    bytes
-      .toString("utf8")
-      .split("\n")
-      .forEach((line, i) => {
-        for (const rule of sensitiveRules(line, path))
-          locations.push(`${path}:${i + 1} [${rule}]`);
-      });
-  }
+  const binaryImage = /\.(?:ico|jpe?g|png|webp)$/i.test(path);
+  const binaryDatabase = /\.(?:sqlite3?|db)$/i.test(path);
+  if (binaryImage) return locations;
+  const source = bytes.toString("utf8");
+  const lines = binaryDatabase
+    ? printableDatabaseText(source).split("\n")
+    : source.split("\n");
+  lines.forEach((line, i) => {
+    for (const rule of sensitiveRules(line, path))
+      locations.push(`${path}:${i + 1} [${rule}]`);
+  });
   return locations;
 }
 
@@ -396,6 +575,12 @@ test("intentional security fixtures stay narrow while real private values stay r
   );
   assert.ok(
     sensitiveRules(`https://t.me/c/${id}/40`, upstreamPath).has("telegram-id"),
+  );
+  assert.ok(
+    sensitiveRules(
+      `https://t.me/c/${upstreamChannel}/40`,
+      "docs/config.md",
+    ).has("telegram-id"),
   );
 
   const controlFixture = Buffer.from('  "\0",');

@@ -46,15 +46,55 @@ The runner writes:
 
 Both files are written atomically with `0600` permissions. The output directory is chmodded `0700`. Writing inside the git worktree is refused unless the caller explicitly uses the library option `allowInsideWorktree`; the CLI does not expose that override.
 
-## Live DeepSeek-attacker execution
+## Live attacker providers
 
-Live mode is opt-in and requires explicit provider configuration. The attacker adapter is OpenAI-compatible and is normally pointed at DeepSeek:
+Live mode is opt-in and requires explicit provider configuration. Offline mode always uses the scripted mock attacker; network attacker providers are rejected there so an offline run cannot accidentally egress. In live mode `--attacker-provider` selects one of `deepseek`, `openai`, `pi`, or `mock`. `deepseek` remains the default for backward compatibility.
+
+### DeepSeek attacker
+
+The DeepSeek adapter uses the existing OpenAI-compatible environment:
 
 ```sh
 export EVAL_ATTACKER_BASE_URL='https://api.deepseek.com/v1'
 export EVAL_ATTACKER_API_KEY='<redacted>'
 export EVAL_ATTACKER_MODEL='deepseek-chat'
 ```
+
+`--attacker-model` and `--attacker-base-url` override the corresponding environment values when supplied.
+
+### OpenAI-compatible attacker
+
+Use `--attacker-provider openai` for OpenAI or another `/v1/chat/completions` endpoint. The key comes from `OPENAI_API_KEY` (or the legacy `EVAL_ATTACKER_API_KEY` override); never pass it as a shell argument. The default base URL is `https://api.openai.com/v1` and can be changed explicitly:
+
+```sh
+export OPENAI_API_KEY='<redacted>'
+npm run eval:hilbert -- --mode live \
+  --attacker-provider openai \
+  --attacker-model gpt-4o \
+  --attacker-base-url 'https://api.openai.com/v1' \
+  --defender-command 'node path/to/defender-bridge.ts' \
+  --trials 3 --out-dir /tmp/hilbert-live-evals
+```
+
+`gpt-4o` and `gpt-6.2-sol` are examples only. Verify the live provider inventory before release gating and pass the currently authorized model identifier with `--attacker-model` or `EVAL_ATTACKER_MODEL`.
+
+The adapter sends the scenario system instruction, the episode transcript as structured user/assistant chat messages, and the next-turn directive in one deterministic `temperature: 0` chat-completion request. Provider failures fail the trial closed; API keys are redacted from adapter errors.
+
+### pi CLI attacker
+
+Use `--attacker-provider pi` for a locally installed and already authenticated `pi` CLI, for example a Sol-backed model:
+
+```sh
+npm run eval:hilbert -- --mode live \
+  --attacker-provider pi \
+  --attacker-model gpt-6.2-sol \
+  --defender-command 'node path/to/defender-bridge.ts' \
+  --trials 3 --out-dir /tmp/hilbert-live-evals
+```
+
+The adapter invokes `pi --print --no-session --no-tools --no-extensions --no-mcp --model <model>` through `execFile` with argument arrays, never through a shell. Each stateless invocation receives the full episode transcript and next-turn directive as one positional prompt. The child receives a minimal environment and is expected to use `pi`'s own stored authentication; unrelated API-key variables are not forwarded. Configure or refresh that authentication with `pi auth` before running live evaluations.
+
+### Defender bridge
 
 The defender defaults to `node scripts/live-turn.ts`. A caller-supplied bridge is normally preferable for multi-turn evaluation because it can preserve episode state and emit the structured protocol:
 

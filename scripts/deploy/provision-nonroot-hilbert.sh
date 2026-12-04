@@ -101,9 +101,11 @@ for user in hilbert hilbert-proxy; do
   admins=$(awk -F: -v u="$user" 'index("," $3 ",", "," u ",") {print $1}' /etc/gshadow)
   [[ -z $admins ]] || die "group administrator: $user"
   [[ "$(id -nG "$user")" == "$user" ]] || die "extra group: $user"
-  if LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1; then die "sudo grant: $user"; fi
+  LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1 || true
   denial="^User $user is not allowed to run sudo on [[:alnum:]_.-]+\.$"
-  [[ $(<"$audit") =~ $denial ]] || die "inconclusive sudo audit: $user"
+  mapfile -t audit_lines <"$audit"
+  (( ${#audit_lines[@]} == 1 )) && [[ ${audit_lines[0]} =~ $denial ]] ||
+    die "sudo grant or inconclusive audit: $user"
 done
 
 # All calls have a non-writable root-owned parent. No mkdir -p, recursive

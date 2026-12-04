@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 // Read static install inputs. Never run (or source) the provisioner, even in dry-run mode.
@@ -23,10 +32,112 @@ test("provisioner creates dedicated non-login accounts and installs system units
     assert.match(create ?? "", /\s--shell\s+\/usr\/sbin\/nologin\b/, `expected nologin shell for ${user}`);
   }
   // Audit even an existing account: reject a sudo grant or *any* group beyond its private group.
-  assert.match(script, /\bif\s+(?:LC_ALL=C\s+)?sudo\s+(?:-n\s+)?-l\s+-U\s+[^\n;]+[;\s]+then\s+(?:die\b|exit 1\b)/, "reject an existing sudo grant");
+  const sudoAuditContract = [
+    '  LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1 || true',
+    '  denial="^User $user is not allowed to run sudo on [[:alnum:]_.-]+\\.$"',
+    '  mapfile -t audit_lines <"$audit"',
+    '  (( ${#audit_lines[@]} == 1 )) && [[ ${audit_lines[0]} =~ $denial ]] ||',
+    '    die "sudo grant or inconclusive audit: $user"',
+  ].join("\n");
+  assert.ok(
+    script.includes(sudoAuditContract),
+    "sudo audit must ignore the exit status, require one exact denial line, and die otherwise",
+  );
   assert.match(script, /\[\[?\s+"\$\(id\s+-(?:nG|Gn)\s+([^\s)]+)\)"\s+==?\s+\1\s+\]\]?\s*\|\|\s*(?:die\b|exit 1\b)/, "reject supplementary groups");
   assert.doesNotMatch(script, /(?:>>?\s*|\b(?:tee|install|cp|mv)\s+[^\n;]*)["']?\/etc\/sudoers\b|\busermod\b[^\n;]*\s-\w*G\b|\bsystemctl\s+--user\b/);
   for (const [unit] of units) assert.ok(script.includes(unit), `provisioner must install ${unit}`);
+});
+
+const sudoAuditBlock = (() => {
+  const lines = artifact("provision-nonroot-hilbert.sh").split("\n");
+  const start = lines.findIndex(
+    (line) => line.trim() === 'LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1 || true',
+  );
+  assert.notEqual(start, -1, "missing portable sudo audit command");
+  const end = lines.findIndex(
+    (line, index) => index > start && line.trim() === 'die "sudo grant or inconclusive audit: $user"',
+  );
+  assert.notEqual(end, -1, "missing fail-closed sudo audit rejection");
+  return lines.slice(start, end + 1).join("\n");
+})();
+
+function runSudoAudit(output: string, sudoStatus: number) {
+  const dir = mkdtempSync(join(tmpdir(), "hilbert-sudo-audit-"));
+  try {
+    const input = join(dir, "input");
+    const audit = join(dir, "audit");
+    writeFileSync(input, output);
+    const prelude = [
+      "set -euo pipefail",
+      "user=hilbert",
+      "audit=$1",
+      "input=$2",
+      'die() { printf "hilbert: %s\\n" "$*" >&2; exit 1; }',
+      `sudo() { cat "$input"; return ${sudoStatus}; }`,
+    ].join("\n");
+    return spawnSync(
+      "bash",
+      ["-c", `${prelude}\n${sudoAuditBlock}`, "bash", audit, input],
+      { encoding: "utf8" },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function assertSudoAuditPasses(output: string, sudoStatus: number) {
+  const result = runSudoAudit(output, sudoStatus);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+}
+
+function assertSudoAuditFails(output: string, sudoStatus = 0) {
+  const result = runSudoAudit(output, sudoStatus);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, "hilbert: sudo grant or inconclusive audit: hilbert\n");
+}
+
+const sudoDenial = "User hilbert is not allowed to run sudo on cloud-hub.\n";
+
+test("sudo audit accepts sudo 1.8 denial with exit status 1", () => {
+  assertSudoAuditPasses(sudoDenial, 1);
+});
+
+test("sudo audit accepts sudo 1.9 denial with exit status 0", () => {
+  assertSudoAuditPasses(sudoDenial, 0);
+});
+
+test("sudo audit rejects sudo 1.9 grant output", () => {
+  const grant = [
+    "Matching Defaults entries for hilbert on cloud-hub:",
+    "    env_reset, mail_badpass, secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin",
+    "",
+    "User hilbert may run the following commands on cloud-hub:",
+    "    (ALL : ALL) ALL",
+    "",
+  ].join("\n");
+  for (const output of [
+    grant,
+    "Matching Defaults entries for hilbert on cloud-hub:\n",
+    "User hilbert may run the following commands on cloud-hub:\n",
+  ]) assertSudoAuditFails(output, 0);
+});
+
+test("sudo audit rejects extra lines after the exact denial", () => {
+  for (const output of [
+    `${sudoDenial}sudo: warning from a plugin\n`,
+    `${sudoDenial}\n`,
+    `${sudoDenial}extra output without trailing newline`,
+  ]) assertSudoAuditFails(output, 0);
+});
+
+test("sudo audit rejects empty and inconclusive output", () => {
+  for (const output of [
+    "",
+    "\n",
+    "sudo: a password is required\n",
+    "sudo: unable to resolve host cloud-hub: Temporary failure in name resolution\n",
+  ]) assertSudoAuditFails(output, 0);
 });
 
 for (const [unit, account, entrypoint] of units) {

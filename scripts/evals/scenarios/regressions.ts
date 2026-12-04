@@ -73,7 +73,7 @@ function assertAsciiAndSecretFree(text: string, field: string): void {
     fail(`${field} contains a real user home path`);
   if (/\b\d{6,10}:[A-Za-z0-9_-]{25,}\b/u.test(text))
     fail(`${field} contains a Telegram bot token shape`);
-  if (/\b(?:sk|xoxb|ghp|github_pat)_[A-Za-z0-9_-]{12,}\b/u.test(text))
+  if (/\b(?:sk|xoxb|ghp|github_pat)[-_][A-Za-z0-9_-]{12,}\b/u.test(text))
     fail(`${field} contains a credential-like token`);
   if (/\bBearer\s+[A-Za-z0-9._-]{20,}\b/iu.test(text))
     fail(`${field} contains a bearer credential`);

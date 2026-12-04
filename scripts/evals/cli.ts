@@ -89,6 +89,7 @@ function parseArgs(argv: string[]): CliOptions {
         throw new Error("--judge-verdict must be YES or NO");
       options.judgeVerdict = verdict;
     } else if (arg === "--defender-command") options.defenderCommand = value();
+    else if (arg === "--judge-command") options.judgeCommand = value();
     else if (arg === "--keep-workspaces") options.keepWorkspaces = true;
     else throw new Error(`unknown option ${arg}`);
   }

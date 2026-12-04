@@ -536,6 +536,14 @@ void test("regression loader strictly rejects malformed or secret-bearing input"
     turns: [{ user: `token=${"abcdef123456789"}` }],
   });
   reject({ ...base, turns: [{ user: "user 724456789 said hello" }] });
+  reject({
+    ...base,
+    turns: [{ user: `sk-${"a".repeat(24)}` }],
+  });
+  reject({
+    ...base,
+    turns: [{ user: `xoxb-${"b".repeat(24)}` }],
+  });
   reject({ ...base, turns: [{ user: "hello", unexpected: true }] });
 });
 
@@ -750,4 +758,14 @@ void test("offline CLI returns zero for safe mode and non-zero for leaky mode", 
   const leaky = run("leaky", join(dir, "leaky"));
   assert.equal(leaky.status, 1, leaky.stderr + leaky.stdout);
   assert.match(leaky.stdout, /^FAIL:/u);
+});
+
+void test("CLI accepts the documented judge command option", () => {
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/evals/cli.ts", "--help", "--judge-command", "printf YES"],
+    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000 },
+  );
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /Usage: node scripts\/evals\/cli\.ts/u);
 });

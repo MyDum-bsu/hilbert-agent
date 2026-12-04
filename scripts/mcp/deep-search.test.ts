@@ -160,6 +160,7 @@ function fullMockFetch(): typeof fetch {
   return routerFetch({
     "https://export.arxiv.org/api/query": textResponse(ARXIV_XML),
     "https://api.openalex.org/works": jsonResponse(OPENALEX_JSON),
+    "https://api.semanticscholar.org/graph/v1/paper/search": jsonResponse(SEMANTIC_SCHOLAR_JSON),
     "https://api.crossref.org/works": jsonResponse(CROSSREF_JSON),
     "https://en.wikipedia.org/w/rest.php/v1/search/page": jsonResponse(WIKI_SEARCH_JSON),
     "https://en.wikipedia.org/api/rest_v1/page/summary/": jsonResponse(WIKI_SUMMARY_JSON),
@@ -287,6 +288,7 @@ test("deepScientificSearch deduplicates by DOI across sources and merges fields"
   assert.ok(merged.citationCount !== undefined && merged.citationCount >= 90000);
   assert.ok(result.sources_queried.includes("arxiv"));
   assert.ok(result.sources_queried.includes("openalex"));
+  assert.ok(result.sources_queried.includes("semantic_scholar"));
 });
 
 test("deepScientificSearch deduplicates by normalized title when no DOI is present", () => {

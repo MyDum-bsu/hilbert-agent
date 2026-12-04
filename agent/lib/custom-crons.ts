@@ -16,7 +16,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Cron } from "croner";
-import { loadJsonStrict, saveJsonAtomic } from "./json-store.ts";
+import { acquireLock, loadJsonStrict, releaseLock, saveJsonAtomic } from "./json-store.ts";
 
 export type CronRole = "owner" | "guest_dm" | "group";
 
@@ -174,31 +174,58 @@ function validateStoredCron(raw: unknown): CustomCron {
   if (typeof kind !== "string" || !(CRON_KINDS as readonly string[]).includes(kind)) {
     throw new CronInputError("stored cron kind is invalid");
   }
+  if (raw.query.length === 0 || raw.query.length > MAX_QUERY_CHARS) {
+    throw new CronInputError("stored cron query is out of range");
+  }
+  if (raw.active !== true && raw.active !== false) throw new CronInputError("stored cron active flag is invalid");
+  if (
+    typeof raw.createdAt !== "number" ||
+    !Number.isSafeInteger(raw.createdAt) ||
+    raw.createdAt < 0
+  ) {
+    throw new CronInputError("stored cron creation time is invalid");
+  }
+  if (
+    !Array.isArray(raw.seenIds) ||
+    raw.seenIds.length > SEEN_IDS_CAP ||
+    raw.seenIds.some((id) => typeof id !== "string" || id.length === 0 || id.length > 500)
+  ) {
+    throw new CronInputError("stored cron seen_ids are invalid");
+  }
+  if (raw.lastRunSlot !== null && typeof raw.lastRunSlot !== "string") {
+    throw new CronInputError("stored cron lastRunSlot is invalid");
+  }
   return {
     id: raw.id,
     kind: kind as CronKind,
     query: raw.query,
     schedule: validateSchedule(raw.schedule),
     timezone: validateTimeZone(raw.timezone),
-    active: raw.active === true,
-    createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
-    seenIds: Array.isArray(raw.seenIds)
-      ? raw.seenIds.filter((id): id is string => typeof id === "string").slice(-SEEN_IDS_CAP)
-      : [],
-    lastRunSlot: typeof raw.lastRunSlot === "string" ? raw.lastRunSlot : null,
+    active: raw.active,
+    createdAt: raw.createdAt,
+    seenIds: raw.seenIds,
+    lastRunSlot: raw.lastRunSlot,
   };
 }
 
 function parseStore(raw: unknown): CronsStore {
-  if (!isRecord(raw) || !Array.isArray(raw.crons)) throw new CronInputError("crons.json has no crons array");
-  const ledger = isRecord(raw.deliveryLedger) ? raw.deliveryLedger : {};
+  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.crons)) {
+    throw new CronInputError("crons.json has an invalid version or crons array");
+  }
+  if (!isRecord(raw.deliveryLedger)) throw new CronInputError("crons.json has an invalid delivery ledger");
+  const ledger = raw.deliveryLedger;
+  if (
+    typeof ledger.day !== "string" ||
+    typeof ledger.count !== "number" ||
+    !Number.isInteger(ledger.count) ||
+    ledger.count < 0
+  ) {
+    throw new CronInputError("crons.json has an invalid delivery ledger");
+  }
   return {
     version: 1,
     crons: raw.crons.map(validateStoredCron),
-    deliveryLedger: {
-      day: typeof ledger.day === "string" ? ledger.day : "",
-      count: typeof ledger.count === "number" && Number.isInteger(ledger.count) && ledger.count >= 0 ? ledger.count : 0,
-    },
+    deliveryLedger: { day: ledger.day, count: ledger.count },
   };
 }
 
@@ -215,6 +242,28 @@ export async function loadCronsStore(scopeVaultDir: string): Promise<CronsStore>
 
 export async function saveCronsStore(scopeVaultDir: string, store: CronsStore): Promise<void> {
   await saveJsonAtomic(cronsFilePath(scopeVaultDir), store, { mode: 0o600 });
+}
+
+/**
+ * Serialized read-modify-write transaction for one scope store. Atomic file
+ * replacement alone cannot preserve role caps or prevent lost updates when two
+ * commands interleave; the cooperative file lock closes that race without ever
+ * weakening the failure mode (a lock timeout is an error, not a bypass).
+ */
+async function mutateCronsStore(
+  scopeVaultDir: string,
+  mutate: (store: CronsStore) => CronsStore | Promise<CronsStore>,
+): Promise<CronsStore> {
+  const lockPath = `${cronsFilePath(scopeVaultDir)}.lock`;
+  const token = await acquireLock(lockPath);
+  try {
+    const store = await loadCronsStore(scopeVaultDir);
+    const next = await mutate(store);
+    if (next !== store) await saveCronsStore(scopeVaultDir, next);
+    return next;
+  } finally {
+    releaseLock(lockPath, token);
+  }
 }
 
 function assertRoleAllowsMutation(role: CronRole): void {
@@ -257,8 +306,6 @@ export async function addCron(
   const query = validateQuery(input.query);
   const schedule = validateSchedule(input.schedule);
   const timezone = validateTimeZone(input.timezone ?? defaultTimezone);
-  const store = await loadCronsStore(scopeVaultDir);
-  assertActiveCap(store, role, 1);
   const cron: CustomCron = {
     id: randomUUID(),
     kind,
@@ -270,7 +317,10 @@ export async function addCron(
     seenIds: [],
     lastRunSlot: null,
   };
-  await saveCronsStore(scopeVaultDir, { ...store, crons: [...store.crons, cron] });
+  await mutateCronsStore(scopeVaultDir, (store) => {
+    assertActiveCap(store, role, 1);
+    return { ...store, crons: [...store.crons, cron] };
+  });
   return cron;
 }
 
@@ -288,18 +338,21 @@ export async function setCronActive(
   role: CronRole,
 ): Promise<CustomCron> {
   assertRoleAllowsMutation(role);
-  const store = await loadCronsStore(scopeVaultDir);
-  const target = findCron(store, idOrPrefix);
-  if (active) {
-    // Resuming counts against the cap exactly like adding.
-    const others = { ...store, crons: store.crons.filter((cron) => cron.id !== target.id) };
-    assertActiveCap(others, role, 1);
-  }
-  const updated: CustomCron = { ...target, active };
-  await saveCronsStore(scopeVaultDir, {
-    ...store,
-    crons: store.crons.map((cron) => (cron.id === target.id ? updated : cron)),
+  let updated: CustomCron | null = null;
+  await mutateCronsStore(scopeVaultDir, (store) => {
+    const target = findCron(store, idOrPrefix);
+    if (active) {
+      // Resuming counts against the cap exactly like adding.
+      const others = { ...store, crons: store.crons.filter((cron) => cron.id !== target.id) };
+      assertActiveCap(others, role, 1);
+    }
+    updated = { ...target, active };
+    return {
+      ...store,
+      crons: store.crons.map((cron) => (cron.id === target.id ? updated as CustomCron : cron)),
+    };
   });
+  if (!updated) throw new CronInputError(`no cron matches ${JSON.stringify(idOrPrefix)}`);
   return updated;
 }
 
@@ -309,33 +362,20 @@ export async function deleteCron(
   role: CronRole,
 ): Promise<void> {
   assertRoleAllowsMutation(role);
-  const store = await loadCronsStore(scopeVaultDir);
-  const target = findCron(store, idOrPrefix);
-  await saveCronsStore(scopeVaultDir, {
-    ...store,
-    crons: store.crons.filter((cron) => cron.id !== target.id),
-  });
-}
-
-export async function updateCronRecord(
-  scopeVaultDir: string,
-  updated: CustomCron,
-): Promise<void> {
-  const store = await loadCronsStore(scopeVaultDir);
-  await saveCronsStore(scopeVaultDir, {
-    ...store,
-    crons: store.crons.map((cron) => (cron.id === updated.id ? updated : cron)),
+  await mutateCronsStore(scopeVaultDir, (store) => {
+    const target = findCron(store, idOrPrefix);
+    return {
+      ...store,
+      crons: store.crons.filter((cron) => cron.id !== target.id),
+    };
   });
 }
 
 export async function updateStore(
   scopeVaultDir: string,
-  mutate: (store: CronsStore) => CronsStore,
+  mutate: (store: CronsStore) => CronsStore | Promise<CronsStore>,
 ): Promise<CronsStore> {
-  const store = await loadCronsStore(scopeVaultDir);
-  const next = mutate(store);
-  await saveCronsStore(scopeVaultDir, next);
-  return next;
+  return mutateCronsStore(scopeVaultDir, mutate);
 }
 
 // ── scheduling ──
@@ -357,9 +397,8 @@ export const CRON_CATCH_UP_HORIZON_MS = 12 * 60 * 60_000;
 
 /**
  * The most recent fire time strictly at or before `now`, in the cron's own timezone.
- * The scan window covers the catch-up horizon plus one full week so daily/weekly
- * presets always resolve their latest slot; whether an old slot still fires is a
- * separate decision inside cronDueState (the horizon), not here.
+ * Whether an old slot still fires is a separate decision inside cronDueState
+ * (the catch-up horizon), not here.
  */
 export function latestSlotBefore(
   schedule: CronSchedule,
@@ -368,15 +407,11 @@ export function latestSlotBefore(
 ): Date | null {
   const expression = scheduleToCronExpression(schedule);
   const cron = new Cron(expression, { timezone, paused: true });
-  const windowMs = Math.max(CRON_CATCH_UP_HORIZON_MS, 8 * 24 * 60 * 60_000) + 90_000;
-  const start = new Date(now.getTime() - windowMs);
-  const runs = cron.nextRuns(64, start);
-  let latest: Date | null = null;
-  for (const run of runs) {
-    if (run.getTime() > now.getTime()) break;
-    latest = run;
-  }
-  return latest;
+  // croner exposes backward enumeration directly. previousRuns is strictly before
+  // its reference, so a one-second epsilon makes an exactly-boundary slot visible
+  // without enumerating thousands of forward occurrences for minutely expressions.
+  const reference = new Date(now.getTime() + 1000);
+  return cron.previousRuns(1, reference)[0] ?? null;
 }
 
 /** Wrap-around quiet window: quiet when from <= hour or hour < to in a 23→8 style window. */
@@ -448,13 +483,6 @@ export function mergeSeenIds(
     if (!merged.includes(id)) merged.push(id);
   }
   return merged.slice(-cap);
-}
-
-export function filterUnseen(
-  ids: readonly string[],
-  seenIds: readonly string[],
-): string[] {
-  return ids.filter((id) => !seenIds.includes(id));
 }
 
 /** Guest scopes are capped at one delivery per day; owner deliveries are uncapped. */

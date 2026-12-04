@@ -265,6 +265,14 @@ test("a damaged crons.json fails closed instead of resetting to empty", async ()
   const { writeFileSync } = await import("node:fs");
   writeFileSync(join(dir, "crons.json"), "{{{{ not json");
   await assert.rejects(crons.loadCronsStore(dir), /damaged|invalid|corrupt/iu);
+
+  // Structurally invalid state fails closed too: sanitizing a negative or missing
+  // delivery count to zero would quietly weaken the guest one-per-day cap.
+  writeFileSync(
+    join(dir, "crons.json"),
+    JSON.stringify({ version: 1, crons: [], deliveryLedger: { day: "2026-12-04", count: -1 } }),
+  );
+  await assert.rejects(crons.loadCronsStore(dir), /invalid/iu);
 });
 
 test("run-now marking is explicit and does not fabricate a schedule slot", async () => {

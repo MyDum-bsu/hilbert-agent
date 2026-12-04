@@ -27,8 +27,8 @@ A self-hosted Telegram assistant with a Markdown memory vault for the owner, a s
 
 ## Scientific search, knowledge packs and custom crons
 
-- **`deep_scientific_search`** (MCP tool, all scopes): parallel deep search across arXiv, OpenAlex, Crossref and Wikipedia REST with per-source timeouts, graceful partial degradation, deduplication by DOI / arXiv ID / normalized title, and ranking by relevance, citation impact and recency. Citations are verbatim source metadata — never fabricated. Every fetch passes a fail-closed SSRF guard (http/https only; loopback, RFC1918, link-local and cloud-metadata addresses blocked) and there is no shell execution anywhere in the path.
-- **`search_knowledge_packs`** (MCP tool, all scopes): offline BM25 search over curated multi-domain science knowledge packs (mathematics, machine learning & AI, physics, computer-science systems, optimization & statistics, biology & neuroscience, economics & game theory) backed by a read-only `node:sqlite` FTS5 index. Rebuild the index after editing `knowledge-packs/*.json`:
+- **`deep_scientific_search`** (MCP tool, all scopes): parallel deep search across arXiv, OpenAlex, Semantic Scholar, Crossref and Wikipedia REST with per-source timeouts, graceful partial degradation, deduplication by DOI / arXiv ID / normalized title, and ranking by query relevance, optional scientific-domain fit, citation impact and recency. Citations are verbatim source metadata — never fabricated. Every fetch passes a fail-closed SSRF guard (http/https only; loopback, RFC1918, link-local and cloud-metadata addresses blocked) and there is no shell execution anywhere in the path.
+- **`search_knowledge_packs`** (MCP tool, all scopes): offline BM25 search over curated multi-domain science knowledge packs (mathematics, machine learning & AI, physics, computer-science systems, optimization & statistics, biology & neuroscience, economics & game theory) backed by the shipped read-only `node:sqlite` FTS5 index `knowledge-packs/index.sqlite`. Rebuild the deterministic index after editing `knowledge-packs/*.json`:
 
   ```sh
   node scripts/build-knowledge-packs.ts
@@ -43,7 +43,7 @@ A self-hosted Telegram assistant with a Markdown memory vault for the owner, a s
   /crons list | pause <id> | resume <id> | delete <id> | run <id>
   ```
 
-  Schedules fire in the scope timezone with a quiet-hours guard (23:00–08:00 defers, never cancels), `seen_ids` deduplication, and an idempotent per-slot anti-storm lock. Caps are enforced server-side: owners manage all kinds; guests manage at most 3 active personal subscriptions (`scientific_radar` / `brain_posts_digest` only) with at most 1 delivery per day; groups get zero automated crons — `/crons` there is an explicit refusal.
+  Schedules fire in their configured timezone with a quiet-hours guard (23:00–08:00 defers, never cancels), `seen_ids` deduplication, and an idempotent per-slot anti-storm lock. Caps are enforced server-side: owners manage all kinds; guests manage at most 3 active personal subscriptions (`scientific_radar` / `brain_posts_digest` only) with at most 1 delivery per day; groups get zero automated crons — `/crons` there is an explicit refusal.
 
 ## Architecture
 

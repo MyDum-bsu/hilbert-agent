@@ -28,7 +28,6 @@ import {
   loadCronsStore,
   mergeSeenIds,
   recordDelivery,
-  saveCronsStore,
   setCronActive,
   updateStore,
   validateSchedule,
@@ -203,6 +202,7 @@ export async function runDueCronsOnce(deps: CronRunnerDeps): Promise<CronRunSumm
     if (store.crons.length === 0) continue;
     let dirty = false;
     const updatedCrons: CustomCron[] = [];
+    const deliveryCounts = new Map<string, number>();
     for (const original of store.crons) {
       let cron = original;
       if (!cron.active || !kindsForRole(scope.role).includes(cron.kind)) {
@@ -216,7 +216,7 @@ export async function runDueCronsOnce(deps: CronRunnerDeps): Promise<CronRunSumm
         continue;
       }
       summary.ran += 1;
-      const dayKey = dayKeyInZone(now, cron.timezone);
+      const dayKey = dayKeyInZone(now, deps.timezone ?? cron.timezone);
       try {
         const items = await collectItems(cron, deps);
         const unseen = items.filter((item) => !cron.seenIds.includes(item.id));
@@ -230,6 +230,7 @@ export async function runDueCronsOnce(deps: CronRunnerDeps): Promise<CronRunSumm
           if (delivered) {
             summary.delivered += 1;
             store = recordDelivery(store, dayKey);
+            deliveryCounts.set(dayKey, (deliveryCounts.get(dayKey) ?? 0) + 1);
             cron = { ...cron, seenIds: mergeSeenIds(cron.seenIds, unseen.map((item) => item.id)) };
             dirty = true;
           } else {
@@ -248,7 +249,29 @@ export async function runDueCronsOnce(deps: CronRunnerDeps): Promise<CronRunSumm
     }
     if (dirty) {
       try {
-        await saveCronsStore(scope.vaultDir, { ...store, crons: updatedCrons });
+        // Merge into the freshest store under the same lock used by /crons CRUD.
+        // Concurrent additions are preserved, deletions are not resurrected, and a
+        // user pause/edit is not overwritten: the runner only contributes execution
+        // state (lastRunSlot, seenIds) plus the delivery count it actually caused.
+        await updateStore(scope.vaultDir, (current) => {
+          const updates = new Map(updatedCrons.map((cron) => [cron.id, cron]));
+          const crons = current.crons.map((currentCron) => {
+            const update = updates.get(currentCron.id);
+            if (!update) return currentCron;
+            return {
+              ...currentCron,
+              seenIds: update.seenIds,
+              lastRunSlot: update.lastRunSlot,
+            };
+          });
+          let next: CronsStore = { ...current, crons };
+          for (const [dayKey, count] of deliveryCounts) {
+            for (let index = 0; index < count; index += 1) {
+              next = recordDelivery(next, dayKey);
+            }
+          }
+          return next;
+        });
       } catch (error) {
         summary.errors += 1;
         log(`cron-runner: store save failed in ${scope.vaultDir}:`, (error as Error).message);
@@ -447,7 +470,7 @@ async function runCronNow(
     await ctx.reply("Cron execution is unavailable right now.");
     return;
   }
-  const dayKey = dayKeyInZone(now, cron.timezone);
+  const dayKey = dayKeyInZone(now, ctx.timezone || cron.timezone);
   if (!canDeliver(store, role, dayKey)) {
     await ctx.reply("Daily delivery cap reached for today — the digest continues tomorrow.");
     return;

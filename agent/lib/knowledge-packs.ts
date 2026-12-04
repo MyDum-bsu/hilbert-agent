@@ -242,15 +242,26 @@ export function searchKnowledgePacks(
   args: KnowledgeSearchArgs,
 ): KnowledgeSearchHit[] {
   const query = typeof args.query === "string" ? args.query.trim() : "";
-  const limitRaw = typeof args.limit === "number" ? Math.trunc(args.limit) : 5;
-  const limit = Math.max(0, Math.min(20, limitRaw));
+  if (
+    args.limit !== undefined &&
+    (typeof args.limit !== "number" ||
+      !Number.isFinite(args.limit) ||
+      !Number.isInteger(args.limit) ||
+      args.limit < 0)
+  ) {
+    throw new TypeError("limit must be a non-negative integer");
+  }
+  const limit = Math.min(20, args.limit ?? 5);
   if (!query || limit === 0) return [];
   const match = ftsQueryFor(query);
   if (!match) return [];
-  const domain =
-    typeof args.domain === "string" && (KNOWLEDGE_DOMAINS as readonly string[]).includes(args.domain)
-      ? args.domain
-      : undefined;
+  if (
+    args.domain !== undefined &&
+    (typeof args.domain !== "string" || !(KNOWLEDGE_DOMAINS as readonly string[]).includes(args.domain))
+  ) {
+    throw new TypeError(`domain must be one of ${KNOWLEDGE_DOMAINS.join(", ")}`);
+  }
+  const domain = args.domain;
   const db = openSqlite(indexFile, true);
   try {
     const rows = db

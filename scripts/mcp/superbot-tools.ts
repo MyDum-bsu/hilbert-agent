@@ -1621,12 +1621,12 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "deep_scientific_search",
     description:
-      "Deep multi-source scientific search across arXiv, OpenAlex, Crossref and Wikipedia with deduplicated verified citations.",
+      "Deep multi-source scientific search across arXiv, OpenAlex, Semantic Scholar, Crossref and Wikipedia; optional domains bias relevance.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string" },
-        domains: { type: "array", items: { type: "string" } },
+        domains: { type: "array", items: { type: "string" }, description: "scientific domains used as relevance bias" },
         max_results: { type: "integer" },
         year_from: { type: "integer" },
         include_web: { type: "boolean" },

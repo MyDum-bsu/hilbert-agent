@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node owns test registration; async doubles preserve the I/O boundary. */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
@@ -238,6 +238,31 @@ test("build-knowledge-packs CLI exits non-zero on invalid input", async () => {
       { encoding: "utf8", timeout: 30_000, stdio: "pipe" },
     ),
   );
+});
+
+test("searchKnowledgePacks rejects malformed limits and unknown domains explicitly", () => {
+  const dir = fixturePackDir();
+  const out = join(tempDir("kpack-input-"), "index.sqlite");
+  packs.buildKnowledgePackIndex(dir, out);
+  assert.throws(
+    () => packs.searchKnowledgePacks(out, { query: "theorem", limit: Number.NaN }),
+    /limit/u,
+  );
+  assert.throws(
+    () => packs.searchKnowledgePacks(out, { query: "theorem", limit: -1 }),
+    /limit/u,
+  );
+  assert.throws(
+    () => packs.searchKnowledgePacks(out, { query: "theorem", domain: "astrology" }),
+    /domain/u,
+  );
+});
+
+test("the repository ships a built read-only FTS5 index so the MCP tool works offline", () => {
+  const index = join(import.meta.dirname, "..", "..", "knowledge-packs", "index.sqlite");
+  assert.equal(existsSync(index), true, "knowledge-packs/index.sqlite must be built and shipped");
+  const hits = packs.searchKnowledgePacks(index, { query: "transformer attention", limit: 2 });
+  assert.ok(hits.length >= 1, "the shipped index answers an offline scientific query");
 });
 
 test("superbot search_knowledge_packs tool is available to owner, guest_dm and group", async () => {

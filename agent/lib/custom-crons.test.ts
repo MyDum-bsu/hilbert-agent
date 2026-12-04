@@ -161,6 +161,36 @@ test("latestSlotBefore computes the most recent fire time in the cron timezone",
   assert.equal(custom?.toISOString(), "2026-12-04T07:15:00.000Z");
 });
 
+test("latestSlotBefore handles high-frequency custom cron expressions", () => {
+  const now = new Date("2026-12-04T08:30:30.000Z");
+  const everyMinute = crons.latestSlotBefore(
+    { type: "cron", expression: "* * * * *" },
+    "UTC",
+    now,
+  );
+  assert.equal(everyMinute?.toISOString(), "2026-12-04T08:30:00.000Z");
+  const hourly = crons.latestSlotBefore(
+    { type: "cron", expression: "0 * * * *" },
+    "UTC",
+    now,
+  );
+  assert.equal(hourly?.toISOString(), "2026-12-04T08:00:00.000Z");
+});
+
+test("concurrent guest additions cannot bypass the active-cron cap or lose writes", async () => {
+  const dir = vault();
+  const results = await Promise.allSettled(
+    Array.from({ length: 6 }, (_, index) =>
+      crons.addCron(dir, "guest_dm", { ...DAILY_INPUT, query: `topic ${index}` }),
+    ),
+  );
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 3);
+  assert.equal(results.filter((result) => result.status === "rejected").length, 3);
+  const store = await crons.loadCronsStore(dir);
+  assert.equal(store.crons.length, 3);
+  assert.equal(new Set(store.crons.map((cron) => cron.query)).size, 3);
+});
+
 test("quiet-hours guard covers the wrap-around window", () => {
   assert.equal(crons.inQuietHours(23, 23, 8), true);
   assert.equal(crons.inQuietHours(2, 23, 8), true);

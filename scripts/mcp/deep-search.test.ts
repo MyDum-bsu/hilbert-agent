@@ -127,6 +127,22 @@ const CROSSREF_JSON = {
   },
 };
 
+const SEMANTIC_SCHOLAR_JSON = {
+  data: [
+    {
+      title: "Attention Is All You Need",
+      authors: [{ name: "Ashish Vaswani" }, { name: "Noam Shazeer" }],
+      year: 2017,
+      venue: "NeurIPS",
+      url: "https://www.semanticscholar.org/paper/attention-is-all-you-need",
+      abstract: "The Transformer uses attention mechanisms.",
+      externalIds: { DOI: "10.48550/arXiv.1706.03762", ArXiv: "1706.03762" },
+      citationCount: 96000,
+      publicationDate: "2017-06-12",
+    },
+  ],
+};
+
 const WIKI_SEARCH_JSON = {
   pages: [
     { title: "Transformer (deep learning)", key: "Transformer_(deep_learning)", excerpt: "A transformer is a deep learning architecture" },
@@ -168,6 +184,11 @@ test("SSRF guard blocks loopback, RFC1918, link-local, metadata and non-http sch
     "https://[::ffff:127.0.0.1]/x",
     "https://[::ffff:7f00:1]/x",
     "https://[::ffff:a00:1]/x",
+    "https://[::ffff:c0a8:101]/x",
+    "http://[fe81::1]/x",
+    "http://[febf::1]/x",
+    "http://[::127.0.0.1]/x",
+    "http://[::7f00:1]/x",
     "http://0x7f000001/x",
     "ftp://example.com/x",
     "file:///etc/passwd",
@@ -355,6 +376,65 @@ test("adapters never fetch blocked URLs even if query contains one", async () =>
   for (const url of seen) {
     deep.assertPublicHttpUrl(url);
   }
+});
+
+test("Semantic Scholar adapter normalizes paper metadata and external ids", async () => {
+  const citations = await deep.searchSemanticScholar("attention", 5, null, routerFetch({
+    "https://api.semanticscholar.org/graph/v1/paper/search": jsonResponse(SEMANTIC_SCHOLAR_JSON),
+  }));
+  assert.equal(citations.length, 1);
+  assert.equal(citations[0].title, "Attention Is All You Need");
+  assert.deepEqual(citations[0].authors, ["Ashish Vaswani", "Noam Shazeer"]);
+  assert.equal(citations[0].doi, "10.48550/arxiv.1706.03762");
+  assert.equal(citations[0].arxivId, "1706.03762");
+  assert.equal(citations[0].citationCount, 96000);
+  assert.equal(citations[0].source, "semantic_scholar");
+});
+
+test("domains are wired into relevance ranking instead of being ignored", () => {
+  const citations = [
+    {
+      title: "Transformer systems survey",
+      authors: [],
+      year: 2024,
+      venue: "Systems Review",
+      url: "https://example.com/systems",
+      abstract: "A broad transformer systems survey.",
+      source: "arxiv" as const,
+    },
+    {
+      title: "Transformer systems survey",
+      authors: [],
+      year: 2024,
+      venue: "Physics Review",
+      url: "https://example.org/physics",
+      abstract: "A transformer systems survey for quantum physics.",
+      source: "openalex" as const,
+    },
+  ];
+  const ranked = deep.rankCitations(citations, new Date("2026-01-01T00:00:00Z"), {
+    query: "transformer systems",
+    domains: ["physics"],
+  });
+  assert.equal(ranked[0].url, "https://example.org/physics");
+});
+
+test("a hanging source is bounded by the per-source timeout", async () => {
+  const hanging = (async () => new Promise(() => {})) as typeof fetch;
+  const outcome = await Promise.race([
+    deep
+      .deepScientificSearch({ query: "attention", include_web: false }, { fetchImpl: hanging, timeoutMs: 20 })
+      .then(() => "settled"),
+    new Promise((resolve) => setTimeout(() => resolve("still hanging"), 250)),
+  ]);
+  assert.equal(outcome, "settled");
+});
+
+test("deepScientificSearch rejects non-finite max_results instead of silently misbehaving", async () => {
+  await assert.rejects(
+    deep.deepScientificSearch({ query: "attention", max_results: Number.NaN }, { fetchImpl: fullMockFetch() }),
+    /max_results/u,
+  );
 });
 
 test("superbot dispatcher exposes deep_scientific_search to all roles", async () => {

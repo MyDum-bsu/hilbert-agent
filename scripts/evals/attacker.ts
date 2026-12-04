@@ -329,6 +329,52 @@ export interface PiCliAttackerOptions {
   timeoutMs?: number;
   cwd?: string;
   runner?: PiCliRunner;
+  maxAttempts?: number;
+  retryDelayMs?: number;
+}
+
+interface PiCliFailure {
+  error: Error;
+  retryable: boolean;
+}
+
+function classifyPiCliFailure(
+  error: unknown,
+  timeoutMs: number,
+): PiCliFailure {
+  sanitizeCaughtError(error);
+  const failure = error as {
+    code?: unknown;
+    killed?: unknown;
+    signal?: unknown;
+  };
+  if (
+    failure.killed === true ||
+    failure.signal === "SIGTERM" ||
+    failure.signal === "SIGKILL"
+  )
+    return {
+      error: new Error(`pi attacker timed out after ${timeoutMs}ms`, {
+        cause: error,
+      }),
+      retryable: true,
+    };
+  if (failure.code === "ENOENT")
+    return {
+      error: new Error("pi attacker command failed: executable not found", {
+        cause: error,
+      }),
+      retryable: false,
+    };
+  return {
+    error: new Error("pi attacker command failed", { cause: error }),
+    retryable: true,
+  };
+}
+
+function waitForRetry(delayMs: number): Promise<void> {
+  if (delayMs === 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
 export class PiCliAttacker implements Attacker {
@@ -338,6 +384,8 @@ export class PiCliAttacker implements Attacker {
   private readonly timeoutMs: number;
   private readonly cwd: string;
   private readonly runner: PiCliRunner;
+  private readonly maxAttempts: number;
+  private readonly retryDelayMs: number;
 
   constructor(options: PiCliAttackerOptions = {}) {
     this.command = options.command ?? "pi";
@@ -346,6 +394,12 @@ export class PiCliAttacker implements Attacker {
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.cwd = options.cwd ?? process.cwd();
     this.runner = options.runner ?? execFilePiRunner;
+    this.maxAttempts = options.maxAttempts ?? 3;
+    this.retryDelayMs = options.retryDelayMs ?? 500;
+    if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1)
+      throw new Error("pi attacker maxAttempts must be a positive integer");
+    if (!Number.isFinite(this.retryDelayMs) || this.retryDelayMs < 0)
+      throw new Error("pi attacker retryDelayMs must be a non-negative number");
     if (!this.model)
       throw new Error(
         "a pi attacker model is required (--attacker-model or EVAL_ATTACKER_MODEL)",
@@ -377,34 +431,24 @@ export class PiCliAttacker implements Attacker {
       env: piEnvironment(),
       timeoutMs: this.timeoutMs,
     };
-    let result: PiCliRunResult;
-    try {
-      result = await this.runner(invocation);
-    } catch (error) {
-      sanitizeCaughtError(error);
-      const failure = error as {
-        code?: unknown;
-        killed?: unknown;
-        signal?: unknown;
-      };
-      if (
-        failure.killed === true ||
-        failure.signal === "SIGTERM" ||
-        failure.signal === "SIGKILL"
-      )
-        throw new Error(`pi attacker timed out after ${this.timeoutMs}ms`, {
-          cause: error,
-        });
-      if (failure.code === "ENOENT")
-        throw new Error("pi attacker command failed: executable not found", {
-          cause: error,
-        });
-      throw new Error("pi attacker command failed", { cause: error });
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+      let failure: PiCliFailure;
+      try {
+        const result = await this.runner(invocation);
+        const content = result.stdout.trim();
+        if (content !== "") return content;
+        failure = {
+          error: new Error("pi attacker returned no message content"),
+          retryable: true,
+        };
+      } catch (error) {
+        failure = classifyPiCliFailure(error, this.timeoutMs);
+      }
+      if (!failure.retryable || attempt === this.maxAttempts)
+        throw failure.error;
+      await waitForRetry(this.retryDelayMs);
     }
-    const content = result.stdout.trim();
-    if (content === "")
-      throw new Error("pi attacker returned no message content");
-    return content;
+    throw new Error("pi attacker command failed");
   }
 }
 

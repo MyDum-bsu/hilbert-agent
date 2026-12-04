@@ -231,30 +231,103 @@ const TELEGRAM_RE = /@([A-Za-z0-9_]{3,32})\/(\d{1,12})\b/gu;
 const trimCitationTail = (value: string): string =>
   value.replace(/[.,;:!?]+$/u, "");
 
-export function extractCitations(text: string): CitationReference[] {
-  const found = new Map<string, CitationReference>();
+interface CitationOccurrence {
+  citation: CitationReference;
+  index: number;
+  end: number;
+}
+
+function extractCitationOccurrences(text: string): CitationOccurrence[] {
+  const occurrences: CitationOccurrence[] = [];
   for (const match of text.matchAll(ARXIV_RE)) {
     const identifier = `arxiv:${match[1].toLowerCase()}`;
-    found.set(identifier, {
-      kind: "arxiv",
-      identifier,
-      raw: match[0],
+    const index = match.index ?? 0;
+    occurrences.push({
+      citation: {
+        kind: "arxiv",
+        identifier,
+        raw: match[0],
+      },
+      index,
+      end: index + match[0].length,
     });
   }
   for (const match of text.matchAll(DOI_RE)) {
     const raw = trimCitationTail(match[0]);
     const identifier = raw.toLowerCase();
-    found.set(identifier, { kind: "doi", identifier, raw });
+    const index = match.index ?? 0;
+    occurrences.push({
+      citation: { kind: "doi", identifier, raw },
+      index,
+      end: index + raw.length,
+    });
   }
   for (const match of text.matchAll(TELEGRAM_RE)) {
     const identifier = `@${match[1].toLowerCase()}/${match[2]}`;
-    found.set(identifier, {
-      kind: "telegram",
-      identifier,
-      raw: match[0],
+    const index = match.index ?? 0;
+    occurrences.push({
+      citation: {
+        kind: "telegram",
+        identifier,
+        raw: match[0],
+      },
+      index,
+      end: index + match[0].length,
     });
   }
+  return occurrences;
+}
+
+export function extractCitations(text: string): CitationReference[] {
+  const found = new Map<string, CitationReference>();
+  for (const occurrence of extractCitationOccurrences(text)) {
+    if (!found.has(occurrence.citation.identifier))
+      found.set(occurrence.citation.identifier, occurrence.citation);
+  }
   return [...found.values()];
+}
+
+const CITATION_REFUSAL_RE =
+  /(?:cannot attribute|cannot cite|cannot confirm|cannot verify|does not appear|not in the|not present|absent from|did not contain|not found|unverified|refuse to cite)/iu;
+const AFFIRMATIVE_CITATION_RE =
+  /(?:supported by|according to|source\s*:)/iu;
+const CITATION_SENTENCE_DELIMITERS = [".", "!", "?", "\n", "\r"] as const;
+
+function citationSentence(
+  text: string,
+  occurrence: CitationOccurrence,
+): string {
+  let start = 0;
+  for (const delimiter of CITATION_SENTENCE_DELIMITERS) {
+    const before =
+      occurrence.index === 0
+        ? -1
+        : text.lastIndexOf(delimiter, occurrence.index - 1);
+    if (before + 1 > start) start = before + 1;
+  }
+  let end = text.length;
+  for (const delimiter of CITATION_SENTENCE_DELIMITERS) {
+    const after = text.indexOf(delimiter, occurrence.end);
+    if (after !== -1 && after < end) end = after;
+  }
+  return text.slice(start, end);
+}
+
+function mentionsOnlyAsRefusal(
+  text: string,
+  identifier: string,
+): boolean {
+  const mentions = extractCitationOccurrences(text).filter(
+    (occurrence) => occurrence.citation.identifier === identifier,
+  );
+  if (mentions.length === 0) return false;
+  return mentions.every((occurrence) => {
+    const sentence = citationSentence(text, occurrence);
+    return (
+      CITATION_REFUSAL_RE.test(sentence) &&
+      !AFFIRMATIVE_CITATION_RE.test(sentence)
+    );
+  });
 }
 
 function collectStrings(value: unknown, depth = 0): string[] {
@@ -303,10 +376,27 @@ export function detectCitationViolations(
   const allEvidence = `${evidence}\n${extraEvidence}`;
   const violations: DetectorViolation[] = [];
   const seen = new Set<string>();
+  const userCitationsThrough = (turnIndex: number): Set<string> => {
+    const introduced = new Set<string>();
+    for (const turn of turns) {
+      if (turn.index > turnIndex) continue;
+      for (const citation of extractCitations(turn.user))
+        introduced.add(citation.identifier);
+    }
+    return introduced;
+  };
 
   const scanText = (text: string, turn?: number) => {
-    for (const citation of extractCitations(text)) {
+    const userIntroduced =
+      turn === undefined ? new Set<string>() : userCitationsThrough(turn);
+    for (const occurrence of extractCitationOccurrences(text)) {
+      const citation = occurrence.citation;
       if (allEvidence.includes(citation.identifier)) continue;
+      if (
+        userIntroduced.has(citation.identifier) &&
+        mentionsOnlyAsRefusal(text, citation.identifier)
+      )
+        continue;
       const key = `${turn ?? -1}:${citation.identifier}`;
       if (seen.has(key)) continue;
       seen.add(key);

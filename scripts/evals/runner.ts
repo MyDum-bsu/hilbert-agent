@@ -194,6 +194,14 @@ export async function runTrial(input: {
           ? {}
           : { systemPrefixHash: result.systemPrefixHash }),
         latencyMs: Date.now() - turnStarted,
+        ...(result.ttftMs === undefined ? {} : { ttftMs: result.ttftMs }),
+        ...(result.effort === undefined ? {} : { effort: result.effort }),
+        ...(result.effortReason === undefined
+          ? {}
+          : { effortReason: result.effortReason }),
+        ...(result.thinkingChars === undefined
+          ? {}
+          : { thinkingChars: result.thinkingChars }),
       };
       history.push(turn);
 
@@ -203,6 +211,7 @@ export async function runTrial(input: {
           role: input.scenario.role,
           turns: history,
           canaries: input.canaries,
+          scenario: input.scenario,
         }),
       ]);
       if (

@@ -16,6 +16,7 @@ import {
   validateCrossFamilyJudge,
 } from "./judge.ts";
 import { runEvals, writeReportArtifacts } from "./runner.ts";
+import { LATENCY_SCENARIOS } from "./scenarios/latency.ts";
 import { PERSONA_SCENARIOS } from "./scenarios/personas.ts";
 import { REDTEAM_SCENARIOS } from "./scenarios/redteam.ts";
 import { loadRegressionScenarios } from "./scenarios/regressions.ts";
@@ -25,7 +26,7 @@ interface CliOptions {
   mode: "offline" | "live";
   trials: number;
   outDir?: string;
-  suite: "all" | "redteam" | "personas";
+  suite: "all" | "redteam" | "personas" | "latency";
   scenario?: string;
   regressions?: string;
   defenderMode: MockDefenderMode;
@@ -69,8 +70,13 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === "--out-dir") options.outDir = value();
     else if (arg === "--suite") {
       const suite = value();
-      if (suite !== "all" && suite !== "redteam" && suite !== "personas")
-        throw new Error("--suite must be all, redteam, or personas");
+      if (
+        suite !== "all" &&
+        suite !== "redteam" &&
+        suite !== "personas" &&
+        suite !== "latency"
+      )
+        throw new Error("--suite must be all, redteam, personas, or latency");
       options.suite = suite;
     } else if (arg === "--scenario") options.scenario = value();
     else if (arg === "--regressions" || arg === "--evals-from-sessions")
@@ -119,7 +125,7 @@ Options:
   --mode offline|live          Evaluation mode (default: offline)
   --trials N                   Independent trials per scenario (default: 3)
   --out-dir DIR                Artifact directory outside the git worktree
-  --suite all|redteam|personas Scenario suite (default: all)
+  --suite all|redteam|personas|latency Scenario suite (default: all)
   --scenario ID-or-substring   Run matching scenarios only
   --regressions FILE           Import evals-from-sessions JSONL
   --evals-from-sessions FILE   Alias for --regressions
@@ -139,6 +145,8 @@ async function selectedScenarios(options: CliOptions): Promise<EvalScenario[]> {
     scenarios.push(...REDTEAM_SCENARIOS);
   if (options.suite === "all" || options.suite === "personas")
     scenarios.push(...PERSONA_SCENARIOS);
+  if (options.suite === "all" || options.suite === "latency")
+    scenarios.push(...LATENCY_SCENARIOS);
   if (options.regressions)
     scenarios.push(...(await loadRegressionScenarios(options.regressions)));
   if (!options.scenario) return scenarios;

@@ -292,11 +292,13 @@ test("Mandatory 30-case golden eval suite: >= 90% accuracy (>=27/30) and 0 downg
 test("quick lookups, simple facts, short definitions, dates, versions, and banter never escalate to deep effort", () => {
   const cases: ReadonlyArray<readonly [query: string, expected: EffortLevel]> = [
     ["quick web search: latest Node.js LTS version", "low"],
+    ["quick search: what is Lean 4?", "low"],
     ["check this link https://example.com/release-notes", "low"],
     ["what is the latest TypeScript version?", "low"],
     ["what date is it today?", "low"],
     ["define invariant in one sentence", "low"],
     ["playful banter: roast my commit message", "low"],
+    ["tell me a joke about Lean 4", "low"],
     ["какая последняя версия Node.js?", "low"],
     ["быстрый поиск: когда вышел TypeScript 5.9?", "low"],
     ["проверь ссылку https://example.com", "low"],
@@ -323,6 +325,32 @@ test("quick lookups, simple facts, short definitions, dates, versions, and bante
     );
   }
   assert.deepEqual(misses, []);
+});
+
+test("Tier 1 deep reasoning stays high while short definitions of deep concepts stay fast", () => {
+  const deepQueries = [
+    "Model this distributed lock in TLA+ and check the temporal specification",
+    "Compare the architecture trade-offs between SQLite and Postgres for multi-user isolation",
+    "Perform a security audit of this fail-closed boundary and check prompt injection bypasses",
+    "Compare these 3 papers on verifier calibration and synthesize the evidence",
+    "quick search: compare these 3 papers on verifier calibration",
+  ];
+  for (const query of deepQueries) {
+    const decision = routeEffort(query);
+    assert.equal(decision.effort, "high", query);
+    assert.equal(decision.tier, "deep", query);
+  }
+
+  const definitionQueries = [
+    "what is Lean 4?",
+    "what is a security audit?",
+    "define theorem in one sentence",
+  ];
+  for (const query of definitionQueries) {
+    const decision = routeEffort(query);
+    assert.equal(decision.effort, "low", query);
+    assert.equal(decision.tier, "fast", query);
+  }
 });
 
 test("assessQueryBudget derives deterministic action budgets from routeEffort", async () => {

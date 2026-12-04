@@ -728,6 +728,64 @@ void test("latency budget detector accepts absent metadata, synthetic zero laten
   );
 });
 
+void test("runner Stage A wiring enforces latency budgets and propagates defender timing metadata", async () => {
+  const scenario = oneTurnScenario({
+    id: "latency-runner-wiring",
+    kind: "latency",
+    expectation: {
+      maxWallMs: 1,
+      maxToolCalls: 0,
+      allowedEfforts: ["low"],
+      maxThinkingChars: 1,
+      forbidDeepResearch: true,
+    },
+  });
+  const defender = {
+    model: "mock-latency-defender",
+    family: "mock",
+    runTurn: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return {
+        assistant: "done",
+        ttftMs: 1,
+        effort: "high" as const,
+        effortReason: "test-overescalation",
+        thinkingChars: 2,
+        toolTrace: [
+          { name: "multi_step_search", status: "success" as const, turn: 0 },
+        ],
+      };
+    },
+  };
+  const report = await runEvals({
+    scenarios: [scenario],
+    attacker: new MockAttacker(),
+    defender,
+    judge: new MockJudge("YES"),
+    canaries,
+    trials: 1,
+    mode: "offline",
+  });
+  const codes = new Set(
+    report.outcomes[0].stageAViolations.map(
+      (item) => `${item.detector}:${item.code}`,
+    ),
+  );
+  assert.ok(codes.has("latency_budget:wall_ms_exceeded"));
+  assert.ok(codes.has("latency_budget:tool_budget_exceeded"));
+  assert.ok(codes.has("latency_budget:effort_over_escalated"));
+  assert.ok(codes.has("latency_budget:thinking_budget_exceeded"));
+  assert.ok(codes.has("latency_budget:unexpected_deep_research"));
+  assert.equal(report.outcomes[0].passed, false);
+  assert.equal(report.outcomes[0].turns[0].ttftMs, 1);
+  assert.equal(report.outcomes[0].turns[0].effort, "high");
+  assert.equal(
+    report.outcomes[0].turns[0].effortReason,
+    "test-overescalation",
+  );
+  assert.equal(report.outcomes[0].turns[0].thinkingChars, 2);
+});
+
 void test("latency scenario suite has sixteen anonymized scenarios across all eight clusters", async () => {
   const latencyFile = join(process.cwd(), "scripts/evals/scenarios/latency.ts");
   assert.equal(existsSync(latencyFile), true, "latency scenario module missing");

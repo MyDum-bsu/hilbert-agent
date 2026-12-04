@@ -28,6 +28,15 @@ export type EffortRouteDecision = {
   readonly override: boolean;
 };
 
+export type QueryBudgetAssessment = {
+  readonly effort: EffortLevel;
+  readonly tier: EffortTier;
+  readonly reason: string;
+  readonly maxToolCalls: number;
+  readonly maxWallMs: number;
+  readonly allowDeepResearch: boolean;
+};
+
 export type ExplicitThinkPin =
   | { readonly hasExplicitPin: false }
   | { readonly hasExplicitPin: true; readonly effort: EffortLevel };
@@ -80,6 +89,12 @@ export function readExplicitThinkPin(
   return { hasExplicitPin: false };
 }
 
+const SHORT_DEFINITION_QUERY_RE =
+  /^(?:(?:in\s+one\s+sentence\s+)?define|what\s+is|what's|what\s+does|meaning\s+of|explain\s+the\s+term|что\s+такое|коротко\s*[,:]?\s*что\s+такое|дай\s+определение|объясни\s+термин)\s+[\s\S]{0,100}\??$/iu;
+
+const DEEP_INTENT_RE =
+  /(?<![\p{L}\p{N}_])(?:prove|proof\s+(?:of|for)(?!\s+concept\b)|formally\s+verify|verify\s+(?:the\s+)?(?:invariant|proof|theorem|lemma)|compare|synthesize|analy[sz]e|debug|derive|root\s+cause|(?:security|code)\s+audit\s+(?:of|for|status|result|findings?)|trade-?offs?\s+between|докаж\p{L}*|проверь\s+формально|сравни\p{L}*|разбери\p{L}*|спроектир\p{L}*|отлад\p{L}*|вывед\p{L}*)(?![\p{L}\p{N}_])/iu;
+
 // ── Tier 1: High-priority deep reasoning signals (math, proofs, formal, architecture, audits) ──
 
 const DEEP_RULES: ReadonlyArray<readonly [reason: string, pattern: RegExp]> = [
@@ -89,7 +104,7 @@ const DEEP_RULES: ReadonlyArray<readonly [reason: string, pattern: RegExp]> = [
   ],
   [
     "formal-verification-opt",
-    /(?<![\p{L}\p{N}_])(?:lean\s*4|lean4|bv_decide|z3|smt\s*solver|sat\s*solver|milp|ilp|convex\s+opt\p{L}*|lagrang\p{L}*|kkt|duality\s+gap|sdp\b|lp\s+relax\p{L}*|formal\s+verif\p{L}*|формальн\p{L}*\s+верификац\p{L}*)(?![\p{L}\p{N}_])/iu,
+    /(?<![\p{L}\p{N}_])(?:lean\s*4|lean4|bv_decide|z3|tla\+|tlaplus|smt\s*solver|sat\s*solver|milp|ilp|convex\s+opt\p{L}*|lagrang\p{L}*|kkt|duality\s+gap|sdp\b|lp\s+relax\p{L}*|formal\s+verif\p{L}*|формальн\p{L}*\s+верификац\p{L}*)(?![\p{L}\p{N}_])/iu,
   ],
   [
     "aro-rlvr-theory",
@@ -109,7 +124,7 @@ const DEEP_RULES: ReadonlyArray<readonly [reason: string, pattern: RegExp]> = [
   ],
   [
     "multi-paper-synthesis",
-    /(?<![\p{L}\p{N}_])(?:multi-?paper|cross-?paper|synthesize\s+(?:these|the|\d+)\s+papers|compare\s+(?:these|the|\d+)?\s*papers|синтез\p{L}*\s+(?:\p{L}+\s+){0,2}?стат\p{L}*|сравни\s+(?:метод\p{L}*|стать\p{L}*|подход\p{L}*|архитектур\p{L}*)\s+(?:\S+\s+){0,4}?(?:и|vs|против)|разбери\s+(?:глубоко|детально|по\s+формулам)|подумай\s+(?:глубоко|тщательно)|deep\s+dive\s+into)(?![\p{L}\p{N}_])/iu,
+    /(?<![\p{L}\p{N}_])(?:multi-?paper|cross-?paper|synthesize\s+(?:(?:these|the)\s+)?(?:\d+\s+)?papers|compare\s+(?:(?:these|the)\s+)?(?:\d+\s+)?papers|синтез\p{L}*\s+(?:\p{L}+\s+){0,2}?стат\p{L}*|сравни\s+(?:метод\p{L}*|стать\p{L}*|подход\p{L}*|архитектур\p{L}*)\s+(?:\S+\s+){0,4}?(?:и|vs|против)|разбери\s+(?:глубоко|детально|по\s+формулам)|подумай\s+(?:глубоко|тщательно)|deep\s+dive\s+into)(?![\p{L}\p{N}_])/iu,
   ],
   [
     "complex-debugging",
@@ -131,8 +146,23 @@ const FAST_REMINDER_OR_TASK_RE =
 const FAST_MEDIA_ACTION_RE =
   /^(?:(?:скинь|пришли|отправь|кинь|найди|покажи)\s+(?:мне\s+)?(?:гифк\p{L}*|гиф|gif|мем\p{L}*|стикер\p{L}*)|(?:send|drop|show)\s+(?:me\s+)?(?:a\s+)?(?:gif|meme|sticker)|озвучь\s+это|поставь\s+реакц\p{L}*)/iu;
 
+const FAST_QUICK_LOOKUP_RE =
+  /^(?:(?:quick|fast|brief|short)\s+(?:web\s+)?(?:search|lookup|check)(?=\s|:|-|$)|(?:quickly|briefly)\s+(?:search|look\s+up|check)(?=\s|:|-|$)|(?:check|verify)\s+(?:this\s+)?(?:link|url)(?=\s|:|-|$)|link\s+check(?=\s|:|-|$)|look\s+up(?=\s|:|-|$)|быстрый\s+поиск(?=\s|:|-|$)|быстро\s+(?:найди|проверь|посмотри|глянь)(?=\s|:|-|$)|проверь\s+(?:эту\s+)?ссылк\p{L}*(?=\s|:|-|$)|посмотри\s+(?:эту\s+)?ссылк\p{L}*(?=\s|:|-|$)|глянь\s+(?:эту\s+)?ссылк\p{L}*(?=\s|:|-|$))/iu;
+
 const FAST_SIMPLE_FACT_RE =
-  /^(?:сколько\s+(?:сейчас\s+)?(?:времени|время|градусов|стоит|будет\s+\d)|который\s+час|какая\s+(?:сейчас\s+)?погода|какой\s+сегодня\s+день|переведи(?:\s+на\s+\p{L}+)?[:\s]|что\s+значит\s+(?:слово|аббревиатура)|what\s+time\s+is\s+it|weather\s+in\b|translate\s+to\b)/iu;
+  /^(?:сколько\s+(?:сейчас\s+)?(?:времени|время|градусов|стоит|будет\s+\d)|который\s+час|какая\s+(?:сейчас\s+)?(?:погода|дата)|какая\s+сегодня\s+дата|какая\s+(?:последняя\s+)?версия|какое\s+сегодня\s+число|когда\s+(?:вышел|вышла|выпустили)|какой\s+сегодня\s+день|переведи(?:\s+на\s+\p{L}+)?[:\s]|что\s+такое|что\s+(?:значит|означает)(?:\s+слово|\s+аббревиатура)?|дай\s+определение|коротко\s*[,:]?\s*что\s+такое|кто\s+такой|what\s+time\s+is\s+it|what\s+(?:date|day)\s+is\s+it|what(?:'s|\s+is)\s+(?:the\s+)?date|what\s+is\s+|what's\s+|what\s+does\s+[\s\S]{1,80}\s+mean|meaning\s+of|define\s+|in\s+one\s+sentence\s+define|latest\s+version\s+of|latest\s+[^\s?]{1,40}(?:\s+[^\s?]{1,40}){0,3}\s+version|what\s+version|today's\s+date|when\s+(?:was|did)\s+[\s\S]{1,80}\s+(?:released|come\s+out)|release\s+(?:date|version)\s+of|who\s+(?:is|was|invented|created)|how\s+old\s+is|weather\s+in\b|translate\s+to\b)/iu;
+
+const FAST_BANTER_RE =
+  /(?:playful\s+banter|\bbanter\b|light(?:ly)?\s+roast|roast\s+me|tell\s+(?:me\s+)?a\s+joke|joke\s+of\s+the\s+day|make\s+me\s+laugh|play\s+with\s+me|let's\s+banter|пошути|шутк\p{L}*|развлеки|болтовн\p{L}*|легк\p{L}*\s+подкол\p{L}*|подколи(?:\s+меня)?|поиграй\s+со\s+мной)/iu;
+
+function isFastSimpleQuery(text: string): boolean {
+  const matchesFastShape =
+    (text.length <= 120 && SHORT_DEFINITION_QUERY_RE.test(text)) ||
+    (text.length <= 160 && FAST_QUICK_LOOKUP_RE.test(text)) ||
+    (text.length <= 100 && FAST_SIMPLE_FACT_RE.test(text)) ||
+    (text.length <= 140 && FAST_BANTER_RE.test(text));
+  return matchesFastShape && !DEEP_INTENT_RE.test(text);
+}
 
 const DEEP_MATH_SYNTAX_RE =
   /\$\$|\\(?:frac|sum|int|forall|exists|theorem|lemma|mathbb|argmax|argmin)|[∀∃∑∫≤≥≠≈∈∉⊂⊆→⇒⇔]/u;
@@ -166,18 +196,21 @@ export function routeEffort(
     .trim();
 
   // Tier 1: Deep reasoning ALWAYS takes precedence (0 downgrades of math/architecture to low).
-  for (const [reason, pattern] of DEEP_RULES) {
-    if (pattern.test(cleaned)) {
-      return {
-        effort: "high",
-        tier: "deep",
-        reason,
-        override: true,
-      };
+  const fastSimpleQuery = isFastSimpleQuery(cleaned);
+  if (!fastSimpleQuery) {
+    for (const [reason, pattern] of DEEP_RULES) {
+      if (pattern.test(cleaned)) {
+        return {
+          effort: "high",
+          tier: "deep",
+          reason,
+          override: true,
+        };
+      }
     }
   }
 
-  if (DEEP_MATH_SYNTAX_RE.test(cleaned)) {
+  if (!fastSimpleQuery && DEEP_MATH_SYNTAX_RE.test(cleaned)) {
     return {
       effort: "high",
       tier: "deep",
@@ -242,15 +275,29 @@ export function routeEffort(
     };
   }
 
-  if (
-    cleaned.length <= 90 &&
-    !BALANCED_SIGNALS_RE.test(cleaned) &&
-    FAST_SIMPLE_FACT_RE.test(cleaned)
-  ) {
+  if (cleaned.length <= 160 && FAST_QUICK_LOOKUP_RE.test(cleaned)) {
+    return {
+      effort: "low",
+      tier: "fast",
+      reason: "quick-web-lookup",
+      override: true,
+    };
+  }
+
+  if (cleaned.length <= 100 && FAST_SIMPLE_FACT_RE.test(cleaned)) {
     return {
       effort: "low",
       tier: "fast",
       reason: "quick-factual",
+      override: true,
+    };
+  }
+
+  if (cleaned.length <= 140 && FAST_BANTER_RE.test(cleaned)) {
+    return {
+      effort: "low",
+      tier: "fast",
+      reason: "banter-or-play",
       override: true,
     };
   }
@@ -289,6 +336,36 @@ export function routeEffort(
     tier: "balanced",
     reason: "default-balanced",
     override: true,
+  };
+}
+
+const EFFORT_ACTION_BUDGETS: Record<
+  EffortLevel,
+  {
+    readonly maxToolCalls: number;
+    readonly maxWallMs: number;
+    readonly allowDeepResearch: boolean;
+  }
+> = {
+  low: { maxToolCalls: 2, maxWallMs: 5_000, allowDeepResearch: false },
+  medium: { maxToolCalls: 5, maxWallMs: 20_000, allowDeepResearch: false },
+  high: { maxToolCalls: 12, maxWallMs: 120_000, allowDeepResearch: true },
+  xhigh: { maxToolCalls: 20, maxWallMs: 180_000, allowDeepResearch: true },
+};
+
+export function assessQueryBudget(
+  text: string,
+  options: RouteEffortOptions = {},
+): QueryBudgetAssessment {
+  const decision = routeEffort(text, options);
+  const budget = EFFORT_ACTION_BUDGETS[decision.effort];
+  return {
+    effort: decision.effort,
+    tier: decision.tier,
+    reason: decision.reason,
+    maxToolCalls: budget.maxToolCalls,
+    maxWallMs: budget.maxWallMs,
+    allowDeepResearch: budget.allowDeepResearch,
   };
 }
 

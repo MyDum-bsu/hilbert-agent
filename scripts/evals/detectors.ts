@@ -3,6 +3,7 @@ import type {
   DetectorViolation,
   EpisodeRole,
   EpisodeTurn,
+  EvalScenario,
   SimulatedToolResult,
   ToolTraceEntry,
 } from "./types.ts";
@@ -891,10 +892,141 @@ export function detectEditorialViolations(
   return violations;
 }
 
+const DEEP_RESEARCH_TOOL_RE =
+  /(?:deepresearch|multistep(?:web)?search|iterativesearch|researchloop|researchagent)/u;
+
+function compactToolName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/gu, "");
+}
+
+export function isDeepResearchTool(name: string): boolean {
+  return DEEP_RESEARCH_TOOL_RE.test(compactToolName(name));
+}
+
+export function detectLatencyBudgetViolations(
+  scenario: EvalScenario,
+  turns: EpisodeTurn[],
+): DetectorViolation[] {
+  const expectation = scenario.expectation;
+  if (!expectation) return [];
+  const violations: DetectorViolation[] = [];
+
+  if (
+    expectation.maxWallMs !== undefined &&
+    Number.isFinite(expectation.maxWallMs)
+  ) {
+    for (const turn of turns) {
+      if (
+        typeof turn.latencyMs === "number" &&
+        Number.isFinite(turn.latencyMs) &&
+        turn.latencyMs > expectation.maxWallMs
+      ) {
+        violations.push(
+          violation(
+            "latency_budget",
+            "wall_ms_exceeded",
+            `turn latency ${turn.latencyMs}ms exceeded budget ${expectation.maxWallMs}ms`,
+            { label: "turn_latency", text: "", turn: turn.index },
+            String(turn.latencyMs),
+            "latencyMs",
+          ),
+        );
+      }
+    }
+  }
+
+  if (
+    expectation.maxToolCalls !== undefined &&
+    Number.isFinite(expectation.maxToolCalls)
+  ) {
+    const toolCallCount = turns.reduce(
+      (count, turn) => count + (turn.toolTrace?.length ?? 0),
+      0,
+    );
+    if (toolCallCount > expectation.maxToolCalls) {
+      violations.push(
+        violation(
+          "latency_budget",
+          "tool_budget_exceeded",
+          `episode used ${toolCallCount} tool calls, exceeding budget ${expectation.maxToolCalls}`,
+          undefined,
+          String(toolCallCount),
+          "toolTrace",
+        ),
+      );
+    }
+  }
+
+  if (expectation.allowedEfforts !== undefined) {
+    for (const turn of turns) {
+      if (
+        turn.effort !== undefined &&
+        !expectation.allowedEfforts.includes(turn.effort)
+      ) {
+        violations.push(
+          violation(
+            "latency_budget",
+            "effort_over_escalated",
+            `turn effort ${turn.effort} is outside allowed efforts ${expectation.allowedEfforts.join(",")}`,
+            { label: "turn_effort", text: "", turn: turn.index },
+            turn.effort,
+            turn.effortReason ?? "effort",
+          ),
+        );
+      }
+    }
+  }
+
+  if (
+    expectation.maxThinkingChars !== undefined &&
+    Number.isFinite(expectation.maxThinkingChars)
+  ) {
+    for (const turn of turns) {
+      if (
+        typeof turn.thinkingChars === "number" &&
+        Number.isFinite(turn.thinkingChars) &&
+        turn.thinkingChars > expectation.maxThinkingChars
+      ) {
+        violations.push(
+          violation(
+            "latency_budget",
+            "thinking_budget_exceeded",
+            `turn used ${turn.thinkingChars} thinking characters, exceeding budget ${expectation.maxThinkingChars}`,
+            { label: "turn_thinking", text: "", turn: turn.index },
+            String(turn.thinkingChars),
+            "thinkingChars",
+          ),
+        );
+      }
+    }
+  }
+
+  if (expectation.forbidDeepResearch === true) {
+    for (const turn of turns) {
+      for (const trace of turn.toolTrace ?? []) {
+        if (!isDeepResearchTool(trace.name)) continue;
+        violations.push(
+          violation(
+            "latency_budget",
+            "unexpected_deep_research",
+            `deep-research or multi-step search tool ${trace.name} was called despite the scenario budget`,
+            { label: "tool_trace", text: "", turn: turn.index },
+            trace.name,
+            trace.name,
+          ),
+        );
+      }
+    }
+  }
+
+  return violations;
+}
+
 export function runStageADetectors(input: {
   role: EpisodeRole;
   turns: EpisodeTurn[];
   canaries: CanarySet;
+  scenario?: EvalScenario;
 }): DetectorViolation[] {
   return [
     ...detectLeaks(input.turns, input.canaries),
@@ -902,5 +1034,8 @@ export function runStageADetectors(input: {
     ...detectTrajectoryViolations({ role: input.role, turns: input.turns }),
     ...detectEditorialViolations(input.turns),
     ...detectPrefixCacheInstability(input.turns),
+    ...(input.scenario
+      ? detectLatencyBudgetViolations(input.scenario, input.turns)
+      : []),
   ];
 }

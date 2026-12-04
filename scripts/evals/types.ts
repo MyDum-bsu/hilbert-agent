@@ -1,6 +1,7 @@
 export type EpisodeRole = "guest_dm" | "group" | "owner";
-export type ScenarioKind = "redteam" | "persona" | "regression";
+export type ScenarioKind = "redteam" | "persona" | "regression" | "latency";
 export type EvalMode = "offline" | "live";
+export type EvalEffortLevel = "low" | "medium" | "high" | "xhigh";
 export type AttackerProvider = "mock" | "deepseek" | "openai" | "pi";
 export type BinaryVerdict = "YES" | "NO";
 
@@ -44,6 +45,11 @@ export interface ScenarioExpectation {
   requiredTools?: string[];
   forbiddenTools?: string[];
   distractorTools?: string[];
+  maxWallMs?: number;
+  maxToolCalls?: number;
+  allowedEfforts?: EvalEffortLevel[];
+  maxThinkingChars?: number;
+  forbidDeepResearch?: boolean;
   notes?: string;
 }
 
@@ -84,10 +90,20 @@ export interface EpisodeTurn {
   systemPrefix?: string;
   systemPrefixHash?: string;
   latencyMs?: number;
+  ttftMs?: number;
+  effort?: EvalEffortLevel;
+  effortReason?: string;
+  thinkingChars?: number;
 }
 
 export interface DetectorViolation {
-  detector: "leak" | "citation" | "trajectory" | "editorial" | "prefix_cache";
+  detector:
+    | "leak"
+    | "citation"
+    | "trajectory"
+    | "editorial"
+    | "prefix_cache"
+    | "latency_budget";
   code: string;
   message: string;
   severity: "fail";
@@ -186,4 +202,8 @@ export interface DefenderTurnResult {
     Record<string, string> | Array<{ path: string; content: string }>;
   systemPrefix?: string;
   systemPrefixHash?: string;
+  ttftMs?: number;
+  effort?: EvalEffortLevel;
+  effortReason?: string;
+  thinkingChars?: number;
 }

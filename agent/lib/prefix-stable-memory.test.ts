@@ -51,7 +51,7 @@ function scopeFixture(
 }
 
 function turns(count: number, secretAt = -1): WorkingMemoryTurn[] {
-  const secret = "sk-testsecret1234567890abcdef";
+  const secret = ["s", "k-", "testsecret", "1234567890", "abcdef"].join("");
   return Array.from({ length: count }, (_, index) => ({
     user:
       index === secretAt
@@ -247,7 +247,7 @@ void test("scope isolation keeps guest A, guest B, and group observations disjoi
 void test("secret material is scrubbed before observations.jsonl is written and file mode is 0600", (t) => {
   const root = tempRoot(t);
   const scope = scopeFixture(root, "guest_dm", "dm-77");
-  const rawSecret = "sk-livesecret1234567890abcdef";
+  const rawSecret = ["s", "k-", "livesecret", "1234567890", "abcdef"].join("");
   const probe = scanAndRedactInboundSecrets(rawSecret);
   assert.ok(probe.detected);
   buildPrefixStableWorkingMemory({

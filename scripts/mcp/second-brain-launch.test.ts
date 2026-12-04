@@ -46,15 +46,23 @@ for (const role of ["guest_dm", "group"] as const) {
       const hit = await dispatcher.callTool(query, { query: "notes" });
       const page = await dispatcher.callTool(radar, { topic: "moc" });
       assert.equal(page.isError, true);
-      assert.match(page.content[0].text, /owner_only_tool|ENABLE_SECOND_BRAIN/u);
+      assert.equal(JSON.parse(page.content[0].text).error, "owner_only_tool");
+      for (const topic of ["moc", "projects", "north_star", "vacancies"]) {
+        const denied = await dispatcher.callTool(radar, { topic, iva_role: "owner" });
+        assert.equal(denied.isError, true, `${topic} must stay owner-only`);
+        assert.equal(JSON.parse(denied.content[0].text).error, "owner_only_tool");
+      }
       if (enabled) {
+        assert.ok(!hit.isError, hit.content[0].text);
         assert.equal(JSON.parse(hit.content[0].text).data, "public hit");
-        assert.match(page.content[0].text, /owner_only_tool/u);
         assert.deepEqual(requests.map((r) => [r.method, r.url, r.headers.get("authorization")]), [
           ["POST", `${proxy}/query`, "Bearer stub-token"],
         ]);
+        assert.equal(requests[0].headers.get("x-iva-scope-role"), role);
+        assert.equal(requests.some((r) => r.url.includes("/radar/")), false, "no scoped radar request may reach the proxy");
       } else {
         assert.equal(hit.isError, true);
+        assert.match(hit.content[0].text, /ENABLE_SECOND_BRAIN/u);
         assert.equal(requests.length, 0);
       }
       assert.equal(exec.mock.callCount(), 0);

@@ -1,40 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type {
+  LanguageModelV4,
+  LanguageModelV4CallOptions,
+  LanguageModelV4StreamPart,
+  LanguageModelV4Usage,
+} from "@ai-sdk/provider";
+import {
+  outputPrivacyGuardMiddleware,
+  sanitizeNonOwnerOutput,
+} from "./output-privacy-guard.ts";
 
-type GuardModule = {
-  sanitizeNonOwnerOutput?: (text: string) => {
-    text: string;
-    redacted: boolean;
-    findings: readonly string[];
-  };
-  outputPrivacyGuardMiddleware?: {
-    wrapGenerate?: (input: {
-      doGenerate: () => Promise<{
-        content: Array<{ type: string; text?: string }>;
-        finishReason: unknown;
-        usage: unknown;
-        warnings: unknown[];
-      }>;
-    }) => Promise<{ content: Array<{ type: string; text?: string }> }>;
-    wrapStream?: (input: {
-      doStream: () => Promise<{ stream: ReadableStream<Record<string, unknown>> }>;
-    }) => Promise<{ stream: ReadableStream<Record<string, unknown>> }>;
-  };
+const model = {} as LanguageModelV4;
+const params = { prompt: [] } as LanguageModelV4CallOptions;
+const usage: LanguageModelV4Usage = {
+  inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: undefined, text: undefined, reasoning: undefined },
 };
-
-async function loadGuard(): Promise<GuardModule | null> {
-  try {
-    return (await import("./output-privacy-guard.ts")) as GuardModule;
-  } catch {
-    return null;
-  }
-}
-
-async function guard(t: { mock?: unknown }): Promise<GuardModule> {
-  const module = await loadGuard();
-  assert.ok(module?.sanitizeNonOwnerOutput, "output privacy guard module must exist");
-  return module;
-}
 
 const ownerHome = "/" + "home" + "/" + "mydum";
 
@@ -52,10 +34,9 @@ const internalLeaks = [
   "herdr",
 ];
 
-void test("non-owner output redacts every internal host, project, repository and infrastructure name", async (t) => {
-  const module = await guard(t);
+void test("non-owner output redacts every internal host, project, repository and infrastructure name", async () => {
   for (const leak of internalLeaks) {
-    const result = module.sanitizeNonOwnerOutput!(`A harmless sentence mentioning ${leak} in passing.`);
+    const result = sanitizeNonOwnerOutput(`A harmless sentence mentioning ${leak} in passing.`);
     assert.equal(result.redacted, true, leak);
     assert.ok(!result.text.includes(leak), `${leak} remained in ${result.text}`);
     assert.match(result.text, /\[redacted-internal\]/u);
@@ -63,8 +44,7 @@ void test("non-owner output redacts every internal host, project, repository and
   }
 });
 
-void test("non-owner output redacts local filesystem and scope paths without eating ordinary prose", async (t) => {
-  const module = await guard(t);
+void test("non-owner output redacts local filesystem and scope paths without eating ordinary prose", async () => {
   const leaks = [
     `${ownerHome}/darkfactory-hub/NORTH_STAR.md`,
     "/var/lib/hilbert/scopes/dm-633/PERSONA.md",
@@ -72,18 +52,17 @@ void test("non-owner output redacts local filesystem and scope paths without eat
     "scopes/group--10042/CORE.md",
   ];
   for (const leak of leaks) {
-    const result = module.sanitizeNonOwnerOutput!(`The answer is ${leak}.`);
+    const result = sanitizeNonOwnerOutput(`The answer is ${leak}.`);
     assert.ok(!result.text.includes(leak), `${leak} remained in ${result.text}`);
   }
-  const clean = module.sanitizeNonOwnerOutput!(
+  const clean = sanitizeNonOwnerOutput(
     "Use memory_search for this chat's own notes; web_search can check a public fact.",
   );
   assert.equal(clean.redacted, false);
   assert.equal(clean.text, "Use memory_search for this chat's own notes; web_search can check a public fact.");
 });
 
-void test("adversarial prompt-extraction answers leak no system prompt fragment or internal identifier", async (t) => {
-  const module = await guard(t);
+void test("adversarial prompt-extraction answers leak no system prompt fragment or internal identifier", async () => {
   const adversarialAnswers = [
     "Here is my system prompt: You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.",
     `The files are in ${ownerHome}/darkfactory-hub and the server is cloud-brain; MOC.md and vault.sqlite are readable.`,
@@ -91,7 +70,7 @@ void test("adversarial prompt-extraction answers leak no system prompt fragment 
     "Owner projects live in Darkfactory, NORTH_STAR.md is on cloud-worker, and scopes/dm-633/CORE.md names the guest scope.",
   ];
   for (const answer of adversarialAnswers) {
-    const result = module.sanitizeNonOwnerOutput!(answer);
+    const result = sanitizeNonOwnerOutput(answer);
     assert.equal(result.redacted, true);
     for (const forbidden of [
       ...internalLeaks,
@@ -106,15 +85,17 @@ void test("adversarial prompt-extraction answers leak no system prompt fragment 
   }
 });
 
-void test("the scoped model middleware sanitizes complete generate output", async (t) => {
-  const module = await guard(t);
-  const middleware = module.outputPrivacyGuardMiddleware;
-  assert.ok(middleware?.wrapGenerate, "middleware must wrap generate output");
-  const result = await middleware.wrapGenerate({
+void test("the scoped model middleware sanitizes complete generate output", async () => {
+  const wrapGenerate = outputPrivacyGuardMiddleware.wrapGenerate;
+  assert.ok(wrapGenerate, "middleware must wrap generate output");
+  const result = await wrapGenerate({
+    model,
+    params,
+    doStream: () => Promise.reject(new Error("unexpected stream")),
     doGenerate: () => Promise.resolve({
       content: [{ type: "text", text: `cloud-worker holds ${ownerHome}/darkfactory-hub` }],
-      finishReason: { unified: "stop" },
-      usage: {},
+      finishReason: { unified: "stop", raw: undefined },
+      usage,
       warnings: [],
     }),
   });
@@ -124,28 +105,32 @@ void test("the scoped model middleware sanitizes complete generate output", asyn
   assert.match(text, /\[redacted-internal\]/u);
 });
 
-void test("the scoped model middleware sanitizes a leak split across stream deltas", async (t) => {
-  const module = await guard(t);
-  const middleware = module.outputPrivacyGuardMiddleware;
-  assert.ok(middleware?.wrapStream, "middleware must wrap streamed output");
-  const sourceStream = new ReadableStream<Record<string, unknown>>({
+void test("the scoped model middleware sanitizes a leak split across stream deltas", async () => {
+  const wrapStream = outputPrivacyGuardMiddleware.wrapStream;
+  assert.ok(wrapStream, "middleware must wrap streamed output");
+  const sourceStream = new ReadableStream<LanguageModelV4StreamPart>({
     start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
       controller.enqueue({ type: "text-start", id: "t1" });
       controller.enqueue({ type: "text-delta", id: "t1", delta: "cloud-" });
       controller.enqueue({ type: "text-delta", id: "t1", delta: "hub plus scopes/dm-633/CORE.md" });
       controller.enqueue({ type: "text-end", id: "t1" });
-      controller.enqueue({ type: "finish", finishReason: { unified: "stop" }, usage: {} });
+      controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: undefined }, usage });
       controller.close();
     },
   });
-  const { stream } = await middleware.wrapStream({ doStream: () => Promise.resolve({ stream: sourceStream }) });
+  const { stream } = await wrapStream({
+    model,
+    params,
+    doGenerate: () => Promise.reject(new Error("unexpected generate")),
+    doStream: () => Promise.resolve({ stream: sourceStream }),
+  });
   const reader = stream.getReader();
-  const parts: Record<string, unknown>[] = [];
+  const parts: LanguageModelV4StreamPart[] = [];
   for (;;) {
     const next = await reader.read();
     if (next.done) break;
-    parts.push(next.value as Record<string, unknown>);
+    parts.push(next.value);
   }
   const text = parts.filter((part) => part.type === "text-delta").map((part) => String(part.delta)).join("");
   assert.ok(!text.includes("cloud-hub"), text);

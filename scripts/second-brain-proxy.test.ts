@@ -280,6 +280,27 @@ console.log(JSON.stringify({count: 3, hits: [
     assert.match(serialized, /first public hit/u);
   });
 
+  await t.test("query data stays within the 12000-byte client budget at the packing boundary", async (t) => {
+    const f = fixture(t);
+    writeFileSync(f.bin, `#!${process.execPath}
+const hits = Array.from({ length: 12 }, (_, index) => ({
+  id: 'post-' + String(index + 1).padStart(2, '0'),
+  title: 'boundary hit',
+  url: 'https://t.me/c/1/2',
+  snippet: 'x'.repeat(930),
+}));
+console.log(JSON.stringify({ count: hits.length, hits }));
+`);
+    const port = await start(t, f);
+    assert.ok(port);
+    const res = await http(port, "POST", "/query", guest, undefined, { query: "boundary", limit: 12 });
+    const structured = structuredData(res);
+    const dataBytes = Buffer.byteLength(JSON.stringify(structured.data), "utf8");
+    assert.ok(structured.data.hits.length > 0);
+    assert.ok(dataBytes > 10_000, `boundary fixture must exercise the packing limit, got ${dataBytes}`);
+    assert.ok(dataBytes <= 12_000, `data must remain acceptable to publicBrainRequest, got ${dataBytes}`);
+  });
+
   await t.test("query redacts internal hostnames, owner projects and local paths before responding", async (t) => {
     const f = fixture(t);
     writeFileSync(f.bin, `#!${process.execPath}

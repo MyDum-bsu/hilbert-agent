@@ -1232,6 +1232,10 @@ function isScopedRole(env: NodeJS.ProcessEnv): boolean {
   return env.IVA_SCOPE_ROLE === "guest_dm" || env.IVA_SCOPE_ROLE === "group";
 }
 
+function isNonOwnerRole(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_SCOPE_ROLE !== undefined && env.IVA_SCOPE_ROLE !== "owner";
+}
+
 function secondBrainSnippet(text: string, cleanField: "data" | "content", clean = (s: string) => s) {
   const sanitized = sanitizeInbound(text);
   return {
@@ -1393,7 +1397,7 @@ async function handleReadSecondBrainRadar(
   deps: ProxyDeps,
 ): Promise<McpToolResult> {
   const { env } = deps;
-  if (env.IVA_SCOPE_ROLE !== "owner") return errResult("owner_only_tool");
+  if (isNonOwnerRole(env)) return errResult("owner_only_tool");
   if (!isSecondBrainEnabled(env)) {
     return errResult(
       "read_second_brain_radar is disabled (ENABLE_SECOND_BRAIN!=1)",
@@ -1682,7 +1686,7 @@ export function createSuperbotDispatcher(
 
   return {
     listTools(): readonly McpToolDefinition[] {
-      const owner = env.IVA_SCOPE_ROLE === "owner";
+      const owner = !isNonOwnerRole(env);
       const tools = owner ? [...BASE_TOOLS] : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
         tools.push(...secondBrainTools(owner));
@@ -1692,8 +1696,8 @@ export function createSuperbotDispatcher(
 
     async callTool(name: string, rawArgs: unknown): Promise<McpToolResult> {
       const args = isRecord(rawArgs) ? rawArgs : {};
-      if (isScopedRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
-        return errResult(name === "read_second_brain_radar" ? "owner_only_tool" : "tool_not_available");
+      if (isNonOwnerRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
+        return errResult("owner_only_tool");
       }
       try {
         switch (name) {

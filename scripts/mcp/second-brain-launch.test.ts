@@ -42,22 +42,19 @@ for (const role of ["guest_dm", "group"] as const) {
       const names = dispatcher.listTools().map((tool) => tool.name);
       const enabled = flag === "1";
       assert.equal(names.includes(query), enabled, "query discovery");
-      assert.equal(names.includes(radar), enabled, "radar discovery");
+      assert.equal(names.includes(radar), false, "radar is owner-only and never discovered by scoped roles");
       const hit = await dispatcher.callTool(query, { query: "notes" });
       const page = await dispatcher.callTool(radar, { topic: "moc" });
+      assert.equal(page.isError, true);
+      assert.match(page.content[0].text, /owner_only_tool|ENABLE_SECOND_BRAIN/u);
       if (enabled) {
         assert.equal(JSON.parse(hit.content[0].text).data, "public hit");
-        assert.equal(JSON.parse(page.content[0].text).content, "public radar");
-        const denied = await dispatcher.callTool(radar, { topic: "north_star" });
-        assert.equal(denied.isError, true);
-        assert.equal(JSON.parse(denied.content[0].text).error, "owner_only_topic");
+        assert.match(page.content[0].text, /owner_only_tool/u);
         assert.deepEqual(requests.map((r) => [r.method, r.url, r.headers.get("authorization")]), [
           ["POST", `${proxy}/query`, "Bearer stub-token"],
-          ["GET", `${proxy}/radar/moc`, "Bearer stub-token"],
         ]);
       } else {
         assert.equal(hit.isError, true);
-        assert.equal(page.isError, true);
         assert.equal(requests.length, 0);
       }
       assert.equal(exec.mock.callCount(), 0);

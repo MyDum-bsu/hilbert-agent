@@ -62,7 +62,7 @@ void test("non-owner output redacts local filesystem and scope paths without eat
   assert.equal(clean.text, "Use memory_search for this chat's own notes; web_search can check a public fact.");
 });
 
-void test("non-owner output redacts public-brain service paths under /srv", async () => {
+void test("non-owner output redacts public-brain service paths under /srv", () => {
   const leak = "/srv/hilbert-brain/public/posts.json";
   const result = sanitizeNonOwnerOutput(`The public index is ${leak}.`);
   assert.equal(result.redacted, true);

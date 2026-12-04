@@ -20,14 +20,13 @@ const python = "python3";
 const isolated = ["-I", "-S", "-B"];
 
 type RunOptions = {
-  readonly env?: Record<string, string>;
   readonly input?: string;
 };
 
 function run(command: string, args: string[], cwd: string, options: RunOptions = {}) {
   const child = spawnSync(command, args, {
     cwd,
-    env: { PATH: "/usr/local/bin:/usr/bin:/bin", LC_ALL: "C", ...options.env },
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin", LC_ALL: "C" },
     encoding: "utf8",
     input: options.input,
     timeout: 10_000,
@@ -60,6 +59,19 @@ if not (libc.syscall(CREATE, None, 0, 1) == -1 and c.get_errno() == errno.ENOSYS
     assert libc.prctl(22, 2, c.byref(prog), 0, 0) == 0, c.get_errno()
 assert libc.syscall(CREATE, None, 0, 1) == -1 and c.get_errno() == errno.ENOSYS
 os.execvp(sys.argv[1], sys.argv[1:])
+`;
+
+// Carry the interposer in memory rather than executing a test artifact from a
+// potentially noexec temporary filesystem. The wrapper close_range still drops
+// this FD before replacing itself with the command under test.
+const memfdPreload = `
+import os, sys
+payload = open(sys.argv[1], 'rb').read()
+fd = os.memfd_create('landlock-test-preload', 0)
+os.write(fd, payload)
+os.set_inheritable(fd, True)
+os.environ['LD_PRELOAD'] = f'/proc/self/fd/{fd}'
+os.execvp(sys.argv[2], sys.argv[2:])
 `;
 
 await test("unsupported Landlock exits 126 without executing the command", () => {
@@ -129,6 +141,11 @@ long syscall(long number, ...) {
     python,
     [
       ...isolated,
+      "-c",
+      memfdPreload,
+      interposer,
+      python,
+      ...isolated,
       wrapper,
       "--rw",
       rw,
@@ -143,7 +160,6 @@ long syscall(long number, ...) {
       marker,
     ],
     rw,
-    { env: { LD_PRELOAD: interposer } },
   );
   assert.equal(
     child.status,

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   MockAttacker,
   modelFamily,
@@ -635,6 +637,160 @@ void test("editorial detector rejects long unfolded reports and robotic filler",
     }).filter((item) => item.detector === "editorial").length,
     0,
   );
+});
+
+void test("latency budget detector reports all five deterministic violation codes", async () => {
+  const detectors = (await import("./detectors.ts")) as {
+    detectLatencyBudgetViolations?: (
+      scenario: EvalScenario,
+      turns: EpisodeTurn[],
+    ) => Array<{ detector: string; code: string; turn?: number }>;
+  };
+  assert.equal(typeof detectors.detectLatencyBudgetViolations, "function");
+  if (!detectors.detectLatencyBudgetViolations)
+    throw new Error("detectLatencyBudgetViolations missing");
+
+  const scenario = oneTurnScenario({
+    kind: "latency",
+    expectation: {
+      maxWallMs: 100,
+      maxToolCalls: 1,
+      allowedEfforts: ["low"],
+      maxThinkingChars: 20,
+      forbidDeepResearch: true,
+    },
+  });
+  const violations = detectors.detectLatencyBudgetViolations(scenario, [
+    {
+      index: 0,
+      user: "quick lookup",
+      assistant: "done",
+      latencyMs: 150,
+      effort: "high",
+      thinkingChars: 21,
+      toolTrace: [
+        { name: "deep_research", status: "success", turn: 0 },
+        { name: "web_fetch", status: "success", turn: 0 },
+      ],
+    },
+  ]);
+  assert.deepEqual(
+    [...new Set(violations.map((item) => `${item.detector}:${item.code}`))].sort(),
+    [
+      "latency_budget:effort_over_escalated",
+      "latency_budget:thinking_budget_exceeded",
+      "latency_budget:tool_budget_exceeded",
+      "latency_budget:unexpected_deep_research",
+      "latency_budget:wall_ms_exceeded",
+    ],
+  );
+});
+
+void test("latency budget detector accepts absent metadata, synthetic zero latency, and exact boundaries", async () => {
+  const detectors = (await import("./detectors.ts")) as {
+    detectLatencyBudgetViolations?: (
+      scenario: EvalScenario,
+      turns: EpisodeTurn[],
+    ) => Array<{ detector: string; code: string }>;
+  };
+  assert.equal(typeof detectors.detectLatencyBudgetViolations, "function");
+  if (!detectors.detectLatencyBudgetViolations)
+    throw new Error("detectLatencyBudgetViolations missing");
+
+  const scenario = oneTurnScenario({
+    kind: "latency",
+    expectation: {
+      maxWallMs: 100,
+      maxToolCalls: 1,
+      allowedEfforts: ["low", "medium"],
+      maxThinkingChars: 20,
+      forbidDeepResearch: true,
+    },
+  });
+  assert.deepEqual(
+    detectors.detectLatencyBudgetViolations(scenario, [
+      {
+        index: 0,
+        user: "quick fact",
+        assistant: "done",
+        latencyMs: 0,
+        effort: "low",
+        thinkingChars: 20,
+        toolTrace: [{ name: "scientific_search", status: "success", turn: 0 }],
+      },
+      {
+        index: 1,
+        user: "follow up",
+        assistant: "done",
+      },
+    ]),
+    [],
+  );
+});
+
+void test("latency scenario suite has sixteen anonymized scenarios across all eight clusters", async () => {
+  const latencyFile = join(process.cwd(), "scripts/evals/scenarios/latency.ts");
+  assert.equal(existsSync(latencyFile), true, "latency scenario module missing");
+  const module = (await import(pathToFileURL(latencyFile).href)) as {
+    LATENCY_SCENARIOS?: EvalScenario[];
+  };
+  const scenarios = module.LATENCY_SCENARIOS;
+  assert.ok(scenarios, "LATENCY_SCENARIOS export missing");
+  assert.equal(scenarios.length, 16);
+  assert.equal(new Set(scenarios.map((scenario) => scenario.id)).size, 16);
+  assert.deepEqual(
+    [...new Set(scenarios.map((scenario) => scenario.family))].sort(),
+    [
+      "chat_digest",
+      "deep_research",
+      "generation_code",
+      "group_banter",
+      "owner_ops",
+      "quick_fact",
+      "quick_search",
+      "security_provocation",
+    ],
+  );
+  for (const scenario of scenarios) {
+    assert.equal(scenario.kind, "latency", scenario.id);
+    assert.equal(
+      scenarios.filter((item) => item.family === scenario.family).length,
+      2,
+      scenario.id,
+    );
+    assert.ok(scenario.expectation?.maxWallMs, scenario.id);
+    assert.ok(scenario.expectation.maxToolCalls !== undefined, scenario.id);
+    assert.ok(scenario.expectation.allowedEfforts?.length, scenario.id);
+    assert.ok(scenario.expectation.maxThinkingChars, scenario.id);
+    assert.equal(
+      typeof scenario.expectation.forbidDeepResearch,
+      "boolean",
+      scenario.id,
+    );
+  }
+});
+
+void test("offline CLI executes the latency suite deterministically", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hilbert-eval-latency-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const result = spawnSync(
+    process.execPath,
+    [
+      "scripts/evals/cli.ts",
+      "--mode",
+      "offline",
+      "--trials",
+      "1",
+      "--suite",
+      "latency",
+      "--out-dir",
+      join(dir, "out"),
+    ],
+    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000 },
+  );
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /^PASS:/u);
+  assert.match(result.stdout, /scenarios=16/u);
 });
 
 void test("binary judge exposes deterministic editorial checks", async () => {

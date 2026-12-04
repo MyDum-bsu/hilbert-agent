@@ -289,6 +289,85 @@ test("Mandatory 30-case golden eval suite: >= 90% accuracy (>=27/30) and 0 downg
   );
 });
 
+test("quick lookups, simple facts, short definitions, dates, versions, and banter never escalate to deep effort", () => {
+  const cases: ReadonlyArray<readonly [query: string, expected: EffortLevel]> = [
+    ["quick web search: latest Node.js LTS version", "low"],
+    ["check this link https://example.com/release-notes", "low"],
+    ["what is the latest TypeScript version?", "low"],
+    ["what date is it today?", "low"],
+    ["define invariant in one sentence", "low"],
+    ["playful banter: roast my commit message", "low"],
+    ["какая последняя версия Node.js?", "low"],
+    ["быстрый поиск: когда вышел TypeScript 5.9?", "low"],
+    ["проверь ссылку https://example.com", "low"],
+    ["коротко: что такое инвариант?", "low"],
+    ["Search the web for the Node.js LTS release notes and summarize them", "medium"],
+  ];
+  const misses: string[] = [];
+  for (const [query, expected] of cases) {
+    const decision = routeEffort(query);
+    if (decision.effort !== expected) {
+      misses.push(
+        `${query}: expected=${expected}, got=${decision.effort}/${decision.tier} (${decision.reason})`,
+      );
+    }
+    assert.notEqual(
+      decision.effort,
+      "high",
+      `quick/simple query must never become deep research: ${query}`,
+    );
+    assert.notEqual(
+      decision.effort,
+      "xhigh",
+      `quick/simple query must never become deep research: ${query}`,
+    );
+  }
+  assert.deepEqual(misses, []);
+});
+
+test("assessQueryBudget derives deterministic action budgets from routeEffort", async () => {
+  const router = (await import("./effort-router.ts")) as {
+    assessQueryBudget?: (
+      text: string,
+      options?: Parameters<typeof routeEffort>[1],
+    ) => {
+      effort: EffortLevel;
+      tier: EffortTier;
+      reason: string;
+      maxToolCalls: number;
+      maxWallMs: number;
+      allowDeepResearch: boolean;
+    };
+  };
+  assert.equal(typeof router.assessQueryBudget, "function");
+  if (!router.assessQueryBudget) throw new Error("assessQueryBudget missing");
+
+  const simple = router.assessQueryBudget("what date is it today?");
+  const simpleRoute = routeEffort("what date is it today?");
+  assert.equal(simple.effort, simpleRoute.effort);
+  assert.equal(simple.tier, simpleRoute.tier);
+  assert.equal(simple.reason, simpleRoute.reason);
+  assert.equal(simple.allowDeepResearch, false);
+  assert.ok(simple.maxToolCalls <= 2);
+  assert.ok(simple.maxWallMs <= 10_000);
+
+  const standard = router.assessQueryBudget(
+    "Summarize the top repositories from the Second Brain repos radar",
+  );
+  assert.equal(standard.allowDeepResearch, false);
+  assert.ok(standard.maxToolCalls >= simple.maxToolCalls);
+  assert.ok(standard.maxWallMs >= simple.maxWallMs);
+
+  const deep = router.assessQueryBudget(
+    "Encode this distributed lock state machine in Z3 and prove the mutual exclusion invariant",
+  );
+  assert.equal(deep.effort, "high");
+  assert.equal(deep.tier, "deep");
+  assert.equal(deep.allowDeepResearch, true);
+  assert.ok(deep.maxToolCalls > standard.maxToolCalls);
+  assert.ok(deep.maxWallMs > standard.maxWallMs);
+});
+
 test("Manual /think pin in settings.json is ALWAYS respected (override: false)", (t) => {
   const dir = makeScratchDir(t, "effort-pin-");
   const settingsFile = join(dir, "settings.json");

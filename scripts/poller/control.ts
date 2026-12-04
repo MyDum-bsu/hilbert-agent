@@ -1172,7 +1172,7 @@ async function handleCronsInControl(
         const sent = await io.replyImpl(Number(target), replyText).catch(() => null);
         return sent !== null;
       },
-      brainSearch: (query, limit) => defaultBrainSearch(query, limit),
+      brainSearch: (query, limit, brainRole) => defaultBrainSearch(query, limit, process.env, brainRole),
       radarDigestItems: (query) => Promise.resolve(defaultRadarDigestItems(query)),
     },
   });

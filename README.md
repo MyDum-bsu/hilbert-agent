@@ -34,7 +34,7 @@ A self-hosted Telegram assistant with a Markdown memory vault for the owner, a s
   node scripts/build-knowledge-packs.ts
   ```
 
-- **`/crons`** — opt-in custom information crons, quiet by default: nothing is scheduled until you create one, and a digest with nothing new sends nothing. Supported kinds are declarative and shell-free: `scientific_radar` (arXiv + OpenAlex topic watch), `brain_posts_digest` (public Second Brain posts) and the owner-only `owner_radar_digest`.
+- **`/crons`** — opt-in custom information crons, quiet by default: nothing is scheduled until you create one, and a digest with nothing new sends nothing. Supported kinds are declarative and shell-free: `scientific_radar` (only arXiv + OpenAlex topic watch), `brain_posts_digest` (public Second Brain posts; guest queries go only through the public-only proxy) and the owner-only `owner_radar_digest`.
 
   ```text
   /crons add scientific_radar daily 09:30 mechanistic interpretability

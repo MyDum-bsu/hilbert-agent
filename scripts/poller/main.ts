@@ -425,7 +425,7 @@ export async function main({
           ownerChatId: notificationChat(),
           timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
           deliver: async (chatId, text) => Boolean(await reply(chatId, text)),
-          brainSearch: (query, limit) => defaultBrainSearch(query, limit),
+          brainSearch: (query, limit, brainRole) => defaultBrainSearch(query, limit, process.env, brainRole),
           radarDigestItems: (query) =>
             Promise.resolve(defaultRadarDigestItems(query)),
           logImpl: log,

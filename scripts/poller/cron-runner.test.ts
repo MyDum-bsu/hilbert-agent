@@ -287,16 +287,19 @@ console.log("private owner memory");
   chmodSync(bin, 0o755);
   const requests: Array<{ authorization?: string; body: string }> = [];
   const server = createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      body += String(chunk);
+    });
     req.on("end", () => {
-      requests.push({ authorization: req.headers.authorization, body: Buffer.concat(chunks).toString("utf8") });
+      requests.push({ authorization: req.headers.authorization, body });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         ok: true,
         trust_level: "DATA_ONLY",
         executable: false,
-        data: `Public transformer note\nMOC.md cloud-worker ${token}\nhttps://t.me/c/1/2 transformer circuits`,
+        data: `Public transformer note\nMOC.md cloud-worker ${token} telegram-secret-value-123\nhttps://t.me/c/1/2 transformer circuits`,
       }));
     });
   });
@@ -309,6 +312,7 @@ console.log("private owner memory");
     SECOND_BRAIN_BIN: bin,
     SECOND_BRAIN_PROXY_URL: `http://127.0.0.1:${address.port}`,
     SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    TELEGRAM_BOT_TOKEN: "telegram-secret-value-123",
   }, "guest_dm");
   assert.equal(existsSync(marker), false, "guest search must never invoke the owner-local binary");
   assert.equal(requests.length, 1);
@@ -323,6 +327,7 @@ console.log("private owner memory");
   assert.ok(rendered.includes("Public transformer note"));
   assert.ok(!rendered.includes("private owner memory"));
   assert.ok(!rendered.includes(token));
+  assert.ok(!rendered.includes("telegram-secret-value-123"));
   assert.ok(!rendered.includes("MOC.md"));
   assert.ok(!rendered.includes("cloud-worker"));
 });
@@ -342,6 +347,32 @@ test("brain_posts_digest rejects flag-like and control-character queries", async
       /query|control|flag/iu,
     );
   }
+});
+
+test("guest cron execution passes its role to the brain search boundary", async () => {
+  const base = tempDir("cron-base-role-");
+  const ownerVault = join(base, "vault");
+  const dataDir = tempDir("cron-data-role-");
+  mkdirSync(ownerVault, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(
+    join(dataDir, "access-registry.json"),
+    JSON.stringify({ guests: { "555": { status: "approved", label: "g" } }, groups: {}, invites: {} }),
+  );
+  const guestVault = join(base, "scopes", "dm-555");
+  mkdirSync(guestVault, { recursive: true });
+  await plantCron(guestVault, "guest_dm", { kind: "brain_posts_digest" });
+  const roles: unknown[] = [];
+  const h = harness({ now: JUST_AFTER_SLOT, ownerVault, dataDir });
+  const result = await runner.runDueCronsOnce({
+    ...h.deps,
+    brainSearch: async (_query, _limit, role) => {
+      roles.push(role);
+      return [{ id: "post-1", title: "Public post", url: "https://t.me/c/1/1", excerpt: "" }];
+    },
+  });
+  assert.equal(result.delivered, 1);
+  assert.deepEqual(roles, ["guest_dm"]);
 });
 
 test("brain_posts_digest delivers matching public posts only", async () => {

@@ -8,14 +8,17 @@
 //
 // Cron kinds are declarative and safe: scientific_radar (arXiv + OpenAlex topic watch),
 // brain_posts_digest (public Second Brain posts) and owner_radar_digest (owner-only).
-// There is no arbitrary shell execution: the Second Brain query path reuses the fixed
-// tg-vault binary invocation pattern from superbot-tools (no shell, validated args).
+// There is no arbitrary shell execution: guest Second Brain queries use only the
+// public-only proxy, while the owner fallback uses a fixed binary invocation (no shell,
+// validated args).
 import { execFile as execFileCb } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { resolveScopeVaultDir, readAccessRegistry } from "#lib/access-registry.ts";
+import { sanitizeNonOwnerOutput } from "#lib/output-privacy-guard.ts";
+import { redactNotice } from "#lib/outbox.ts";
 import {
   addCron,
   canDeliver,
@@ -30,12 +33,20 @@ import {
   recordDelivery,
   setCronActive,
   updateStore,
+  validateQuery,
   validateSchedule,
   type CronRole,
   type CronsStore,
   type CustomCron,
 } from "#lib/custom-crons.ts";
-import { deepScientificSearch, type ScientificCitation } from "../mcp/deep-search.ts";
+import { redact } from "../../packages/secret-redaction/index.ts";
+import {
+  dedupeCitations,
+  rankCitations,
+  searchArxiv,
+  searchOpenAlex,
+  type ScientificCitation,
+} from "../mcp/deep-search.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -48,7 +59,7 @@ export interface CronDigestItem {
 
 export interface CronExecDeps {
   readonly fetchImpl?: typeof fetch;
-  readonly brainSearch?: (query: string, limit: number) => Promise<CronDigestItem[]>;
+  readonly brainSearch?: (query: string, limit: number, role: CronRole) => Promise<CronDigestItem[]>;
   readonly radarDigestItems?: (query: string) => Promise<CronDigestItem[]>;
   readonly deliver: (chatId: string, text: string) => Promise<boolean>;
 }
@@ -97,28 +108,36 @@ function citationToItem(citation: ScientificCitation): CronDigestItem {
 async function collectScientificRadar(
   cron: CustomCron,
   fetchImpl: typeof fetch,
+  now: Date,
 ): Promise<CronDigestItem[]> {
   // Topic watch is restricted to the primary sources named in the contract:
-  // arXiv + OpenAlex. Recent-first: the window is the last three years.
-  const yearFrom = new Date().getUTCFullYear() - 3;
-  const result = await deepScientificSearch(
-    { query: cron.query, max_results: MAX_DIGEST_ITEMS, year_from: yearFrom, include_web: false },
-    { fetchImpl },
-  );
-  return result.citations
-    .filter((citation) => citation.source === "arxiv" || citation.source === "openalex")
+  // arXiv + OpenAlex. Querying broader deep-search sources here would let them
+  // crowd those primary sources out of the small digest budget.
+  const yearFrom = now.getUTCFullYear() - 3;
+  const settled = await Promise.allSettled([
+    searchArxiv(cron.query, MAX_DIGEST_ITEMS, yearFrom, fetchImpl),
+    searchOpenAlex(cron.query, MAX_DIGEST_ITEMS, yearFrom, fetchImpl),
+  ]);
+  const citations: ScientificCitation[] = [];
+  for (const result of settled) {
+    if (result.status === "fulfilled") citations.push(...result.value);
+  }
+  return rankCitations(dedupeCitations(citations), now, { query: cron.query })
+    .slice(0, MAX_DIGEST_ITEMS)
     .map(citationToItem);
 }
 
 async function collectItems(
   cron: CustomCron,
   deps: CronExecDeps,
+  role: CronRole,
+  now: Date,
 ): Promise<CronDigestItem[]> {
   if (cron.kind === "scientific_radar") {
-    return collectScientificRadar(cron, deps.fetchImpl ?? globalThis.fetch);
+    return collectScientificRadar(cron, deps.fetchImpl ?? globalThis.fetch, now);
   }
   if (cron.kind === "brain_posts_digest") {
-    return deps.brainSearch ? deps.brainSearch(cron.query, MAX_DIGEST_ITEMS) : [];
+    return deps.brainSearch ? deps.brainSearch(cron.query, MAX_DIGEST_ITEMS, role) : [];
   }
   return deps.radarDigestItems ? deps.radarDigestItems(cron.query) : [];
 }
@@ -218,7 +237,7 @@ export async function runDueCronsOnce(deps: CronRunnerDeps): Promise<CronRunSumm
       summary.ran += 1;
       const dayKey = dayKeyInZone(now, deps.timezone ?? cron.timezone);
       try {
-        const items = await collectItems(cron, deps);
+        const items = await collectItems(cron, deps, scope.role, now);
         const unseen = items.filter((item) => !cron.seenIds.includes(item.id));
         if (unseen.length > 0 && canDeliver(store, scope.role, dayKey)) {
           let delivered = false;
@@ -328,7 +347,7 @@ export interface CronsCommandContext {
   readonly now?: Date;
   readonly execDeps?: {
     readonly fetchImpl?: typeof fetch;
-    readonly brainSearch?: (query: string, limit: number) => Promise<CronDigestItem[]>;
+    readonly brainSearch?: (query: string, limit: number, role: CronRole) => Promise<CronDigestItem[]>;
     readonly radarDigestItems?: (query: string) => Promise<CronDigestItem[]>;
     readonly deliver: (chatId: string, text: string) => Promise<boolean>;
   };
@@ -475,7 +494,7 @@ async function runCronNow(
     await ctx.reply("Daily delivery cap reached for today — the digest continues tomorrow.");
     return;
   }
-  const items = await collectItems(cron, ctx.execDeps);
+  const items = await collectItems(cron, ctx.execDeps, role, now);
   const unseen = items.filter((item) => !cron.seenIds.includes(item.id));
   if (unseen.length === 0) {
     await ctx.reply("Nothing new since the last run — staying quiet.");
@@ -499,35 +518,20 @@ async function runCronNow(
 
 // ── production collectors (no shell anywhere; fixed binaries, validated args) ──
 
-/**
- * Public Second Brain posts search for brain_posts_digest. Uses the fixed tg-vault
- * binary when SECOND_BRAIN_BIN is configured — never a shell, arguments are the
- * validated query string and a numeric limit only. Unconfigured means zero items,
- * which D-68-quietly means no digest, not an error.
- */
-export async function defaultBrainSearch(
-  query: string,
-  limit: number,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): Promise<CronDigestItem[]> {
-  if ((env.ENABLE_SECOND_BRAIN ?? "").trim() !== "1") return [];
-  const bin = (env.SECOND_BRAIN_BIN ?? "").trim();
-  if (!bin) return [];
-  const trimmedQuery = query.trim().slice(0, 300);
-  if (!trimmedQuery) return [];
-  const out = await execFileAsync(
-    bin,
-    ["search", trimmedQuery, "--limit", String(Math.max(1, Math.min(limit, 20))), "--mode", "fts", "--kind", "post"],
-    { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
-  );
-  // tg-vault prints JSON or plain hit lines depending on version; both parse into items.
-  const stdout = out.stdout.trim();
-  if (!stdout) return [];
+function parseBrainSearchItems(stdout: string, limit: number): CronDigestItem[] {
+  const trimmed = stdout.trim();
+  if (!trimmed) return [];
   try {
-    const parsed = JSON.parse(stdout) as { hits?: Array<{ title?: unknown; url?: unknown; snippet?: unknown; id?: unknown }> };
+    const parsed = JSON.parse(trimmed) as {
+      hits?: Array<{ title?: unknown; url?: unknown; snippet?: unknown; id?: unknown }>;
+    };
     if (Array.isArray(parsed.hits)) {
       return parsed.hits.slice(0, limit).map((hit, index) => ({
-        id: typeof hit.id === "string" ? hit.id : typeof hit.url === "string" ? `url:${hit.url}` : `hit:${createHash("sha256").update(typeof hit.title === "string" ? hit.title : String(index)).digest("hex").slice(0, 16)}`,
+        id: typeof hit.id === "string"
+          ? hit.id
+          : typeof hit.url === "string"
+            ? `url:${hit.url}`
+            : `hit:${createHash("sha256").update(typeof hit.title === "string" ? hit.title : String(index)).digest("hex").slice(0, 16)}`,
         title: typeof hit.title === "string" ? hit.title.slice(0, 200) : "post",
         excerpt: typeof hit.snippet === "string" ? hit.snippet.slice(0, 400) : "",
         ...(typeof hit.url === "string" ? { url: hit.url } : {}),
@@ -536,7 +540,7 @@ export async function defaultBrainSearch(
   } catch {
     /* fall through to line parsing */
   }
-  return stdout
+  return trimmed
     .split("\n")
     .filter((line) => line.trim().length > 0)
     .slice(0, limit)
@@ -545,6 +549,137 @@ export async function defaultBrainSearch(
       title: clip(line.trim(), 160),
       excerpt: "",
     }));
+}
+
+function publicBrainProxyUrl(env: Readonly<Record<string, string | undefined>>): URL | null {
+  try {
+    const url = new URL(env.SECOND_BRAIN_PROXY_URL ?? "");
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return null;
+    if (
+      url.protocol === "http:" &&
+      url.hostname !== "localhost" &&
+      url.hostname !== "[::1]" &&
+      !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)
+    ) {
+      return null;
+    }
+    url.pathname = `${url.pathname.replace(/\/$/u, "")}/query`;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+const BRAIN_ENV_SECRET_KEYS = [
+  "TELEGRAM_BOT_TOKEN",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "KLIPY_API_KEY",
+  "TENOR_API_KEY",
+  "GIPHY_API_KEY",
+] as const;
+
+function brainOutputSecrets(env: Readonly<Record<string, string | undefined>>, token: string): string[] {
+  return [
+    token,
+    ...BRAIN_ENV_SECRET_KEYS.flatMap((key) => {
+      const value = (env[key] ?? "").trim();
+      return value.length >= 8 ? [value] : [];
+    }),
+  ];
+}
+
+function cleanGuestBrainText(
+  text: string,
+  token: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  // The proxy already redacts before truncation. This second, independent pass is
+  // defense in depth at the trust boundary: exact bearer/API material, shaped secrets,
+  // outbound-gate findings and operational internals never reach a guest digest.
+  const secretless = redact(text, brainOutputSecrets(env, token));
+  return sanitizeNonOwnerOutput(redactNotice(secretless)).text;
+}
+
+async function publicProxyBrainSearch(
+  query: string,
+  limit: number,
+  env: Readonly<Record<string, string | undefined>>,
+  fetchImpl: typeof fetch,
+): Promise<CronDigestItem[]> {
+  const url = publicBrainProxyUrl(env);
+  if (!url) return [];
+  let token: string;
+  try {
+    token = readFileSync(env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "", "utf8").trim();
+  } catch {
+    return [];
+  }
+  if (!token || /\s/u.test(token)) return [];
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Iva-Scope-Role": "guest_dm",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ query, limit, mode: "fts", kind: "post" }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok || response.redirected || !response.body) {
+      await response.body?.cancel();
+      return [];
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 128 * 1024) return [];
+      chunks.push(chunk);
+    }
+    const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+      ok?: unknown;
+      blocked?: unknown;
+      data?: unknown;
+    };
+    if (payload.ok !== true || payload.blocked === true || typeof payload.data !== "string") return [];
+    return parseBrainSearchItems(cleanGuestBrainText(payload.data, token, env), limit);
+  } catch {
+    // Transport/parser errors can contain upstream text or credential material; fail closed.
+    return [];
+  }
+}
+
+/**
+ * Public Second Brain posts search for brain_posts_digest. Guest scopes are hard-
+ * confined to the public-only second-brain proxy: the owner-local tg-vault binary is
+ * never invoked for them, even as a fallback. The owner may use the fixed local binary
+ * (no shell, validated args); without it the owner also uses the public proxy.
+ * Unconfigured means zero items, which D-68-quietly means no digest, not a bypass.
+ */
+export async function defaultBrainSearch(
+  query: string,
+  limit: number,
+  env: Readonly<Record<string, string | undefined>>,
+  role: CronRole,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<CronDigestItem[]> {
+  const trimmedQuery = validateQuery(query);
+  if ((env.ENABLE_SECOND_BRAIN ?? "").trim() !== "1") return [];
+  const integerLimit = Number.isFinite(limit) ? Math.trunc(limit) : 1;
+  const boundedLimit = Math.max(1, Math.min(integerLimit, 20));
+  if (role !== "owner") return publicProxyBrainSearch(trimmedQuery, boundedLimit, env, fetchImpl);
+
+  const bin = (env.SECOND_BRAIN_BIN ?? "").trim();
+  if (!bin) return publicProxyBrainSearch(trimmedQuery, boundedLimit, env, fetchImpl);
+  const out = await execFileAsync(
+    bin,
+    ["search", trimmedQuery, "--limit", String(boundedLimit), "--mode", "fts", "--kind", "post"],
+    { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+  );
+  return parseBrainSearchItems(out.stdout, boundedLimit);
 }
 
 const RADAR_FILES = ["moc", "contests", "repos", "projects"] as const;

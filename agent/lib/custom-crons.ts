@@ -142,11 +142,16 @@ export function validateSchedule(raw: unknown): CronSchedule {
   throw new CronInputError(`unknown schedule type ${JSON.stringify(raw.type)}`);
 }
 
-function validateQuery(raw: unknown): string {
+export function validateQuery(raw: unknown): string {
   if (typeof raw !== "string" || raw.trim().length === 0) {
     throw new CronInputError("query is required");
   }
+  for (const char of raw) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127) throw new CronInputError("query must not contain control characters");
+  }
   const query = raw.trim().replace(/\s+/gu, " ");
+  if (query.startsWith("-")) throw new CronInputError("query must not start with a flag-like dash");
   if (query.length > MAX_QUERY_CHARS) throw new CronInputError(`query exceeds ${MAX_QUERY_CHARS} characters`);
   return query;
 }

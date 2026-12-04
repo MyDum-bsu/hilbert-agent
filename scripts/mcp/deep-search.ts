@@ -104,7 +104,7 @@ function isBlockedIpv6(host: string): boolean {
     const octets = parseIpv4(mapped[1]);
     if (octets && isPrivateIpv4(octets)) return true;
   }
-  const mappedHex = /::ffff:([0-9a-f]{1,2}):([0-9a-f]{1,2})$/u.exec(h);
+  const mappedHex = /::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(h);
   if (mappedHex) {
     const hi = parseInt(mappedHex[1], 16);
     const lo = parseInt(mappedHex[2], 16);

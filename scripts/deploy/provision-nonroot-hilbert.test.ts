@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import test from "node:test";
+
+// Read static install inputs. Never run (or source) the provisioner, even in dry-run mode.
+function artifact(name: string): string {
+  const path = new URL(name, import.meta.url);
+  assert.ok(existsSync(path), `missing Hilbert provisioning artifact: scripts/deploy/${name}`);
+  return readFileSync(path, "utf8");
+}
+
+const units = [
+  ["hilbert.service", "hilbert", /^(?:node_modules\/eve\/bin\/eve\.js|node_modules\/\.bin\/eve) start --host 127\.0\.0\.1$/],
+  ["hilbert-poll.service", "hilbert", /^scripts\/telegram-poll\.mjs$/],
+  ["hilbert-second-brain-proxy.service", "hilbert-proxy", /^scripts\/second-brain-proxy\.mjs$/],
+] as const;
+
+test("provisioner creates dedicated non-login accounts and installs system units", () => {
+  const script = artifact("provision-nonroot-hilbert.sh").replace(/\\\r?\n/g, " ").replace(/^\s*#.*$/gm, "");
+  for (const user of ["hilbert", "hilbert-proxy"]) {
+    const create = script.split("\n").find((line) => /\buseradd\s/.test(line) && line.trimEnd().endsWith(` ${user}`));
+    assert.match(create ?? "", /\s--system\b/, `expected useradd --system for ${user}`);
+    assert.match(create ?? "", /\s--shell\s+\/usr\/sbin\/nologin\b/, `expected nologin shell for ${user}`);
+  }
+  // Audit even an existing account: reject a sudo grant or *any* group beyond its private group.
+  assert.match(script, /\bif\s+(?:LC_ALL=C\s+)?sudo\s+(?:-n\s+)?-l\s+-U\s+[^\n;]+[;\s]+then\s+(?:die\b|exit 1\b)/, "reject an existing sudo grant");
+  assert.match(script, /\[\[?\s+"\$\(id\s+-(?:nG|Gn)\s+([^\s)]+)\)"\s+==?\s+\1\s+\]\]?\s*\|\|\s*(?:die\b|exit 1\b)/, "reject supplementary groups");
+  assert.doesNotMatch(script, /(?:>>?\s*|\b(?:tee|install|cp|mv)\s+[^\n;]*)["']?\/etc\/sudoers\b|\busermod\b[^\n;]*\s-\w*G\b|\bsystemctl\s+--user\b/);
+  for (const [unit] of units) assert.ok(script.includes(unit), `provisioner must install ${unit}`);
+});
+
+for (const [unit, account, entrypoint] of units) {
+  test(`${unit} runs the real entrypoint as ${account} with system service hardening`, () => {
+    const service = artifact(unit).split(/^\[Service\]\s*$/m)[1]?.split(/^\[/m)[0];
+    assert.ok(service, `${unit}: missing [Service]`);
+    const values = (key: string) => service.split(/\r?\n/)
+      .filter((line) => line.startsWith(`${key}=`)).map((line) => line.slice(key.length + 1));
+    for (const [key, value] of Object.entries({
+      User: account, Group: account, ProtectHome: "yes", ProtectSystem: "strict", PrivateTmp: "yes",
+      PrivateDevices: "yes", NoNewPrivileges: "yes", CapabilityBoundingSet: "", ProtectProc: "invisible",
+      ReadOnlyPaths: "/opt/hilbert-bot",
+    })) assert.deepEqual(values(key), [value], `${unit}: expected ${key}=${value}`);
+    assert.deepEqual(values("ReadWritePaths"), account === "hilbert" ? ["/var/lib/hilbert"] : []);
+
+    const starts = values("ExecStart");
+    assert.equal(starts.length, 1, `${unit}: expected one ExecStart`);
+    const argv = starts[0].split(/\s+/);
+    const fixed = new Map<string, string>();
+    if (argv[0] === "/usr/bin/env") {
+      argv.shift();
+      while (/^[A-Z_][A-Z0-9_]*=/.test(argv[0] ?? "")) {
+        const [key, value] = argv.shift()!.split(/=(.*)/);
+        fixed.set(key, value);
+      }
+    }
+    if (/^(?:\/usr\/(?:local\/)?bin\/)?node$/.test(argv[0])) argv.shift();
+    assert.match(argv.join(" ").replace(/^\/opt\/hilbert-bot\//, ""), entrypoint, `${unit}: unexpected ExecStart`);
+    if (account === "hilbert") {
+      // EnvironmentFile overrides Environment=, but not assignments on the actual command.
+      assert.equal(fixed.get("IVA_LANDLOCK_SANDBOX"), "1");
+    }
+    if (unit === "hilbert.service") {
+      assert.deepEqual(values("LoadCredential"), ["public.token:/etc/hilbert/public.token"]);
+      assert.equal(fixed.get("SECOND_BRAIN_PROXY_TOKEN_FILE"), "%d/public.token");
+    }
+  });
+}

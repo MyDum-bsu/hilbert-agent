@@ -3,8 +3,14 @@ import {
   type OpenCodeProtocol,
 } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import type { OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
+import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
+import type { TelegramRole } from "./lib/telegram-scope.ts";
+import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
+import { outputPrivacyGuardMiddleware } from "./lib/output-privacy-guard.ts";
 import {
   APICallError,
   wrapLanguageModel,
@@ -19,7 +25,7 @@ import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_IMAGE_BYTES,
 } from "./lib/attachment-ref.ts";
-import { resolveAttachmentPath } from "./lib/telegram-media-cache.ts";
+import { withAttachmentFile } from "./lib/telegram-media-cache.ts";
 import { makeClaudeCliModel } from "./lib/claude-cli.ts";
 import {
   makeAntigravityAcpModel,
@@ -28,6 +34,14 @@ import {
   type AcpThinkingEffort,
 } from "./lib/antigravity-acp.ts";
 import { dataDir } from "./lib/data-dir.ts";
+import {
+  extractLatestTurnForEffortRouting,
+  isAutoEffortRouterEnabled,
+  normalizeEffortLevel,
+  readExplicitThinkPin,
+  routeEffort,
+  type EffortLevel,
+} from "./lib/effort-router.ts";
 import { readPluginEnv } from "./lib/plugin-config.ts";
 import { expandPluginPlaceholders, readPlugin } from "./lib/plugin-reader.ts";
 import {
@@ -462,13 +476,15 @@ function imageRefsInMessage(
   return refs;
 }
 
-function readVaultImage(rel: string): Uint8Array {
-  // Путь на диске собирает и проверяет резолвер кэша медиа — единственное место, где
-  // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
-  const path = resolveAttachmentPath(rel);
-  if (!path) throw new Error(`вложение недоступно: ${rel}`);
-  const file = readFileSync(path);
-  return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+function readVaultImage(rel: string, vault = resolveVaultToolRoot()): Uint8Array {
+  try {
+    return withAttachmentFile(rel, vault, (fd) => {
+      const file = readFileSync(fd);
+      return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+    });
+  } catch (cause) {
+    throw new Error(`вложение недоступно: ${rel}`, { cause });
+  }
 }
 
 /**
@@ -564,6 +580,7 @@ export type ImageCapability = () => Promise<boolean>;
 
 export function attachImagesMiddleware(
   chatModelSeesImages: ImageCapability,
+  scopedVault?: string,
 ): LanguageModelMiddleware {
   return {
     async transformParams({ params }) {
@@ -578,7 +595,7 @@ export function attachImagesMiddleware(
       if (!(await chatModelSeesImages())) return params;
       return {
         ...params,
-        prompt: attachVaultImages(params.prompt, { readImage: readVaultImage }),
+        prompt: attachVaultImages(params.prompt, { readImage: rel => readVaultImage(rel, scopedVault) }),
       };
     },
   };
@@ -823,30 +840,75 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
     return Promise.resolve(params);
   },
 });
+export function effortRouterMiddleware(
+  options: {
+    readonly enabled?: boolean;
+    readonly settingsFile?: string;
+    readonly fallbackEffort?: EffortLevel;
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
+): LanguageModelMiddleware {
+  return {
+    transformParams({ params }) {
+      const env = options.env ?? process.env;
+      const enabled = options.enabled ?? isAutoEffortRouterEnabled(env);
+      if (!enabled || params.responseFormat?.type === "json") {
+        return Promise.resolve(params);
+      }
+      const pin = readExplicitThinkPin(options.settingsFile);
+      const fallback =
+        options.fallbackEffort ??
+        normalizeEffortLevel(env.THINKING_EFFORT) ??
+        "medium";
+      const turn = extractLatestTurnForEffortRouting(params.prompt);
+      const decision = routeEffort(turn.text, {
+        hasMedia: turn.hasMedia,
+        hasExplicitPin: pin.hasExplicitPin,
+        explicitPinEffort: pin.hasExplicitPin ? pin.effort : undefined,
+        fallbackEffort: fallback,
+      });
+      const prevAntigravity = isRecord(params.providerOptions?.antigravity)
+        ? params.providerOptions.antigravity
+        : {};
+      return Promise.resolve({
+        ...params,
+        providerOptions: {
+          ...params.providerOptions,
+          antigravity: {
+            ...prevAntigravity,
+            thinkingEffort: decision.effort,
+          },
+        },
+      });
+    },
+  };
+}
+
 /**
  * Текстовая модель активного провайдера. Общая для КАЖДОГО узла графа: корень и субагенты
  * обязаны говорить с одним провайдером, свои createOpenAICompatible/env в субагентах не заводим.
  */
-export function makeTextModel(options: {
+export function makeTextModel(options: AntigravityTurnContext & {
   model?: string;
   sessionId?: string;
+  autoEffortRouter?: boolean;
   chatModelSeesImages: ImageCapability;
   // Чей шаг ведёт модель: расход компактации eve уходит в usage.jsonl под этим ходом.
   usage?: UsageLabel;
 }) {
-  return wrapLanguageModel({
-    model: makeBareTextModel(
-      options.model ?? providerConfig.textModel,
-      options.sessionId,
-      options.usage,
-    ),
-    middleware: [
+  const autoEffortEnabled =
+    options.autoEffortRouter ?? isAutoEffortRouterEnabled();
+  const model = options.model ?? providerConfig.textModel;
+  const middleware: LanguageModelMiddleware[] = [
       repeatGuardMiddleware,
-      attachImagesMiddleware(options.chatModelSeesImages),
+      attachImagesMiddleware(options.chatModelSeesImages, options.scope?.vault),
       toolSchemaRetryMiddleware,
       ...(providerName === "claude" || providerName === "antigravity"
         ? []
         : [modelFirstChunkDeadlineMiddleware]),
+      ...(providerName === "antigravity" && autoEffortEnabled
+        ? [effortRouterMiddleware({ enabled: true })]
+        : []),
       adjacentUserMessagesMiddleware,
       // Порядок свободен: кодирование идемпотентно, других читателей toolName в цепочке нет.
       toolNameWireMiddleware(MODEL_PROVIDERS[providerName].toolNameMax),
@@ -856,7 +918,12 @@ export function makeTextModel(options: {
       ),
       // prettier-ignore
       ...(process.env.IVA_LIVE_WIRE === "1" ? [liveWireObserver(options.model ?? providerConfig.textModel)] : []),
-    ],
+  ];
+  if (providerName === "antigravity")
+    return makeAntigravityModel(model, { sessionId: options.sessionId, turnContext: options }, middleware);
+  return wrapLanguageModel({
+    model: makeBareTextModel(model, options.sessionId, options.usage, options),
+    middleware,
   });
 }
 
@@ -904,39 +971,181 @@ function antigravityThinkingEffort(
 }
 
 function antigravityPermissions(env: NodeJS.ProcessEnv): AcpPermissionProfile {
-  const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "autonomous")
-    .trim()
-    .toLowerCase();
-  if (raw === "sandbox" || raw === "default") return raw;
-  return "autonomous";
+  const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "").trim().toLowerCase();
+  if (
+    raw === "autonomous" &&
+    env.TELEGRAM_ALLOWED_GROUP_IDS?.trim() &&
+    env.IVA_ACK_GROUP_AUTONOMOUS !== "1"
+  ) {
+    throw Object.assign(
+      new Error("Autonomous permissions for Telegram groups require IVA_ACK_GROUP_AUTONOMOUS=1"),
+      { code: "IVA_GROUP_AUTONOMOUS_NOT_ACKNOWLEDGED" },
+    );
+  }
+  return raw === "default" || raw === "autonomous" ? raw : "sandbox";
 }
 
-async function resolveAntigravityMcpServers(
+function antigravityDisableDefaultCustomizations(
   env: NodeJS.ProcessEnv,
+): boolean {
+  const raw = (env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS ?? "")
+    .trim()
+    .toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "no";
+}
+
+export type AntigravityTurnContext = {
+  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string; readonly deliveryStamp?: string };
+  readonly userId?: string;
+  readonly reminderRequested?: boolean;
+  readonly chatId?: string;
+  readonly threadId?: string;
+  readonly messageId?: string;
+};
+
+function isPinnedOwnerDm(turn?: AntigravityTurnContext): boolean {
+  return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
+    !!turn.userId && /^[1-9]\d*$/u.test(turn.userId) && turn.chatId === turn.userId;
+}
+
+const FACTORY_LOCATORS = ["FACTORY_HANDOFF_URL", "FACTORY_HANDOFF_TOKEN_FILE"] as const;
+
+const SUPERBOT_FORWARDED_NONSECRET_ENV = [
+  "IVA_ENV_FILE",
+  "SUPERBOT_TTS_VENV",
+  "SUPERBOT_TTS_BIN",
+  "SUPERBOT_TTS_VOICE",
+  "GEMINI_API_ENV_FILE",
+  "IMAGE_GEN_MODEL",
+  "TTS_GEMINI_MODEL",
+  "TTS_GEMINI_VOICE",
+  "WEB_SEARCH_GEMINI_MODEL",
+  "SECOND_BRAIN_HOST",
+  "SECOND_BRAIN_BIN",
+  "SECOND_BRAIN_REMOTE_BIN",
+] as const;
+
+const HILBERT_RELEASE = "/opt/hilbert-bot";
+const PUBLIC_PROXY_TOKEN = "/run/credentials/hilbert.service/public.token";
+
+const SCOPED_PROXY_ENV = [
+  "SECOND_BRAIN_PROXY_URL",
+  "SECOND_BRAIN_PROXY_TOKEN_FILE",
+  "GUEST_IMAGE_DAILY_CAP",
+] as const;
+
+export async function resolveAntigravityMcpServers(
+  env: NodeJS.ProcessEnv,
+  turnContext: AntigravityTurnContext = {},
 ): Promise<AcpMcpServer[]> {
   const specs: AcpMcpServer[] = [];
   const root = process.cwd();
   const data = resolve(root, dataDir());
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const vault = resolve(root, rawVault || "vault");
+  const scope = turnContext.scope;
+  const restricted = scope !== undefined && scope.role !== "owner";
+  const vault = scope?.vault ?? resolve(root, rawVault || "vault");
+  const locked = env.IVA_LANDLOCK_SANDBOX === "1";
+  const privateConfig = !restricted && !locked;
+  const envFile = privateConfig ? env.IVA_ENV_FILE?.trim() : undefined;
+  // No code grants from arbitrary checkouts, especially ones under a host HOME.
+  if (locked && root !== HILBERT_RELEASE)
+    throw new Error(`Expected trusted Hilbert release directory at ${HILBERT_RELEASE}`);
+  const superbotFlag = (env.SUPERBOT_TOOLS_ENABLED ?? "1").trim().toLowerCase();
+  const superbotEnabled =
+    superbotFlag !== "0" && superbotFlag !== "false" && superbotFlag !== "off";
+  const secondBrain = env.ENABLE_SECOND_BRAIN?.trim() || "0";
+  // Locked turns may use the public proxy, never the owner's SSH backend.
+  const lockedProxyEnabled = locked && restricted && superbotEnabled && secondBrain === "1";
+  if (lockedProxyEnabled) {
+    if (env.SECOND_BRAIN_PROXY_TOKEN_FILE !== PUBLIC_PROXY_TOKEN)
+      throw new Error(`SECOND_BRAIN_PROXY_TOKEN_FILE must be ${PUBLIC_PROXY_TOKEN}`);
+    if (env.SECOND_BRAIN_PROXY_URL !== "http://127.0.0.1:8739")
+      throw new Error("SECOND_BRAIN_PROXY_URL must be http://127.0.0.1:8739");
+  }
+  const { chatId, threadId, messageId, userId } = turnContext;
+
+  const sharedLocatorEnv = (): Array<{ name: string; value: string }> => {
+    const entries: Array<{ name: string; value: string }> = [
+      { name: "IVA_ROOT", value: root },
+      { name: "ASSISTANT_DATA_DIR", value: data },
+      { name: "ASSISTANT_VAULT_DIR", value: vault },
+    ];
+    if (scope) {
+      entries.push(
+        { name: "IVA_SCOPE_ROLE", value: scope.role },
+        { name: "IVA_SCOPE_ID", value: scope.id },
+        { name: "IVA_SCOPE_VAULT", value: vault },
+      );
+      if (userId) entries.push({ name: "IVA_USER_ID", value: userId });
+      if (scope.role === "guest_dm" && turnContext.reminderRequested === true)
+        entries.push({ name: "IVA_REMINDER_REQUESTED", value: "1" });
+      if (restricted) {
+        for (const name of SCOPED_PROXY_ENV) {
+          const value = env[name]?.trim();
+          if (!value) continue;
+          if (locked) {
+            if (name !== "GUEST_IMAGE_DAILY_CAP" && !lockedProxyEnabled) continue;
+            if (name === "GUEST_IMAGE_DAILY_CAP" && !/^\d+$/u.test(value)) continue;
+          }
+          entries.push({ name, value });
+        }
+      }
+    }
+    if (envFile) entries.push({ name: "IVA_ENV_FILE", value: envFile });
+    if (chatId) entries.push({ name: "IVA_CHAT_ID", value: chatId });
+    if (threadId) entries.push({ name: "IVA_THREAD_ID", value: threadId });
+    if (messageId) entries.push({ name: "IVA_MESSAGE_ID", value: messageId });
+    return entries;
+  };
+
   const bridgeScript = join(
     root,
     "scripts",
     ["iva-acp-tools-mcp", "ts"].join("."),
   );
   if (existsSync(bridgeScript)) {
-    const bridgeEnv: Array<{ name: string; value: string }> = [
-      { name: "IVA_ROOT", value: root },
-      { name: "ASSISTANT_DATA_DIR", value: data },
-      { name: "ASSISTANT_VAULT_DIR", value: vault },
-    ];
     specs.push({
       name: "iva-tools",
       command: process.execPath,
       args: [bridgeScript],
-      env: bridgeEnv,
+      env: sharedLocatorEnv(),
     });
   }
+
+  const superbotScript = join(
+    root,
+    "scripts",
+    "mcp",
+    ["superbot-tools", "ts"].join("."),
+  );
+  if (superbotEnabled && existsSync(superbotScript)) {
+    const superbotEnv = sharedLocatorEnv();
+    if (!locked && isPinnedOwnerDm(turnContext)) {
+      for (const name of FACTORY_LOCATORS) {
+        const value = env[name]?.trim();
+        if (value) superbotEnv.push({ name, value });
+      }
+    }
+    const seen = new Set(superbotEnv.map((e) => e.name));
+    for (const key of privateConfig ? SUPERBOT_FORWARDED_NONSECRET_ENV : []) {
+      if (seen.has(key)) continue;
+      const val = (env[key] ?? "").trim();
+      if (val) {
+        superbotEnv.push({ name: key, value: val });
+        seen.add(key);
+      }
+    }
+    // All roles share the installation switch, not the owner's search backend.
+    superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: locked && !lockedProxyEnabled ? "0" : secondBrain });
+    specs.push({
+      name: "superbot-tools",
+      command: process.execPath,
+      args: [superbotScript],
+      env: superbotEnv,
+    });
+  }
+  if (!privateConfig) return specs;
   try {
     const state = await readPluginsState(data);
     for (const entry of state.plugins) {
@@ -983,29 +1192,104 @@ async function resolveAntigravityMcpServers(
   return specs;
 }
 
+async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityTurnContext) {
+  const servers = await resolveAntigravityMcpServers(env, context);
+  if (!servers.length) return { servers, readOnly: [] };
+  // systemd mounts this root-owned release read-only. Grant the entrypoints and
+  // their import trees, not the release root (.env), all node_modules (.cache), or data.
+  const st = statSync(HILBERT_RELEASE);
+  if (process.cwd() !== HILBERT_RELEASE || st.uid !== 0 || (st.mode & 0o022) !== 0)
+    throw new Error("Expected trusted Hilbert release directory");
+  const code = ["package.json", "scripts/lib/ts-esm-hooks.ts", "agent/lib", "packages",
+    "agent/skills/security-defense/outbound-sensitive-keys.json"];
+  if (servers.some(s => s.name === "iva-tools")) {
+    code.push("scripts/iva-acp-tools-mcp.ts", "agent/tools", "node_modules/eve", "node_modules/zod", "node_modules/croner");
+  }
+  if (servers.some(s => s.name === "superbot-tools")) {
+    code.push("scripts/mcp/superbot-tools.ts", "scripts/mcp/image-allowance.ts");
+  }
+  const readOnly = code.map(path => join(HILBERT_RELEASE, path));
+  if (servers.some(s => s.name === "superbot-tools" && s.env.some(e => e.name === "ENABLE_SECOND_BRAIN" && e.value === "1") &&
+      s.env.some(e => e.name === "SECOND_BRAIN_PROXY_TOKEN_FILE" && e.value === PUBLIC_PROXY_TOKEN))) {
+    readOnly.push(PUBLIC_PROXY_TOKEN);
+  }
+  const superbot = servers.find(s => s.name === "superbot-tools");
+  if (!superbot || !isPinnedOwnerDm(context)) return { servers, readOnly };
+
+  // Eve compiles this provider into its cache. Load the operational dispatcher
+  // from the checked release, in the parent only. Never copy inherited IVA_*.
+  const entrypoint = superbot.args[0];
+  const { createSuperbotDispatcher, loadEnvFileInto } = createRequire(entrypoint)(entrypoint) as {
+    createSuperbotDispatcher: (deps: { env: NodeJS.ProcessEnv }) => { callTool: OwnerFactoryCall };
+    loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
+  };
+  const parentEnv: NodeJS.ProcessEnv = Object.fromEntries(superbot.env.map(({ name, value }) => [name, value]));
+  for (const key of [...FACTORY_LOCATORS, "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "AGENT_LANGUAGE"]) {
+    if (env[key]) parentEnv[key] = env[key];
+  }
+  loadEnvFileInto(join(HILBERT_RELEASE, ".env"), parentEnv);
+  const dispatcher = createSuperbotDispatcher({ env: parentEnv });
+  const ownerFactoryCall: OwnerFactoryCall = async (name, args) => {
+    if (name !== "prepare_factory_handoff" && name !== "read_factory_status")
+      throw new Error("Not an owner factory tool");
+    return dispatcher.callTool(name, args);
+  };
+  return { servers, readOnly, ownerFactoryCall };
+}
+
 export function makeAntigravityModel(
   model: string,
   options: {
     sessionId?: string;
     env?: NodeJS.ProcessEnv;
     withTools?: boolean;
+    turnContext?: AntigravityTurnContext;
   } = {},
+  middleware: LanguageModelMiddleware[] = [],
 ) {
   const env = options.env ?? process.env;
   const root = process.cwd();
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const vault = resolve(root, rawVault || "vault");
-  return makeAntigravityAcpModel(model, {
+  const scope = options.turnContext?.scope;
+  const restricted = scope !== undefined && scope.role !== "owner";
+  const vault = scope?.vault ?? resolve(root, rawVault || "vault");
+  const data = resolve(root, dataDir());
+  const acp = makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
-    dataDir: resolve(root, dataDir()),
-    cwd: existsSync(vault) ? vault : root,
+    // Earlier scoped sessions may already contain private system instructions.
+    dataDir: restricted ? join(data, "acp-scopes", scope.id, "prompt-v2") : data,
+    cwd: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || existsSync(vault) ? vault : root,
+    scope,
+    scoped: restricted,
+    maxEffort: restricted ? "medium" : undefined,
     thinkingEffort: antigravityThinkingEffort(env),
-    permissions: antigravityPermissions(env),
+    permissions: restricted ? "sandbox" : antigravityPermissions(env),
+    disableDefaultCustomizations: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || antigravityDisableDefaultCustomizations(env),
     env,
+    landlockMcp: options.withTools === false ? undefined : () => landlockBuiltinMcp(env, options.turnContext),
     mcpServers:
       options.withTools === false
         ? []
-        : () => resolveAntigravityMcpServers(env),
+        : () => resolveAntigravityMcpServers(env, options.turnContext),
+  });
+  if (!restricted) return middleware.length ? wrapLanguageModel({ model: acp, middleware }) : acp;
+  return wrapLanguageModel({
+    model: acp,
+    middleware: [
+      { transformParams({ params }) {
+        if (params.responseFormat?.type === "json") throw new Error("Unexpected structured scoped ACP call");
+        return Promise.resolve({ ...params, prompt: authorizedDelivery(params.prompt, scope.deliveryStamp) });
+      } },
+      outputPrivacyGuardMiddleware,
+      ...middleware,
+      // Scoped ACP deliberately discards system/history. Supply our own guidance
+      // as part of the current delivery, AFTER scoped image enrichment.
+      { transformParams({ params }) {
+        return Promise.resolve({ ...params, prompt: [
+          { role: "user", content: [{ type: "text", text: scopedGuidance(scope) }] }, ...params.prompt,
+        ] });
+      } },
+    ],
   });
 }
 
@@ -1013,12 +1297,15 @@ function makeBareTextModel(
   model: string,
   sessionId?: string,
   usage?: UsageLabel,
+  turnContext?: AntigravityTurnContext,
 ) {
   // Codex-подписка говорит на Responses API — отдельная модель-фабрика (@ai-sdk/openai).
   // Claude-подписка — тоже своя модель: рукописная LanguageModelV4 поверх Claude Code CLI
   // (stream-json), потому что API-адреса у неё нет вовсе.
   // Antigravity — официальный немодифицированный `agy acp` (ACP v1, ADR-0034).
   // Go выбирает провод явно; остальные API-ключи говорят chat/completions.
+  if (turnContext?.scope && turnContext.scope.role !== "owner" && providerName !== "antigravity")
+    throw new Error("Scoped Telegram turns require the sandboxed Antigravity ACP provider");
   if (providerName === "codex") return makeCodexModel(model, sessionId);
   if (providerName === "claude")
     return makeClaudeCliModel(model, {
@@ -1026,8 +1313,6 @@ function makeBareTextModel(
       turn: usage,
       attemptMiddleware: modelFirstChunkDeadlineMiddleware,
     });
-  if (providerName === "antigravity")
-    return makeAntigravityModel(model, { sessionId });
   if (providerName === "opencode")
     return makeOpenCodeModel(
       model,

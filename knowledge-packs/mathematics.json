@@ -1,0 +1,136 @@
+{
+  "entries": [
+    {
+      "domain": "mathematics",
+      "topic": "Gödel's incompleteness theorems",
+      "key_concepts": [
+        "formal systems",
+        "arithmetization of syntax",
+        "self-reference",
+        "omega-consistency"
+      ],
+      "canonical_theorems_or_laws": [
+        "Any consistent formal system powerful enough to encode arithmetic is incomplete",
+        "No such system can prove its own consistency (second theorem)"
+      ],
+      "classic_and_modern_references": [
+        "Gödel, Über formal unentscheidbare Sätze (1931)",
+        "Nagel & Newman, Gödel's Proof (1958)",
+        "Franzén, Gödel's Theorem: An Incomplete Guide (2005)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/G%C3%B6del%27s_incompleteness_theorems"
+      ]
+    },
+    {
+      "domain": "mathematics",
+      "topic": "Cantor's diagonal argument and cardinality",
+      "key_concepts": [
+        "countability",
+        "bijection",
+        "power set",
+        "transfinite cardinals"
+      ],
+      "canonical_theorems_or_laws": [
+        "The real numbers are uncountable",
+        "|P(X)| > |X| for every set X (Cantor's theorem)"
+      ],
+      "classic_and_modern_references": [
+        "Cantor, Über eine Eigenschaft des Inbegriffes (1874)",
+        "Dauben, Georg Cantor (1979)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Cantor%27s_diagonal_argument",
+        "https://en.wikipedia.org/wiki/Cantor%27s_theorem"
+      ]
+    },
+    {
+      "domain": "mathematics",
+      "topic": "Fundamental theorem of calculus",
+      "key_concepts": [
+        "differentiation",
+        "integration",
+        "antiderivative",
+        "Riemann integral"
+      ],
+      "canonical_theorems_or_laws": [
+        "If F' = f then ∫[a,b] f(x)dx = F(b) − F(a)",
+        "d/dx ∫[a,x] f(t)dt = f(x) for continuous f"
+      ],
+      "classic_and_modern_references": [
+        "Newton, Principia (1687)",
+        "Spivak, Calculus (1967)",
+        "Apostol, Calculus Vol. 1 (1967)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Fundamental_theorem_of_calculus"
+      ]
+    },
+    {
+      "domain": "mathematics",
+      "topic": "Modular arithmetic and Fermat's little theorem",
+      "key_concepts": [
+        "congruence classes",
+        "prime modulus",
+        "Euler's totient function",
+        "multiplicative order"
+      ],
+      "canonical_theorems_or_laws": [
+        "a^p ≡ a (mod p) for prime p",
+        "a^φ(n) ≡ 1 (mod n) for coprime a, n (Euler's theorem)"
+      ],
+      "classic_and_modern_references": [
+        "Fermat's letter to Frénicle (1640)",
+        "Hardy & Wright, An Introduction to the Theory of Numbers (1938)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Fermat%27s_little_theorem",
+        "https://en.wikipedia.org/wiki/Modular_arithmetic"
+      ]
+    },
+    {
+      "domain": "mathematics",
+      "topic": "Spectral theorem for symmetric operators",
+      "key_concepts": [
+        "eigenvalues",
+        "orthogonal diagonalization",
+        "Hilbert space",
+        "self-adjoint operators"
+      ],
+      "canonical_theorems_or_laws": [
+        "A real symmetric matrix is orthogonally diagonalizable",
+        "Self-adjoint compact operators admit a spectral resolution"
+      ],
+      "classic_and_modern_references": [
+        "Hilbert, Grundzüge (1904-1910)",
+        "Reed & Simon, Methods of Modern Mathematical Physics I (1972)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Spectral_theorem"
+      ]
+    },
+    {
+      "domain": "mathematics",
+      "topic": "Church–Turing thesis and computability",
+      "key_concepts": [
+        "Turing machines",
+        "lambda calculus",
+        "halting problem",
+        "recursive functions"
+      ],
+      "canonical_theorems_or_laws": [
+        "The halting problem is undecidable",
+        "Church and Turing models define the same class of computable functions"
+      ],
+      "classic_and_modern_references": [
+        "Turing, On Computable Numbers (1936)",
+        "Church, An Unsolvable Problem (1936)",
+        "Sipser, Introduction to the Theory of Computation (1997)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Church%E2%80%93Turing_thesis",
+        "https://en.wikipedia.org/wiki/Halting_problem"
+      ]
+    }
+  ]
+}

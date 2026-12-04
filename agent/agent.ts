@@ -2,7 +2,10 @@ import {
   claudeContextWindow,
   providerContextWindow,
 } from "../packages/context-window/index.ts";
+import { isAutoEffortRouterEnabled } from "./lib/effort-router.ts";
 import { usesHelperModel } from "./lib/eve-auth.ts";
+import { instructionScope } from "./lib/telegram-scope.ts";
+import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
 import { defineAgent, defineDynamic } from "eve";
 // Провайдер и его модели — единый источник в provider.ts (тот же конфиг у agent/vision.ts
@@ -14,10 +17,50 @@ import {
   providerConfig as cfg,
   withReplayableReasoning,
   makeTextModel,
+  type AntigravityTurnContext,
 } from "./provider.js";
 import { stepUsageLabel } from "./lib/usage-tap.js";
 import { compactionThresholdPercent } from "./lib/compaction.js";
 import { chatModelSeesImages } from "./vision.js";
+
+function extractTurnChatContext(
+  ctx: Parameters<typeof usesHelperModel>[0],
+): AntigravityTurnContext {
+  const auth = ctx?.session?.auth;
+  const actor = auth?.current;
+  const attrs = actor?.attributes;
+  if (actor?.authenticator !== "telegram-webhook") {
+    if (auth?.initiator?.authenticator === "telegram-webhook" || attrs?.iva_role !== undefined)
+      throw new Error("Missing authenticated Telegram scope for this turn");
+    return {};
+  }
+  const scope = instructionScope(ctx ?? undefined, resolveVaultToolRoot());
+  if (!scope || typeof attrs?.user_id !== "string" || typeof attrs.chat_id !== "string")
+    throw new Error("Invalid authenticated Telegram scope for this turn");
+  if (scope.role === "owner" && attrs.chat_id !== attrs.user_id)
+    throw new Error("Authenticated owner chat must match the Telegram user ID");
+  const chatId =
+    typeof attrs.chat_id === "string" && attrs.chat_id.trim()
+      ? attrs.chat_id.trim()
+      : undefined;
+  const threadId =
+    typeof attrs.message_thread_id === "string" &&
+    attrs.message_thread_id.trim()
+      ? attrs.message_thread_id.trim()
+      : undefined;
+  const messageId =
+    typeof attrs.message_id === "string" && attrs.message_id.trim()
+      ? attrs.message_id.trim()
+      : undefined;
+  return {
+    scope,
+    userId: attrs.user_id,
+    reminderRequested: scope.role === "guest_dm" && attrs.iva_reminder_requested === "true",
+    ...(chatId ? { chatId } : {}),
+    ...(threadId ? { threadId } : {}),
+    ...(messageId ? { messageId } : {}),
+  };
+}
 
 export function stepModelChoice(
   ctx: Parameters<typeof usesHelperModel>[0] & { session: { id: string } },
@@ -35,12 +78,15 @@ export function stepModelChoice(
           claudeContextWindow(model),
         )
       : cfg.contextWindow;
+  const turnChat = extractTurnChatContext(ctx);
   return Object.freeze({
     provider: providerName,
     model,
     contextWindow,
+    autoEffortRouter: !helperModel && isAutoEffortRouterEnabled(),
     seesImages: () => chatModelSeesImages(model),
     sessionId: ctx.session.id,
+    ...turnChat,
   });
 }
 

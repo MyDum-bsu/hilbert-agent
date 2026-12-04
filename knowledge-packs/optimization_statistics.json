@@ -1,0 +1,137 @@
+{
+  "entries": [
+    {
+      "domain": "optimization_statistics",
+      "topic": "Convex optimization and duality",
+      "key_concepts": [
+        "convex sets",
+        "Lagrange duality",
+        "KKT conditions",
+        "subgradients"
+      ],
+      "canonical_theorems_or_laws": [
+        "Every local minimum of a convex problem is a global minimum",
+        "Strong duality holds under Slater's constraint qualification"
+      ],
+      "classic_and_modern_references": [
+        "Boyd & Vandenberghe, Convex Optimization (2004)",
+        "Rockafellar, Convex Analysis (1970)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Convex_optimization",
+        "https://web.stanford.edu/~boyd/cvxbook/"
+      ]
+    },
+    {
+      "domain": "optimization_statistics",
+      "topic": "Bayes' theorem and Bayesian inference",
+      "key_concepts": [
+        "prior",
+        "likelihood",
+        "posterior",
+        "conjugate distributions"
+      ],
+      "canonical_theorems_or_laws": [
+        "P(H|D) = P(D|H)P(H) / P(D)",
+        "The posterior is proportional to likelihood times prior"
+      ],
+      "classic_and_modern_references": [
+        "Bayes & Price (1763)",
+        "Laplace, Théorie analytique des probabilités (1812)",
+        "Gelman et al., Bayesian Data Analysis (1995)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Bayes%27_theorem",
+        "https://en.wikipedia.org/wiki/Bayesian_inference"
+      ]
+    },
+    {
+      "domain": "optimization_statistics",
+      "topic": "Central limit theorem",
+      "key_concepts": [
+        "sums of independent variables",
+        "normal approximation",
+        "standardization",
+        "sample means"
+      ],
+      "canonical_theorems_or_laws": [
+        "Standardized sums of i.i.d. finite-variance variables converge in distribution to N(0,1)",
+        "The convergence rate is O(n^{-1/2}) under third-moment conditions (Berry–Esseen)"
+      ],
+      "classic_and_modern_references": [
+        "Lindeberg (1922)",
+        "Feller, An Introduction to Probability Theory (1968)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Central_limit_theorem"
+      ]
+    },
+    {
+      "domain": "optimization_statistics",
+      "topic": "Gradient descent convergence",
+      "key_concepts": [
+        "step size",
+        "smoothness",
+        "convexity",
+        "stochastic noise"
+      ],
+      "canonical_theorems_or_laws": [
+        "For L-smooth convex functions with step 1/L, f(x_k) − f* ≤ 2L||x₀ − x*||² / k",
+        "SGD converges at rate O(1/√k) for convex objectives with bounded variance"
+      ],
+      "classic_and_modern_references": [
+        "Cauchy (1847), the original descent idea",
+        "Robbins & Monro (1951) stochastic approximation",
+        "Nesterov, Introductory Lectures on Convex Optimization (2004)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Gradient_descent"
+      ]
+    },
+    {
+      "domain": "optimization_statistics",
+      "topic": "Maximum likelihood and Fisher information",
+      "key_concepts": [
+        "likelihood function",
+        "score function",
+        "Cramér–Rao bound",
+        "asymptotic efficiency"
+      ],
+      "canonical_theorems_or_laws": [
+        "The variance of any unbiased estimator is bounded below by the inverse Fisher information",
+        "MLEs are asymptotically normal and efficient under regularity conditions"
+      ],
+      "classic_and_modern_references": [
+        "Fisher, On the Mathematical Foundations of Theoretical Statistics (1922)",
+        "Casella & Berger, Statistical Inference (1990)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Maximum_likelihood_estimation",
+        "https://en.wikipedia.org/wiki/Fisher_information"
+      ]
+    },
+    {
+      "domain": "optimization_statistics",
+      "topic": "Linear programming and the simplex method",
+      "key_concepts": [
+        "polyhedra",
+        "vertices",
+        "duality",
+        "interior-point methods"
+      ],
+      "canonical_theorems_or_laws": [
+        "An optimal solution of a bounded LP is attained at a vertex",
+        "Strong LP duality: primal and dual optima coincide"
+      ],
+      "classic_and_modern_references": [
+        "Dantzig, the simplex method (1947)",
+        "Khachiyan (1979), Karmarkar (1984) polynomial-time methods",
+        "Bertsimas & Tsitsiklis, Introduction to Linear Optimization (1997)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Linear_programming",
+        "https://en.wikipedia.org/wiki/Simplex_algorithm"
+      ]
+    }
+  ]
+}

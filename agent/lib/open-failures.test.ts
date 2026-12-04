@@ -3,7 +3,8 @@
 // напоминания рядом с расписаниями, пустой блок.
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import test from "node:test";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
 
 import {
   OPEN_FAILURES_WINDOW_MS,
@@ -223,26 +224,35 @@ test("openFailures читает факты с диска и напоминани
   ]);
 });
 
-test("битая таблица фактов приходит в ход текстом, а не исключением", async () => {
+async function ownerInstruction(t: TestContext, dir: string) {
+  const vault = join(dir, "vault");
+  t.mock.property(process, "env", {
+    ...process.env, ASSISTANT_DATA_DIR: dir, ASSISTANT_VAULT_DIR: vault, TELEGRAM_ALLOWED_USER_IDS: "42",
+  });
+  const owner = {
+    authenticator: "telegram-webhook", principalType: "user", principalId: "telegram:42",
+    attributes: {
+      chat_type: "private", chat_id: "42", user_id: "42",
+      iva_role: "owner", iva_scope_id: "owner", iva_scope_vault: vault,
+    },
+  };
+  const instruction = await import("../instructions/40-open-failures.ts");
+  const resolve = instruction.default.events["turn.started"];
+  assert.ok(resolve, "инструкция слушает turn.started");
+  assert.equal(await resolve(null, {} as never), null, "no failure details without a role");
+  const result = await resolve(null, { session: { auth: { current: owner, initiator: owner } } } as never);
+  return (result as { markdown?: string } | null)?.markdown ?? "";
+}
+
+test("битая таблица фактов приходит в ход текстом, а не исключением", async (t) => {
   const dir = tempDir("t20-broken-");
   writeFileSync(jobFactsFile(dir), "{");
-  const previous = process.env.ASSISTANT_DATA_DIR;
-  process.env.ASSISTANT_DATA_DIR = dir;
-  try {
-    const instruction = await import("../instructions/40-open-failures.ts");
-    const resolve = instruction.default.events["turn.started"];
-    assert.ok(resolve, "инструкция слушает turn.started");
-    const resolved = await resolve(null, {} as never);
-    const markdown = (resolved as { markdown?: string } | null)?.markdown ?? "";
-    assert.match(markdown, /Источник провалов не читается/u);
-    assert.match(markdown, /jobs\.json/u);
-  } finally {
-    if (previous === undefined) delete process.env.ASSISTANT_DATA_DIR;
-    else process.env.ASSISTANT_DATA_DIR = previous;
-  }
+  const markdown = await ownerInstruction(t, dir);
+  assert.match(markdown, /Источник провалов не читается/u);
+  assert.match(markdown, /jobs\.json/u);
 });
 
-test("динамическая инструкция 40-open-failures несёт блок в ход", async () => {
+test("динамическая инструкция 40-open-failures несёт блок в ход", async (t) => {
   // Проводка до хода: инструкция читает таблицу из ASSISTANT_DATA_DIR и отдаёт блок
   // сама, без аргументов. Напоминаний в каталоге нет — провал расписания приходит один.
   const dir = tempDir("t20-instruction-");
@@ -257,20 +267,9 @@ test("динамическая инструкция 40-open-failures несёт 
     }),
     now,
   );
-  const previous = process.env.ASSISTANT_DATA_DIR;
-  process.env.ASSISTANT_DATA_DIR = dir;
-  try {
-    const instruction = await import("../instructions/40-open-failures.ts");
-    const resolve = instruction.default.events["turn.started"];
-    assert.ok(resolve, "инструкция слушает turn.started");
-    const resolved = await resolve(null, {} as never);
-    const markdown = (resolved as { markdown?: string } | null)?.markdown ?? "";
-    assert.match(markdown, /^## Незакрытые провалы\n/u);
-    assert.match(markdown, /memory-night.*exited 2/u);
-  } finally {
-    if (previous === undefined) delete process.env.ASSISTANT_DATA_DIR;
-    else process.env.ASSISTANT_DATA_DIR = previous;
-  }
+  const markdown = await ownerInstruction(t, dir);
+  assert.match(markdown, /^## Незакрытые провалы\n/u);
+  assert.match(markdown, /memory-night.*exited 2/u);
 });
 
 // T30 №7: блок инструкции не растёт без предела — число и длина причин ограничены.

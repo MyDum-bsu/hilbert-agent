@@ -27,6 +27,7 @@ import {
   type ChatRecordExpected,
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
+import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
 import { tr } from "#lib/i18n.ts";
 import { traceBridgeQueued } from "#lib/trace.ts";
 import {
@@ -35,14 +36,15 @@ import {
 } from "#lib/telegram-acceptance.ts";
 import {
   ACCEPTANCE_ROUTE,
-  ALLOWED,
-  BOT_USERNAME,
   DATA_DIR,
   DIRECT_ACCEPTANCE_TIMEOUT_MS,
+  currentGuests,
+  currentGroups,
   SETTLE_MS,
   log,
 } from "./config.ts";
 import { chatKey } from "./offset.ts";
+import { groupMentionUsername } from "./transport.ts";
 import { pacedDeliver, type DeliverOptions } from "./deliver.ts";
 import {
   acknowledgeTelegramQueueItems,
@@ -265,8 +267,9 @@ export async function routeMessageUpdate(
     alertDataDir = DATA_DIR,
     now = Date.now,
     trImpl = tr,
-    allowedUserIds = ALLOWED,
-    botUsername = BOT_USERNAME,
+    allowedUserIds = allowedTelegramUsers(),
+    allowedGroupIds = currentGroups(),
+    botUsername,
     logImpl = log,
     resetPendingImpl = hasPrivateResetIntent,
   }: {
@@ -281,6 +284,8 @@ export async function routeMessageUpdate(
       update: TelegramQueueUpdate,
       options: {
         allowedUserIds: ReadonlySet<string>;
+        allowedGuestIds?: ReadonlySet<string>;
+        allowedGroupIds?: ReadonlySet<string>;
         botUsername: unknown;
       },
     ) => boolean;
@@ -315,6 +320,7 @@ export async function routeMessageUpdate(
     now?: () => number;
     trImpl?: (en: string, ru: string) => string;
     allowedUserIds?: ReadonlySet<string>;
+    allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
     logImpl?: (...parts: unknown[]) => void;
     resetPendingImpl?: (chatKey: string) => boolean;
@@ -338,9 +344,7 @@ export async function routeMessageUpdate(
       queueCountImpl(queue, key) > 0 ||
       (turnPolicy === "queue" && runningImpl(key));
     if (mustQueue) {
-      if (!shouldQueueImpl(update, { allowedUserIds, botUsername })) {
-        return "dropped";
-      }
+      if (!shouldQueueImpl(update, { allowedUserIds, allowedGroupIds, allowedGuestIds: currentGuests(), botUsername: botUsername ?? await groupMentionUsername(update.message, allowedGroupIds) })) return "dropped";
       let queued;
       try {
         queued = await enqueueImpl(key, update, arrivedAt, resetFence);
@@ -435,7 +439,7 @@ export async function drainReadyQueueHeads({
       timeoutMs,
     }),
   acknowledgeImpl = acknowledgeTelegramQueueItems,
-  legacyAllowedUserIds = ALLOWED,
+  legacyAllowedUserIds = allowedTelegramUsers(),
   now = Date.now,
   settleUntil = queueSettleUntil,
   inFlight = queueInFlight,

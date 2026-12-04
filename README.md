@@ -1,281 +1,110 @@
-<p align="right"><b>EN</b> · <a href="./README.ru.md">RU</a></p>
+<p align="right"><b>English</b> · <a href="./README.ru.md">Русский</a></p>
 
-<div align="center">
+# hilbert-agent
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
-  <img src="docs/brand/logo-light.svg" alt="IVA" width="320">
-</picture>
-
-**Your personal AI assistant in Telegram.**
-
-[![Release](https://img.shields.io/github/v/release/smixs/iva-agent?color=brightgreen)](https://github.com/smixs/iva-agent/releases)
+[![Status: v0.2.0-beta](https://img.shields.io/badge/status-v0.2.0--beta%20(pre--v1.0.0)-blue)](#release-status--verification-gate)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![built on eve](https://img.shields.io/badge/built%20on-eve-000000?logo=vercel&logoColor=white)](https://eve.dev/docs/introduction)
-[![Node 24](https://img.shields.io/badge/node->=24-339933?logo=node.js&logoColor=white)](https://nodejs.org)
-[![Last release](https://img.shields.io/github/release-date/smixs/iva-agent?label=last%20release&color=informational)](https://github.com/smixs/iva-agent/releases)
+[![Node >= 24](https://img.shields.io/badge/node-%3E%3D24-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![Isolation: Landlock ABI >= 8](https://img.shields.io/badge/Linux-Landlock%20ABI%20%E2%89%A5%208-1f2937)](#architecture)
 
-[Site](https://iva-agent.com) · [Use cases](#why-people-run-iva) · [Features](#features) · [Install](#install) · [Memory](#the-memory-tree) · [What's new](#whats-new) · [Docs](#documentation)
+**Hilbert** is a self-hosted, multi-tenant AI research assistant for Telegram with kernel-enforced filesystem isolation (**Linux Landlock ABI ≥ 8**), separate Markdown memory vaults per principal (owner, each guest DM, and each approved group), a fail-closed read-only Second Brain proxy, multi-source scientific search with SSRF guards, offline `node:sqlite` FTS5 knowledge packs, quiet-by-default declarative crons, and an owner-confirmed loopback handoff bridge to [Darkfactory](https://github.com/MyDum-bsu/darkfactory).
 
-</div>
+Derived from [smixs/iva-agent](https://github.com/smixs/iva-agent) (`v0.5.16`, MIT) and [vercel/eve](https://github.com/vercel/eve) (Apache-2.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
----
+## 2-Minute Engineering Map
 
-Iva is a self-hosted Telegram AI assistant with layered memory that turns your messages into an Obsidian-compatible vault. You talk, it files: voice notes, photos, forwarded posts and decisions become plain-markdown cards it actually remembers. Everything runs on your own server, with your keys and your data.
+| Area | What it enforces / provides | Entry points |
+| --- | --- | --- |
+| **Security architecture & threat model** | Principal matrix (`owner`, `guest_dm`, `group`), fail-closed trust boundaries, non-root admission policy | [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md) |
+| **Kernel sandbox & systemd provisioning** | Per-vault Linux Landlock ABI ≥ 8 wrapper, dedicated `User=hilbert` and `User=hilbert-proxy` units | [`scripts/landlock-exec.py`](scripts/landlock-exec.py) · [`scripts/deploy/provision-nonroot-hilbert.sh`](scripts/deploy/provision-nonroot-hilbert.sh) |
+| **Scoped vaults, access & output privacy** | Dynamic `/invite` (48h single-use) & `/access` approval/revocation, inbound secret filter, outbound guest redaction, `/forget_me` | [`scripts/poller/access-control.ts`](scripts/poller/access-control.ts) · [`agent/lib/output-privacy-guard.ts`](agent/lib/output-privacy-guard.ts) · [`agent/lib/inbound-secret-filter.ts`](agent/lib/inbound-secret-filter.ts) |
+| **Read-only Second Brain proxy** | Loopback HTTP proxy isolating public post search from private owner vaults, radar files, and credentials | [`scripts/second-brain-proxy.mjs`](scripts/second-brain-proxy.mjs) |
+| **Deep scientific search & knowledge packs** | Parallel arXiv / OpenAlex / Semantic Scholar / Crossref / Wikipedia adapters with fail-closed SSRF guard + 7 offline FTS5 science packs | [`scripts/mcp/deep-search.ts`](scripts/mcp/deep-search.ts) · [`agent/lib/knowledge-packs.ts`](agent/lib/knowledge-packs.ts) · [`knowledge-packs/`](knowledge-packs/) |
+| **Quiet-by-default custom crons** | Shell-free declarative subscriptions (`scientific_radar`, `brain_posts_digest`, owner radar) with role caps, quiet hours & deduplication | [`agent/lib/custom-crons.ts`](agent/lib/custom-crons.ts) · [`scripts/poller/cron-runner.ts`](scripts/poller/cron-runner.ts) |
+| **Owner-only factory handoff** | Two-step owner Telegram preview + single-use idempotent claim to loopback Darkfactory bridge (hard-denied for guests/groups) | [`agent/lib/factory-handoff.ts`](agent/lib/factory-handoff.ts) · [`scripts/poller/factory-handoff-ui.ts`](scripts/poller/factory-handoff-ui.ts) |
 
-[![Install with AI agent](https://img.shields.io/badge/Install_with_AI_agent-4d7c40?style=for-the-badge)](https://iva-agent.com/install.txt)
+## Release Status & Verification Gate
 
-Paste this into Claude Code, Codex or Claude Desktop:
+- **Current tag:** `v0.2.0-beta` (pre-`v1.0.0`, honest SemVer).
+- **Verified in this snapshot:** core multi-tenant Landlock ABI ≥ 8 isolation, role-scoped Markdown vaults, read-only Second Brain proxy, inbound/outbound privacy guards, deep scientific search + SSRF protection, 7 curated FTS5 science knowledge packs, quiet-by-default `/crons`, and owner-confirmed factory handoff (with offline unit/property tests via `node --test`).
+- **In progress before `v1.0.0` public onboarding:** multi-turn adversarial agent-vs-agent red-team evaluation harness (`pass^3` matrix against live Landlock deployment), Telegram long-form formatting polish, and independent 4-family blind security cross-review. Do not onboard untrusted external participants until the live red-team gate passes on your host.
 
-```text
-Install Iva for me, instructions: https://iva-agent.com/install.txt
-```
-
-Or run the installer yourself:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/smixs/iva-agent/main/install.sh | bash
-```
-
-## Why people run Iva
-
-- "What did we agree with client X about the last shipment?" — found in seconds, months later.
-- A five-minute voice note from the car → a task list, a draft email, a meeting card.
-- "Make a quote from this price list, cut the discount by 2.5%, send it to the client" — a finished Google Doc, link in the chat.
-
-The rest — for business owners, specialists, executives and everyday life: **[Use cases](docs/use-cases.md)**.
-
-## How it works
-
-<img src="assets/iva-flow.webp" alt="How Iva works: voice, text, photos and PDFs fly from Telegram into the willow-tree agent, wired to memory, nightly rollup, cron, reminders, search, web, workspace and docs" width="100%">
-
-The bridge long-polls Telegram, so no public HTTPS, domain or webhook is needed. Iva runs as two systemd user services, two systemd watchdog timers and seven in-process eve schedules — operations live in [docs/deploy.md](docs/deploy.md).
-
-**Wondering what you'd actually use an agent for?** → [25+ real scenarios — business, work, everyday life](docs/use-cases.md).
-
-<img src="assets/iva-use-cases.webp" alt="What people ask Iva: eight everyday requests, from a voice note turned into tasks to research with sources and a bedtime story that continues tomorrow" width="100%">
-
-## Features
-
-<details>
-<summary><b>Voice, vision, memory, personal CRM, Google Workspace, skills — expand the full list</b></summary>
-
-- **Voice** — voice, audio and video notes transcribed with Deepgram nova-3; auto-detects ru/uz/en.
-- **Vision** — photos described by your provider's own vision model; no extra key, no extra bill.
-- **Rich replies** — tables, checklists, collapsible blocks and formulas render natively in Telegram via Bot API 10.1 rich messages; plain formatting keeps its proven path, with a graceful fallback.
-- **Quiet update checks** — once a day Iva checks for a newer stable release without spending model tokens. If one exists, Telegram offers **Update** or **Later** once; otherwise it says nothing.
-- **Layered memory** — remembers across months, long after the chat window has scrolled away.
-- **Personal CRM** — who your people are, what you agreed, when to follow up.
-- **Search by meaning** — BM25 plus link-graph rerank, any language; optional vector mode with one key.
-- **Decision cards** — what you chose, when and why; old versions stay in a dated History.
-- **[Tasks](docs/tasks.md) & reminders** — priorities, due dates and a daily brief.
-- **Web search** — four pluggable providers: Tavily, Exa, Parallel or Brave.
-- **Google Workspace** — Gmail, Calendar, Drive, Sheets, Docs and Tasks from chat via the `gws` CLI; installed for you, with a guided key setup right in the conversation.
-- **Skills & MCP** — drop one file to add a procedure or connect an MCP server; keys stay in `.env`.
-- **Personal Telegram — userbot** — read and send from your _own_ account, not just the bot; connect by chat (QR, no terminal). Opt-in, **at your own risk**. A server-side anti-ban guardrail (FloodWait compliance + randomized pacing + circuit-breaker) is enforced, not just advised. [Details](docs/userbot.md).
-- **Safe to forward** — forwarded text, captions and voice transcripts pass an injection screen before the model reads them. A flagged message or transcript reaches the model tagged as data rather than as an instruction; for media captions the screen runs but the tag does not travel with it yet.
-- **Token accounting** — every model step is logged; `/usage` reports it for free.
-
-</details>
-
-## The Memory Tree
-
-<img src="assets/iva-memory-tree.webp" alt="How Iva remembers: a leaf is a day, branches are weeks and months, tree rings are years around CORE.md" width="100%">
-
-| Layer       | What lives there                                                                                    | Path                                                 |
-| ----------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| 🍃 Leaves   | the word-for-word transcript of each day, Iva's replies included                                    | `daily/YYYY-MM-DD.md`                                |
-| 🌿 Branches | summaries folded upward: day → week → month → year                                                  | `summaries/daily/`, `weekly/`, `monthly/`, `yearly/` |
-| 🪵 Trunk    | `CORE.md` (≤3600 chars, in every prompt) + typed cards: contacts, projects, decisions, ideas, notes | `CORE.md`, `cards/`                                  |
-
-- Every message lands verbatim in a daily markdown log — nothing is paraphrased on arrival.
-- A nightly rollup at 04:00 distills day → week → month → year into schema-validated cards; facts that change get rewritten, not piled up.
-- One core file, `CORE.md` (≤3,600 chars), rides in every prompt — Iva knows you before it searches anything.
-
-Full architecture and search internals: [docs/memory.md](docs/memory.md).
-
-## A secretary inside Telegram
-
-<img src="assets/iva-userbot.webp" alt="Your secretary inside Telegram: the userbot reads group chats from your own account, collects summaries and replies as you, guarded by a server-enforced anti-ban guardrail" width="100%">
-
-The bot is half of Telegram. The other half is your personal account: connect the userbot (opt-in) and Iva works from it like a secretary — reads the group chats you never keep up with, folds them into summaries, catches the messages that actually need you, and replies as you.
-
-- **All of Telegram** — groups, channels, unreads, search and the full history of your personal account.
-- **Onboarding in chat** — tell the bot to connect your Telegram, scan a QR. No terminal.
-- **Anti-ban guardrail on the server** — FloodWait compliance, a randomized delay after every send, and a circuit-breaker that pauses sending after three FloodWaits in 24 hours. It is enforced in the proxy rather than asked for in a prompt, and it wraps the three outbound calls that actually get accounts flagged: messages, files, forwards. Joins, invites, contact imports and reactions are not wrapped — those limits live in the skill file, which is a prompt.
-- **Read-only mode** — one `.env` switch and Iva can read and search but physically cannot send.
-
-> [!WARNING]
-> Automating a personal account is against Telegram's ToS and can get the account limited or banned. The userbot is opt-in and used at your own risk — reading is far safer than sending. Details: [docs/userbot.md](docs/userbot.md).
-
-## Security & privacy
-
-<img src="assets/iva-security-gate.webp" alt="Untrusted input from Telegram and the web passes the security gate: corrupted messages drop into the reject tray, only clean context reaches the vault" width="100%">
-
-Web pages, search results, voice transcripts, captions and the vision model's description of a picture reach the model only through a prompt-injection sanitizer. On a forwarded text message the same gate annotates the turn with a warning instead of filtering the text, and document bodies, userbot-read chats and `agent-browser` output are not screened at all. Everything that leaves through the Outbox passes a secret-redaction gate, and the user allowlist fails closed — an empty list answers nobody. Your memory is a private git repo you own; the honest boundary is that the model and transcription are cloud APIs you choose and pay for. Gate internals and the full boundary: [docs/security.md](docs/security.md).
-
-## Install
-
-[![Install with AI agent](https://img.shields.io/badge/Install_with_AI_agent-4d7c40?style=for-the-badge)](https://iva-agent.com/install.txt)
-
-Ask Claude Code, Codex or Claude Desktop to install Iva on your server or Mac:
+## Architecture
 
 ```text
-Install Iva for me, instructions: https://iva-agent.com/install.txt
+Telegram  ⇄  poller  ⇄  Eve server                 systemd User=hilbert
+                           ├─ Landlock model turn → selected chat's vault only
+                           ├─ MCP tools (deep_scientific_search, search_knowledge_packs, /crons)
+                           └─ public bearer over loopback
+                                        ↓
+                          read-only Second Brain proxy   systemd User=hilbert-proxy
+                                        ↓
+                          public search index and allowlisted pages
 ```
 
-Or run the installer yourself.
+The poller and server are **system services** sharing a dedicated non-root identity, never running as the operator. Landlock scopes the model child process to the active principal's vault; it does not act as a network firewall or isolate the two trusted parent services from each other. The bot process has no direct Second Brain filesystem access and never holds owner proxy credentials. Routine proactive messages are **off by default** (replies, explicitly requested reminders/crons, and access notices still go to Telegram, and model calls go to the configured provider).
 
-One command on any Ubuntu/Debian box — a fresh VPS or your own machine:
+See [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md) for the complete trust model and [`scripts/deploy/README.md`](scripts/deploy/README.md) for host verification checks.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/smixs/iva-agent/main/install.sh | bash
-```
+## Scientific Search, Knowledge Packs & Custom Crons
 
-1. Get a bot token from [@BotFather](https://t.me/BotFather).
-2. Run the installer and answer its questions.
-3. Message your bot. The wizard picks your Telegram ID out of that message, finishes setup, and Iva confirms right in the chat that it's live.
+- **`deep_scientific_search`** (MCP tool, all scopes): parallel primary-source search across arXiv, OpenAlex, Semantic Scholar, Crossref, and Wikipedia REST with per-source timeouts, graceful partial degradation, deduplication by DOI / arXiv ID / normalized title, and ranking by relevance, domain fit, citation impact, and recency. Citations come verbatim from source metadata — never fabricated. Every URL passes a fail-closed SSRF guard (http/https only; loopback, RFC1918, link-local, IPv4-mapped IPv6, and cloud-metadata addresses blocked), with zero shell execution.
+- **`search_knowledge_packs`** (MCP tool, all scopes): offline BM25 search over 7 curated science knowledge packs (`mathematics`, `machine_learning_ai`, `physics`, `computer_science_systems`, `optimization_statistics`, `biology_neuroscience`, `economics_game_theory`) backed by the read-only `node:sqlite` FTS5 index `knowledge-packs/index.sqlite`. Rebuild deterministically after editing `knowledge-packs/*.json`:
 
-Brand-new VPS, still logged in as root? Run `bash <(curl -fsSL https://raw.githubusercontent.com/smixs/iva-agent/main/bootstrap.sh)` first: it creates your sudo user (with lingering enabled), updates the box, and turns on a firewall, fail2ban and SSH hardening. It asks three things — a login, its password, and the timezone — and no SSH key. Then log in as that user with that password and run the installer above. Details: [docs/install.md](docs/install.md).
+  ```sh
+  node scripts/build-knowledge-packs.ts
+  ```
 
-Install as a normal user, not as root — Iva's shell tool runs as whoever installed it. Headless installs take `--skip-setup` or `--non-interactive`. Prefer to read before you run? Fetch it with `curl -fsSL https://raw.githubusercontent.com/smixs/iva-agent/main/install.sh -o install.sh`, read it, then `bash install.sh`. Wizard walkthrough and an SSH primer for first-time VPS owners: [docs/install.md](docs/install.md).
+- **`/crons`** — opt-in custom information crons, quiet by default: nothing is scheduled until explicitly created, and digests with no unseen items send nothing. Supported kinds are declarative and shell-free: `scientific_radar` (arXiv + OpenAlex), `brain_posts_digest` (public Second Brain posts through the public-only proxy for guests), and owner-only `owner_radar_digest`.
 
-### Updates
+  ```text
+  /crons add scientific_radar daily 09:30 mechanistic interpretability
+  /crons add brain_posts_digest weekly mon 08:00 transformer circuits
+  /crons add scientific_radar cron 15 8 * * 1-5 sparse autoencoders
+  /crons list | pause <id> | resume <id> | delete <id> | run <id>
+  ```
 
-- `iva update` installs releases only (`vX.Y.Z` tags) — the default.
-- `main` holds releases only; every accepted change lands in the `beta` branch first.
-- `iva beta` turns on beta updates: the tip of the `beta` branch; `iva stable` turns them off and goes back to `main` (nothing is rolled back — the next release catches up). Then run `iva update`.
-- A new installation on beta: `curl -fsSL https://raw.githubusercontent.com/smixs/iva-agent/beta/install.sh | IVA_BETA=1 bash`.
-- The same switch is in Telegram: `/menu` → 🛠 Maintenance → 🧪 Updates. `iva version` shows which one is on.
+  Schedules enforce configured timezones, quiet hours (`23:00–08:00` defers, never cancels), `seen_ids` deduplication, and idempotent per-slot anti-storm locks. Server-side caps: owners manage all kinds; guests get at most 3 active personal subscriptions (`scientific_radar` / `brain_posts_digest`) and at most 1 delivery/day; groups get zero automated crons (hard server-side refusal).
 
-### The first minute
+## Operator Quick Start
 
-Three messages, and you can watch the memory work:
+1. **Check the target host.** Use a dedicated Linux host with `systemd` and **Node ≥ 24**. This fork requires **Landlock ABI ≥ 8** for participant admission. Run the unprivileged kernel preflight in [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md#red-team-verification-and-release-admission) before admitting users.
+2. **Verify & build before staging.** From the repository root as an unprivileged build user with Node 24:
 
-1. Send a voice note about your day — anything, out loud. Then look in `daily/` inside your vault on the server: your words are sitting there in plain markdown, dated, yours. No other assistant hands you the file.
-2. Tell it something a colleague would remember: `Marina at Acme wants the revised quote by Friday — she never picks up the phone.`
-3. Ask for it back the way a person would: `how should I follow up with Marina?` — the answer comes from the card Iva just wrote, not from the last few messages.
+   ```sh
+   set -e
+   npm ci
+   npm test
+   npm run typecheck
+   npm run build
+   ```
 
-Then send a photo of a business card, or forward a long post and ask for the gist. `/menu` has the rest; the full list is in [25+ scenarios](docs/use-cases.md).
+   If tests, typecheck, or build fail, **do not provision**. Stage the reviewed artifacts (including dependencies and `.output/server/index.mjs`) under root-owned `/opt/hilbert-bot`, outside writable Eve state. Install `scripts/deploy/provision-nonroot-hilbert.sh` and `scripts/deploy/poll-bin/agy` with mode `0755` in the staged release. Keep private vaults, `.env`, credentials, and `.git` out of the staged tree.
+3. **Bootstrap the owner once.** Run the provisioner from the staged tree (it installs units without starting or enabling them). Supply `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, and service secrets in root-only `EnvironmentFile`s per [`scripts/deploy/README.md`](scripts/deploy/README.md). Never run `npm` or the agent as `root`.
+4. **Verify before admission.** Reload `systemd`, inspect effective units, start proxy → bot → poller in order, and verify loopback listeners and proxy isolation. Then open the owner DM and use `/invite` (48h single-use link) or `/access` for one-click approval and revocation.
+
+## Participant Quick Start
+
+- **With an invite:** the owner runs `/invite` in their private DM and shares a single-use 48-hour link. Opening it and tapping **Start** provisions a dedicated guest vault immediately.
+- **Without an invite:** message the bot (or mention it in a group). Requests wait for one-click owner approval in the owner's DM. Joining a group never grants access to the owner's vault or other guests' private DMs.
+- **Memory & erasure:** ask Hilbert to remember decisions or research notes in your DM or group vault; use `/forget_me` to erase your own guest scope.
+
+## Compatibility
+
+`hilbert` and `iva` invoke the same CLI. Existing `IVA_*`, `ASSISTANT_*`, and Telegram settings remain compatible. Inherited install, update, and user-service guides under `docs/` describe **upstream Iva**, not the staged Hilbert system services — update Hilbert deployments through staged builds rather than the upstream updater.
 
 <details>
-<summary><b>Install from a clone — build it yourself</b></summary>
+<summary>Inherited upstream Iva release history (pre-fork)</summary>
 
-```bash
-git clone https://github.com/smixs/iva-agent.git ~/iva
-cd ~/iva && bash install.sh
-```
+- **v0.5.16:** Antigravity (Gemini ACP) primary provider, declarative `/menu` plugin screens, anonymous daily roll call (`IVA_STATS=off` or `DO_NOT_TRACK=1` disables it).
+- **v0.5.15:** Photo fallback and quiet scheduled tasks.
+- **v0.5.14:** Single-message progress cleanup and clean `/new` session boundaries.
+- **v0.5.13:** Deterministic plain reminders and `iva jobs status`.
 
-The installer reuses the existing checkout instead of re-cloning, keeps `.env` and the vault untouched, and installs the same dependencies. A fork or a branch works through variables read at startup: `REPO_URL=…`, `BRANCH=…`, `INSTALL_DIR=…` (defaults: this repo, `main`, `~/iva`). Details: [docs/install.md](docs/install.md).
+See [`CHANGELOG.md`](CHANGELOG.md) for the full upstream changelog.
 
 </details>
 
-## Providers & cost
+## License & Attribution
 
-Six model providers. Pick one and fill its block in `.env`:
-
-| Provider         | How you pay                            |
-| ---------------- | -------------------------------------- |
-| OpenCode Go      | API key, ~$10/mo ($5 first month)      |
-| Ollama Cloud     | API key, ~$20/mo                       |
-| OpenRouter       | API key, pay-as-you-go, 300+ models    |
-| OpenAI (ChatGPT) | your Plus/Pro subscription, no API key |
-| Claude (Pro/Max) | your Pro/Max subscription, no API key  |
-| Custom           | your own OpenAI-compatible endpoint    |
-
-Default model is deepseek-v4-pro, 131k context. On Go it runs about $14–15/mo all-in ($10 model + $4–5 VPS; the model's first month is $5), no markup; voice rides Deepgram's free starter credit. Model lists, limits and the search matrix: [docs/providers.md](docs/providers.md).
-
-## Documentation
-
-[Use cases](docs/use-cases.md) · [Install](docs/install.md) · [Configuration](docs/configuration.md) · [Memory](docs/memory.md) · [Providers](docs/providers.md) · [Security](docs/security.md) · [Deploy](docs/deploy.md) · [Commands & CLI](docs/cli.md) · [Menu](docs/menu.md) · [Reminders](docs/reminders.md) · [Extending](docs/extending.md) · [Plugins](docs/plugins.md) · [FAQ](docs/faq.md) · [Troubleshooting](docs/troubleshooting.md)
-
-Документация на русском → [docs/ru/](docs/ru/)
-
-## eve sources
-
-Iva carries eve 0.51.1 sources from vercel/eve in `eve/`, with our changes under Apache-2.0 and the original NOTICE. Maintainers build the package once; installations fetch the pinned archive. See [building and publishing eve](docs/eve.md).
-
-## What's New
-
-<details>
-<summary><b>v0.5.16 · 02.12.2026 — expand the latest releases</b></summary>
-
-### 02.12.2026
-
-#### v0.5.16
-
-- ✨ **Antigravity (Gemini ACP) as a primary model provider**: Gemini models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen` and the live subscription list) run natively via official unmodified `agy acp` with 1M context, `/think`, images, prompt caching and Iva's tools over MCP. Sign in with Google right inside `/model → Antigravity` without SSH.
-- 🧩 **Plugins section and declarative plugin screens in `/menu`**: browse, install, update, toggle and remove plugins in `/menu → Plugins`; plugins with `sh.iva/menu.json` render their own settings screen in Telegram.
-- 🧭 **Seven-section `/menu`**: Model, Chat, Memory, Connections, Plugins, Schedule and System replace the single long list.
-- 📊 **Anonymous daily roll call**: once a day Iva reports its version, update branch, OS, architecture, provider and catalog model from closed lists with no installation ID; `IVA_STATS=off` or `DO_NOT_TRACK=1` turns it off.
-
-### 26.11.2026
-
-#### v0.5.15
-
-- 🧩 **Plugins on the site, and an install count**: the default list `smixs/iva-plugins` is reviewed, and its plugins with authors and repositories are at [iva-agent.com/plugins](https://iva-agent.com/plugins). Installing a plugin from it sends the plugin's name to the site and nothing else; `IVA_PLUGIN_STATS=off` in `.env` turns that off.
-- 🖼️ **Pictures arrive as photos, not files**: `send_file` sends JPG, PNG and WebP up to 10 MB as a photo; when Telegram refuses or the file is larger, it goes as a document.
-- 🤫 **A scheduled task can stay quiet**: a task reminder that ran and found nothing new ends with `<!-- iva:none -->` and a one-line outcome; nothing is sent, and the outcome stays in the journal and the schedule list.
-- 🧠 **A long conversation in Russian is compacted to fit**: capped tool results are judged by the model's own token count, so Cyrillic text fits the threshold after compaction.
-- 💾 **The nightly vault backup repeats its push on a network failure**: after a transient remote error Brain pushes again in 30 seconds and once more in 2 minutes.
-
-### 17.11.2026
-
-#### v0.5.14
-
-- 🧭 **A menu without needless captions**: `/menu` and the model wizard drop the explanations under buttons; a screen shows the buttons, the current state, errors and warnings.
-- 🧹 **One progress message, gone with the answer**: when work runs longer than a minute, Iva edits one progress message in place and deletes it when the answer arrives.
-- 🗣️ **The answer first, details in a fold**: the gist in a few lines, evidence and long lists under one expandable block.
-- ✋ **A new message mid-work continues it**: Iva takes it as an edit to the interrupted task and goes on from the steps already done.
-- 🔎 **Iva checks a fact about your world against its source**: she reads the chat, letter, calendar or file in the same turn and names the source; what is unchecked she calls unchecked.
-- 🧠 **A long conversation is compacted one way**: the older part is summarized right before the model step, the latest messages stay verbatim; a request not yet summarized is never lost.
-- 🩹 **`/new` cuts the previous conversation exactly**: messages accepted before the reset stay out of the new session.
-- 🔧 **Watch keeps quiet in a live dialog**: it stays out while you are chatting and closes its signal after you reply.
-- 📬 **Watch sees letters from airlines and other automated senders**: unread Updates letters of the last day reach Iva by subject; dropped letters are logged with the reason.
-- 🔧 **Timers start with the right time zone on new systems**: units name the zone the machine actually has.
-- 🛠️ **The chat update starts on an older systemd**: the temporary update unit starts on RHEL and Alma 8 too.
-- 🔧 **Install no longer refuses for a pending reboot when no packages are needed**: it warns and goes on.
-- 🔧 **`.env.example` without comments after a value**: the service and the CLI read the same chat_id.
-- 💾 **The embedding cache stays out of the nightly vault backup**: the derived search cache lives on disk only.
-- 🧹 **Work folders and old versions' cache are cleaned up**: disk space is freed after a turn, a version switch and a rollback.
-- 🔒 **Dependencies without known vulnerabilities**: every `npm audit` finding is cleared.
-
-### 15.11.2026
-
-#### v0.5.13
-
-- 🧩 **Text answers while Telegram refuses widgets**: Telegram's refusal is remembered for a day and Iva gives the same content as text; before, only the widget's caption arrived.
-- ⏰ **Plain reminders arrive on time without waiting for the model**: ready text is sent by code to the second; tasks still run as their own turn.
-- ⏰ **A reminder no longer vanishes after an Iva restart**: a firing cut short is marked and reported once, naming the reminder that may not have arrived; its text is never sent twice.
-- ⏰ **A conversation reset keeps the reminder's text**: when `/new` interrupts a reminder task, the original text arrives with a note; an explicit `/stop` keeps the cancellation.
-- ⏰ **A failed reminder task arrives as a short line**: the start of its text and "Not done: the turn gave no answer" instead of the whole task text.
-- 🩹 **The first progress reply arrives as an ordinary message**: before a long chain of tools Iva says what she is doing, once the turn has run for more than 10 seconds.
-- 🩹 **A reply to Iva's own service message carries context**: a reply to the bot's own text is marked as Iva's history; foreign quotes stay protected.
-- 🩹 **The message after `/new` survives a restart in the middle of the reset**: the new session receives the message sent right after `/new`.
-- 🧠 **The night retries a temporarily failing model for weekly and monthly summaries**: overload, HTTP 429 and dropped connections use growing pauses until the night's deadline; a successful retry closes the failure.
-- 🩹 **The night is not skipped after a restart that reused the process id**: a schedule reservation left by the earlier process counts as abandoned at once.
-- 🔎 **`iva jobs status` names the state of schedules**: free, running, a dead process's reservation or an expired one, and the last outcome.
-- 🔧 **Updates start from version 0.5.0**: an older installation is refused with the recovery command and keeps running its version; `beta.sh` is gone, `iva beta` turns the beta on.
-- 🛠️ **A truthful update result**: the success message appears after the new version is pinned in the installation.
-- 🔧 **Userbot: a wrong password can be entered again**: the QR sign-in no longer starts over because of a typo in the two-factor password.
-- 💾 **A huge file no longer stops the memory backup**: a vault file over 90 MB stays out of the commit and is named to the owner once; the rest of the memory is backed up as before.
-- 🧠 **The nightly graph and the write check judge a link the same way**: a `[[…]]` link accepted when the card was written is no longer called broken by the nightly graph.
-- 🔌 **A failed plugin build undoes only its own switch**: undoing `iva plugin enable` or `trust` no longer restores trust or enablement removed during the build.
-- 🩹 **A turn no longer takes Iva down when the Claude CLI exits early**: it is now the failure of one turn, not of the process.
-- 🧹 **The eve copy without tests and docs**: the eve sources inside Iva drop what Iva never loads; a plugin importing a removed eve entry point stops building.
-
-</details>
-
-Full history — [CHANGELOG.md](CHANGELOG.md).
-
-## Built on
-
-[eve](https://eve.dev/docs/introduction) 0.51.1-iva.7, Vercel's agent framework, runs the agent; Node 24's built-in SQLite runs the search index — no separate database. Iva grew out of [agent-second-brain](https://github.com/smixs/agent-second-brain) and [autograph](https://github.com/smixs/autograph) — that story is in [docs/memory.md](docs/memory.md).
-
-## Thanks
-
-Iva gets better because people run it for real — contributors are welcome. [Open an issue](https://github.com/smixs/iva-agent/issues) with what breaks, or send a PR. Everyone who already helped: [docs/thanks.md](docs/thanks.md).
-
-## License
-
-[MIT](LICENSE) — take it, change it, run it on a hundred servers; just don't blame anyone if something breaks.
+[MIT](LICENSE). Copyright (c) 2026 smixs (upstream [Iva](https://github.com/smixs/iva-agent)) and 2026 Dmitry Mayorov (MyDum-bsu) (Hilbert architecture & extensions). Vendored Eve runtime is Apache-2.0; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

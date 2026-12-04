@@ -1,0 +1,138 @@
+{
+  "entries": [
+    {
+      "domain": "economics_game_theory",
+      "topic": "Nash equilibrium",
+      "key_concepts": [
+        "best response",
+        "mixed strategies",
+        "finite games",
+        "existence theorem"
+      ],
+      "canonical_theorems_or_laws": [
+        "Every finite game has at least one Nash equilibrium in mixed strategies",
+        "At equilibrium no player can profitably deviate unilaterally"
+      ],
+      "classic_and_modern_references": [
+        "Nash, Equilibrium points in n-person games (1950)",
+        "Osborne & Rubinstein, A Course in Game Theory (1994)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Nash_equilibrium"
+      ]
+    },
+    {
+      "domain": "economics_game_theory",
+      "topic": "Prisoner's dilemma and cooperation",
+      "key_concepts": [
+        "dominant strategies",
+        "iterated games",
+        "tit-for-tat",
+        "collective action"
+      ],
+      "canonical_theorems_or_laws": [
+        "Defection strictly dominates cooperation in the one-shot game",
+        "In the indefinitely repeated game, cooperative outcomes are sustained by the folk theorem"
+      ],
+      "classic_and_modern_references": [
+        "Axelrod, The Evolution of Cooperation (1984)",
+        "Hardin, Collective Action (1982)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Prisoner%27s_dilemma"
+      ]
+    },
+    {
+      "domain": "economics_game_theory",
+      "topic": "Supply, demand and market equilibrium",
+      "key_concepts": [
+        "marginal cost",
+        "elasticity",
+        "consumer surplus",
+        "welfare theorems"
+      ],
+      "canonical_theorems_or_laws": [
+        "Under competitive conditions the equilibrium price clears markets",
+        "First welfare theorem: competitive equilibria are Pareto efficient"
+      ],
+      "classic_and_modern_references": [
+        "Smith, The Wealth of Nations (1776)",
+        "Marshall, Principles of Economics (1890)",
+        "Mas-Colell, Whinston & Green, Microeconomic Theory (1995)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Supply_and_demand",
+        "https://en.wikipedia.org/wiki/Fundamental_theorems_of_welfare_economics"
+      ]
+    },
+    {
+      "domain": "economics_game_theory",
+      "topic": "Information asymmetry and adverse selection",
+      "key_concepts": [
+        "signaling",
+        "screening",
+        "lemons market",
+        "moral hazard"
+      ],
+      "canonical_theorems_or_laws": [
+        "When sellers know quality and buyers do not, high-quality goods can exit the market entirely",
+        "Education can act as a costly signal of worker productivity"
+      ],
+      "classic_and_modern_references": [
+        "Akerlof, The Market for Lemons (1970)",
+        "Spence, Job Market Signaling (1973)",
+        "Stiglitz, Screening (1975)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Information_asymmetry",
+        "https://en.wikipedia.org/wiki/The_Market_for_Lemons"
+      ]
+    },
+    {
+      "domain": "economics_game_theory",
+      "topic": "Arbitrage pricing and the efficient market hypothesis",
+      "key_concepts": [
+        "no-arbitrage",
+        "risk-neutral pricing",
+        "random walk",
+        "martingale measures"
+      ],
+      "canonical_theorems_or_laws": [
+        "Absence of arbitrage implies the existence of a risk-neutral pricing measure",
+        "Prices reflect all available information under strong-form efficiency"
+      ],
+      "classic_and_modern_references": [
+        "Fama, Efficient Capital Markets (1970)",
+        "Black & Scholes (1973)",
+        "Hull, Options, Futures, and Other Derivatives"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Efficient-market_hypothesis",
+        "https://en.wikipedia.org/wiki/Black%E2%80%93Scholes_model"
+      ]
+    },
+    {
+      "domain": "economics_game_theory",
+      "topic": "Mechanism design and auctions",
+      "key_concepts": [
+        "incentive compatibility",
+        "revelation principle",
+        "Vickrey auctions",
+        "revenue equivalence"
+      ],
+      "canonical_theorems_or_laws": [
+        "Revelation principle: any implementable outcome is implementable by a truthful direct mechanism",
+        "Second-price sealed-bid auctions make truthful bidding a dominant strategy"
+      ],
+      "classic_and_modern_references": [
+        "Vickrey (1961)",
+        "Myerson, Optimal Auction Design (1981)",
+        "Hurwicz, Maskin & Myerson (Nobel 2007)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Mechanism_design",
+        "https://en.wikipedia.org/wiki/Vickrey_auction"
+      ]
+    }
+  ]
+}

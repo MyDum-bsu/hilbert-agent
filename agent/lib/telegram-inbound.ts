@@ -5,9 +5,35 @@
 //
 // Модуль намеренно не знает про eve: канал (agent/channels/telegram.ts) остаётся
 // адаптером и приносит сюда только эффекты, поэтому пайплайн проверяется голым node.
+import {
+  eraseUserMemory,
+  parseForgetMeCommand,
+} from "./forget-me.ts";
+import { join } from "node:path";
+import { dataDir } from "./data-dir.ts";
+import { telegramScope } from "./telegram-scope.ts";
 import { tr } from "./i18n.ts";
+import {
+  inboundSecretWarningNotice,
+  scanAndRedactInboundSecrets,
+} from "./inbound-secret-filter.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
-import { allowedTelegramUsers } from "./telegram-allowlist.ts";
+import { checkExternalUserRateLimit } from "./user-rate-limit.ts";
+import {
+  allowedTelegramGroups,
+  allowedTelegramGuests,
+  allowedTelegramUsers,
+  isOwnerOnlyTelegramCommand,
+  isTelegramAccessAllowed,
+} from "./telegram-allowlist.ts";
+import {
+  formatGroupSenderIdentity,
+  formatGroupSenderTag,
+  isGroupPassiveLogEnabled,
+  logPassiveGroupMessage,
+  readRecentPassiveGroupContext,
+  type GroupSenderInfo,
+} from "./telegram-group-passive.ts";
 import {
   inboundTruncationNotice,
   injectionWarning,
@@ -25,15 +51,18 @@ import {
   TELEGRAM_MESSAGE_ENVELOPE_KEYS as envelope,
   type TelegramRawMessage,
 } from "./telegram-parts.ts";
+import { mayTargetUsername, ownBotUsername } from "./telegram-bot-identity.ts";
 import { traceInboundReceived } from "./trace.ts";
 import { appendDaily } from "./vault-daily.ts";
-import { buildTelegramReplyContext } from "./telegram-reply-context.ts";
+import { buildTelegramReplyContext, isOwnTelegramBotReply } from "./telegram-reply-context.ts";
 import {
   asText,
   readTelegramMessageText,
   type RichMessageReading,
   type TelegramMessageTextReading,
 } from "./telegram-rich-message.ts";
+
+import { deliveryStamp } from "./scoped-prompt.ts";
 
 // Один rich_message обрабатывает не больше обычного Telegram-альбома.
 // Это ограничивает последовательные скачивания и вызовы зрения одним ходом.
@@ -222,15 +251,27 @@ function mentionsBot(text: string, bot?: string): boolean {
   ).test(text);
 }
 
+export function addressesBotByName(text: string): boolean {
+  return /^\s*(?:Hilbert|Гильберт),/iu.test(text);
+}
+
+function ownBotId(): string | undefined {
+  return /^(\d+):/u.exec(process.env.TELEGRAM_BOT_TOKEN ?? "")?.[1];
+}
+
+function addressed(msg: TelegramInboundMessage, text: string, bot?: string): boolean {
+  if (text.trimStart().startsWith("/")) return isBotCommand(text.trimStart(), bot);
+  return addressesBotByName(text) || mentionsBot(text, bot) ||
+    isOwnTelegramBotReply(msg.raw.reply_to_message, ownBotId());
+}
+
 function shouldDispatch(msg: TelegramInboundMessage, bot?: string): boolean {
   if (msg.from?.isBot === true || msg.chat.type === "channel") return false;
   const text: string = msg.text || msg.caption || "";
   if (!(text.trim().length > 0 || msg.attachments.length > 0)) return false;
   return (
     msg.chat.type === "private" ||
-    msg.replyToMessage?.from?.isBot === true ||
-    isBotCommand(text, bot) ||
-    mentionsBot(text, bot)
+    addressed(msg, text, bot)
   );
 }
 
@@ -245,11 +286,7 @@ function shouldDispatchMedia(
   if (msg.from?.isBot === true || msg.chat.type === "channel") return false;
   if (msg.chat.type === "private") return true;
   const caption: string = msg.caption || "";
-  return (
-    msg.replyToMessage?.from?.isBot === true ||
-    isBotCommand(caption, bot) ||
-    mentionsBot(caption, bot)
-  );
+  return addressed(msg, caption, bot);
 }
 
 function messageViewForRaw(
@@ -309,7 +346,19 @@ function digestRequest(msg: TelegramInboundMessage): string {
 }
 
 // Воспроизводит дефолтный auth-контекст eve для Telegram-актора.
-function buildAuth(msg: TelegramInboundMessage): TelegramInboundAuth | null {
+function directReminderRequest(msg: TelegramInboundMessage): boolean {
+  const { raw, text } = msg;
+  if (!text || raw.text !== text || raw.iva_parts !== undefined || raw.iva_buffered !== undefined ||
+      raw[TELEGRAM_BUTTON_TAP_FIELD] !== undefined || raw.via_bot !== undefined ||
+      raw.quote !== undefined || raw.external_reply !== undefined || raw.is_automatic_forward === true ||
+      Object.keys(raw).some(k => k.startsWith("forward_"))) return false;
+  // Quoted/code entities can start at offset zero without any visible quote mark.
+  if (Array.isArray(raw.entities) && raw.entities.some(e =>
+    ["blockquote", "expandable_blockquote", "pre", "code"].includes(String(asRecord(e)?.type)))) return false;
+  return /^(?:(?:hilbert|гильберт),\s*)?(?:(?:please|пожалуйста)[,\s]+)?(?:remind me\s+|напомни(?:те)?\s+(?:мне\s+)?)(?=\S)/iu.test(text.trim());
+}
+
+function buildAuth(msg: TelegramInboundMessage, scope: ReturnType<typeof telegramScope>): TelegramInboundAuth | null {
   const u = msg.from;
   if (!u) return null;
   const isGroup = msg.chat.type === "group" || msg.chat.type === "supergroup";
@@ -318,6 +367,10 @@ function buildAuth(msg: TelegramInboundMessage): TelegramInboundAuth | null {
     chat_type: msg.chat.type,
     message_id: msg.messageId,
     user_id: u.id,
+    iva_role: scope.role,
+    iva_scope_id: scope.id,
+    iva_scope_vault: scope.vault,
+    ...(scope.role === "guest_dm" && directReminderRequest(msg) ? { iva_reminder_requested: "true" } : {}),
   };
   if (msg.chat.title !== undefined) attributes.chat_title = msg.chat.title;
   if (msg.messageThreadId !== undefined)
@@ -335,7 +388,7 @@ function buildAuth(msg: TelegramInboundMessage): TelegramInboundAuth | null {
 }
 
 // Локация/контакт/опрос: файла нет, но событие должно остаться в дневнике.
-function appendNonFileParts(parts: readonly TelegramRawMessage[]): void {
+function appendNonFileParts(parts: readonly TelegramRawMessage[], vaultDir: string): void {
   for (const partRaw of parts) {
     const location = telegramLocation(partRaw);
     const contact = asRecord(partRaw.contact);
@@ -355,7 +408,7 @@ function appendNonFileParts(parts: readonly TelegramRawMessage[]): void {
           : null;
     if (nonFile) {
       const [head, body] = nonFile.split("\t");
-      appendDaily(head, body);
+      appendDaily(head, body, vaultDir);
     }
   }
 }
@@ -498,19 +551,23 @@ function dailyMessageText(text: string, raw: TelegramRawMessage): string {
 
 // Обычный текст и rich-fallback проходят один архивный и security-путь.
 // Метка пересылки идёт первой строкой: так она одинакова в дневнике и в контексте
-// и переживает усечение гейтом.
+// и переживает усечение гейтом. Секреты (API-ключи/токены/приватные ключи) маскируются
+// ДО записи в daily/ и ДО передачи модели.
 function carrierTextEntries(
   text: string,
   label: string | null,
   raw: TelegramRawMessage,
+  dailyTag: string,
+  vaultDir: string,
 ): CarrierTextEntries {
   const userText = text.trim();
   if (!userText) return { entries: [], flagged: false };
-  const labelled = label === null ? userText : `${label}\n${userText}`;
   const dailyText = dailyMessageText(userText, raw);
+  const labelled = label === null ? userText : `${label}\n${userText}`;
   const dailyPath = appendDaily(
-    "[text]",
+    dailyTag,
     label === null ? dailyText : `${label}\n${dailyText}`,
+    vaultDir,
   );
   const sanitized = sanitizeInbound(labelled);
   const flagged = logInboundFindings(sanitized);
@@ -520,15 +577,43 @@ function carrierTextEntries(
   };
 }
 
+function senderInfoOf(
+  message: TelegramInboundMessage,
+  raw: TelegramRawMessage,
+): GroupSenderInfo | undefined {
+  const rawFrom = asRecord(raw.from);
+  if (rawFrom) {
+    return {
+      id: asScalarText(rawFrom.id) || message.from?.id,
+      isBot: rawFrom.is_bot === true || message.from?.isBot === true,
+      username: rawFrom.username ?? message.from?.username,
+      first_name: rawFrom.first_name,
+      last_name: rawFrom.last_name,
+    };
+  }
+  return message.from;
+}
+
+// Inspect eve's carrier as well as each projected part. A context override alone
+// cannot make a secret-bearing turn safe: eve also stores the original message.
+function firstInboundSecret(texts: Iterable<string>) {
+  for (const text of new Set(texts)) {
+    const scan = scanAndRedactInboundSecrets(text);
+    if (scan.detected) return scan;
+  }
+  return null;
+}
+
 async function richMediaEntries(
-  effects: TelegramInboundEffects,
+  effects: TelegramMediaEffects,
   reading: RichMessageReading,
+  storage: { vaultDir: string; cacheDataDir?: string },
 ): Promise<string[]> {
   const entries: string[] = [];
   // Пустой raw не размножает статью как подпись каждого вложенного файла.
   const mediaRaw: TelegramRawMessage = {};
   for (const media of reading.media.slice(0, RICH_MEDIA_LIMIT)) {
-    const result = await processMediaPart(effects, mediaRaw, media);
+    const result = await processMediaPart(effects, mediaRaw, media, storage);
     entries.push(...result.context);
   }
   const skipped = reading.media.length - RICH_MEDIA_LIMIT;
@@ -558,33 +643,70 @@ export async function runTelegramInbound(
   const userId = message.from?.id;
   // Trace: единственная точка журнала в этом файле (ADR-0010). Остальные события хода
   // пишут швы снаружи — acceptance-обёртка, Gate, Outbox, старт хода.
-  traceInboundReceived(message);
+  const carrierScan = scanAndRedactInboundSecrets(message.text || message.caption || "");
+  traceInboundReceived({ ...message, text: carrierScan.redactedText, caption: "" });
 
-  // 1. Allowlist — главный барьер доступа.
+  // 1. Allowlist — главный барьер доступа (DM строго по TELEGRAM_ALLOWED_USER_IDS;
+  //    группы — по TELEGRAM_ALLOWED_GROUP_IDS с fail-closed для не перечисленных).
   const allowed = allowedTelegramUsers();
-  if (allowed.size === 0 || !userId || !allowed.has(userId)) {
+  const allowedGroups = allowedTelegramGroups();
+  const access = isTelegramAccessAllowed({
+    userId,
+    isBot: message.from?.isBot,
+    chatType: message.chat.type,
+    chatId: message.chat.id,
+    allowedUsers: allowed,
+    allowedGuests: allowedTelegramGuests(),
+    allowedGroups,
+  });
+  if (!access.allowed) {
     await noAccessNote(message, effects, allowed.size === 0);
     return null; // дропаем апдейт
   }
 
+  if (!userId) return null;
+  const role = access.isAllowedGroup ? "group" : access.isOwner ? "owner" : "guest_dm";
+  // The channel's fallback vision callback has no turn identity. Give it only
+  // to owner DMs, never to a guest or a group (even if the sender is the owner).
+  const mediaEffects = role === "owner" ? effects : { ...effects, describeImage: undefined };
+  const scope = telegramScope(role, userId, message.chat.id);
+  const vaultDir = scope.vault;
+  const storage = role === "owner" ? { vaultDir } : { vaultDir, cacheDataDir: join(dataDir(), "scopes", scope.id) };
+  const auth = buildAuth(message, scope);
   const raw: TelegramRawMessage = message.raw;
   const partsRaw = messageParts(raw);
+  // A collected carrier represents one sender in one chat, never a delegation.
+  for (const part of [raw, ...partsRaw]) {
+    const from = asRecord(part.from), chat = asRecord(part.chat);
+    if ((from && (String(from.id) !== userId || from.is_bot === true)) ||
+        (chat && (String(chat.id) !== message.chat.id || chat.type !== message.chat.type))) return null;
+  }
   const media = mediaFromRaw(raw);
   const readings = partsRaw.map((partRaw) =>
     partsRaw.length === 1
       ? readTelegramMessageText(partRaw, message.text, message.caption)
       : readTelegramMessageText(partRaw),
   );
+  // Админ-команды (/model, /settings, /plugins, /auth, /reset, /update, /stop и т.д.)
+  // строго для владельцев (TELEGRAM_ALLOWED_USER_IDS), даже в разрешённой группе.
+  const turnTexts = [message.text, message.caption, ...readings.flatMap(r => [r.text, r.caption])];
+  const forbiddenCommand = role !== "owner" && turnTexts.some(text =>
+    isOwnerOnlyTelegramCommand(text, message.chat.type));
   const singleReading = partsRaw.length === 1 ? readings[0] : null;
   const carrierReading =
     singleReading ??
     readTelegramMessageText(raw, message.text, message.caption);
   const singleLocationContext =
     partsRaw.length === 1 ? telegramLocationContext(raw) : null;
-  appendNonFileParts(partsRaw);
 
-  // The allowlist and dispatch decision are complete. Publish the one working
-  // status before reply sanitization, media I/O, security scans or providers.
+  // The channel supplies the placeholder "my_bot" when the operator did not
+  // configure a username. Never use that placeholder to authorize a mention.
+  const configured = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/u, "");
+  const botUsername = configured || (effects.botUsername !== "my_bot" ? effects.botUsername : undefined) ||
+    (role === "group" && turnTexts.some(text => mayTargetUsername(text ?? ""))
+      ? await ownBotUsername(async () => (await effects.request("getMe")).body)
+      : undefined);
+  // Passive group history never claims a turn or starts media processing.
   const shouldDispatchAny =
     partsRaw.length === 1
       ? singleReading?.rich
@@ -597,15 +719,15 @@ export async function runTelegramInbound(
                   ? [{}]
                   : [],
             },
-            effects.botUsername,
+            botUsername,
           )
         : media
-          ? shouldDispatchMedia(message, effects.botUsername)
+          ? shouldDispatchMedia(message, botUsername)
           : shouldDispatch(
               singleLocationContext === null
                 ? message
                 : messageViewForRaw(message, raw, carrierReading),
-              effects.botUsername,
+              botUsername,
             )
       : partsRaw.some((partRaw, partIndex) => {
           // Нечитаемая часть и одна хода не начала бы: в пачке тоже не начинает.
@@ -616,14 +738,111 @@ export async function runTelegramInbound(
             readings[partIndex],
           );
           return mediaFromRaw(partRaw)
-            ? shouldDispatchMedia(partMessage, effects.botUsername)
-            : shouldDispatch(partMessage, effects.botUsername);
+            ? shouldDispatchMedia(partMessage, botUsername)
+            : shouldDispatch(partMessage, botUsername);
         });
   if (!shouldDispatchAny) {
+    if (forbiddenCommand) return null;
+    appendNonFileParts(partsRaw, vaultDir);
+    if (access.isAllowedGroup && isGroupPassiveLogEnabled()) {
+      for (const [partIndex, partRaw] of partsRaw.entries()) {
+        const passiveText = (
+          readings[partIndex].text || readings[partIndex].caption
+        ).trim();
+        if (!passiveText) continue;
+        logPassiveGroupMessage({
+          chatType: message.chat.type,
+          chatId: message.chat.id,
+          from: senderInfoOf(message, partRaw),
+          text: passiveText,
+          allowedGroups, vaultDir,
+        });
+      }
+    }
     await unreadableNotes(message, effects, partsRaw, readings);
     return null;
   }
-  await effects.onAccepted();
+
+  // 1a-rate. Анти-абьюз подушка для внешних пользователей / участников групп
+  // Только личный чат владельца освобождён от лимитов.
+  const inboundCharLength = readings.reduce(
+    (sum, reading) => sum + (reading.text || reading.caption).length,
+    0,
+  );
+  const rateDecision = checkExternalUserRateLimit({
+    userId: role === "group" ? `${scope.id}:${userId}` : userId,
+    isOwner: role === "owner",
+    textLength: inboundCharLength,
+  });
+  if (!rateDecision.allowed) {
+    try {
+      await effects.sendMessage(rateDecision.notice);
+    } catch (error) {
+      console.error(
+        `[telegram] не смог отправить уведомление rate-limit: ${String(error)}`,
+      );
+    }
+    return null;
+  }
+
+  const cmdText = (singleReading?.rich ? singleReading.text : message.text || "").trim();
+  const forgetMeCmd = parseForgetMeCommand(cmdText);
+  const claimTurn = !forbiddenCommand && forgetMeCmd === null;
+  if (claimTurn) await effects.onAccepted();
+
+  const groupSender = access.isAllowedGroup ? senderInfoOf(message, raw) : undefined;
+  const dailyTag = access.isAllowedGroup ? `[group:${formatGroupSenderTag(groupSender)}]`
+    : role === "guest_dm" ? `[user:${userId}]` : "[text]";
+  const buffered = Array.isArray(raw.iva_buffered)
+    ? raw.iva_buffered.filter((s): s is string => typeof s === "string" && !!s.trim())
+    : [];
+  const replyContext = buildTelegramReplyContext(
+    raw, sanitizeInbound, hasInboundAttackSignal,
+    ownBotId(),
+  );
+  const finding = carrierScan.detected ? carrierScan : firstInboundSecret([
+    ...turnTexts, ...buffered, replyContext?.item ?? "",
+    groupSender ? formatGroupSenderIdentity(groupSender) : "",
+    ...partsRaw.flatMap(part => [
+      asText(part.text), asText(part.caption), dailyMessageText("", part), forwardLabel(part) ?? "",
+    ]),
+  ]);
+  if (finding) {
+    if (!claimTurn) await effects.onAccepted();
+    try {
+      appendDaily(dailyTag, finding.redactedText, vaultDir);
+    } catch {
+      console.error("[telegram] could not archive the redacted entry");
+    }
+    try {
+      await effects.sendMessage(inboundSecretWarningNotice());
+    } catch (error) {
+      console.error(
+        `[telegram] не смог отправить предупреждение о секрете: ${String(error)}`,
+      );
+    }
+    await effects.onAbandoned();
+    return null;
+  }
+
+  if (forbiddenCommand) return null;
+  if (forgetMeCmd !== null) {
+    const erased = eraseUserMemory({
+      userId,
+      username: message.from?.username,
+      isOwner: role === "owner",
+      vaultDir,
+      confirmed: forgetMeCmd.confirmed,
+    });
+    try {
+      await effects.sendMessage(erased.notice);
+    } catch (error) {
+      console.error(`[telegram] could not send /forget_me notice: ${String(error)}`);
+    }
+    return null;
+  }
+
+  appendNonFileParts(partsRaw, vaultDir);
 
   // 1a-стоп. Пометка о прерванном ходе + совместимость с апдейтом от старого bridge,
   // который приклеивал busy-time строки в message.raw.iva_buffered. Текущий bridge
@@ -645,16 +864,11 @@ export async function runTelegramInbound(
       ),
     );
   }
-  const rawBuffered = raw.iva_buffered;
-  if (Array.isArray(rawBuffered) && rawBuffered.length) {
-    // Буфер — недоверенный пользовательский текст: тот же санитайз, что у обычных реплик.
-    const rawItems = rawBuffered.filter(
-      (s: unknown): s is string => typeof s === "string" && s.trim().length > 0,
-    );
-    const dailyPath = rawItems
-      .map((text) => appendDaily("[queued]", text))
+  if (buffered.length) {
+    const dailyPath = buffered
+      .map((text) => appendDaily("[queued]", text, vaultDir))
       .at(-1);
-    const items = rawItems.map((text) => {
+    const items = buffered.map((text) => {
       const sanitized = sanitizeInbound(text);
       // Порядок и состав — как у свежей реплики (gatedTextEntries): предупреждение,
       // текст, пометка об усечении. Без предупреждения помеченный буфер доезжал до
@@ -687,12 +901,13 @@ export async function runTelegramInbound(
   // bounded and attributed. Foreign quotes stay untrusted; the bot ID is the
   // numeric identity in this installation's Bot API token, never a username.
   const preContext = [...operationalPreContext];
-  const replyContext = buildTelegramReplyContext(
-    raw,
-    sanitizeInbound,
-    hasInboundAttackSignal,
-    process.env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0],
-  );
+  if (access.isAllowedGroup) {
+    if (isGroupPassiveLogEnabled()) {
+      const recentGroupContext = readRecentPassiveGroupContext({ vaultDir });
+      if (recentGroupContext !== null) preContext.push(recentGroupContext);
+    }
+    preContext.push(formatGroupSenderIdentity(groupSender));
+  }
   if (replyContext !== null) {
     if (replyContext.flagged) {
       preContext.push(
@@ -706,24 +921,30 @@ export async function runTelegramInbound(
   }
 
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
-  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
-    preContext.length
+  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn => {
+    const turn = preContext.length
       ? { ...res, context: [...preContext, ...(res.context ?? [])] }
       : res;
+    if ((role === "guest_dm" || role === "group") && turn.auth) {
+      // Telegram's uploadPolicy is disabled: dispatchMessage sends context
+      // strings followed by the text/caption. Do not authorize Eve additions.
+      turn.auth.attributes.iva_delivery_stamp = deliveryStamp([
+        ...(turn.context ?? []), message.text || message.caption,
+      ]);
+    }
+    return turn;
+  };
 
   // 1b. Команды, которые роутятся в модель (/help, /restart, /new — обрабатывает поллер-мост
   //     out-of-band и сюда НЕ доставляет; здесь — только те, что нужны модели).
-  const cmdText = (
-    singleReading?.rich ? singleReading.text : message.text || ""
-  ).trim();
   if (cmdText.startsWith("/")) {
     const cmd = cmdText.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
     const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
     if (cmd === "/task") {
-      appendDaily("[text]", dailyMessageText(cmdText, raw));
+      appendDaily(dailyTag, dailyMessageText(cmdText, raw), vaultDir);
       await effects.startTyping();
       return withPre({
-        auth: buildAuth(message),
+        auth,
         context: [
           rest
             ? tr(
@@ -735,10 +956,10 @@ export async function runTelegramInbound(
       });
     }
     if (cmd === "/tasks") {
-      appendDaily("[text]", dailyMessageText(cmdText, raw));
+      appendDaily(dailyTag, dailyMessageText(cmdText, raw), vaultDir);
       await effects.startTyping();
       return withPre({
-        auth: buildAuth(message),
+        auth,
         context: [
           tr(
             "Show my task list (call the tasks tool).",
@@ -748,10 +969,10 @@ export async function runTelegramInbound(
       });
     }
     if (cmd === "/digest") {
-      appendDaily("[text]", dailyMessageText(cmdText, raw));
+      appendDaily(dailyTag, dailyMessageText(cmdText, raw), vaultDir);
       await effects.startTyping();
       return withPre({
-        auth: buildAuth(message),
+        auth,
         context: [digestRequest(message)],
       });
     }
@@ -766,32 +987,33 @@ export async function runTelegramInbound(
       singleReading.text,
       forwardLabel(raw),
       raw,
+      dailyTag, vaultDir,
     );
     return withPre({
-      auth: buildAuth(message),
+      auth,
       context: [
         ...carrier.entries,
-        ...(await richMediaEntries(effects, singleReading.rich)),
+        ...(await richMediaEntries(mediaEffects, singleReading.rich, storage)),
       ],
     });
   }
 
   if (partsRaw.length === 1 && media) {
     await effects.startTyping();
-    const result = await processMediaPart(effects, raw, media, {
-      dropSilent: !operationalPreContext.length,
+    const result = await processMediaPart(mediaEffects, raw, media, {
+      ...storage, dropSilent: !operationalPreContext.length,
     });
     if (result.kind !== "context") {
       await effects.onAbandoned();
       return null;
     }
-    return withPre({ auth: buildAuth(message), context: result.context });
+    return withPre({ auth, context: result.context });
   }
 
   if (singleLocationContext !== null) {
     await effects.startTyping();
     return withPre({
-      auth: buildAuth(message),
+      auth,
       context: [singleLocationContext],
     });
   }
@@ -799,8 +1021,12 @@ export async function runTelegramInbound(
   // 3. Текст → daily (у тапа — короткая цитата) + полный inbound security-гейт.
   if (partsRaw.length === 1) {
     const label = forwardLabel(raw);
-    const carrier = carrierTextEntries(singleReading?.text ?? "", label, raw);
-
+    const carrier = carrierTextEntries(
+      singleReading?.text ?? "",
+      label,
+      raw,
+      dailyTag, vaultDir,
+    );
     await effects.startTyping();
 
     // Санитайз: чистим невидимые/гомоглифы, флагуем инъекции (важно для ПЕРЕСЛАННОГО текста).
@@ -808,8 +1034,8 @@ export async function runTelegramInbound(
     // Пересылку переопределяем всегда: eve несёт модели голый текст, и без контекстной
     // записи метка до модели не доедет.
     if ((carrier.flagged || label !== null) && carrier.entries.length)
-      return withPre({ auth: buildAuth(message), context: carrier.entries });
-    return withPre({ auth: buildAuth(message) });
+      return withPre({ auth, context: carrier.entries });
+    return withPre({ auth });
   }
 
   await effects.startTyping();
@@ -818,13 +1044,14 @@ export async function runTelegramInbound(
     const reading = readings[partIndex];
     const label = forwardLabel(partRaw);
     if (reading.rich) {
-      context.push(...carrierTextEntries(reading.text, label, partRaw).entries);
-      context.push(...(await richMediaEntries(effects, reading.rich)));
+      const carrier = carrierTextEntries(reading.text, label, partRaw, dailyTag, vaultDir);
+      context.push(...carrier.entries);
+      context.push(...(await richMediaEntries(mediaEffects, reading.rich, storage)));
       continue;
     }
     const partMedia = mediaFromRaw(partRaw);
     if (partMedia) {
-      const result = await processMediaPart(effects, partRaw, partMedia);
+      const result = await processMediaPart(mediaEffects, partRaw, partMedia, storage);
       context.push(...result.context);
       continue;
     }
@@ -840,7 +1067,7 @@ export async function runTelegramInbound(
       await unreadableNote(message, effects, [partRaw], [reading]); // как у одиночного
       continue;
     }
-    const carrier = carrierTextEntries(userText, label, partRaw);
+    const carrier = carrierTextEntries(userText, label, partRaw, dailyTag, vaultDir);
     const carrierText = carrierReading.text.trim();
     // Пересланная часть не «чистый носитель»: eve донесёт её текст без метки,
     // поэтому помеченную запись отдаём контекстом даже на нулевой части.
@@ -852,7 +1079,7 @@ export async function runTelegramInbound(
     if (!isCleanCarrierText) context.push(...carrier.entries);
   }
   return withPre({
-    auth: buildAuth(message),
+    auth,
     ...(context.length ? { context } : {}),
   });
 }

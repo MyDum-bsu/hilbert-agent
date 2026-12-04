@@ -1,0 +1,6 @@
+#!/bin/sh
+# Poller status/catalog/probe/login bypass the model-turn provider. Give these
+# owner-only operations the owner's ACP domain, not the poller environment.
+exec /usr/bin/env -i PATH=/usr/bin:/usr/local/bin HOME=/var/lib/hilbert/vault TMPDIR=/var/lib/hilbert/vault ASSISTANT_VAULT_DIR=/var/lib/hilbert/vault \
+  /usr/bin/python3 -I -S /opt/hilbert-bot/scripts/landlock-exec.py \
+  --rw /var/lib/hilbert/vault --ro /usr/local/bin/agy -- /usr/local/bin/agy "$@"

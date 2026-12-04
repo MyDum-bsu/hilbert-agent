@@ -1,0 +1,523 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import fs, {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { format } from "node:util";
+import type { Draft, Handoff, transitionHandoff } from "./factory-handoff.ts";
+
+type Decision = Parameters<typeof transitionHandoff>[2];
+const preview = { chatId: "1234", messageId: 42 };
+
+const source = new URL("./factory-handoff.ts", import.meta.url);
+const draft: Draft = {
+  target_topic: "index",
+  kind: "spec_draft",
+  title: "Refresh the index",
+  summary: "Document the new fields.",
+  body: "List the fields in storage order.",
+};
+
+async function tempDir(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "factory-handoff-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// Import in independent processes, then release both from the same parent barrier.
+function contender(t: TestContext, dir: string, token: string, next: Decision) {
+  const child = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    const [url, dir, token, next, pin] = process.argv.slice(1);
+    const { transitionHandoff } = await import(url);
+    process.stdout.write('ready');
+    for await (const _ of process.stdin) break;
+    try {
+      const record = await transitionHandoff(dir, token, next, JSON.parse(pin));
+      process.exitCode = record.state === next && record.token === token ? 0 : 2;
+    } catch { process.exitCode = 1; }
+  `,
+      source.href,
+      dir,
+      token,
+      next,
+      JSON.stringify(preview),
+    ],
+    { stdio: ["pipe", "pipe", "inherit"], timeout: 8000 },
+  );
+  t.after(() => {
+    child.kill();
+  });
+  const closed = once(child, "close").then(([code]) => code as number | null);
+  const ready = Promise.race([
+    once(child.stdout, "data").then(([chunk]) =>
+      assert.equal(String(chunk), "ready"),
+    ),
+    closed.then((code) => {
+      throw new Error(`contender exited before barrier: ${code}`);
+    }),
+  ]);
+  return { ready, go: () => child.stdin.end("go"), closed };
+}
+
+void test("factory handoff store and loopback client", async (t) => {
+  assert.ok(
+    existsSync(source),
+    "missing planned module: agent/lib/factory-handoff.ts",
+  );
+  const api = await import("./factory-handoff.ts");
+  const bindCard = (dir: string, token: string) =>
+    api.bindHandoffPreview(dir, token, preview.chatId, preview.messageId);
+
+  await t.test(
+    "only the exact pending token can make one terminal transition; updates replace a private JSON snapshot",
+    async (t) => {
+      const tokens = new Set<string>();
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      for (const [i, kind] of (
+        ["idea", "spec_draft", "context_note", "cto_brief"] as const
+      ).entries()) {
+        const next = i % 2 === 0 ? "confirmed" : "canceled";
+        const dir = await tempDir(t);
+        const file = join(dir, "pending-handoffs.json");
+        const snapshot = join(dir, "previous");
+        const input = { ...draft, kind };
+        const pending = await api.stageHandoff(dir, input);
+        assert.match(pending.token, /^hf_[0-9a-f]{32}$/);
+        assert.ok(!tokens.has(pending.token));
+        tokens.add(pending.token);
+        assert.deepEqual(pending, {
+          token: pending.token,
+          draft: input,
+          state: "pending",
+          expiresAt: Date.now() + 15 * 60_000,
+        });
+        assert.equal((await stat(file)).mode & 0o7777, 0o600);
+        await bindCard(dir, pending.token);
+        const before = await readFile(file, "utf8");
+        const staged = JSON.stringify(JSON.parse(before));
+        assert.ok(staged.includes(JSON.stringify(pending.token)));
+        assert.ok(staged.includes('"pending"'));
+        await link(file, snapshot);
+        await assert.rejects(() =>
+          api.transitionHandoff(
+            dir,
+            `hf_${randomBytes(16).toString("hex")}`,
+            next,
+            preview,
+          ),
+        );
+        t.mock.timers.setTime(pending.expiresAt - 1);
+        await assert.rejects(() =>
+          api.transitionHandoff(dir, `sub/../${pending.token}`, next, preview),
+        );
+        const record = await api.transitionHandoff(dir, pending.token, next, preview);
+        assert.deepEqual(record, { ...pending, preview, state: next });
+        assert.equal(
+          await readFile(snapshot, "utf8"),
+          before,
+          "old inode was modified in place",
+        );
+        assert.equal((await stat(file)).mode & 0o7777, 0o600);
+        const after = JSON.stringify(JSON.parse(await readFile(file, "utf8")));
+        assert.ok(after.includes(JSON.stringify(next)));
+        for (const replay of ["confirmed", "canceled"] as const) {
+          await assert.rejects(() =>
+            api.transitionHandoff(dir, pending.token, replay, preview),
+          );
+        }
+      }
+    },
+  );
+
+  await t.test(
+    "first use creates the missing data directory and a private snapshot",
+    async (t) => {
+      const dir = join(await tempDir(t), "new", "data");
+      const pending = await api.stageHandoff(dir, draft);
+      const file = join(dir, "pending-handoffs.json");
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [pending]);
+      assert.equal((await stat(file)).mode & 0o7777, 0o600);
+    },
+  );
+
+  await t.test("an unbound draft can be cleaned up but cannot be confirmed", async (t) => {
+    const dir = await tempDir(t);
+    const { token } = await api.stageHandoff(dir, draft);
+    await assert.rejects(api.transitionHandoff(dir, token, "confirmed"));
+    for (const next of ["confirmed", "canceled"] as const) {
+      await assert.rejects(api.transitionHandoff(dir, token, next, preview));
+    }
+    assert.equal((await api.transitionHandoff(dir, token, "canceled")).state, "canceled");
+  });
+
+  await t.test("confirmation requires the actual bound chat and message", async (t) => {
+    const dir = await tempDir(t);
+    const { token } = await api.stageHandoff(dir, draft);
+    await bindCard(dir, token);
+    await assert.rejects(api.transitionHandoff(dir, token, "confirmed"));
+    for (const next of ["confirmed", "canceled"] as const) {
+      for (const wrong of [{ ...preview, chatId: "5678" }, { ...preview, messageId: 43 }]) {
+        await assert.rejects(api.transitionHandoff(dir, token, next, wrong));
+      }
+    }
+    assert.equal((await api.transitionHandoff(dir, token, "confirmed", preview)).state, "confirmed");
+  });
+
+  await t.test("even an old lock is never taken over", async (t) => {
+    const dir = await tempDir(t);
+    const pending = await api.stageHandoff(dir, draft);
+    const file = join(dir, "pending-handoffs.json");
+    const bound = await bindCard(dir, pending.token);
+    const lock = `${file}.lock`;
+    for (const legacyDirectory of [false, true]) {
+      if (legacyDirectory) await mkdir(lock);
+      else await writeFile(lock, "", { flag: "wx" });
+      await utimes(lock, new Date(0), new Date(0));
+      await assert.rejects(
+        () => api.transitionHandoff(dir, pending.token, "confirmed", preview),
+        /busy/,
+      );
+      assert.ok(existsSync(lock));
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [bound]);
+      await rm(lock, { recursive: true });
+    }
+  });
+
+  await t.test(
+    "corrupt snapshots and filesystem failures reject without exposing drafts or paths",
+    async (t) => {
+      const dir = await tempDir(t);
+      const file = join(dir, "pending-handoffs.json");
+      const unavailable = {
+        name: "Error",
+        message: "Handoff store unavailable",
+      };
+      for (const contents of [
+        draft.body,
+        JSON.stringify([{ [draft.body]: true }]),
+      ]) {
+        await writeFile(file, contents);
+        await assert.rejects(() => api.stageHandoff(dir, draft), unavailable);
+        assert.equal(await readFile(file, "utf8"), contents);
+      }
+      await assert.rejects(
+        () => api.stageHandoff(join(file, "data"), draft),
+        unavailable,
+      );
+    },
+  );
+
+  await t.test(
+    "a failed atomic publish never grants a confirmed handoff",
+    async (t) => {
+      const dir = await tempDir(t);
+      const pending = await api.stageHandoff(dir, draft);
+      const file = join(dir, "pending-handoffs.json");
+      const bound = await bindCard(dir, pending.token);
+      const rename = t.mock.method(fs, "rename", () =>
+        Promise.reject(new Error(`Cannot publish ${file}`)),
+      );
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          () => api.transitionHandoff(dir, pending.token, "confirmed", preview),
+          {
+            name: "Error",
+            message: "Handoff store unavailable",
+          },
+        );
+        assert.equal(rename.mock.callCount(), 1);
+        assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [bound]);
+      } finally {
+        rename.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  await t.test(
+    "confirm and cancel in separate processes have exactly one winner",
+    async (t) => {
+      const dir = await tempDir(t);
+      const { token } = await api.stageHandoff(dir, draft);
+      await bindCard(dir, token);
+      const workers = (["confirmed", "canceled"] as const).map((s) =>
+        contender(t, dir, token, s),
+      );
+      await Promise.all(workers.map((w) => w.ready));
+      for (const w of workers) w.go();
+      assert.deepEqual(
+        (await Promise.all(workers.map((w) => w.closed))).sort(),
+        [0, 1],
+      );
+      await assert.rejects(() =>
+        api.transitionHandoff(dir, token, "confirmed", preview),
+      );
+    },
+  );
+
+  await t.test(
+    "expiry is enforced at the deadline without waiting on a cleanup job",
+    async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      for (const next of ["confirmed", "canceled"] as const) {
+        const dir = await tempDir(t);
+        const pending = await api.stageHandoff(dir, draft);
+        await bindCard(dir, pending.token);
+        t.mock.timers.setTime(pending.expiresAt);
+        await assert.rejects(() =>
+          api.transitionHandoff(dir, pending.token, next, preview),
+        );
+        const stored: unknown = JSON.parse(
+          await readFile(join(dir, "pending-handoffs.json"), "utf8"),
+        );
+        assert.ok(JSON.stringify(stored).includes('"expired"'));
+      }
+    },
+  );
+
+  async function client(t: TestContext) {
+    const dir = await tempDir(t);
+    const file = join(dir, "token");
+    const rotate = async () => {
+      const secret = randomBytes(32).toString("hex");
+      await writeFile(file, secret + "\n", { mode: 0o600 });
+      return secret;
+    };
+    const secret = await rotate();
+    const env = {
+      FACTORY_HANDOFF_URL: "http://127.0.0.1:9187",
+      FACTORY_HANDOFF_TOKEN_FILE: file,
+    };
+    const input = { ...draft, source_refs: ["notes/index"] };
+    const pending = await api.stageHandoff(dir, input);
+    assert.deepEqual(pending.draft, input);
+    await bindCard(dir, pending.token);
+    const confirmed = await api.transitionHandoff(
+      dir,
+      pending.token,
+      "confirmed",
+      preview,
+    );
+    const deliver = (f: typeof fetch) =>
+      api.deliverConfirmedHandoff(confirmed, env, f);
+    const status = (f: typeof fetch) => api.fetchFactoryStatus(env, f);
+    return { env, file, secret, rotate, input, confirmed, deliver, status };
+  }
+
+  await t.test("only bound confirmed rows can send a request", async (t) => {
+    const { env, confirmed } = await client(t);
+    const network = t.mock.fn(() => Promise.resolve(Response.json({ ok: true })));
+    const unbound = { ...confirmed };
+    delete unbound.preview;
+    await assert.rejects(api.deliverConfirmedHandoff(unbound, env, network));
+    for (const state of ["pending", "canceled", "expired"] as const) {
+      const invalid = {
+        ...confirmed,
+        state,
+      } as unknown as Handoff<"confirmed">;
+      await assert.rejects(() =>
+        api.deliverConfirmedHandoff(invalid, env, network),
+      );
+    }
+    assert.equal(network.mock.callCount(), 0);
+  });
+
+  await t.test(
+    "fixed IPv4 and IPv6 routes use the current bearer and confirmed payload",
+    async (t) => {
+      const c = await client(t);
+      for (const origin of [
+        c.env.FACTORY_HANDOFF_URL,
+        "http://[::1]:9187",
+        "http://127.0.0.1:80",
+        "http://[::1]:42317",
+        "http://127.0.0.1:1",
+        "http://[::1]:65535",
+      ]) {
+        c.env.FACTORY_HANDOFF_URL = origin;
+        const requests: Request[] = [];
+        const network: typeof fetch = (input, init) => {
+          requests.push(new Request(input, init));
+          return Promise.resolve(Response.json({ ok: true }));
+        };
+        const postSecret = await c.rotate();
+        await c.deliver(network);
+        const getSecret = await c.rotate();
+        assert.deepEqual(await c.status(network), { ok: true });
+        assert.deepEqual(
+          requests.map((r) => [r.method, r.url]),
+          [
+            ["POST", new URL("/api/hilbert-handoff", origin).href],
+            ["GET", new URL("/api/factory-status", origin).href],
+          ],
+        );
+        assert.deepEqual(await requests[0].json(), {
+          ...c.input,
+          owner_confirmed: true,
+          idempotency_key: c.confirmed.token,
+        });
+        for (const [i, r] of requests.entries()) {
+          const expected = i === 0 ? postSecret : getSecret;
+          assert.ok(
+            r.headers.get("authorization") === `Bearer ${expected}`,
+            "wrong bearer",
+          );
+          assert.equal(r.redirect, "error");
+        }
+      }
+    },
+  );
+
+  await t.test(
+    "invalid endpoint or token file fails before fetch",
+    async (t) => {
+      const c = await client(t);
+      const network = t.mock.fn(() => Promise.resolve(Response.json({ ok: true })));
+      const denied = async () => {
+        for (const send of [c.deliver, c.status])
+          await assert.rejects(() => send(network));
+        assert.equal(network.mock.callCount(), 0);
+      };
+      const origin = c.env.FACTORY_HANDOFF_URL;
+      const loopbackHex = Buffer.from([127, 0, 0, 1]).toString("hex");
+      for (const url of [
+        "https://127.0.0.1:9187",
+        "http://localhost:9187",
+        "http://127.1:9187",
+        "http://outside.invalid:9187",
+        "http://user:pass@127.0.0.1:9187",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://[::1]:65536",
+        "http://127.0.0.1:+80",
+        "http://127.0.0.1:8e1",
+        `http://0x${loopbackHex}:80`,
+        origin + "\n",
+        origin + "/",
+        origin + "/other",
+        origin + "?route=other",
+        origin + "#other",
+      ]) {
+        c.env.FACTORY_HANDOFF_URL = url;
+        await denied();
+      }
+      c.env.FACTORY_HANDOFF_URL = origin;
+      for (const mode of [0o644, 0o400, 0o700]) {
+        await chmod(c.file, mode);
+        await denied();
+      }
+      await rm(c.file);
+      await denied();
+    },
+  );
+
+  await t.test(
+    "redirect, HTTP and network errors reject without exposing the bearer",
+    async (t) => {
+      const c = await client(t);
+      const logs: string[] = [];
+      for (const method of ["debug", "log", "info", "warn", "error"] as const) {
+        t.mock.method(console, method, (...args: unknown[]) =>
+          logs.push(format(...args)),
+        );
+      }
+      for (const send of [c.deliver, c.status]) {
+        await send(() => Promise.resolve(Response.json({ ok: true })));
+        const redirect = t.mock.fn(() =>
+          Promise.resolve(Response.redirect("https://outside.invalid/", 307)),
+        );
+        await assert.rejects(() => send(redirect));
+        assert.equal(redirect.mock.callCount(), 1);
+      }
+      // An HTTP 200 is still untrusted, even when an echo is JSON-escaped.
+      const escaped = `\\u${c.secret.charCodeAt(0).toString(16).padStart(4, "0")}${c.secret.slice(1)}`;
+      for (const json of [
+        `{"nested":[{"auth":"Bearer ${escaped}"}]}`,
+        `{"${escaped}":true}`,
+      ]) {
+        await assert.rejects(() => c.status(() => Promise.resolve(new Response(json))), {
+          name: "Error",
+          message: "Factory handoff request failed",
+        });
+      }
+      for (const respond of [
+        () => Promise.resolve(new Response(c.secret, { status: 503 })),
+        () => Promise.reject(new Error(`upstream echoed ${c.secret}`)),
+      ]) {
+        for (const send of [c.deliver, c.status]) {
+          const result = send(respond);
+          await result.catch((err: unknown) => {
+            assert.ok(!format(err).includes(c.secret), "bearer exposed in error");
+          });
+          await assert.rejects(result, {
+            name: "Error",
+            message: "Factory handoff request failed",
+          });
+        }
+      }
+      assert.ok(!logs.some((line) => line.includes(c.secret)), "bearer logged");
+    },
+  );
+
+  await t.test("in-flight POST aborts at 5s and GET at 3s", async (t) => {
+    const c = await client(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    // Node's native AbortSignal.timeout bypasses mock timers. Put it on the
+    // same clock as implementations that use a timer and an AbortController.
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), ms);
+      return controller.signal;
+    });
+    for (const [send, ms] of [
+      [c.deliver, 5000],
+      [c.status, 3000],
+    ] as const) {
+      let started!: (signal: AbortSignal) => void;
+      const fetching = new Promise<AbortSignal>((resolve) => {
+        started = resolve;
+      });
+      const result = send((input, init) => {
+        const { signal } = new Request(input, init);
+        started(signal);
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason as Error), {
+            once: true,
+          }),
+        );
+      });
+      const signal = await Promise.race([
+        fetching,
+        result.then(() => {
+          throw new Error("completed without fetch");
+        }),
+      ]);
+      t.mock.timers.tick(ms - 1);
+      assert.equal(signal.aborted, false);
+      t.mock.timers.tick(1);
+      assert.equal(signal.aborted, true);
+      await assert.rejects(result);
+    }
+  });
+});

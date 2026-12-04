@@ -119,6 +119,7 @@ test("COMMANDS is the single source: menu first, advertised commands present", (
     "update",
     "model",
     "think",
+    "crons",
     "usage",
     "task",
     "tasks",
@@ -153,7 +154,7 @@ test("helpText keeps the argument hints from the original help", () => {
 
 test("botCommands returns Telegram command objects per language", () => {
   const { botEn, botRu } = probe();
-  assert.equal(botEn.length, 13);
+  assert.equal(botEn.length, 14);
   assert.equal(botEn[0].command, "menu");
   assert.equal(botEn[0].description, "settings menu");
   assert.equal(botRu[0].description, "меню настроек");

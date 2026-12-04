@@ -10,6 +10,15 @@ import {
 import { createHash, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
+import { isOwnTelegramBotReply } from "#lib/telegram-reply-context.ts";
+import { addressesBotByName } from "#lib/telegram-inbound.ts";
+import {
+  allowedTelegramUsers,
+  allowedTelegramGuests,
+  allowedTelegramGroups,
+  isOwnerOnlyTelegramCommand,
+  isTelegramAccessAllowed,
+} from "#lib/telegram-allowlist.ts";
 import {
   TELEGRAM_MESSAGE_ENVELOPE_KEYS,
   TELEGRAM_MESSAGE_TEXT_KEYS,
@@ -61,6 +70,13 @@ export type TelegramQueueUpdate = {
   update_id: number;
   message?: TelegramQueueMessage;
   callback_query?: TelegramCallbackQuery;
+  my_chat_member?: {
+    chat?: TelegramChat;
+    from?: TelegramPeer;
+    date?: number;
+    old_chat_member?: { status: string; user: TelegramPeer };
+    new_chat_member: { status: string; user: TelegramPeer };
+  };
   stopped_message_generation?: import("#lib/telegram-stop.ts").TelegramDraftStop;
   [key: string]: unknown;
 };
@@ -152,6 +168,12 @@ export function isTelegramQueueUpdate(
     Number.isSafeInteger(value.update_id) &&
     optionalField(value, "message", isTelegramQueueMessage) &&
     optionalField(value, "callback_query", isTelegramCallbackQuery) &&
+    optionalField(value, "my_chat_member", (member) =>
+      isRecord(member) && isTelegramChat(member.chat) &&
+      isTelegramPeer(member.from) && isRecord(member.new_chat_member) &&
+      typeof member.new_chat_member.status === "string" &&
+      isTelegramPeer(member.new_chat_member.user),
+    ) &&
     // Поля «стопа» сверяет handleTelegramDraftStop и непонятный стоп игнорирует. Здесь —
     // только объект: 16.10.2026 живой стоп не прошёл строгую проверку по документации
     // Bot API, и вход стоял, пока апдейт не подтвердили руками.
@@ -788,16 +810,37 @@ function hasMessagePayload(message: TelegramQueueMessage): boolean {
 }
 
 export function isReplyToBot(message: TelegramQueueMessage): boolean {
-  return message.reply_to_message?.from?.is_bot === true;
+  const botId = /^(\d+):/u.exec(process.env.TELEGRAM_BOT_TOKEN ?? "")?.[1];
+  return isOwnTelegramBotReply(message.reply_to_message, botId);
+}
+
+export function addressesGroupBot(message: TelegramQueueMessage, botUsername: unknown): boolean {
+  const { text, entities } = messageTextAndEntities(message);
+  return addressesBotByName(text) || hasExactMention(text, entities, normalizeBotUsername(botUsername));
+}
+
+// Access actions are poller controls, never durable model input. Privileged
+// callbacks need a matching owner DM; an inline message has no such proof.
+export function replayableCallback(callback: TelegramCallbackQuery, owners = allowedTelegramUsers()): boolean {
+  const uid = callback.from?.id;
+  if (uid === undefined || callback.from?.is_bot || !owners.has(String(uid)) || callback.data?.startsWith("acc:")) return false;
+  const chat = callback.message?.chat;
+  if (chat) return chat.type === "private" && String(chat.id) === String(uid);
+  return !callback.message && typeof callback.inline_message_id === "string" &&
+    Boolean(callback.inline_message_id) && !/^(?:iva_|eve:|eve_auth:)/u.test(callback.data ?? "");
 }
 
 export function shouldQueueBusyUpdate(
   update: TelegramQueueUpdate | null | undefined,
   {
-    allowedUserIds,
+    allowedUserIds = allowedTelegramUsers(),
+    allowedGuestIds = allowedTelegramGuests(),
+    allowedGroupIds,
     botUsername,
   }: {
     allowedUserIds?: ReadonlySet<string> | Iterable<unknown> | null;
+    allowedGuestIds?: ReadonlySet<string>;
+    allowedGroupIds?: ReadonlySet<string> | Iterable<unknown> | null;
     botUsername?: unknown;
   },
 ): boolean {
@@ -807,6 +850,7 @@ export function shouldQueueBusyUpdate(
     : [message];
   if (
     !message ||
+    (message.chat?.type === "private" && String(message.chat.id) !== String(message.from?.id)) ||
     message.from?.is_bot === true ||
     !parts.some((part: unknown) => isRecord(part) && hasMessagePayload(part))
   ) {
@@ -815,22 +859,49 @@ export function shouldQueueBusyUpdate(
   const allowed =
     allowedUserIds instanceof Set
       ? allowedUserIds
-      : new Set(allowedUserIds ?? []);
-  const from = String(message.from?.id ?? "");
-  if (!allowed.size || !allowed.has(from)) return false;
+      : new Set(
+          Array.from(allowedUserIds ?? [], (id) => String(id).trim()).filter(
+            Boolean,
+          ),
+        );
+  const groups =
+    allowedGroupIds === undefined
+      ? allowedTelegramGroups()
+      : allowedGroupIds instanceof Set
+        ? allowedGroupIds
+        : new Set(
+            Array.from(allowedGroupIds ?? [], (id) => String(id).trim()).filter(
+              Boolean,
+            ),
+          );
+  const access = isTelegramAccessAllowed({
+    userId: message.from?.id,
+    isBot: message.from?.is_bot,
+    chatType: message.chat?.type,
+    chatId: message.chat?.id,
+    allowedUsers: allowed,
+    allowedGuests: allowedGuestIds,
+    allowedGroups: groups,
+  });
+  if (!access.allowed) return false;
+  if (!access.isOwner || message.chat?.type !== "private") {
+    const hasOwnerCmd = parts.some((part: unknown) => {
+      if (!part || typeof part !== "object") return false;
+      const { text } = messageTextAndEntities(part as TelegramQueueMessage);
+      return isOwnerOnlyTelegramCommand(text, message.chat?.type);
+    });
+    if (hasOwnerCmd) return false;
+  }
   if (message.chat?.type === "private") return true;
   if (message.chat?.type === "channel") return false;
-  if (isReplyToBot(message)) return true;
   const username = normalizeBotUsername(botUsername);
   return parts.some((part: unknown) => {
     if (!part || typeof part !== "object") return false;
     const { text, entities } = messageTextAndEntities(
       part as TelegramQueueMessage,
     );
-    return (
-      isBotCommand(text, username, entities) ||
-      hasExactMention(text, entities, username)
-    );
+    if (text.trimStart().startsWith("/")) return isBotCommand(text, username, entities);
+    return isReplyToBot(message) || addressesGroupBot(part as TelegramQueueMessage, username);
   });
 }
 

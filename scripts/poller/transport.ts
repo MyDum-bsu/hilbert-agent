@@ -2,7 +2,10 @@
 import { execFile } from "node:child_process";
 import { screenPayload } from "../lib/telegram-buttons.ts";
 import { redactTelegramBody } from "../lib/notice.ts";
-import { API, TOKEN, log } from "./config.ts";
+import { API, CONFIGURED_BOT_USERNAME, TOKEN, log } from "./config.ts";
+import { isGroupChatType } from "#lib/telegram-allowlist.ts";
+import type { TelegramQueueMessage } from "../lib/telegram-queue.ts";
+import { ownBotUsername, mayTargetUsername } from "#lib/telegram-bot-identity.ts";
 import { serviceManager } from "../lib/service-manager.ts";
 import { runLaunchd } from "../lib/launchd.ts";
 
@@ -48,6 +51,19 @@ async function tg(
     signal: AbortSignal.timeout(timeoutMs),
   });
   return res.json();
+}
+
+export function resolveBotUsername() {
+  return CONFIGURED_BOT_USERNAME ?? ownBotUsername(() => tg("getMe", {}));
+}
+
+export function groupMentionUsername(msg?: TelegramQueueMessage, groups?: ReadonlySet<string>) {
+  if (CONFIGURED_BOT_USERNAME) return CONFIGURED_BOT_USERNAME;
+  if (!TOKEN || !msg?.from?.id || msg.from.is_bot || !isGroupChatType(msg.chat?.type) ||
+      (groups && !groups.has(String(msg.chat?.id)))) return undefined;
+  const parts = Array.isArray(msg.iva_parts) ? msg.iva_parts : [msg];
+  return parts.some(part => mayTargetUsername(part?.text ?? part?.caption ?? ""))
+    ? resolveBotUsername() : undefined;
 }
 
 // Read a web ReadableStream as UTF-8 text with a HARD cap: it stops and cancels the stream the moment

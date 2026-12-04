@@ -1,0 +1,28 @@
+[Unit]
+Description=Hilbert loopback Second Brain search proxy
+
+[Service]
+User=hilbert-proxy
+Group=hilbert-proxy
+WorkingDirectory=/srv/hilbert-brain/public
+UMask=0077
+EnvironmentFile=/etc/hilbert-proxy/proxy.env
+UnsetEnvironment=SSH_AUTH_SOCK SSH_AGENT_PID
+ExecStart=/usr/bin/env PATH=/usr/bin:/usr/local/bin HOME=/nonexistent SECOND_BRAIN_PROXY_PORT=8739 SECOND_BRAIN_PROXY_TOKEN_FILE=/etc/hilbert-proxy/public.token SECOND_BRAIN_BIN=/usr/local/bin/tg-vault SECOND_BRAIN_SEARCH_DIR=/srv/hilbert-brain/public SECOND_BRAIN_DIR=/srv/hilbert-brain/pages NORTH_STAR_FILE=/srv/hilbert-brain/NORTH_STAR.md /usr/bin/node /opt/hilbert-bot/scripts/second-brain-proxy.mjs
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectProc=invisible
+ReadOnlyPaths=/opt/hilbert-bot
+InaccessiblePaths=/etc/hilbert /var/lib/hilbert
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -315,6 +315,13 @@ function readMedia(
  * from this bot are assistant history; foreign and forwarded quotes remain
  * untrusted. File IDs and download URLs are deliberately excluded.
  */
+export function isOwnTelegramBotReply(reply: unknown, ownBotId?: string): boolean {
+  return ownBotId !== undefined && isRecord(reply) && isRecord(reply.from) &&
+    reply.from.is_bot === true && boundedTelegramUserId(reply.from.id) === ownBotId &&
+    reply.sender_chat === undefined && reply.forward_origin === undefined &&
+    reply.forward_from === undefined && reply.forward_from_chat === undefined;
+}
+
 export function buildTelegramReplyContext(
   rawMessage: unknown,
   sanitizeText: SanitizeText,
@@ -369,15 +376,7 @@ export function buildTelegramReplyContext(
   const author = senderChat.validIdentity ? senderChat : fromAuthor;
   // Telegram supplies the author identity. A username or is_bot alone is not
   // proof: other bots and forwarded content retain the foreign-data boundary.
-  const own =
-    ownBotId !== undefined &&
-    isRecord(reply.from) &&
-    reply.from.is_bot === true &&
-    boundedTelegramUserId(reply.from.id) === ownBotId &&
-    reply.sender_chat === undefined &&
-    reply.forward_origin === undefined &&
-    reply.forward_from === undefined &&
-    reply.forward_from_chat === undefined;
+  const own = isOwnTelegramBotReply(reply, ownBotId);
   const item: TelegramReplyItem = {
     type: "telegram_reply",
     messageId,

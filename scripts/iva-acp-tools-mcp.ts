@@ -1,7 +1,7 @@
 // Local stdio MCP server exposing Iva's tools to official `agy acp` via `mcpServers`,
 // plus a helper to assemble ACP `mcpServers` entries for `iva-tools` and trusted plugins.
 import "./lib/ts-esm-hooks.ts";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,6 +17,9 @@ import {
   readPluginsStateSafe,
   SAFE_PLUGIN_PART,
 } from "#lib/plugin-store.ts";
+import { resolveScopeVaultDir } from "../agent/lib/access-registry.ts";
+import { allowedTelegramUsers } from "../agent/lib/telegram-allowlist.ts";
+import { toolRole, type ToolActor, type ToolAttributes } from "../agent/lib/tool-scope.ts";
 import { isRecord } from "../packages/guards/index.ts";
 
 export const IVA_TOOLS_SERVER_NAME = "iva-tools";
@@ -49,6 +52,7 @@ export type BuildAcpMcpServerSpecsOptions = {
   readonly scriptPath?: string;
   readonly nodePath?: string;
   readonly skipPlugins?: readonly string[];
+  readonly attributes?: ToolAttributes;
 };
 
 export type McpToolDefinition = {
@@ -95,11 +99,42 @@ export type IvaToolsDispatcher = {
   ): Promise<McpToolResult>;
 };
 
-export type IvaToolsDispatcherOptions = {
-  readonly chatId?: string;
-  readonly threadId?: string;
-  readonly botId?: string;
-};
+const turnEnvironment = {
+  iva_role: "IVA_SCOPE_ROLE", iva_scope_id: "IVA_SCOPE_ID", iva_scope_vault: "IVA_SCOPE_VAULT",
+  user_id: "IVA_USER_ID", chat_id: "IVA_CHAT_ID", message_thread_id: "IVA_THREAD_ID", bot_id: "IVA_BOT_ID",
+} as const;
+
+// Older stdio launchers passed only the authenticated destination chat. A
+// positive private chat ID is its user's ID; only installation owners qualify.
+function legacyOwnerAttributes(
+  env: NodeJS.ProcessEnv, root: string, vault: string, chatId?: string,
+  threadId?: string, botId?: string,
+): ToolAttributes | undefined {
+  if (!chatId || !/^[1-9]\d*$/u.test(chatId)) return undefined;
+  if (env.IVA_CHAT_ID !== undefined && env.IVA_CHAT_ID !== chatId) return undefined;
+  // Never retry a partial modern launch as a legacy owner launch.
+  if ([env.IVA_SCOPE_ROLE, env.IVA_SCOPE_ID, env.IVA_SCOPE_VAULT, env.IVA_USER_ID,
+    env.IVA_REMINDER_REQUESTED].some(value => value !== undefined)) return undefined;
+  const config = { ...env };
+  if (config.TELEGRAM_ALLOWED_USER_IDS === undefined) loadIvaDotEnv(root, config);
+  if (!allowedTelegramUsers(config).has(chatId)) return undefined;
+  return { iva_role: "owner", iva_scope_id: "owner", iva_scope_vault: vault,
+    chat_type: "private", user_id: chatId, chat_id: chatId, message_thread_id: threadId, bot_id: botId };
+}
+
+function bridgeActor(env: NodeJS.ProcessEnv): ToolActor {
+  const attributes: Record<string, unknown> = Object.fromEntries(
+    Object.entries(turnEnvironment).map(([attr, key]) => [attr, env[key]]),
+  );
+  if (attributes.iva_role === undefined && env.IVA_CHAT_ID) {
+    const root = resolve(env.IVA_ROOT || DEFAULT_IVA_ROOT);
+    Object.assign(attributes, legacyOwnerAttributes(env, root, resolveVaultDir(root, env.ASSISTANT_VAULT_DIR),
+      env.IVA_CHAT_ID, env.IVA_THREAD_ID, env.IVA_BOT_ID));
+  }
+  attributes.chat_type = attributes.iva_role === "group" ? "group" : "private";
+  if (env.IVA_REMINDER_REQUESTED === "1") attributes.iva_reminder_requested = "true";
+  return { authenticator: "telegram-webhook", attributes };
+}
 
 type StandardIssue = {
   readonly message: string;
@@ -128,10 +163,7 @@ type ToolTurnContext = {
   readonly session: {
     readonly auth: {
       readonly initiator: null;
-      readonly current: {
-        readonly authenticator: string;
-        readonly attributes: Readonly<Record<string, unknown>>;
-      } | null;
+      readonly current: ToolActor;
     };
   };
 };
@@ -287,33 +319,14 @@ function formatValidationIssues(
   return `Invalid arguments for ${toolName}: ${lines.join("; ")}`;
 }
 
-function buildTurnContext(
-  options: IvaToolsDispatcherOptions,
-  signal?: AbortSignal,
-): ToolTurnContext {
-  const chatId = (options.chatId ?? process.env.IVA_CHAT_ID ?? "").trim();
-  const threadId = (options.threadId ?? process.env.IVA_THREAD_ID ?? "").trim();
-  const botId = (options.botId ?? process.env.IVA_BOT_ID ?? "").trim();
-  const abortSignal = signal ?? new AbortController().signal;
-
-  if (!chatId) {
-    return {
-      abortSignal,
-      session: { auth: { initiator: null, current: null } },
-    };
-  }
-
-  const attributes: Record<string, unknown> = { chat_id: chatId };
-  if (threadId) attributes.message_thread_id = threadId;
-  if (botId) attributes.bot_id = botId;
+function guestReminder(tool: LoadedTool): McpToolDefinition {
+  const properties = tool.inputSchema.properties;
   return {
-    abortSignal,
-    session: {
-      auth: {
-        initiator: null,
-        current: { authenticator: "telegram-webhook", attributes },
-      },
-    },
+    name: tool.name,
+    description: "Manage your personal text reminders: add, list, remove.",
+    inputSchema: { ...tool.inputSchema, properties: {
+      ...(isRecord(properties) ? properties : {}), content: { type: "string", enum: ["text"] },
+    } },
   };
 }
 
@@ -340,13 +353,55 @@ function serializeToolOutput(value: unknown): string {
  * Tools are loaded lazily on first use so `server/discover` and `initialize`
  * respond immediately with zero startup lag.
  */
-export function createIvaToolsDispatcher(
-  options: IvaToolsDispatcherOptions = {},
-): IvaToolsDispatcher {
+export function createIvaToolsDispatcher(): IvaToolsDispatcher {
+  return dispatcherFor(bridgeActor(process.env));
+}
+
+
+function scopedMemoryVault(actor: ToolActor, role: ReturnType<typeof toolRole>): string | null {
+  if (role !== "guest_dm" && role !== "group") return null;
+  const scopeVault = actor.attributes?.iva_scope_vault;
+  if (typeof scopeVault !== "string" || !scopeVault || !isAbsolute(scopeVault)) return null;
+  let configuredVault: string;
+  try {
+    configuredVault = resolveVaultDir(process.cwd());
+  } catch {
+    return null;
+  }
+  if (resolve(configuredVault) !== resolve(scopeVault)) return null;
+  try {
+    if (!statSync(scopeVault).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  return scopeVault;
+}
+
+function scopedMemoryAccess(actor: ToolActor, role: ReturnType<typeof toolRole>): string | null {
+  const scopeVault = scopedMemoryVault(actor, role);
+  // memory_search honors ASSISTANT_GRAPH_PATH as a process-wide override. A
+  // scoped turn must never inherit that owner/global locator; once the vault
+  // itself is pinned and verified, drop the override so only the default graph
+  // inside scopeVault can be read.
+  if (scopeVault !== null) delete process.env.ASSISTANT_GRAPH_PATH;
+  return scopeVault;
+}
+
+function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
+  const role = toolRole(actor);
+  const scoped = role === "guest_dm" || role === "group";
+  const memoryAllowed = () => scoped && scopedMemoryAccess(actor, role) !== null;
+  const allowed = (name: string) =>
+    role === "owner" ||
+    (memoryAllowed() && name === "memory_search") ||
+    (role === "guest_dm" && name === "remind");
+  const advertised = (name: string) =>
+    allowed(name) &&
+    (name !== "remind" || role !== "guest_dm" || process.env.IVA_REMINDER_REQUESTED === "1");
   return {
     async listTools(): Promise<readonly McpToolDefinition[]> {
       const tools = await getRealIvaTools();
-      return [...tools.values()].map((tool) => ({
+      return [...tools.values()].filter((tool) => advertised(tool.name)).map((tool) => role === "guest_dm" && tool.name === "remind" ? guestReminder(tool) : ({
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,
@@ -360,7 +415,13 @@ export function createIvaToolsDispatcher(
     ): Promise<McpToolResult> {
       const tools = await getRealIvaTools();
       const tool = tools.get(name);
-      if (!tool) {
+      if (name === "memory_search" && scoped && !memoryAllowed()) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: false, error: "scope_vault_mismatch" }) }],
+          isError: true,
+        };
+      }
+      if (!tool || !allowed(name)) {
         return {
           content: [
             {
@@ -390,7 +451,7 @@ export function createIvaToolsDispatcher(
       }
 
       try {
-        const ctx = buildTurnContext(options, signal);
+        const ctx: ToolTurnContext = { abortSignal: signal ?? new AbortController().signal, session: { auth: { initiator: null, current: actor } } };
         const result = await tool.run(validated.value, ctx);
         const text = serializeToolOutput(result);
         return isToolErrorResult(result)
@@ -421,7 +482,7 @@ export function loadIvaDotEnv(
   rootDir: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): number {
-  const envFile = join(rootDir, ".env");
+  const envFile = targetEnv.IVA_ENV_FILE?.trim() || join(rootDir, ".env");
   let raw: string;
   try {
     raw = readFileSync(envFile, "utf8");
@@ -598,6 +659,14 @@ export async function buildAcpMcpServerSpecs(
       ? options.scriptPath
       : resolveDefaultScriptPath(options.ivaRoot);
 
+  const attrs = options.attributes ?? legacyOwnerAttributes(process.env, ivaRoot, vaultDir,
+    options.chatId, options.threadId, options.botId);
+  if (options.chatId !== undefined && attrs?.chat_id !== options.chatId) return [];
+  const role = toolRole({ authenticator: "telegram-webhook", attributes: attrs });
+  if (!role || !attrs || typeof attrs.iva_scope_id !== "string") return [];
+  const scopedVault = resolveScopeVaultDir(vaultDir, attrs.iva_scope_id);
+  if (scopedVault !== attrs.iva_scope_vault) return [];
+
   const specs: AcpMcpServerSpec[] = [];
   const usedNames = new Set<string>();
 
@@ -605,14 +674,18 @@ export async function buildAcpMcpServerSpecs(
     const ivaEnv: AcpMcpEnvVar[] = [
       { name: "IVA_ROOT", value: ivaRoot },
       { name: "ASSISTANT_DATA_DIR", value: dataDir },
-      { name: "ASSISTANT_VAULT_DIR", value: vaultDir },
+      { name: "ASSISTANT_VAULT_DIR", value: scopedVault },
     ];
-    const chatId = options.chatId?.trim();
-    if (chatId) ivaEnv.push({ name: "IVA_CHAT_ID", value: chatId });
-    const threadId = options.threadId?.trim();
-    if (threadId) ivaEnv.push({ name: "IVA_THREAD_ID", value: threadId });
-    const botId = options.botId?.trim();
-    if (botId) ivaEnv.push({ name: "IVA_BOT_ID", value: botId });
+    for (const [attr, name] of Object.entries(turnEnvironment)) {
+      const value = attrs[attr];
+      if (typeof value === "string" && value) ivaEnv.push({ name, value });
+    }
+    // Explicitly mask inherited grants, including when this launch lacks consent.
+    ivaEnv.push({ name: "IVA_REMINDER_REQUESTED", value: role === "guest_dm" && attrs.iva_reminder_requested === "true" ? "1" : "0" });
+    for (const name of ["SECOND_BRAIN_PROXY_URL", "SECOND_BRAIN_PROXY_TOKEN_FILE", "GUEST_IMAGE_DAILY_CAP"]) {
+      const value = process.env[name];
+      if (value) ivaEnv.push({ name, value });
+    }
 
     specs.push({
       name: IVA_TOOLS_SERVER_NAME,
@@ -623,6 +696,7 @@ export async function buildAcpMcpServerSpecs(
     usedNames.add(IVA_TOOLS_SERVER_NAME);
   }
 
+  if (role !== "owner") return specs;
   const { state, damaged } = await readPluginsStateSafe(dataDir);
   if (damaged || state.plugins.length === 0) return specs;
 
@@ -703,7 +777,10 @@ export async function runStdioServer(): Promise<void> {
   console.debug = (...args: unknown[]) => console.error(...args);
 
   const ivaRoot = resolve(process.env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT);
-  loadIvaDotEnv(ivaRoot, process.env);
+  // Snapshot launch authority before reading configuration; .env is not a turn credential.
+  const actor = bridgeActor(process.env);
+  const dispatcher = dispatcherFor(actor);
+  if (toolRole(actor) === "owner") loadIvaDotEnv(ivaRoot, process.env);
   // agy acp launches MCP servers with cwd set to the session workspace (usually the Vault),
   // so relative ASSISTANT_VAULT_DIR / ASSISTANT_DATA_DIR values from .env must resolve
   // against IVA_ROOT rather than process.cwd() (otherwise "vault" becomes "vault/vault").
@@ -714,7 +791,6 @@ export async function runStdioServer(): Promise<void> {
     }
   }
 
-  const dispatcher = createIvaToolsDispatcher();
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,

@@ -21,12 +21,15 @@
 // нему `iva doctor` и remind list говорят, жив ли диспетчер.
 import { statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readAccessRegistry } from "./access-registry.ts";
 import { dataDir } from "./data-dir.ts";
+import { allowedTelegramUsers } from "./telegram-allowlist.ts";
 import {
   ReminderStoreError,
   commandFile,
   commandTimeoutMs,
   reminderFile,
+  reminderContent,
   alertOwed,
   closeAbandoned,
   fireDue,
@@ -155,7 +158,16 @@ async function fireOnce(
   runJob: typeof runScheduledJob,
 ): Promise<RunScheduledJobResult> {
   try {
-    return await runJob(options);
+    // The child also loads .env. Do not let it select a fallback recipient
+    // that wasn't in the dispatcher's environment when admission ran.
+    return await runJob({
+      ...options,
+      env: {
+        ...process.env,
+        TELEGRAM_DIGEST_CHAT_ID: process.env.TELEGRAM_DIGEST_CHAT_ID ?? "",
+        TELEGRAM_ALLOWED_USER_IDS: process.env.TELEGRAM_ALLOWED_USER_IDS ?? "",
+      },
+    });
   } catch (error) {
     return { skipped: false, ok: false, code: null, signal: null, error };
   }
@@ -230,12 +242,57 @@ async function fireRow(
   }
 }
 
+// The stored chat is the only recipient binding on legacy rows. Never treat
+// an unrecognized explicit destination as an owner/CLI job.
+function deliveryAllowed(
+  row: Reminder,
+  command: boolean,
+  abandoned = false,
+): boolean {
+  const owners = allowedTelegramUsers();
+  const owner = owners.values().next().value ?? "";
+  const ownerDm = (id: string) => /^[1-9]\d*$/u.test(id) && owners.has(id);
+  // Commands send failure alerts to the first owner, regardless of row.chat.
+  if (command && owner && !ownerDm(owner)) return false;
+  if (row.chat === null) {
+    const fallback = command
+      ? owner
+      : process.env.TELEGRAM_DIGEST_CHAT_ID?.trim() || owner;
+    // Without a route the child cannot send; local CLI commands still run.
+    return !fallback || ownerDm(fallback);
+  }
+  const { id, threadId } = row.chat;
+  if (ownerDm(id)) return true;
+  if (!/^[1-9]\d*$/u.test(id) || command || abandoned || threadId !== null)
+    return false;
+  try {
+    return (
+      readAccessRegistry(dataDir()).guests[id]?.status === "approved" &&
+      reminderContent(row) === "text"
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function fireAndFill(
   row: Reminder,
   file: string,
   command: boolean,
   { root, nodeBin, runJob, log }: TickWiring,
 ): Promise<"spawned" | "filled" | null> {
+  if (!deliveryAllowed(row, command)) {
+    const recorded = await recordOutcome(
+      row,
+      {
+        delivered: false,
+        error: "delivery blocked by recipient policy",
+      },
+      log,
+      file,
+    );
+    return recorded ? "filled" : null;
+  }
   const result = await fireOnce(
     {
       name: `reminder-${row.id}`,
@@ -300,6 +357,9 @@ async function alertAbandoned(
   command: boolean,
   { root, nodeBin, runJob, log, memory: { alerting } }: TickWiring,
 ): Promise<null> {
+  // An alert is a separate proactive message, not the guest's literal text.
+  // Preserve the unknown original outcome; suppress only the alert child.
+  if (!deliveryAllowed(row, command, true)) return null;
   const key = childKey(file, row);
   alerting.add(key);
   const result = await fireOnce(

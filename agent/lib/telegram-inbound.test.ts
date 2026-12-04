@@ -8,7 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fc from "fast-check";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
@@ -21,6 +21,8 @@ process.env.ASSISTANT_VAULT_DIR = join(root, "vault");
 process.env.ASSISTANT_TIMEZONE = "UTC";
 process.env.AGENT_LANGUAGE = "en";
 process.env.TELEGRAM_ALLOWED_USER_IDS = "42";
+process.env.TELEGRAM_ALLOWED_GROUP_IDS = "-77,-100";
+process.env.TELEGRAM_GROUP_PASSIVE_LOG = "0";
 process.env.TELEGRAM_BOT_TOKEN = "1:test-token";
 process.env.DEEPGRAM_API_KEY = "dg-test";
 const modulePath = fileURLToPath(
@@ -154,8 +156,9 @@ function muteErrors(t: { after: (fn: () => void) => void }): string[] {
   return lines;
 }
 
-function dailyText(): string {
-  const dir = join(VAULT, "daily");
+function dailyText(vault = VAULT): string {
+  const dir = join(vault, "daily");
+  if (!existsSync(dir)) return "";
   return readdirSync(dir)
     .map((name) => readFileSync(join(dir, name), "utf8"))
     .join("\n");
@@ -506,9 +509,161 @@ await test("чистый личный текст едет к модели без
   assert.equal(result.context, undefined);
   assert.equal(result.auth?.principalId, "telegram:42");
   assert.equal(result.auth?.attributes.chat_id, "77");
+  assert.equal(result.auth?.attributes.iva_role, "owner");
+  assert.equal(result.auth?.attributes.iva_scope_vault, VAULT);
   assert.equal(calls.accepted, 1);
   assert.equal(calls.typing, 1);
   assert.match(dailyText(), /hello there/u);
+});
+
+function groupMessage(gid: number, raw: Record<string, unknown>, uid = 601) {
+  return message({
+    ...raw,
+    chat: { id: gid, type: "supergroup" },
+    from: { id: uid, is_bot: false },
+  }, { from: { id: String(uid), isBot: false } });
+}
+
+await test("scope: a guest DM gets its own memory, not owner permissions", async () => {
+  const { setGuestStatus } = await import("./access-registry.ts");
+  const dataDir = process.env.ASSISTANT_DATA_DIR!;
+  await setGuestStatus(dataDir, "633", "approved");
+  try {
+    const dm = (text: string) => message({
+      text, chat: { id: 633, type: "private" }, from: { id: 633, is_bot: false },
+    }, { from: { id: "633", isBot: false } });
+    const turn = await inbound.runTelegramInbound(dm("guest-diary-marker"), harness().effects);
+    assert.ok(turn?.auth, "an approved guest can start a private turn");
+    const attrs = turn.auth.attributes;
+    assert.equal(attrs.iva_role, "guest_dm");
+    assert.equal(attrs.iva_scope_id, "dm-633");
+    assert.equal(attrs.iva_scope_vault, join(dirname(VAULT), "scopes", "dm-633"));
+    assert.match(dailyText(attrs.iva_scope_vault), /guest-diary-marker/u);
+    assert.doesNotMatch(dailyText(), /guest-diary-marker/u);
+    const admin = harness();
+    assert.equal(await inbound.runTelegramInbound(dm("/settings"), admin.effects), null);
+    assert.equal(admin.calls.accepted, 0);
+  } finally {
+    await setGuestStatus(dataDir, "633", "revoked");
+  }
+});
+
+await test("scope: group auth uses the signed chat id, even for the owner", async () => {
+  const turn = await inbound.runTelegramInbound(groupMessage(-77, {
+    text: "@iva_bot group-diary-marker", iva_role: "owner", iva_scope_vault: VAULT,
+    iva_scope_id: "dm-42", iva_buffered: ["group-buffer-marker"],
+  }, 42), harness().effects);
+  assert.ok(turn?.auth);
+  const attrs = turn.auth.attributes;
+  assert.equal(attrs.iva_role, "group");
+  assert.equal(attrs.iva_scope_id, "group--77");
+  assert.equal(attrs.chat_id, "-77");
+  assert.equal(attrs.user_id, "42");
+  assert.equal(attrs.iva_scope_vault, join(dirname(VAULT), "scopes", "group--77"));
+  await inbound.runTelegramInbound(groupMessage(-77, { poll: { question: "group-poll-marker" } }), harness().effects);
+  for (const marker of ["group-diary-marker", "group-buffer-marker", "group-poll-marker"]) {
+    assert.ok(dailyText(attrs.iva_scope_vault).includes(marker), marker);
+    assert.ok(!dailyText().includes(marker), marker);
+  }
+});
+
+await test("scope: a group wake reads its own passive history, never another group's", async () => {
+  process.env.TELEGRAM_GROUP_PASSIVE_LOG = "1";
+  try {
+    for (const [gid, text] of [[-77, "first-room-marker"], [-100, "second-room-marker"]] as const) {
+      assert.equal(await inbound.runTelegramInbound(groupMessage(gid, { text }), harness().effects), null);
+    }
+    const wake = await inbound.runTelegramInbound(groupMessage(-77, { text: "@iva_bot recap" }), harness().effects);
+    assert.match(wake?.context?.join("\n") ?? "", /first-room-marker/u);
+    assert.doesNotMatch(wake!.context!.join("\n"), /second-room-marker/u);
+    assert.doesNotMatch(dailyText(), /first-room-marker|second-room-marker/u);
+  } finally {
+    process.env.TELEGRAM_GROUP_PASSIVE_LOG = "0";
+  }
+});
+
+await test("scope: forgetting a group member does not scrub the same id in owner memory", async () => {
+  const member = 612;
+  mkdirSync(join(VAULT, "daily"), { recursive: true });
+  const ownerFile = join(VAULT, "daily", "2001-01-01.md");
+  const sentinel = `## 09:30 [group:user:${member}#${member}]\nowner-side-marker\n`;
+  writeFileSync(ownerFile, sentinel);
+  const post = await inbound.runTelegramInbound(groupMessage(-77, { text: "@iva_bot erase-this-marker" }, member), harness().effects);
+  assert.ok(post?.auth);
+  assert.equal(await inbound.runTelegramInbound(groupMessage(-77, { text: "/forget_me confirm" }, member), harness().effects), null);
+  assert.equal(readFileSync(ownerFile, "utf8"), sentinel);
+  assert.doesNotMatch(dailyText(post.auth.attributes.iva_scope_vault), /erase-this-marker/u);
+});
+
+for (const role of ["guest_dm", "group"] as const) {
+  await test(`scope: ${role} saves a non-inline image without calling owner vision`, async (t) => {
+    const { setGuestStatus } = await import("./access-registry.ts");
+    const data = process.env.ASSISTANT_DATA_DIR!;
+    const caption = "@iva_bot look at this drawing";
+    // A capable model still can't inline HEIC. The group case covers a blind model.
+    const { effects, calls } = harness({ chatModelSeesImages: async () => role === "guest_dm" });
+    stubDownload(t, calls);
+    if (role === "guest_dm") {
+      await setGuestStatus(data, "643", "approved");
+      t.after(() => setGuestStatus(data, "643", "revoked"));
+    }
+    const input = role === "group"
+      ? groupMessage(-77, { caption, photo: [{ file_id: "group-photo" }] }, 42)
+      : message({ caption, chat: { id: 643, type: "private" },
+          document: { file_id: "guest-image", mime_type: "image/heic", file_name: "drawing.heic" },
+        }, { from: { id: "643", isBot: false } });
+    const turn = await inbound.runTelegramInbound(input, effects);
+    assert.equal(turn?.auth?.attributes.iva_role, role);
+    assert.equal(calls.vision, 0);
+    const context = turn!.context!.join("\n");
+    assert.ok(context.includes(caption));
+    assert.match(context, /inline.*unavailable/iu);
+    const vault = turn!.auth!.attributes.iva_scope_vault;
+    const attachment = Array.from(context.matchAll(/saved: (\S+)/gu))[0]?.[1]?.replace(/\.$/u, "");
+    assert.ok(attachment?.startsWith(`${vault}/attachments/`));
+    assert.deepEqual(readFileSync(attachment!), Buffer.from([1, 2, 3]));
+  });
+}
+
+await test("scope: a cached photo stays inside the chat that receives it", async (t) => {
+  const { effects, calls } = harness();
+  stubDownload(t, calls);
+  const vaults = new Set<string>();
+  for (const gid of [-77, -100]) {
+    const photo = { photo: [{ file_id: "F-scope", file_unique_id: "U-scope" }], caption: `@iva_bot photo-in-${gid}` };
+    const turn = await inbound.runTelegramInbound(groupMessage(gid, photo), effects);
+    assert.ok(turn?.auth);
+    assert.doesNotMatch(dailyText(), /photo-in-/u);
+    const vault = turn.auth.attributes.iva_scope_vault;
+    assert.equal(vault, join(dirname(VAULT), "scopes", `group-${gid}`));
+    assert.ok(turn.context?.some(line => line.includes(`${vault}/attachments/`)));
+    assert.ok(readdirSync(join(vault, "attachments"), { recursive: true }).length);
+    assert.ok(dailyText(vault).includes(photo.caption));
+    vaults.add(vault);
+  }
+  assert.equal(vaults.size, 2, "reusing a file id must not share a vault");
+});
+
+await test("group dispatch distinguishes direct address from talking about Hilbert", async () => {
+  for (const [text, expected] of [
+    ["They asked Hilbert, not me", false], ["Гильберт доказал теорему", false],
+    ["Hilbertian, explain", false], ["Hilbert, explain", true], ["Гильберт, объясни", true],
+  ] as const) {
+    const { effects, calls } = harness();
+    const turn = await inbound.runTelegramInbound(groupMessage(-77, { text }), effects);
+    assert.equal(turn !== null, expected, text);
+    assert.equal(calls.accepted, Number(expected), text);
+  }
+});
+
+await test("a direct address in a media caption wakes the group", async (t) => {
+  const { effects, calls } = harness();
+  stubDownload(t, calls);
+  const turn = await inbound.runTelegramInbound(groupMessage(-100, {
+    caption: "Гильберт, посмотри", photo: [{ file_id: "F-address", file_unique_id: "U-address" }],
+  }), effects);
+  assert.ok(turn?.context?.some(line => line.includes("[photo]")));
+  assert.equal(calls.accepted, 1);
 });
 
 await test("личная геопозиция запускает ход с валидированными координатами", async () => {
@@ -582,6 +737,7 @@ await test("геопозиция в группе требует ответа б�
     reply.effects,
   );
   assert.deepEqual(result?.context, [
+    "[from user:42]",
     '[telegram_location]\n{"latitude":55.75,"longitude":37.62}',
   ]);
   assert.equal(reply.calls.accepted, 1);
@@ -894,16 +1050,16 @@ await test("/digest отдаёт Brief: обычный ход со скилло�
   assert.match(dailyText(), /\/digest/u);
 });
 
-await test("/digest в группе — только задачи, как в 0.4.11: личная почта и переписка не выносятся к другим участникам", async () => {
-  const { effects } = harness();
+await test("owner-only /digest cannot start a brief in a group, even for its owner", async () => {
+  const { effects, calls } = harness();
   const result = await inbound.runTelegramInbound(
     privateText("/digest", { chat: { id: -77, type: "supergroup" } }),
     effects,
   );
 
-  assert.deepEqual(result?.context, [
-    "This is a group chat: load the brief skill and show only the open tasks, nothing from mail, calendar, personal Telegram or Connections.",
-  ]);
+  assert.equal(result, null);
+  assert.equal(calls.accepted, 0);
+  assert.equal(calls.typing, 0);
 });
 
 await test("фото: vision в контексте, повтор того же файла не качает и не смотрит заново", async (t) => {

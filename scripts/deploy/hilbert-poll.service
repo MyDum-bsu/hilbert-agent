@@ -1,0 +1,28 @@
+[Unit]
+Description=Hilbert Telegram polling bridge
+After=network-online.target hilbert.service
+Wants=network-online.target hilbert.service
+
+[Service]
+User=hilbert
+Group=hilbert
+WorkingDirectory=/opt/hilbert-bot
+UMask=0077
+EnvironmentFile=/etc/hilbert/poll.env
+UnsetEnvironment=SSH_AUTH_SOCK SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE IVA_SCOPE_ROLE IVA_SCOPE_ID IVA_SCOPE_VAULT
+ExecStart=/usr/bin/env PATH=/opt/hilbert-bot/scripts/deploy/poll-bin:/usr/bin HOME=/var/lib/hilbert/home TMPDIR=/var/lib/hilbert/vault ANTIGRAVITY_COMMAND=/opt/hilbert-bot/scripts/deploy/poll-bin/agy IVA_LANDLOCK_SANDBOX=1 IVA_ROOT=/opt/hilbert-bot ASSISTANT_DATA_DIR=/var/lib/hilbert/data ASSISTANT_VAULT_DIR=/var/lib/hilbert/vault IVA_LOCK_DIR=/var/lib/hilbert/data/locks IVA_ENV_FILE=/opt/hilbert-bot/.env IVA_PORT=8723 ASSISTANT_HOST=http://127.0.0.1:8723 /usr/bin/node /opt/hilbert-bot/scripts/telegram-poll.mjs
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectProc=invisible
+ReadOnlyPaths=/opt/hilbert-bot
+ReadWritePaths=/var/lib/hilbert
+InaccessiblePaths=/etc/hilbert-proxy /srv/hilbert-brain
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

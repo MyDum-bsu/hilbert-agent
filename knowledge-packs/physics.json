@@ -1,0 +1,137 @@
+{
+  "entries": [
+    {
+      "domain": "physics",
+      "topic": "Noether's theorem and conservation laws",
+      "key_concepts": [
+        "continuous symmetry",
+        "Lagrangian mechanics",
+        "conserved currents",
+        "action principle"
+      ],
+      "canonical_theorems_or_laws": [
+        "Every continuous symmetry of the action yields a conserved quantity",
+        "Time-translation symmetry implies energy conservation; spatial translation implies momentum conservation"
+      ],
+      "classic_and_modern_references": [
+        "Noether, Invariante Variationsprobleme (1918)",
+        "Goldstein, Classical Mechanics (1950)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Noether%27s_theorem"
+      ]
+    },
+    {
+      "domain": "physics",
+      "topic": "Maxwell's equations",
+      "key_concepts": [
+        "electromagnetic field",
+        "Gauss's law",
+        "induction",
+        "displacement current"
+      ],
+      "canonical_theorems_or_laws": [
+        "∇·E = ρ/ε₀",
+        "∇·B = 0",
+        "∇×E = −∂B/∂t",
+        "∇×B = μ₀J + μ₀ε₀∂E/∂t"
+      ],
+      "classic_and_modern_references": [
+        "Maxwell, A Dynamical Theory of the Electromagnetic Field (1865)",
+        "Griffiths, Introduction to Electrodynamics (1981)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Maxwell%27s_equations"
+      ]
+    },
+    {
+      "domain": "physics",
+      "topic": "Second law of thermodynamics and entropy",
+      "key_concepts": [
+        "entropy",
+        "irreversibility",
+        "Boltzmann statistics",
+        "heat death"
+      ],
+      "canonical_theorems_or_laws": [
+        "Entropy of an isolated system never decreases",
+        "S = k_B ln Ω (Boltzmann)"
+      ],
+      "classic_and_modern_references": [
+        "Boltzmann, Lectures on Gas Theory (1896)",
+        "Schroeder, Thermal Physics (1999)",
+        "Shannon, A Mathematical Theory of Communication (1948)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Second_law_of_thermodynamics",
+        "https://en.wikipedia.org/wiki/Entropy"
+      ]
+    },
+    {
+      "domain": "physics",
+      "topic": "Schrödinger equation and wave mechanics",
+      "key_concepts": [
+        "wave function",
+        "Hamiltonian operator",
+        "quantum superposition",
+        "time evolution"
+      ],
+      "canonical_theorems_or_laws": [
+        "iħ ∂ψ/∂t = Ĥψ",
+        "Physical observables correspond to Hermitian operators"
+      ],
+      "classic_and_modern_references": [
+        "Schrödinger, Quantisierung als Eigenwertproblem (1926)",
+        "Dirac, Principles of Quantum Mechanics (1930)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Schr%C3%B6dinger_equation"
+      ]
+    },
+    {
+      "domain": "physics",
+      "topic": "General relativity and the Einstein field equations",
+      "key_concepts": [
+        "spacetime curvature",
+        "equivalence principle",
+        "geodesics",
+        "Schwarzschild solution"
+      ],
+      "canonical_theorems_or_laws": [
+        "G_μν + Λg_μν = (8πG/c⁴)T_μν",
+        "Freely falling observers locally follow geodesics of spacetime"
+      ],
+      "classic_and_modern_references": [
+        "Einstein, Die Grundlage der allgemeinen Relativitätstheorie (1916)",
+        "Misner, Thorne & Wheeler, Gravitation (1973)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/General_relativity",
+        "https://en.wikipedia.org/wiki/Einstein_field_equations"
+      ]
+    },
+    {
+      "domain": "physics",
+      "topic": "Quantum entanglement and Bell's theorem",
+      "key_concepts": [
+        "nonlocality",
+        "hidden variables",
+        "Bell inequalities",
+        "EPR paradox"
+      ],
+      "canonical_theorems_or_laws": [
+        "No local hidden-variable theory can reproduce all quantum correlations",
+        "CHSH inequality: |S| ≤ 2 classically, while quantum mechanics reaches 2√2"
+      ],
+      "classic_and_modern_references": [
+        "Einstein, Podolsky & Rosen (1935)",
+        "Bell, On the Einstein Podolsky Rosen Paradox (1964)",
+        "Aspect et al., Experimental test of Bell's inequalities (1982)"
+      ],
+      "verified_urls": [
+        "https://en.wikipedia.org/wiki/Bell%27s_theorem",
+        "https://en.wikipedia.org/wiki/Quantum_entanglement"
+      ]
+    }
+  ]
+}

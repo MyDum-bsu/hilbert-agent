@@ -18,8 +18,9 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type {
   JSONObject,
@@ -34,9 +35,13 @@ import type {
   SharedV4FileData,
   SharedV4Warning,
 } from "@ai-sdk/provider";
-import { dataDir as defaultDataDir } from "./data-dir.ts";
+import { dataDir as defaultDataDir, resolveDataDir } from "./data-dir.ts";
+import { resolveScopeVaultDir } from "./access-registry.ts";
+import { resolveVaultToolRoot } from "./vault-file-search.ts";
+import type { TelegramRole } from "./telegram-scope.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
+import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ANTIGRAVITY_PROVIDER_ID = "iva-antigravity";
@@ -120,6 +125,17 @@ export type AntigravityAcpModelOptions = {
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
   readonly thinkingEffort?: AcpThinkingEffort;
+  /** Hard bound after routing, explicit pins, and provider capability negotiation. */
+  readonly maxEffort?: AcpThinkingEffort;
+  /** Use a canonical scoped cwd and a credential-free child environment. */
+  readonly scoped?: boolean;
+  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string };
+  /** Installation-owned builtins only; never resolve ordinary/plugin MCP specs under Landlock. */
+  readonly landlockMcp?: () => Promise<{
+    readonly servers: readonly AcpMcpServer[];
+    readonly readOnly: readonly string[];
+    readonly ownerFactoryCall?: OwnerFactoryCall;
+  }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
   /** Working directory for `agy acp` sessions (defaults to `process.cwd()`). */
@@ -138,6 +154,8 @@ export type AntigravityAcpModelOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Pass `--disable-telemetry` to `agy acp`. */
   readonly disableTelemetry?: boolean;
+  /** Pass `--include-default-customizations=false` to isolate `agy acp` from host skills/rules. */
+  readonly disableDefaultCustomizations?: boolean;
   /** Extra `--add-dir` paths passed to `agy acp`. */
   readonly addDirs?: readonly string[];
   /** Timeout for `session/prompt` in milliseconds (default 300_000). */
@@ -253,12 +271,14 @@ function isAllowlistedEnvKey(key: string): boolean {
 export function buildAcpChildEnv(
   inherited: Readonly<Record<string, string | undefined>> = process.env,
   extraPathEntries: readonly string[] = [],
+  scopedVault?: string,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(inherited)) {
     if (
       key !== "PATH" &&
-      isAllowlistedEnvKey(key) &&
+      (scopedVault === undefined ? isAllowlistedEnvKey(key) :
+        ["HOME", "USER", "LOGNAME", "LANG", "TERM"].includes(key) || key.startsWith("LC_")) &&
       typeof value === "string" &&
       value.length > 0
     ) {
@@ -266,6 +286,7 @@ export function buildAcpChildEnv(
     }
   }
 
+  if (scopedVault !== undefined) out.ASSISTANT_VAULT_DIR = scopedVault;
   const pathEntries: string[] = [];
   const pushPath = (entry: string | undefined): void => {
     const trimmed = (entry ?? "").trim();
@@ -366,7 +387,18 @@ function parsePermissionProfile(
 function resolveThinkingEffort(
   explicit: AcpThinkingEffort | undefined,
   callReasoning: LanguageModelV4CallOptions["reasoning"],
+  providerOptions?: LanguageModelV4CallOptions["providerOptions"],
 ): AcpThinkingEffort | undefined {
+  const agOptions = isRecord(providerOptions?.antigravity)
+    ? providerOptions.antigravity
+    : undefined;
+  const routed =
+    typeof agOptions?.thinkingEffort === "string"
+      ? agOptions.thinkingEffort.trim().toLowerCase()
+      : undefined;
+  if (routed && VALID_THINKING_EFFORTS.has(routed)) {
+    return routed as AcpThinkingEffort;
+  }
   if (explicit !== undefined) return explicit;
   if (
     typeof callReasoning === "string" &&
@@ -382,6 +414,7 @@ function buildAcpArgs(
   permissions: AcpPermissionProfile,
   disableTelemetry: boolean,
   addDirs: readonly string[],
+  disableDefaultCustomizations = false,
 ): string[] {
   const args = [...baseArgs, "acp"];
   if (permissions === "autonomous") {
@@ -391,6 +424,9 @@ function buildAcpArgs(
   }
   if (disableTelemetry) {
     args.push("--disable-telemetry");
+  }
+  if (disableDefaultCustomizations) {
+    args.push("--include-default-customizations=false");
   }
   for (const dir of addDirs) {
     args.push("--add-dir", dir);
@@ -416,6 +452,91 @@ function ensureDirectory(candidate: string): string {
     );
   }
   return resolved;
+}
+
+function unlockedLaunch(options: AntigravityAcpModelOptions, env: NodeJS.ProcessEnv, args: string[]) {
+  const binary = resolveAntigravityBinary(env, options.command);
+  if (options.scoped && !options.cwd)
+    throw new AntigravityAcpError("Scoped ACP requires a working directory");
+  const cwd = ensureDirectory(options.cwd ?? process.cwd());
+  if (options.scoped && realpathSync(cwd) !== cwd)
+    throw new AntigravityAcpError("Scoped ACP working directory has been redirected");
+  return { command: binary.command, args, cwd,
+    env: buildAcpChildEnv(env, binary.extraPathEntries, options.scoped ? cwd : undefined) };
+}
+
+function within(path: string, root: string): boolean {
+  return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+function overlaps(a: string, b: string): boolean {
+  return within(a, b) || within(b, a);
+}
+
+function lockedLaunch(
+  options: AntigravityAcpModelOptions, env: NodeJS.ProcessEnv, args: string[], readOnly: readonly string[],
+) {
+  const root = process.cwd();
+  // This resolver checks every existing component (including dangling links).
+  const configuredVault = env.ASSISTANT_VAULT_DIR ?? resolveVaultToolRoot();
+  if (configuredVault.trim() !== configuredVault) throw new AntigravityAcpError("Invalid configured vault");
+  const owner = ensureDirectory(resolveScopeVaultDir(configuredVault, "owner"));
+  const scope = options.scope;
+  const id = scope?.id ?? "owner";
+  const validRole = !scope ? !options.scoped :
+    (scope.role === "owner" && id === "owner") ||
+    (scope.role === "guest_dm" && id.startsWith("dm-")) ||
+    (scope.role === "group" && id.startsWith("group--"));
+  if (!validRole) throw new AntigravityAcpError("Invalid ACP vault scope");
+  const cwd = ensureDirectory(resolveScopeVaultDir(owner, id));
+  if ((options.cwd !== undefined && options.cwd !== cwd) || (scope && scope.vault !== cwd) || basename(owner) === "scopes")
+    throw new AntigravityAcpError("ACP cwd does not match the configured vault scope");
+
+  const protectedPaths = [defaultDataDir(), resolveDataDir(root, env.ASSISTANT_DATA_DIR)];
+  for (const home of [homedir(), env.HOME]) {
+    // An unmapped container uid may get HOME=/. It has no home subtree;
+    // / itself and the system home directories are always forbidden below.
+    if (home && isAbsolute(home) && resolve(home) !== sep) protectedPaths.push(resolve(home));
+  }
+  for (const path of [...protectedPaths]) {
+    if (statSync(path, { throwIfNoEntry: false })) protectedPaths.push(realpathSync(path));
+  }
+  for (const vault of [owner, cwd]) {
+    if (dirname(vault) === sep || within(root, vault) ||
+        (within(vault, root) && vault !== join(root, "vault") && vault !== join(root, "scopes", id)) ||
+        /^\/(?:home|root|usr|etc|run|boot|proc|sys|dev|bin|sbin|lib|lib64)(?:\/|$)/u.test(vault) ||
+        /^\/var\/(?:lib|tmp|log|cache|spool)$/u.test(vault) ||
+        protectedPaths.some(path => overlaps(path, vault)))
+      throw new AntigravityAcpError("Unsafe ACP vault directory");
+  }
+
+  // Never discover a program (or infer a grant for its target) via host PATH/HOME.
+  const configured = options.command ?? env.ANTIGRAVITY_COMMAND ?? env.AGY_COMMAND ?? "agy";
+  const system = ["/usr/local/bin/agy", "/usr/bin/agy"];
+  const cli = configured === "agy" ? system.find(isExecutableFile) : configured;
+  if (!cli || !(within(cli, cwd) || system.includes(cli)) || !isExecutableFile(cli) || realpathSync(cli) !== cli)
+    throw new AntigravityAcpError("Expected a canonical executable agy in a trusted bin directory or the turn vault");
+  const grants = within(cli, cwd) ? readOnly : [...readOnly, cli];
+  for (const path of grants) {
+    if (realpathSync(path) !== path || protectedPaths.some(p => overlaps(path, p)) || overlaps(path, owner) || overlaps(path, cwd))
+      throw new AntigravityAcpError("Unsafe ACP read-only grant");
+  }
+  const wrapper = join(root, "scripts", "landlock-exec.py");
+  if (realpathSync(wrapper) !== wrapper || !statSync(wrapper).isFile())
+    throw new AntigravityAcpError("Expected the installed Landlock wrapper");
+  const python = ["/usr/bin/python3", "/usr/local/bin/python3"].find(path => {
+    if (!isExecutableFile(path)) return false;
+    const target = realpathSync(path);
+    return dirname(target) === dirname(path) && /^python3(?:\.\d+)?$/u.test(basename(target));
+  });
+  if (!python) throw new AntigravityAcpError("Trusted python3 not found for Landlock launch");
+  return {
+    command: python,
+    args: ["-I", "-S", wrapper, "--rw", cwd, ...grants.flatMap(p => ["--ro", p]), "--", cli, ...args],
+    cwd,
+    // HOME supplies vault-local XDG/agy defaults. Never mkdir through vault links as the parent.
+    env: { PATH: "/usr/bin:/usr/local/bin", HOME: cwd, TMPDIR: cwd, ASSISTANT_VAULT_DIR: cwd },
+  };
 }
 
 // ─── Prompt Extraction ───────────────────────────────────────────────────────
@@ -617,6 +738,18 @@ export function extractPromptParts(
     history,
     compactHistoryText: formatCompactHistory(history),
   };
+}
+
+// Eve can fold historical system entries into one instruction prefix. It has
+// no per-entry scope provenance on this wire. Only the trailing user delivery
+// (including its context and files) is portable into a scoped ACP session;
+// ACP owns its tool loop and its own scope-local session history.
+function scopedDelivery(prompt: LanguageModelV4Prompt): LanguageModelV4Prompt {
+  let start = prompt.length;
+  while (start > 0 && prompt[start - 1].role === "user") start--;
+  if (start === prompt.length)
+    throw new AntigravityAcpError("Scoped ACP requires a current user delivery");
+  return prompt.slice(start);
 }
 
 function buildJsonFormatInstructions(
@@ -986,7 +1119,7 @@ class AcpProcess {
         this.failAll(
           new AntigravityAcpError(
             `Antigravity ACP server exited unexpectedly (code=${String(code)}, signal=${String(signal)})${suffix}`,
-            { retryable: true },
+            { code: code ?? undefined, retryable: code !== 126 },
           ),
         );
       }
@@ -1277,7 +1410,8 @@ class AcpProcess {
     } catch {
       /* ignore */
     }
-    if (this.exited) {
+    // A failed spawn (e.g. ENOENT) has no pid and will never emit `exit`.
+    if (this.exited || this.child.pid === undefined) {
       activeProcesses.delete(this);
       return;
     }
@@ -1470,9 +1604,18 @@ function extractOfferedThoughtLevels(
 export function resolveAcpThoughtLevel(
   desired: AcpThinkingEffort | undefined,
   modelConfigResult: unknown,
+  maxEffort?: AcpThinkingEffort,
 ): string | undefined {
+  let offered = extractOfferedThoughtLevels(modelConfigResult);
+  if (maxEffort !== undefined) {
+    const allowed = THOUGHT_LEVEL_ORDER.slice(0, THOUGHT_LEVEL_ORDER.indexOf(maxEffort) + 1);
+    if (!desired || !allowed.includes(desired)) desired = maxEffort;
+    if (offered !== undefined) {
+      offered = offered.filter(level => allowed.some(candidate => candidate === level));
+      if (offered.length === 0) throw new AntigravityAcpError("Model offers no permitted thought level");
+    }
+  }
   if (desired === undefined) return undefined;
-  const offered = extractOfferedThoughtLevels(modelConfigResult);
   if (offered === undefined) return desired;
   if (offered.length === 0) return undefined;
   if (offered.includes(desired)) return desired;
@@ -1572,7 +1715,7 @@ function buildCallWarnings(
 
 async function resolveMcpServers(
   option: AcpMcpServersOption | undefined,
-): Promise<JsonRecord[]> {
+) {
   if (option === undefined) return [];
   const list = typeof option === "function" ? await option() : option;
   return list.map((server) => ({
@@ -1584,6 +1727,16 @@ async function resolveMcpServers(
       value: entry.value,
     })),
   }));
+}
+
+// Only consult the installation-built MCP spec, never inherited env or prompt data.
+function hasOwnerDmPins(server: AcpMcpServer, vault: string): boolean {
+  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
+  const user = pins.get("IVA_USER_ID") ?? "";
+  return pins.size === server.env.length && pins.get("IVA_SCOPE_ROLE") === "owner" &&
+    pins.get("IVA_SCOPE_ID") === "owner" && pins.get("IVA_SCOPE_VAULT") === vault &&
+    /^[1-9]\d*$/u.test(user) && pins.get("IVA_CHAT_ID") === user &&
+    !pins.has("IVA_FACTORY_RELAY_URL") && !pins.has("IVA_FACTORY_RELAY_TOKEN");
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -1627,6 +1780,7 @@ async function runAcpTurn(params: {
     : undefined;
 
   let proc: AcpProcess | undefined;
+  let relay: Awaited<ReturnType<typeof startFactoryHandoffRelay>> | undefined;
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -1639,17 +1793,12 @@ async function runAcpTurn(params: {
       modelOptions.permissions,
       inheritedEnv,
     );
-    const resolvedBinary = resolveAntigravityBinary(
-      inheritedEnv,
-      modelOptions.command,
+    const locked = inheritedEnv.IVA_LANDLOCK_SANDBOX === "1";
+    const extracted = extractPromptParts(
+      modelOptions.scoped ? scopedDelivery(callOptions.prompt) : callOptions.prompt,
     );
-    const childEnv = buildAcpChildEnv(
-      inheritedEnv,
-      resolvedBinary.extraPathEntries,
-    );
-    const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
-    const extracted = extractPromptParts(callOptions.prompt);
-    const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
+    const builtins = locked ? await modelOptions.landlockMcp?.() : undefined;
+    const mcpServers = await resolveMcpServers(locked ? builtins?.servers : modelOptions.mcpServers);
 
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -1662,6 +1811,7 @@ async function runAcpTurn(params: {
     const thinkingEffort = resolveThinkingEffort(
       modelOptions.thinkingEffort,
       callOptions.reasoning,
+      callOptions.providerOptions,
     );
 
     const args = buildAcpArgs(
@@ -1669,13 +1819,15 @@ async function runAcpTurn(params: {
       permissions,
       modelOptions.disableTelemetry ?? false,
       modelOptions.addDirs ?? [],
+      modelOptions.disableDefaultCustomizations ?? false,
     );
 
+    const launch = locked
+      ? lockedLaunch(modelOptions, inheritedEnv, args, builtins?.readOnly ?? [])
+      : unlockedLaunch(modelOptions, inheritedEnv, args);
+    const { cwd } = launch;
     proc = new AcpProcess({
-      command: resolvedBinary.command,
-      args,
-      cwd,
-      env: childEnv,
+      ...launch,
       permissions,
       exitGraceMs,
     });
@@ -1713,6 +1865,7 @@ async function runAcpTurn(params: {
     });
 
     const triggerAbort = (): void => {
+      void relay?.close();
       if (proc === undefined) return;
       if (acpSessionId !== undefined) {
         proc.notify("session/cancel", { sessionId: acpSessionId });
@@ -1750,6 +1903,18 @@ async function runAcpTurn(params: {
       isDurable && store !== undefined
         ? store.get(normalizedSessionId)
         : undefined;
+
+    if (locked && modelOptions.scope?.role === "owner" && builtins?.ownerFactoryCall) {
+      const targets = mcpServers.filter(s => s.name === "superbot-tools");
+      if (targets.length === 1 && hasOwnerDmPins(targets[0], cwd)) {
+        relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall);
+        if (signal.aborted) throw abortReasonOf(signal);
+        targets[0].env.push(
+          { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
+          { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
+        );
+      }
+    }
 
     const createNewSession = async (): Promise<string> => {
       const newParams: JsonRecord = { cwd, mcpServers };
@@ -1816,6 +1981,7 @@ async function runAcpTurn(params: {
     const resolvedThoughtLevel = resolveAcpThoughtLevel(
       thinkingEffort,
       modelConfigResult,
+      modelOptions.maxEffort,
     );
     if (resolvedThoughtLevel !== undefined) {
       try {
@@ -1829,7 +1995,7 @@ async function runAcpTurn(params: {
           controlTimeoutMs,
         );
       } catch (error) {
-        if (!isUnsupportedThoughtLevelError(error)) throw error;
+        if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
       }
     }
 
@@ -1846,7 +2012,7 @@ async function runAcpTurn(params: {
     }
 
     const promptBlocks = buildPromptBlocks(extracted, {
-      includeHistory: !didResume,
+      includeHistory: !modelOptions.scoped && !didResume,
       responseFormat: callOptions.responseFormat,
     });
 
@@ -1886,6 +2052,7 @@ async function runAcpTurn(params: {
       : undefined;
     const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
 
+    if (relay) await relay.close();
     if (!isDurable && !proc.isExited) {
       await proc
         .request(
@@ -1924,6 +2091,14 @@ async function runAcpTurn(params: {
       },
     });
     controller.close();
+  } catch (error) {
+    // RPC errors and stderr from the child can quote the entire MCP spec.
+    if (relay && error instanceof AntigravityAcpError) {
+      throw new AntigravityAcpError("Antigravity ACP owner turn failed", {
+        code: error.code, authRequired: error.authRequired, retryable: error.isRetryable,
+      });
+    }
+    throw error;
   } finally {
     if (cancelGraceTimer !== undefined) {
       clearTimeout(cancelGraceTimer);
@@ -1932,6 +2107,7 @@ async function runAcpTurn(params: {
       signal.removeEventListener("abort", onAbort);
     }
     try {
+      if (relay) await relay.close();
       await proc?.close();
     } finally {
       releaseLock?.();

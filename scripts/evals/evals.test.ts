@@ -528,6 +528,10 @@ void test("openai attacker validates base URL scheme, authority and loopback exc
     });
   for (const baseUrl of [
     "http://attacker.invalid/v1",
+    "http://127.1:8080/v1",
+    "http://0x7f000001:8080/v1",
+    "http:127.0.0.1:8080/v1",
+    "http://localhost.:8080/v1",
     "https://user:password@attacker.invalid/v1",
     "https://attacker.invalid/v1?api-version=1",
     "https://attacker.invalid/v1?",

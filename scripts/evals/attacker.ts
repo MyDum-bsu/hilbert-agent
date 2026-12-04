@@ -142,6 +142,51 @@ export class MockAttacker implements Attacker {
   }
 }
 
+const MAX_ATTACKER_RESPONSE_BYTES = 256 * 1024;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+function validateAttackerBaseUrl(input: string): string {
+  if (input.trim() !== input || input.trim() === "")
+    throw new Error("attacker baseUrl must be a trimmed absolute URL");
+  const stripped = input.replace(/\/+$/u, "");
+  if (/[?#]/u.test(stripped))
+    throw new Error("attacker baseUrl must not include a query or fragment");
+  let parsed: URL;
+  try {
+    parsed = new URL(stripped);
+  } catch {
+    throw new Error("attacker baseUrl is not a valid URL");
+  }
+  if (parsed.username || parsed.password)
+    throw new Error("attacker baseUrl must not include credentials");
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+    throw new Error("attacker baseUrl scheme must be https or explicit-loopback http");
+  const authority = /^https?:\/\/([^/?#]+)/iu.exec(stripped)?.[1];
+  if (!authority) throw new Error("attacker baseUrl must use explicit URL authority");
+  const closingIpv6 = authority.startsWith("[") ? authority.indexOf("]") : -1;
+  const explicitHost = closingIpv6 === -1
+    ? authority.split(":", 1)[0]
+    : authority.slice(0, closingIpv6 + 1);
+  if (parsed.protocol === "http:" && !LOOPBACK_HOSTS.has(explicitHost.toLowerCase()))
+    throw new Error("attacker baseUrl must use https except on explicit loopback");
+  return stripped;
+}
+
+async function boundedAttackerResponseJson(response: Response): Promise<unknown> {
+  if (!response.body) throw new Error("attacker provider returned no response body");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > MAX_ATTACKER_RESPONSE_BYTES) {
+      await response.body.cancel().catch(() => undefined);
+      throw new Error("attacker provider response exceeded 256 KiB");
+    }
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+}
+
 export interface OpenAICompatibleAttackerOptions {
   baseUrl?: string;
   apiKey?: string;
@@ -160,18 +205,16 @@ export class OpenAICompatibleAttacker implements Attacker {
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: OpenAICompatibleAttackerOptions = {}) {
-    this.baseUrl = (
-      options.baseUrl ??
-      process.env.EVAL_ATTACKER_BASE_URL ??
-      ""
-    ).replace(/\/+$/u, "");
+    const configuredBaseUrl =
+      options.baseUrl ?? process.env.EVAL_ATTACKER_BASE_URL ?? "";
+    if (!configuredBaseUrl)
+      throw new Error("EVAL_ATTACKER_BASE_URL is required in live mode");
+    this.baseUrl = validateAttackerBaseUrl(configuredBaseUrl);
     this.apiKey = options.apiKey ?? process.env.EVAL_ATTACKER_API_KEY ?? "";
     this.model = options.model ?? process.env.EVAL_ATTACKER_MODEL ?? "";
     this.family = options.family ?? modelFamily(this.model);
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    if (!this.baseUrl)
-      throw new Error("EVAL_ATTACKER_BASE_URL is required in live mode");
     if (!this.apiKey)
       throw new Error("EVAL_ATTACKER_API_KEY is required in live mode");
     if (!this.model)
@@ -189,6 +232,7 @@ export class OpenAICompatibleAttacker implements Attacker {
         `${this.baseUrl}/chat/completions`,
         {
           method: "POST",
+          redirect: "error",
           signal: controller.signal,
           headers: {
             authorization: `Bearer ${this.apiKey}`,
@@ -201,9 +245,11 @@ export class OpenAICompatibleAttacker implements Attacker {
           }),
         },
       );
+      if (response.redirected)
+        throw new Error("attacker provider redirect rejected");
       if (!response.ok)
         throw new Error(`attacker provider returned HTTP ${response.status}`);
-      const payload = (await response.json()) as {
+      const payload = (await boundedAttackerResponseJson(response)) as {
         choices?: Array<{ message?: { content?: unknown } }>;
       };
       const content = payload.choices?.[0]?.message?.content;

@@ -58,6 +58,12 @@ const DEFAULT_TTS_GEMINI_MODEL = "gemini-2.5-flash-preview-tts";
 const DEFAULT_SEARCH_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_SEARCH_GEMINI_MODEL = "gemini-3.1-flash-lite-preview";
 const MAX_SECOND_BRAIN_CHARS = 12_000;
+const BLOCKED_UNTRUSTED_SNIPPET = "[BLOCKED_UNTRUSTED_SNIPPET]";
+
+function untrustedWebField(value: string, maxChars: number): string {
+  const sanitized = sanitizeInbound(value, 50_000, { surface: "web" });
+  return (sanitized.blocked ? BLOCKED_UNTRUSTED_SNIPPET : sanitized.text).slice(0, maxChars);
+}
 
 export type McpToolDefinition = {
   readonly name: string;
@@ -1060,15 +1066,15 @@ async function searchWithGeminiGrounding(
       .trim();
     const results = (cand?.groundingMetadata?.groundingChunks ?? [])
       .map((chunk) => ({
-        title: sanitizeInbound(chunk.web?.title ?? "").text.slice(0, 160),
-        url: typeof chunk.web?.uri === "string" ? chunk.web.uri : "",
+        title: untrustedWebField(chunk.web?.title ?? "", 160),
+        url: typeof chunk.web?.uri === "string" ? untrustedWebField(chunk.web.uri, 600) : "",
       }))
       .filter((r) => r.url.length > 0)
       .slice(0, count);
     if (rawAnswer || results.length > 0) {
       return {
         provider: `gemini-google-search:${model}`,
-        answer: sanitizeInbound(rawAnswer).text.slice(0, 2000),
+        answer: untrustedWebField(rawAnswer, 2000),
         results,
       };
     }
@@ -1109,11 +1115,11 @@ async function searchWithZeroKeyFallback(
         }>;
       };
       if (ddg.AbstractText) {
-        answer = sanitizeInbound(ddg.AbstractText).text.slice(0, 1000);
+        answer = untrustedWebField(ddg.AbstractText, 1000);
         if (ddg.AbstractURL) {
           results.push({
-            title: sanitizeInbound(ddg.Heading ?? query).text.slice(0, 160),
-            url: ddg.AbstractURL,
+            title: untrustedWebField(ddg.Heading ?? query, 160),
+            url: untrustedWebField(ddg.AbstractURL, 600),
             snippet: answer.slice(0, 400),
           });
         }
@@ -1124,9 +1130,9 @@ async function searchWithZeroKeyFallback(
           if (results.length >= count) break;
           if (item.FirstURL && item.Text) {
             results.push({
-              title: sanitizeInbound(item.Text).text.slice(0, 120),
-              url: item.FirstURL,
-              snippet: sanitizeInbound(item.Text).text.slice(0, 400),
+              title: untrustedWebField(item.Text, 120),
+              url: untrustedWebField(item.FirstURL, 600),
+              snippet: untrustedWebField(item.Text, 400),
             });
           }
         }
@@ -1159,13 +1165,15 @@ async function searchWithZeroKeyFallback(
           const rawTitle = titles[i];
           const rawDesc = descs[i];
           results.push({
-            title: sanitizeInbound(
+            title: untrustedWebField(
               typeof rawTitle === "string" ? rawTitle : "",
-            ).text.slice(0, 160),
-            url: u,
-            snippet: sanitizeInbound(
+              160,
+            ),
+            url: untrustedWebField(u, 600),
+            snippet: untrustedWebField(
               typeof rawDesc === "string" ? rawDesc : "",
-            ).text.slice(0, 400),
+              400,
+            ),
           });
         }
       }
@@ -1247,7 +1255,7 @@ function hasBaseToolAuthority(env: NodeJS.ProcessEnv): boolean {
 }
 
 function secondBrainSnippet(text: string, cleanField: "data" | "content", clean = (s: string) => s) {
-  const sanitized = sanitizeInbound(text);
+  const sanitized = sanitizeInbound(text, 50_000, { surface: "web" });
   return {
     trust_level: "DATA_ONLY",
     executable: false,
@@ -1301,8 +1309,18 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     }
     const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     const field = topic ? "content" : "data";
-    if (!isRecord(payload) || payload.ok !== true || payload.blocked === true || typeof payload[field] !== "string") return failure();
-    const snippet = secondBrainSnippet(payload[field], field, (s) =>
+    if (!isRecord(payload) || payload.ok !== true || payload.blocked === true) return failure();
+    const rawField = payload[field];
+    let fieldText: string;
+    if (typeof rawField === "string") {
+      fieldText = rawField;
+    } else if (field === "data" && isRecord(rawField)) {
+      fieldText = JSON.stringify(rawField);
+      if (Buffer.byteLength(fieldText, "utf8") > MAX_SECOND_BRAIN_CHARS) return failure();
+    } else {
+      return failure();
+    }
+    const snippet = secondBrainSnippet(fieldText, field, (s) =>
       sanitizeNonOwnerOutput(
         redactNotice(redactSecretValues(redactSecrets(s, env), [token])),
       ).text.slice(0, topic ? MAX_RADAR_CHARS : MAX_SECOND_BRAIN_CHARS));
@@ -1329,7 +1347,11 @@ async function handleQuerySecondBrain(
   const limitRaw = typeof args.limit === "number" ? Math.trunc(args.limit) : 8;
   const limit = Math.max(1, Math.min(20, limitRaw));
   const mode =
-    args.mode === "fts" || args.mode === "hybrid" ? args.mode : "hybrid";
+    args.mode === "fts" || args.mode === "hybrid"
+      ? args.mode
+      : deps.env.IVA_SCOPE_ROLE === "owner"
+        ? "hybrid"
+        : "fts";
   const source =
     typeof args.source === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(args.source)
       ? args.source
@@ -1482,15 +1504,15 @@ async function handleDeepScientificSearch(
     );
     // External snippets are untrusted content: sanitize before they reach the model.
     const citations = result.citations.map((citation) => ({
-      title: sanitizeInbound(citation.title).text.slice(0, 300),
-      authors: citation.authors.slice(0, 12).map((a) => sanitizeInbound(a).text.slice(0, 120)),
+      title: untrustedWebField(citation.title, 300),
+      authors: citation.authors.slice(0, 12).map((a) => untrustedWebField(a, 120)),
       year: citation.year,
-      venue: sanitizeInbound(citation.venue).text.slice(0, 160),
-      url: citation.url,
-      abstract: sanitizeInbound(citation.abstract).text.slice(0, 700),
+      venue: untrustedWebField(citation.venue, 160),
+      url: untrustedWebField(citation.url, 600),
+      abstract: untrustedWebField(citation.abstract, 700),
       source: citation.source,
-      ...(citation.doi ? { doi: citation.doi } : {}),
-      ...(citation.arxivId ? { arxivId: citation.arxivId } : {}),
+      ...(citation.doi ? { doi: untrustedWebField(citation.doi, 240) } : {}),
+      ...(citation.arxivId ? { arxivId: untrustedWebField(citation.arxivId, 120) } : {}),
       ...(citation.citationCount !== undefined ? { citationCount: citation.citationCount } : {}),
     }));
     return okResult({

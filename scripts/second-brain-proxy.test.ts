@@ -205,7 +205,7 @@ await test("Second Brain proxy HTTP contract", async (t) => {
     const f = fixture(t);
     writeFileSync(f.bin, `#!${process.execPath}
 const argv = process.argv.slice(2);
-require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(argv) + '\n');
+require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(argv) + '\\n');
 if (argv.includes('hybrid')) process.exit(42);
 console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.env.PATH}]}));
 `);
@@ -226,14 +226,21 @@ console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.e
   await t.test("query concurrency is capped at four children with a fail-closed 429", async (t) => {
     const f = fixture(t);
     writeFileSync(f.bin, `#!${process.execPath}
-require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(process.argv.slice(2)) + '\n');
-setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]})), 150);
+require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(process.argv.slice(2)) + '\\n');
+setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]})), 700);
 `);
     const port = await start(t, f);
     assert.ok(port);
-    const replies = await Promise.all(Array.from({ length: 5 }, (_, index) =>
+    const firstFour = Array.from({ length: 4 }, (_, index) =>
       http(port, "POST", "/query", guest, undefined, { query: `slow ${index}` }),
-    ));
+    );
+    const startedDeadline = Date.now() + 2_000;
+    while (f.calls().length < 4 && Date.now() < startedDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(f.calls().length, 4, "four search children must be active before the fifth request");
+    const limited = await http(port, "POST", "/query", guest, undefined, { query: "slow saturated" });
+    const replies = [...await Promise.all(firstFour), limited];
     const statuses = replies.map((reply) => reply.status).sort((a, b) => a - b);
     assert.deepEqual(statuses, [200, 200, 200, 200, 429]);
     const saturated = replies.find((reply) => reply.status === 429);

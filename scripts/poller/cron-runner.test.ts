@@ -380,7 +380,7 @@ test("guest brain_posts_digest parses structured multi-hit proxy JSON and saniti
         ok: true,
         trust_level: "DATA_ONLY",
         executable: false,
-        data: nested ? { count: nestedHits.length, hits: nestedHits } : { count: 0, hits: [] },
+        data: nested ? { count: nestedHits.length, hits: nestedHits } : { count: 0 },
         hits: nested ? [] : topLevelHits,
       }));
     });

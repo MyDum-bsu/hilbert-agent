@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns test registration; async doubles preserve the I/O boundary. */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import { tempDir } from "../fixtures/temp-dir.ts";
@@ -243,6 +244,104 @@ test("group scope vaults are never scanned — zero automated group pushes", asy
   const result = await runner.runDueCronsOnce(h.deps);
   assert.equal(result.delivered, 0);
   assert.equal(h.deliveries.length, 0);
+});
+
+test("scientific_radar queries only arXiv and OpenAlex", async () => {
+  const requested: string[] = [];
+  const baseFetch = scienceFetch();
+  const trackingFetch = (async (input: unknown, init?: RequestInit) => {
+    requested.push(String(input));
+    return baseFetch(input as never, init);
+  }) as typeof fetch;
+  const h = harness({ now: JUST_AFTER_SLOT });
+  await plantCron(h.ownerVault, "owner", {});
+  const result = await runner.runDueCronsOnce({ ...h.deps, fetchImpl: trackingFetch });
+  assert.equal(result.delivered, 1);
+  assert.ok(requested.some((url) => url.startsWith("https://export.arxiv.org/api/query")));
+  assert.ok(requested.some((url) => url.startsWith("https://api.openalex.org/works")));
+  assert.deepEqual(
+    requested.filter((url) =>
+      !url.startsWith("https://export.arxiv.org/api/query") &&
+      !url.startsWith("https://api.openalex.org/works")),
+    [],
+  );
+});
+
+test("guest brain_posts_digest uses only the public proxy and redacts output", async (t) => {
+  const dir = tempDir("cron-brain-proxy-");
+  mkdirSync(dir, { recursive: true });
+  const token = "guest-proxy-token-123456";
+  const tokenFile = join(dir, "proxy.token");
+  const marker = join(dir, "local-bin-invoked");
+  const bin = join(dir, "tg-vault");
+  writeFileSync(tokenFile, `${token}
+`, { mode: 0o600 });
+  writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(marker)}, "yes");
+console.log("private owner memory");
+`,
+    { mode: 0o755 },
+  );
+  chmodSync(bin, 0o755);
+  const requests: Array<{ authorization?: string; body: string }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      requests.push({ authorization: req.headers.authorization, body: Buffer.concat(chunks).toString("utf8") });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        ok: true,
+        trust_level: "DATA_ONLY",
+        executable: false,
+        data: `Public transformer note\nMOC.md cloud-worker ${token}\nhttps://t.me/c/1/2 transformer circuits`,
+      }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("no proxy address");
+  const items = await runner.defaultBrainSearch("transformer circuits", 4, {
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_BIN: bin,
+    SECOND_BRAIN_PROXY_URL: `http://127.0.0.1:${address.port}`,
+    SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+  }, "guest_dm");
+  assert.equal(existsSync(marker), false, "guest search must never invoke the owner-local binary");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].authorization, `Bearer ${token}`);
+  assert.deepEqual(JSON.parse(requests[0].body), {
+    query: "transformer circuits",
+    limit: 4,
+    mode: "fts",
+    kind: "post",
+  });
+  const rendered = JSON.stringify(items);
+  assert.ok(rendered.includes("Public transformer note"));
+  assert.ok(!rendered.includes("private owner memory"));
+  assert.ok(!rendered.includes(token));
+  assert.ok(!rendered.includes("MOC.md"));
+  assert.ok(!rendered.includes("cloud-worker"));
+});
+
+test("brain_posts_digest rejects flag-like and control-character queries", async () => {
+  for (const query of ["--kind idea", "bad\u0007query", "bad\u007fquery"]) {
+    await assert.rejects(
+      runner.defaultBrainSearch(query, 4, { ENABLE_SECOND_BRAIN: "1" }, "guest_dm"),
+      /query|control|flag/iu,
+    );
+    await assert.rejects(
+      cronsLib!.addCron(tempDir("crons-invalid-query-"), "owner", {
+        kind: "brain_posts_digest",
+        query,
+        schedule: { type: "daily", time: "09:30" },
+      }),
+      /query|control|flag/iu,
+    );
+  }
 });
 
 test("brain_posts_digest delivers matching public posts only", async () => {

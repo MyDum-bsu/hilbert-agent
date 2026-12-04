@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, unlink, writeFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { MAX_HANDOFF_ENVELOPE_BYTES } from "./factory-handoff-relay.ts";
 import { writeFileAtomic } from "./fs-atomic.ts";
+import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
+import { scanOutbound } from "./security-gate.ts";
 
 const TTL = 15 * 60_000;
 const MAX_RECORDS = 256;
@@ -31,6 +33,7 @@ const recordSchema = z.strictObject({
   draft: draftSchema,
   expiresAt: z.int().positive(),
   state: z.enum(["pending", "confirmed", "canceled", "expired"]),
+  payloadSha256: z.string().regex(/^[0-9a-f]{64}$/u),
   preview: previewSchema.optional(),
 });
 const storeSchema = z.array(recordSchema).max(MAX_RECORDS);
@@ -40,6 +43,48 @@ type State = Row["state"];
 type Decision = "confirmed" | "canceled";
 type Preview = z.infer<typeof previewSchema>;
 export type Handoff<S extends State> = Omit<Row, "state"> & { state: S };
+
+export function redactFactoryHandoffText(value: string): string {
+  return scanOutbound(scanAndRedactInboundSecrets(value).redactedText).text;
+}
+
+function redactDraft(draft: Draft): Draft {
+  return {
+    target_topic: redactFactoryHandoffText(draft.target_topic),
+    kind: draft.kind,
+    title: redactFactoryHandoffText(draft.title),
+    summary: redactFactoryHandoffText(draft.summary),
+    body: redactFactoryHandoffText(draft.body),
+    ...(draft.source_refs === undefined
+      ? {}
+      : { source_refs: draft.source_refs.map(redactFactoryHandoffText) }),
+  };
+}
+
+function canonicalDeliveryPayload(draft: Draft, token: string): string {
+  return JSON.stringify({
+    target_topic: draft.target_topic,
+    kind: draft.kind,
+    title: draft.title,
+    summary: draft.summary,
+    body: draft.body,
+    ...(draft.source_refs === undefined
+      ? {}
+      : { source_refs: draft.source_refs }),
+    owner_confirmed: true,
+    idempotency_key: token,
+  });
+}
+
+function deliveryPayloadSha256(draft: Draft, token: string): string {
+  return createHash("sha256")
+    .update(canonicalDeliveryPayload(draft, token), "utf8")
+    .digest("hex");
+}
+
+function payloadBound(row: Pick<Row, "draft" | "token" | "payloadSha256">): boolean {
+  return row.payloadSha256 === deliveryPayloadSha256(row.draft, row.token);
+}
 
 function storeFailure(): never {
   // Filesystem and parser diagnostics may contain private paths or draft text.
@@ -90,6 +135,84 @@ async function load(file: string): Promise<Row[]> {
   }
 }
 
+type LockHolder = {
+  readonly raw: string;
+  readonly pid: number;
+};
+
+async function readLockHolder(lock: string): Promise<LockHolder | undefined> {
+  let handle;
+  try {
+    handle = await open(
+      lock,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size < 1 || stat.size > 1024) return undefined;
+    const bytes = Buffer.alloc(stat.size);
+    let size = 0;
+    while (size < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size !== stat.size) return undefined;
+    const raw = bytes.toString("utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      return undefined;
+    const pid = (parsed as { pid?: unknown }).pid;
+    if (!Number.isSafeInteger(pid) || (pid as number) < 1) return undefined;
+    return { raw, pid: pid as number };
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+function lockHolderIsDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+async function acquireStoreLock(lock: string): Promise<void> {
+  const metadata = `${JSON.stringify({
+    pid: process.pid,
+    createdAt: new Date().toISOString(),
+  })}\n`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await writeFile(lock, metadata, { flag: "wx", mode: 0o600 });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") storeFailure();
+    }
+    const holder = await readLockHolder(lock);
+    if (holder !== undefined && lockHolderIsDead(holder.pid)) {
+      const unchanged = await readLockHolder(lock);
+      if (unchanged?.raw === holder.raw) {
+        try {
+          await unlink(lock);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") storeFailure();
+        }
+        continue;
+      }
+    }
+    throw new Error("Handoff store busy");
+  }
+  throw new Error("Handoff store busy");
+}
+
 // The decision, its preview check, expiry, and publication share one lock.
 async function update<S extends State>(
   dir: string,
@@ -97,16 +220,11 @@ async function update<S extends State>(
   change: (row: Row | undefined, now: number) => Handoff<S> | undefined,
 ): Promise<Handoff<S>> {
   const file = join(dir, "pending-handoffs.json");
-  // Never reclaim by age: a paused process can resume with an old snapshot.
-  // After a crash, stop all writers before manually clearing the orphan lock.
+  // Empty and legacy locks are never reclaimed by age. Only metadata whose
+  // recorded holder PID is provably dead may be removed below.
   const lock = `${file}.lock`;
   await mkdir(dir, { recursive: true, mode: 0o700 }).catch(storeFailure);
-  await writeFile(lock, "", { flag: "wx", mode: 0o600 }).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === "EEXIST") throw new Error("Handoff store busy");
-      storeFailure();
-    },
-  );
+  await acquireStoreLock(lock);
   try {
     const stored = await load(file).catch(storeFailure);
     const now = Date.now();
@@ -141,20 +259,25 @@ export async function stageHandoff(
   dir: string,
   input: unknown,
 ): Promise<Handoff<"pending">> {
-  const draft = draftSchema.safeParse(input);
-  if (!draft.success) throw new Error("Invalid handoff draft");
-  const envelope = JSON.stringify({ name: "prepare_factory_handoff", arguments: draft.data });
+  const parsed = draftSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Invalid handoff draft");
+  const redacted = draftSchema.safeParse(redactDraft(parsed.data));
+  if (!redacted.success) throw new Error("Invalid handoff draft");
+  const draft = redacted.data;
+  const envelope = JSON.stringify({ name: "prepare_factory_handoff", arguments: draft });
   if (Buffer.byteLength(envelope) > MAX_HANDOFF_ENVELOPE_BYTES)
     throw new Error("Invalid handoff draft");
   const token = `hf_${randomBytes(16).toString("hex")}`;
+  const payloadSha256 = deliveryPayloadSha256(draft, token);
   return update(dir, token, (row, now) =>
     row
       ? undefined
       : {
           token,
-          draft: draft.data,
+          draft,
           state: "pending",
           expiresAt: now + TTL,
+          payloadSha256,
         },
   );
 }
@@ -191,7 +314,8 @@ export async function transitionHandoff<S extends Decision>(
     expectedPreview === undefined ? undefined : parsePreview(expectedPreview);
   return update(dir, token, (row) => {
     if (row?.state !== "pending") return undefined;
-    if (next === "confirmed" && !expected) return undefined;
+    if (next === "confirmed" && (!expected || !payloadBound(row)))
+      return undefined;
     if (
       expected &&
       (row.preview?.chatId !== expected.chatId ||
@@ -309,16 +433,17 @@ export async function deliverConfirmedHandoff(
   fetchImpl?: typeof fetch,
 ) {
   const parsed = recordSchema.safeParse(record);
-  if (!parsed.success || parsed.data.state !== "confirmed" || !parsed.data.preview)
+  if (
+    !parsed.success ||
+    parsed.data.state !== "confirmed" ||
+    !parsed.data.preview ||
+    !payloadBound(parsed.data)
+  )
     throw new Error("Confirmed handoff required");
   return request(
     env,
     fetchImpl,
-    JSON.stringify({
-      ...parsed.data.draft,
-      owner_confirmed: true,
-      idempotency_key: parsed.data.token,
-    }),
+    canonicalDeliveryPayload(parsed.data.draft, parsed.data.token),
   );
 }
 

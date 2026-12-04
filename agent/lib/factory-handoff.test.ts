@@ -110,6 +110,7 @@ void test("factory handoff store and loopback client", async (t) => {
           draft: input,
           state: "pending",
           expiresAt: Date.now() + 15 * 60_000,
+          payloadSha256: pending.payloadSha256,
         });
         assert.equal((await stat(file)).mode & 0o7777, 0o600);
         await bindCard(dir, pending.token);
@@ -192,6 +193,37 @@ void test("factory handoff store and loopback client", async (t) => {
     const pending = await api.stageHandoff(dir, draft);
     assert.equal(pending.state, "pending");
     assert.ok(!existsSync(lock));
+  });
+
+  await t.test("a live holder PID is never reclaimed, however old the lock is", async (t) => {
+    const dir = await tempDir(t);
+    const lock = join(dir, "pending-handoffs.json.lock");
+    await writeFile(lock, JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+    await utimes(lock, new Date(0), new Date(0));
+    await assert.rejects(() => api.stageHandoff(dir, draft), /busy/);
+    assert.ok(existsSync(lock));
+  });
+
+  await t.test("a payload SHA-256 mismatch blocks both confirmation and delivery", async (t) => {
+    const dir = await tempDir(t);
+    const pending = await api.stageHandoff(dir, draft);
+    await bindCard(dir, pending.token);
+    const file = join(dir, "pending-handoffs.json");
+    const rows = JSON.parse(await readFile(file, "utf8")) as Array<Record<string, unknown>>;
+    (rows[0].draft as Record<string, unknown>).body = "tampered body";
+    await writeFile(file, JSON.stringify(rows));
+    await assert.rejects(() =>
+      api.transitionHandoff(dir, pending.token, "confirmed", preview),
+    );
+    const network = t.mock.fn(() => Promise.resolve(Response.json({ ok: true })));
+    const forged = {
+      ...pending,
+      state: "confirmed",
+      preview,
+      draft: { ...pending.draft, body: "delivery was tampered" },
+    } as Handoff<"confirmed">;
+    await assert.rejects(() => api.deliverConfirmedHandoff(forged, {}, network));
+    assert.equal(network.mock.callCount(), 0);
   });
 
   await t.test(

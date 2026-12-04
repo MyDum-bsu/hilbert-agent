@@ -62,7 +62,7 @@ import {
   type TelegramMessageTextReading,
 } from "./telegram-rich-message.ts";
 
-import { deliveryStamp } from "./scoped-prompt.ts";
+import { clearScopedTurnCache, deliveryStamp } from "./scoped-prompt.ts";
 
 // Один rich_message обрабатывает не больше обычного Telegram-альбома.
 // Это ограничивает последовательные скачивания и вызовы зрения одним ходом.
@@ -916,6 +916,7 @@ export async function runTelegramInbound(
       vaultDir,
       confirmed: forgetMeCmd.confirmed,
     });
+    if (erased.status === "erased") clearScopedTurnCache(vaultDir);
     try {
       await effects.sendMessage(erased.notice);
     } catch (error) {

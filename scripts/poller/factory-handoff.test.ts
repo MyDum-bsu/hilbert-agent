@@ -161,6 +161,28 @@ for (const chat of [undefined, { type: "private" }, { id: 77, type: "private" },
   });
 }
 
+
+void test("preview body excerpt is bounded and secret-shaped draft text never reaches the card", async () => {
+  const secret = ["s", "k-", "previewsecret", "1234567890", "abcdef"].join("");
+  const longBody = `${"body-prefix ".repeat(30)}${secret}${" body-suffix".repeat(30)}`;
+  const record = await stageHandoff(dataDir, { ...draft, body: longBody, summary: `summary ${secret}` });
+  const requests: Request[] = [];
+  await sendFactoryHandoffPreview(dataDir, record, {
+    env: process.env,
+    ownerChatId: String(owner),
+    fetchImpl: (input, init) => {
+      requests.push(new Request(input, init));
+      return Promise.resolve(Response.json({ ok: true, result: receipt }));
+    },
+  });
+  const card = await requests[0].json() as Body;
+  assert.ok(card.text && card.text.length < 1000);
+  assert.ok(!card.text.includes(secret));
+  assert.match(card.text, /^Body: /mu);
+  assert.match(card.text, new RegExp(`^SHA-256: ${record.payloadSha256}$`, "mu"));
+  assert.ok(!card.text.includes("body-suffix body-suffix body-suffix"));
+});
+
 void test("prepare issues the pinned owner's preview without factory delivery", async t => {
   await wire(t).prepare();
 });

@@ -20,6 +20,7 @@ const SAFE_USERNAME_RE = /^[A-Za-z0-9_]{1,32}$/u;
 const DAILY_HEADER_RE = /^## ((?:[01]\d|2[0-3]):[0-5]\d)\s+(.+)$/u;
 
 const IDENTIFIED_GROUP_TAG_RE = /^\[group:[^[\]\r\n]+#(\d{1,20})\]$/u;
+const OBSERVATION_GENERATION_RE = /^observations\.jsonl(?:\.\d+)?$/u;
 
 export type ForgetMeCommand = {
   readonly confirmed: boolean;
@@ -59,6 +60,7 @@ export type EraseUserMemoryResult =
       readonly removedPeopleFiles: readonly string[];
       readonly scrubbedDailyFiles: readonly string[];
       readonly scrubbedDailyEntries: number;
+      readonly removedObservationFiles: number;
       readonly notice: string;
     };
 
@@ -236,6 +238,29 @@ function scrubDays(dailyDir: string, dirFd: number, safeUserId: string) {
   return { files: scrubbedFiles, entries: totalEntries };
 }
 
+function removeObservationGenerations(vaultDir: string): number {
+  try {
+    return withDirectory(vaultDir, (dir, fd) => {
+      let removed = 0;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!OBSERVATION_GENERATION_RE.test(entry.name) || entry.isDirectory())
+          continue;
+        try {
+          unlinkSync(join(dir, entry.name));
+          removed += 1;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      if (removed > 0) fsyncSync(fd);
+      return removed;
+    });
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return 0;
+    throw error;
+  }
+}
+
 /**
  * Erases a user's own entries from the active Vault while preserving all other
  * users' data and protecting the owner's personal vault behind explicit confirmation.
@@ -277,11 +302,13 @@ export function eraseUserMemory(
       )
     : [];
   const daily = scrubDailyDirectory(vaultDir, safeUserId);
+  const removedObservationFiles = removeObservationGenerations(vaultDir);
 
   const anythingRemoved =
     removedUserDir ||
     removedPeopleFiles.length > 0 ||
-    daily.entries > 0;
+    daily.entries > 0 ||
+    removedObservationFiles > 0;
 
   const summaryParts: string[] = [];
   if (removedUserDir) {
@@ -303,6 +330,14 @@ export function eraseUserMemory(
       ),
     );
   }
+  if (removedObservationFiles > 0) {
+    summaryParts.push(
+      tr(
+        `working memory files: ${removedObservationFiles}`,
+        `файлов рабочей памяти: ${removedObservationFiles}`,
+      ),
+    );
+  }
 
   const notice = anythingRemoved
     ? tr(
@@ -320,6 +355,7 @@ export function eraseUserMemory(
     removedPeopleFiles,
     scrubbedDailyFiles: daily.files,
     scrubbedDailyEntries: daily.entries,
+    removedObservationFiles,
     notice,
   };
 }

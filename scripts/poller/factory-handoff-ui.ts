@@ -1,6 +1,7 @@
 import {
   bindHandoffPreview,
   deliverConfirmedHandoff,
+  redactFactoryHandoffText,
   transitionHandoff,
   type Handoff,
 } from "#lib/factory-handoff.ts";
@@ -48,6 +49,8 @@ export async function sendFactoryHandoffPreview(
       `Kind: ${draft.kind}`,
       `Title: ${field(draft.title, 180)}`,
       `Summary: ${field(draft.summary, 420)}`,
+      `Body: ${field(redactFactoryHandoffText(draft.body), 80)}`,
+      `SHA-256: ${record.payloadSha256}`,
     ].join("\n"),
     link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: [[

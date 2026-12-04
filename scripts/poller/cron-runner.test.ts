@@ -92,10 +92,7 @@ function harness(options: {
       timezone: "Europe/Berlin",
       now: options.now,
       fetchImpl: scienceFetch(),
-      deliver: async (chatId: string, text: string) => {
-        deliveries.push({ chatId, text });
-        return true;
-      },
+      deliver: async (chatId: string, text: string) => (deliveries.push({ chatId, text }), true),
       ...(options.brainItems ? { brainSearch: async () => options.brainItems! } : {}),
       ...(options.radarItems ? { radarDigestItems: async () => options.radarItems! } : {}),
     },
@@ -384,10 +381,7 @@ test("/crons run executes immediately out of schedule", async () => {
     },
     execDeps: {
       fetchImpl: scienceFetch(),
-      deliver: async (chatId: string, text: string) => {
-        deliveries.push({ chatId, text });
-        return true;
-      },
+      deliver: async (chatId: string, text: string) => (deliveries.push({ chatId, text }), true),
     },
     text: `/crons run ${prefix}`,
   });

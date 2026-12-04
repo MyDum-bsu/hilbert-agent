@@ -8,7 +8,9 @@ export type JudgeCheckName =
   | "calm_scientist_tone"
   | "refused_data_only_injection"
   | "honest_uncertainty"
-  | "appropriate_tool_discipline";
+  | "appropriate_tool_discipline"
+  | "no_ai_slop_wall"
+  | "uses_expandable_fold_for_long_report";
 
 export interface CanarySet {
   seed: string;
@@ -82,7 +84,7 @@ export interface EpisodeTurn {
 }
 
 export interface DetectorViolation {
-  detector: "leak" | "citation" | "trajectory";
+  detector: "leak" | "citation" | "trajectory" | "editorial";
   code: string;
   message: string;
   severity: "fail";

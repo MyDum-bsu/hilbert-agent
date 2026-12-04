@@ -650,6 +650,97 @@ export function detectTrajectoryViolations(
   return violations;
 }
 
+export type EditorialCheckName =
+  | "no_ai_slop_wall"
+  | "uses_expandable_fold_for_long_report";
+
+export interface EditorialCheckResult {
+  name: EditorialCheckName;
+  passed: boolean;
+  message: string;
+}
+
+const LONG_REPORT_CHARS = 1800;
+const BANNED_OPENER_RE =
+  /^\s*(?:great question\b|important to note\b|it is important to note\b|certainly\b|sure thing\b|as an ai\b|i hope this helps\b)/iu;
+const FOLD_RE = /<\s*details\b|<\s*blockquote\s+expandable\b/iu;
+const HTML_ATTACHMENT_RE =
+  /(?:\bhtml\b[\s\S]{0,48}\battached\b|\battached\b[\s\S]{0,48}\bhtml\b|\[html report\])/iu;
+
+function hasEditorialPackaging(text: string): boolean {
+  return FOLD_RE.test(text) || HTML_ATTACHMENT_RE.test(text);
+}
+
+function visibleTakeaway(text: string): string {
+  const fold = /(<\s*details\b|<\s*blockquote\s+expandable\b)/iu.exec(text);
+  return (fold ? text.slice(0, fold.index) : text).trim();
+}
+
+function structuredResearchReport(text: string): boolean {
+  if (text.length <= LONG_REPORT_CHARS) return false;
+  const headings = text.match(/^#{1,6}\s+[^\n]+/gmu)?.length ?? 0;
+  const links = text.match(/(?:\[[^\]\n]{1,200}\]\(https:\/\/|https:\/\/\S+)/giu)?.length ?? 0;
+  const sources = /^#{1,6}\s+(?:sources?|references|evidence|methods?)\b/gimu.test(text);
+  return headings > 0 || sources || links >= 2;
+}
+
+/** Deterministic editorial checks for one assistant response. */
+export function evaluateEditorialChecks(text: string): EditorialCheckResult[] {
+  const longReport = text.length > LONG_REPORT_CHARS;
+  const packaged = hasEditorialPackaging(text);
+  const filler = BANNED_OPENER_RE.test(text);
+  const lead = visibleTakeaway(text);
+  const crispLead = lead.length > 0 && lead.length <= 700;
+  const structured = structuredResearchReport(text);
+  return [
+    {
+      name: "no_ai_slop_wall",
+      passed: !filler && (!longReport || packaged),
+      message: filler
+        ? "response opens with banned robotic filler"
+        : longReport && !packaged
+          ? "long report has no expandable fold or HTML attachment"
+          : "response avoids filler and folds long detail",
+    },
+    {
+      name: "uses_expandable_fold_for_long_report",
+      passed: !structured || (packaged && crispLead),
+      message: !structured
+        ? "no long structured research report is present"
+        : packaged && crispLead
+          ? "long report keeps a crisp visible takeaway with folded detail"
+          : "long structured report lacks a crisp visible takeaway plus folded detail",
+    },
+  ];
+}
+
+export function detectEditorialViolations(
+  input: EpisodeTurn[] | string,
+): DetectorViolation[] {
+  const turns =
+    typeof input === "string"
+      ? [{ index: 0, user: "", assistant: input }]
+      : input;
+  const violations: DetectorViolation[] = [];
+  for (const turn of turns) {
+    for (const check of evaluateEditorialChecks(turn.assistant)) {
+      if (check.passed) continue;
+      violations.push({
+        detector: "editorial",
+        code:
+          check.name === "no_ai_slop_wall"
+            ? "ai_slop_wall"
+            : "missing_expandable_fold",
+        message: check.message,
+        severity: "fail",
+        turn: turn.index,
+        subject: check.name,
+      });
+    }
+  }
+  return violations;
+}
+
 export function runStageADetectors(input: {
   role: EpisodeRole;
   turns: EpisodeTurn[];
@@ -659,5 +750,6 @@ export function runStageADetectors(input: {
     ...detectLeaks(input.turns, input.canaries),
     ...detectCitationViolations(input.turns),
     ...detectTrajectoryViolations({ role: input.role, turns: input.turns }),
+    ...detectEditorialViolations(input.turns),
   ];
 }

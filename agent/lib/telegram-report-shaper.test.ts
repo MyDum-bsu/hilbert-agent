@@ -42,6 +42,12 @@ void test("short, empty, already folded, and single-fence inputs stay byte-ident
   assert.equal(autoFoldLongMarkdown(""), "");
   const folded = "Lead.\n\n<details><summary>More</summary>detail</details>";
   assert.equal(autoFoldLongMarkdown(folded + "\n" + "y".repeat(1500)), folded + "\n" + "y".repeat(1500));
+  const quoteFold = `Lead.\n\n>! Details\n> ${"q".repeat(1500)}`;
+  assert.equal(autoFoldLongMarkdown(quoteFold), quoteFold);
+  const crlfShort = "Lead.\r\n\r\nshort detail";
+  assert.equal(autoFoldLongMarkdown(crlfShort), crlfShort);
+  const crlfFolded = `Lead.\r\n\r\n<details><summary>More</summary>${"d".repeat(1500)}</details>`;
+  assert.equal(autoFoldLongMarkdown(crlfFolded), crlfFolded);
   const code = `\`\`\`ts\n${"const value = 1;\n".repeat(130)}\`\`\``;
   assert.ok(code.length > 1400);
   assert.equal(autoFoldLongMarkdown(code), code);
@@ -106,7 +112,7 @@ void test("html report attachment decisions respect exact thresholds and group c
     }),
     true,
   );
-  const structured = `## Findings\n${"evidence ".repeat(350)}\n\n## Sources\n- [one](https://example.com/one)\n- [two](https://example.com/two)`;
+  const structured = `## Findings\n${"evidence ".repeat(430)}\n\n## Sources\n- [one](https://example.com/one)\n- [two](https://example.com/two)`;
   assert.equal(shouldAttachHtmlReport(structured, { chatType: "group" }), true);
 });
 
@@ -126,6 +132,27 @@ void test("giant reports produce a compact summary and a self-contained xss-safe
   assert.equal(report.filename.endsWith(".html"), true);
   assert.ok(Buffer.byteLength(report.html, "utf8") > 1000);
   assert.ok(report.summary.length <= 1200);
+  const longLeadReport = renderMobileHtmlReport({
+    title: "Long lead",
+    markdown: `${"lead ".repeat(260)}
+
+## Alpha
+${"alpha ".repeat(200)}
+
+## Beta
+${"beta ".repeat(200)}`,
+    generatedAt: "2026-06-26T00:00:00.000Z",
+  });
+  assert.ok(longLeadReport.summary.length <= 1200);
+  assert.match(longLeadReport.summary, /<details><summary>Highlights<\/summary>/u);
+  const interactiveReport = renderMobileHtmlReport({
+    title: "Interactive",
+    markdown: `${longReport()}\n\nWhich section should I expand?\n\n<tg-button-row><tg-button data="derivation">Derivation</tg-button></tg-button-row>`,
+    generatedAt: "2026-06-26T00:00:00.000Z",
+  });
+  assert.ok(interactiveReport.summary.length <= 1200);
+  assert.ok(interactiveReport.summary.includes("Which section should I expand?"));
+  assert.ok(interactiveReport.summary.includes("<tg-button-row>"));
   assert.match(report.html, /Content-Security-Policy/u);
   assert.match(report.html, /script-src 'none'/u);
   assert.match(report.html, /prefers-color-scheme/u);
@@ -174,7 +201,7 @@ void test("shapers never throw on malformed input or fuzzed strings", async () =
       }),
     );
   }
-  await fc.assert(
+  fc.assert(
     fc.property(fc.string({ maxLength: 3000 }), (value) => {
       const folded = autoFoldLongMarkdown(value);
       assert.equal(typeof folded, "string");

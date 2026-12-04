@@ -29,6 +29,9 @@
 // Импорты с расширением .ts намеренно: модуль грузится не только из eve-бандла, но
 // и голым node (cron → scripts/lib/telegram-send.ts), где «./x.js» → «./x.ts» никто
 // не переписывает.
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { scanOutbound } from "./security-gate.ts";
 import { traceOutboundGate } from "./trace.ts";
 import {
@@ -39,6 +42,12 @@ import {
   withButtonTypes,
   toTelegramHtmlChunks,
 } from "./telegram-format.ts";
+import {
+  autoFoldLongMarkdown,
+  renderMobileHtmlReport,
+  shouldAttachHtmlReport,
+  type MobileHtmlReport,
+} from "./telegram-report-shaper.ts";
 import {
   noteWidgetRefusal,
   splitWidgets,
@@ -65,6 +74,24 @@ export type OutboxTransport = {
   // Только там, где транспорт умеет sendWidget (Bot API 10.4). Без него шов шлёт
   // вместо виджета его подпись текстом (agent/lib/telegram-widget.ts).
   sendWidget?: (html: string, caption: string) => Promise<OutboxAck>;
+  // Optional document upload for a generated mobile HTML report. The file is
+  // a temporary 0600 artifact owned by the Outbox and removed after the call.
+  sendDocument?: (document: OutboxDocument) => Promise<OutboxAck>;
+};
+
+export type OutboxDocument = {
+  path: string;
+  name: string;
+  contentType: "text/html";
+};
+
+export type OutboxEditorialOptions = {
+  chatType?: string;
+  role?: string;
+  structuredReport?: boolean;
+  autoFoldThreshold?: number;
+  htmlReportThreshold?: number;
+  attachHtmlReport?: boolean;
 };
 
 export type OutboxResult = {
@@ -125,7 +152,7 @@ async function sendRichFirst(
     shortenButtonsData(withButtonTypes(text)),
   );
   if (rich.ok) {
-    result.delivered = 1;
+    result.delivered++;
     return true;
   }
   if (hasRichButtons(text)) {
@@ -133,6 +160,73 @@ async function sendRichFirst(
     result.error = `buttons dropped: ${rich.error}`;
   }
   return false;
+}
+
+function reportTitle(markdown: string): string {
+  const line = markdown
+    .split("\n")
+    .map((one) => one.trim())
+    .find((one) => one.length > 0);
+  const title = (line ?? "Research report")
+    .replace(/^#{1,6}\s+/u, "")
+    .replace(/[`*_[\]]/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return title.slice(0, 90) || "Research report";
+}
+
+async function writeReportDocument(report: MobileHtmlReport): Promise<{
+  directory: string;
+  document: OutboxDocument;
+}> {
+  const directory = await mkdtemp(join(tmpdir(), "hilbert-report-"));
+  const safeName = /^[A-Za-z0-9][A-Za-z0-9._-]*\.html$/u.test(report.filename)
+    ? report.filename
+    : "hilbert-report.html";
+  const path = join(directory, safeName);
+  try {
+    await writeFile(path, report.html, { encoding: "utf8", mode: 0o600 });
+    await chmod(path, 0o600);
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+  return {
+    directory,
+    document: { path, name: safeName, contentType: "text/html" },
+  };
+}
+
+async function deliverReportDocument(
+  report: MobileHtmlReport,
+  transport: OutboxTransport,
+  result: OutboxResult,
+): Promise<"sent" | "failed" | "stop"> {
+  if (!transport.sendDocument) return "failed";
+  let directory: string | null = null;
+  try {
+    const written = await writeReportDocument(report);
+    directory = written.directory;
+    const sent = await transport.sendDocument(written.document);
+    if (sent.ok) {
+      result.delivered++;
+      return "sent";
+    }
+    if (sent.stop) {
+      if (result.ok) result.error = sent.error;
+      result.ok = false;
+      return "stop";
+    }
+    result.fellBack = true;
+    if (!result.error) result.error = `html report dropped: ${sent.error}`;
+    return "failed";
+  } catch (error) {
+    result.fellBack = true;
+    if (!result.error) result.error = `html report dropped: ${String(error)}`;
+    return "failed";
+  } finally {
+    if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 // Один текстовый кусок ответа: rich-путь, затем HTML-чанки с plain-повтором. true —
@@ -143,7 +237,38 @@ async function deliverText(
   limit: number,
   alwaysRich: boolean,
   result: OutboxResult,
+  editorial?: OutboxEditorialOptions,
 ): Promise<boolean> {
+  if (editorial) {
+    if (
+      editorial.attachHtmlReport !== false &&
+      shouldAttachHtmlReport(text, {
+        threshold: editorial.htmlReportThreshold,
+        chatType: editorial.chatType,
+        role: editorial.role,
+        structuredReport: editorial.structuredReport,
+      })
+    ) {
+      const report = renderMobileHtmlReport({
+        title: reportTitle(text),
+        markdown: text,
+        generatedAt: new Date().toISOString(),
+      });
+      const document = await deliverReportDocument(report, transport, result);
+      if (document === "stop") return true;
+      if (document === "sent")
+        return deliverText(
+          report.summary,
+          transport,
+          limit,
+          alwaysRich,
+          result,
+        );
+    }
+    text = autoFoldLongMarkdown(text, {
+      threshold: editorial.autoFoldThreshold,
+    });
+  }
   if (await sendRichFirst(text, transport, alwaysRich, result)) return false;
 
   // Первую ошибку запоминаем, ok=false — этого хватает вызывающим (cron выходит
@@ -190,6 +315,7 @@ async function deliverWidget(
   limit: number,
   alwaysRich: boolean,
   result: OutboxResult,
+  editorial?: OutboxEditorialOptions,
 ): Promise<boolean> {
   if (transport.sendWidget) {
     const problem = widgetProblem(widget.html);
@@ -210,7 +336,14 @@ async function deliverWidget(
     if (!result.error) result.error = `widget dropped: ${sent.error}`;
   }
   if (!widget.caption) return false;
-  return deliverText(widget.caption, transport, limit, alwaysRich, result);
+  return deliverText(
+    widget.caption,
+    transport,
+    limit,
+    alwaysRich,
+    result,
+    editorial,
+  );
 }
 
 export async function sendThroughOutbox(
@@ -223,7 +356,12 @@ export async function sendThroughOutbox(
   {
     limit = 4096,
     alwaysRich = false,
-  }: { limit?: number; alwaysRich?: boolean } = {},
+    editorial,
+  }: {
+    limit?: number;
+    alwaysRich?: boolean;
+    editorial?: OutboxEditorialOptions;
+  } = {},
 ): Promise<OutboxResult> {
   // Гейт идёт по всему ответу, HTML виджетов включительно: секрет не уедет и в пузыре.
   const text = redactNotice(message);
@@ -239,8 +377,15 @@ export async function sendThroughOutbox(
   for (const part of splitWidgets(text)) {
     const stop =
       part.kind === "widget"
-        ? await deliverWidget(part, transport, limit, alwaysRich, result)
-        : await deliverText(part.text, transport, limit, alwaysRich, result);
+        ? await deliverWidget(part, transport, limit, alwaysRich, result, editorial)
+        : await deliverText(
+            part.text,
+            transport,
+            limit,
+            alwaysRich,
+            result,
+            editorial,
+          );
     if (stop) break;
   }
   // Пустой результат — провал самого шва, а не «успех с нулём доставок»: рендер

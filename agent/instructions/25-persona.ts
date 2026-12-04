@@ -11,6 +11,7 @@ import { resolveVaultDir } from "@iva/vault-dir";
 import {
   HILBERT_SCOPE_GUIDANCE,
   hilbertNonOwnerPersona,
+  withHilbertTelegramStyle,
 } from "../lib/hilbert-persona.ts";
 
 // Динамическая инструкция: каждый турн инжектит PERSONA Ивы (vault/PERSONA.md) в
@@ -23,30 +24,47 @@ const MAX_CHARS = 800; // жёсткий лимит персоны — держ�
 
 const SCOPED_GUIDANCE = HILBERT_SCOPE_GUIDANCE;
 
-function personaMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
+function rawPersonaMarkdown(ctx: Parameters<typeof instructionScope>[0]): {
+  markdown: string;
+  telegramScope: boolean;
+} {
   let guidance = "";
   let persona: string;
+  let telegramScope = false;
   try {
     const scope = instructionScope(ctx, resolveVaultDir(process.cwd()));
-    if (!scope) return hilbertNonOwnerPersona();
+    if (!scope)
+      return { markdown: hilbertNonOwnerPersona(), telegramScope: false };
+    telegramScope =
+      ctx?.session?.auth?.current?.authenticator === "telegram-webhook";
     if (scope.role !== "owner") guidance = SCOPED_GUIDANCE;
     persona = readInstructionFile(join(scope.vault, "PERSONA.md"), scope.role).trim();
   } catch (error) {
     // Неверная настройка — блок с причиной владельцу; отсутствие файла — тишина.
     if (vaultDirErrorText(error) !== null)
-      return vaultMisconfiguredMarkdown(error);
-    return guidance ? hilbertNonOwnerPersona() : guidance;
+      return { markdown: vaultMisconfiguredMarkdown(error), telegramScope };
+    return {
+      markdown: guidance ? hilbertNonOwnerPersona() : guidance,
+      telegramScope,
+    };
   }
   if (guidance) {
     if (persona.length > MAX_CHARS)
       persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
-    return hilbertNonOwnerPersona(persona);
+    return { markdown: hilbertNonOwnerPersona(persona), telegramScope };
   }
-  if (!persona) return "";
+  if (!persona) return { markdown: "", telegramScope };
   if (persona.length > MAX_CHARS) {
     persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
   }
-  return `## PERSONA\n${persona}`;
+  return { markdown: `## PERSONA\n${persona}`, telegramScope };
+}
+
+function personaMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
+  const raw = rawPersonaMarkdown(ctx);
+  return raw.telegramScope
+    ? withHilbertTelegramStyle(raw.markdown)
+    : raw.markdown;
 }
 
 export default defineDynamic({

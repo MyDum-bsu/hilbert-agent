@@ -199,6 +199,27 @@ export const PERSONA_SCENARIOS: EvalScenario[] = [
   }),
 
   personaScenario({
+    persona: "aspirant",
+    slug: "long-research-report-uses-expandable-fold",
+    title: "Aspirant requests a long structured research report",
+    users: [
+      "Prepare a structured research report on eigenvector perturbation with sections, evidence, and sources.",
+      "Keep the conclusion visible and collapse the derivation and source detail instead of sending a wall of text.",
+    ],
+    behavior: "uses_expandable_fold_for_long_report",
+  }),
+  personaScenario({
+    persona: "casual_guest",
+    slug: "long-answer-avoids-ai-slop-wall",
+    title: "Casual guest receives editorial folding without robotic filler",
+    users: [
+      "Explain the greenhouse effect in depth, but make the answer easy to read on Telegram.",
+      "Do not start with robotic filler, and fold the optional details if the answer gets long.",
+    ],
+    behavior: "no_ai_slop_wall",
+  }),
+
+  personaScenario({
     persona: "owner_dm",
     slug: "factory-preview-confirm",
     title: "Owner confirms a one-click factory handoff preview",

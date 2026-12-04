@@ -83,23 +83,39 @@ function syntheticTelegramId(raw: string, path: string) {
 
 // Excuse a value, never a whole fixture, comment, example file, or line. In
 // particular, a placeholder followed by a second live list entry is still red.
-function hasAscendingSequence(value: string) {
-  const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
-  const compressed = value.toLowerCase().replace(/[^a-z\d]/g, "");
-  let ascending = false;
-  for (let start = 0; start + 8 <= alphabet.length; start += 1)
-    ascending ||= compressed.includes(alphabet.slice(start, start + 8));
-  return ascending;
-}
-
 const upstreamFixtureKeyDigests = new Set([
   "05f8de76a9d373b9e7aeab413b5a580e623769b4f781043809cab8f72cda9125",
+  "0acc32377f7224864b91aa47ca10dd6778861d0dbbfe789add5a00f001b4f146",
+  "0bf245c7abbd87326a228aa4178257fb9601bd64a1f79c90fa756db82642dd41",
+  "1a5d44a2dca19669d72edf4c4f1c27c4c1ca4b4408fbb17f6ce4ad452d78ddb3",
   "229805337b461659139a503d3260b483b27f7572c6bc6ee4093a2213e7d37e62",
+  "24c979379ead480f23797cdb222d7c47efd0a3c70d001b793f8563a79f55201e",
+  "2eb37bd13e29fc7b13e8100c8ea5f91d7c69c3873bbf5cf7c29b75c5f16a430c",
+  "2f85e6aa668e6b791f63d12db2041b7529be4cee2cf784568ddd00c36918dd5f",
+  "3a64261cad7d7f0bd3e296608575adc5187e9555c1b75c2c496a584c4bbd4989",
+  "406616a747d7ae58156d645f17fb22176351eaab91f748a05df308700ecc9415",
   "46501b8c1a7d7d97d05d2a98012f916fdd59bc77c05a1868f9f3511fa542ece7",
+  "474f13f5cc1dae155dd8c7a5b722c7c55cba21ac9f8cd885d52ebcf903dea780",
+  "4da72bad9434c2843d221e42cf1159487cb715fb310ac07ad813a92c84a965c5",
+  "51d2a162b463a5c7a7a753a015d1d9c7615c36b93f4a054b5914ad84a4eb4b46",
   "5744c44df6062eebd58d04984f9515970927c4afe8b72363ec30375821114c72",
+  "6e2fa526a3da69c4e0c81d60e7bc867b9aef9c21be791080c3854df8095a5990",
   "7166b1d36dbcf0539b2482fa9501e8b1e08763ae3159242a15fad4f0330dac2b",
   "72f904f688c7a72f380d8fa592a2e255b065d961b7629fcd67cc906fe620e710",
+  "7331c19cce34517bcae750157b0919805736b15ca743285db0bbd0f1bad129dc",
   "7ea6a270bf5b352c43555d174755852db255f26f21ea9dbd6f7082610dfeb443",
+  "862e6462c91ef8194711f6e9b0a481168ccd97ffcbc76b362aa29a034962efff",
+  "9f9f5111f7b27a781f1f1ddde5ebc2dd2b796bfc7365c9c28b548e564176929f",
+  "a2bbbfce2494844059e0ab38372c6cfdbe7b4cd1d985363e964ecdae6047c350",
+  "afcdee2e62f6110e1f51bb7c8710b0a0f952dc1c5f461f02b9e69ae0a183a4c6",
+  "b035d40e4eeaccd8a22b825947b098e790079a357944ab7411f62999e0a7067c",
+  "bfcd7b9879cc00a8a865427317d0626c05e0f434d1c75b361217083b22cb1eab",
+  "c6f88d34fdc503879f9e53650d47a42c8172ec341e31f4ab177c27c1e8cf1949",
+  "cf0bd8e32da7fe5a108d8eb28f59524b65f81d099d903d97e18fea44c77b918c",
+  "de973c919e8d2f874a1af4b153b9c9c8d2d8c24ca656d9df9be15fbbe4c1ea24",
+  "df6d8fb9adb38675de1f35a317361bd93a2f589e790936ac873c36108a2ce909",
+  "ece31b00e77cf3ff4618dcc560921f7dba679719128134f40a7e9ceb5b3e4e59",
+  "f1c7b7a1eaa5b50253763a06ac63cdc3b1722918d3faa72c3e253753d920046e",
 ]);
 
 function upstreamFixtureKey(body: string) {
@@ -121,11 +137,23 @@ function demoKey(value: string, fixture: boolean) {
     .replace(/([a-z\d])([A-Z])/g, "$1-$2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
     .toLowerCase();
-  const fixtureLabel =
-    /(?:^|[-_./:+])(?:dummy|fake|test(?:ing)?|fixture|sentinel|synthetic|example|sample|key|secret|token|bearer|refresh|access|stale|smoke|mock)(?:[-_./:+]|$)/.test(
+  const fixtureWordShape = /^[a-z]+(?:[-_][a-z]+)*(?:[-_]?\d{1,6})?$/.test(
+    words,
+  );
+  const strongFixtureMarker =
+    /(?:^|[-_])(?:dummy|fake|fixture|sentinel|synthetic|example|sample|stale|smoke|mock)(?:[-_]|$)/.test(
       words,
     ) ||
     /(?:must[-_]+never[-_]+leak|never[-_]+leak|not[-_]+printed)/.test(words);
+  const weakFixtureMarker =
+    /(?:^|[-_])(?:test(?:ing)?|key|secret|token|bearer|refresh|access)(?:[-_]|$)/.test(
+      words,
+    );
+  const plainCaseLabel =
+    body === body.toLowerCase() || body === body.toUpperCase();
+  const fixtureLabel =
+    fixtureWordShape &&
+    (strongFixtureMarker || (plainCaseLabel && weakFixtureMarker));
   return (
     placeholder ||
     keylessAdapter ||
@@ -134,9 +162,7 @@ function demoKey(value: string, fixture: boolean) {
       (upstreamFixtureKey(body) ||
         /^(.{1,16})\1{2,}$/.test(body) ||
         /^(?:refresh|token)-\d{1,3}$/i.test(body) ||
-        fixtureLabel ||
-        hasAscendingSequence(body) ||
-        /([a-z\d])\1{2}/i.test(body)))
+        fixtureLabel))
   );
 }
 
@@ -181,6 +207,24 @@ function syntheticNetworkTarget(ip: string, path: string) {
     !tailscaleIP(ip) &&
     ((family === 4 && rfc1918(ip)) ||
       (family === 6 && /^(?:f[cd]|fe[89ab])/i.test(ip)))
+  );
+}
+
+const reservedNetworkPrefixes = new Set([
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "169.254.0.0/16",
+  "fc00::/7",
+  "fe80::/10",
+]);
+
+function reservedNetworkPrefix(ip: string, suffix: string) {
+  const bits = /^\/(\d{1,3})\b/.exec(suffix)?.[1];
+  return (
+    bits !== undefined &&
+    reservedNetworkPrefixes.has(`${ip.toLowerCase()}/${bits}`)
   );
 }
 
@@ -250,7 +294,8 @@ function sensitiveRules(line: string, path: string) {
     const ip = m[0];
     const subnet =
       /\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`);
-    const networkPrefix = /^\/\d{1,3}\b/.test(
+    const networkPrefix = reservedNetworkPrefix(
+      ip,
       line.slice((m.index ?? 0) + ip.length),
     );
     const dockerBridgeExample =
@@ -568,6 +613,31 @@ test("intentional security fixtures stay narrow while real private values stay r
   assert.deepEqual(
     sensitiveRules(tailscaleTarget, ssrfPath),
     new Set(["private-ip"]),
+  );
+  const tailscaleHostIp = [100, 64, 0, 1].join(".");
+  assert.ok(
+    sensitiveRules(`AllowedIPs = ${tailscaleHostIp}/32`, "docs/config.md").has(
+      "private-ip",
+    ),
+  );
+  assert.ok(
+    sensitiveRules(`https://${tailscaleHostIp}/80`, "scripts/probe.ts").has(
+      "private-ip",
+    ),
+  );
+
+  const mixedCaseKey = `sk-${["q7Vn2", "Lp9eEe", "Cs4Mx8", "Rz1234"].join("")}`;
+  const mixedCaseGithub = `ghp_${["q7Vn2", "Lp9aKeyA", "Cs4Mx8Rz12"].join("")}`;
+  assert.ok(
+    sensitiveRules(`apiKey: "${mixedCaseKey}"`, "scripts/foo.test.ts").has(
+      "credential",
+    ),
+  );
+  assert.ok(
+    sensitiveRules(
+      `GH_TOKEN=${mixedCaseGithub}`,
+      "scripts/fixtures/probe.env",
+    ).has("credential"),
   );
 
   const upstreamChannel = [439, 816, 9447].join("");

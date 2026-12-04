@@ -760,3 +760,24 @@ test("package identifies the Hilbert fork and ships Hilbert and compatibility CL
   );
   report(locations);
 });
+
+test("root-deployed provisioning scripts keep executable git modes", () => {
+  const locations: string[] = [];
+  for (const path of [
+    "scripts/deploy/poll-bin/agy",
+    "scripts/deploy/provision-nonroot-hilbert.sh",
+  ]) {
+    if (!tracked.has(path)) {
+      locations.push(`${path}:1 [tracked]`);
+      continue;
+    }
+    const gitMode = execFileSync("git", ["ls-files", "-s", "--", path], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim().split(/\s+/u)[0];
+    if (gitMode !== "100755") locations.push(`${path}:1 [git-mode]`);
+    if ((lstatSync(join(root, path)).mode & 0o777) !== 0o755)
+      locations.push(`${path}:1 [executable-bit]`);
+  }
+  report(locations);
+});

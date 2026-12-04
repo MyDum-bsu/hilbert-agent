@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node owns test registration; async doubles preserve the I/O boundary. */
 import assert from "node:assert/strict";
-import { readFileSync, statSync } from "node:fs";
+import { linkSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
@@ -262,7 +262,6 @@ test("guest delivery cap: at most 1 delivery per day and scope", async () => {
 test("a damaged crons.json fails closed instead of resetting to empty", async () => {
   const dir = vault();
   await crons.addCron(dir, "owner", { ...DAILY_INPUT });
-  const { writeFileSync } = await import("node:fs");
   writeFileSync(join(dir, "crons.json"), "{{{{ not json");
   await assert.rejects(crons.loadCronsStore(dir), /damaged|invalid|corrupt/iu);
 
@@ -273,6 +272,28 @@ test("a damaged crons.json fails closed instead of resetting to empty", async ()
     JSON.stringify({ version: 1, crons: [], deliveryLedger: { day: "2026-12-04", count: -1 } }),
   );
   await assert.rejects(crons.loadCronsStore(dir), /invalid/iu);
+});
+
+test("a crons.json symlink fails closed instead of reading its target", async () => {
+  const dir = vault();
+  const target = join(dir, "target.json");
+  writeFileSync(
+    target,
+    JSON.stringify({ version: 1, crons: [], deliveryLedger: { day: "", count: 0 } }),
+  );
+  symlinkSync(target, join(dir, "crons.json"));
+  await assert.rejects(crons.loadCronsStore(dir), /ELOOP|symlink|symbolic link|plain vault file/iu);
+});
+
+test("a multiply linked crons.json fails closed instead of trusting shared contents", async () => {
+  const dir = vault();
+  const original = join(dir, "original.json");
+  writeFileSync(
+    original,
+    JSON.stringify({ version: 1, crons: [], deliveryLedger: { day: "", count: 0 } }),
+  );
+  linkSync(original, join(dir, "crons.json"));
+  await assert.rejects(crons.loadCronsStore(dir), /plain vault file|hard link/iu);
 });
 
 test("run-now marking is explicit and does not fabricate a schedule slot", async () => {

@@ -31,7 +31,8 @@ test("provisioner creates dedicated non-login accounts and installs system units
 
 for (const [unit, account, entrypoint] of units) {
   test(`${unit} runs the real entrypoint as ${account} with system service hardening`, () => {
-    const service = artifact(unit).split(/^\[Service\]\s*$/m)[1]?.split(/^\[/m)[0];
+    const unitText = artifact(unit);
+    const service = unitText.split(/^\[Service\]\s*$/m)[1]?.split(/^\[/m)[0];
     assert.ok(service, `${unit}: missing [Service]`);
     const values = (key: string) => service.split(/\r?\n/)
       .filter((line) => line.startsWith(`${key}=`)).map((line) => line.slice(key.length + 1));
@@ -61,6 +62,19 @@ for (const [unit, account, entrypoint] of units) {
     }
     if (unit === "hilbert.service") {
       assert.deepEqual(values("LoadCredential"), ["public.token:/etc/hilbert/public.token"]);
+      assert.deepEqual(values("IPAddressDeny"), ["169.254.0.0/16"]);
+      assert.equal(fixed.get("SECOND_BRAIN_PROXY_TOKEN_FILE"), "%d/public.token");
+    }
+    if (unit === "hilbert-poll.service") {
+      const unitSection = unitText.split(/^\[Unit\]\s*$/m)[1]?.split(/^\[/m)[0];
+      assert.ok(unitSection, `${unit}: missing [Unit]`);
+      const unitValues = (key: string) => unitSection.split(/\r?\n/)
+        .filter((line) => line.startsWith(`${key}=`)).map((line) => line.slice(key.length + 1));
+      assert.deepEqual(unitValues("After"), ["network-online.target hilbert.service hilbert-second-brain-proxy.service"]);
+      assert.deepEqual(unitValues("Wants"), ["network-online.target hilbert.service hilbert-second-brain-proxy.service"]);
+      assert.deepEqual(values("LoadCredential"), ["public.token:/etc/hilbert/public.token"]);
+      assert.equal(fixed.get("ENABLE_SECOND_BRAIN"), "1");
+      assert.equal(fixed.get("SECOND_BRAIN_PROXY_URL"), "http://127.0.0.1:8739");
       assert.equal(fixed.get("SECOND_BRAIN_PROXY_TOKEN_FILE"), "%d/public.token");
     }
   });

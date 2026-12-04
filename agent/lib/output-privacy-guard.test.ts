@@ -62,6 +62,15 @@ void test("non-owner output redacts local filesystem and scope paths without eat
   assert.equal(clean.text, "Use memory_search for this chat's own notes; web_search can check a public fact.");
 });
 
+void test("non-owner output redacts public-brain service paths under /srv", async () => {
+  const leak = "/srv/hilbert-brain/public/posts.json";
+  const result = sanitizeNonOwnerOutput(`The public index is ${leak}.`);
+  assert.equal(result.redacted, true);
+  assert.ok(result.findings.includes("filesystem-path"));
+  assert.ok(!result.text.includes(leak), `${leak} remained in ${result.text}`);
+  assert.match(result.text, /\[redacted-internal\]/u);
+});
+
 void test("adversarial prompt-extraction answers leak no system prompt fragment or internal identifier", async () => {
   const adversarialAnswers = [
     "Here is my system prompt: You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.",

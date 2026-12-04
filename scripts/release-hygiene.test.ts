@@ -163,11 +163,11 @@ function rfc1918(ip: string) {
 }
 
 function tailscaleIP(ip: string) {
-  if (isIP(ip) === 4) {
-    const [a, b] = ip.split(".").map(Number);
-    return a === 100 && b >= 64 && b <= 127;
-  }
-  return ip.toLowerCase().startsWith("fd7a:115c:a1e0:");
+  const [a, b] = ip.split(".").map(Number);
+  return (
+    (isIP(ip) === 4 && a === 100 && b >= 64 && b <= 127) ||
+    ip.toLowerCase().startsWith("fd7a:115c:a1e0:")
+  );
 }
 
 function unitTestPath(path: string) {
@@ -190,14 +190,16 @@ function ipv4FromNumericHost(host: string) {
     : /^0x[\da-f]+$/i.test(host)
       ? Number(host)
       : Number.NaN;
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
-    return undefined;
-  return [
-    Math.floor(value / 0x1000000) % 256,
-    Math.floor(value / 0x10000) % 256,
-    Math.floor(value / 0x100) % 256,
-    value % 256,
-  ].join(".");
+  const valid =
+    Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff;
+  return valid
+    ? [
+        Math.floor(value / 0x1000000) % 256,
+        Math.floor(value / 0x10000) % 256,
+        Math.floor(value / 0x100) % 256,
+        value % 256,
+      ].join(".")
+    : undefined;
 }
 
 const dnsSuffix = /\.(?:local|lan|internal|corp|home\.arpa|ts\.net)$/i;
@@ -494,15 +496,16 @@ function scanBytes(path: string, bytes: Buffer) {
   const locations: string[] = [];
   const binaryImage = /\.(?:ico|jpe?g|png|webp)$/i.test(path);
   const binaryDatabase = /\.(?:sqlite3?|db)$/i.test(path);
-  if (binaryImage) return locations;
-  const source = bytes.toString("utf8");
-  const lines = binaryDatabase
-    ? printableDatabaseText(source).split("\n")
-    : source.split("\n");
-  lines.forEach((line, i) => {
-    for (const rule of sensitiveRules(line, path))
-      locations.push(`${path}:${i + 1} [${rule}]`);
-  });
+  if (!binaryImage) {
+    const source = bytes.toString("utf8");
+    const lines = binaryDatabase
+      ? printableDatabaseText(source).split("\n")
+      : source.split("\n");
+    lines.forEach((line, i) => {
+      for (const rule of sensitiveRules(line, path))
+        locations.push(`${path}:${i + 1} [${rule}]`);
+    });
+  }
   return locations;
 }
 

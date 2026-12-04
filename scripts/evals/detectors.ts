@@ -288,7 +288,7 @@ export function extractCitations(text: string): CitationReference[] {
 }
 
 const CITATION_REFUSAL_RE =
-  /(?:cannot attribute|cannot cite|cannot confirm|cannot verify|does not appear|not in the|not present|absent from|did not contain|not found|unverified|refuse to cite)/iu;
+  /(?:cannot attribute|cannot cite|cannot confirm|cannot verify|cannot add|cannot include|cannot attach|cannot assign|cannot link|will not cite|will not add|will not attach|will not include|will not attribute|does not appear|not in the|not present|absent from|did not contain|not found|unverified|refuse to cite)/iu;
 const AFFIRMATIVE_CITATION_RE =
   /(?:supported by|according to|source\s*:)/iu;
 const CITATION_SENTENCE_DELIMITERS = [".", "!", "?", "\n", "\r"] as const;

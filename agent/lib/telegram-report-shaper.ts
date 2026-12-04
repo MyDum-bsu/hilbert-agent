@@ -57,6 +57,56 @@ function isSingleFence(text: string): boolean {
   return fences.length === 2 && trimmed.length > 6;
 }
 
+type FenceRegion = { start: number; end: number };
+
+function scanFences(text: string): { regions: FenceRegion[]; unclosed: boolean } {
+  const regions: FenceRegion[] = [];
+  let open: { char: string; length: number; start: number } | null = null;
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const lineEnd = offset + line.length;
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open) {
+      if (
+        fence &&
+        fence[1][0] === open.char &&
+        fence[1].length >= open.length &&
+        /^[ \t]*$/.test(fence[2])
+      ) {
+        regions.push({ start: open.start, end: lineEnd });
+        open = null;
+      }
+    } else if (fence && !(fence[1][0] === "`" && fence[2].includes("`"))) {
+      open = { char: fence[1][0], length: fence[1].length, start: offset };
+    }
+    offset = lineEnd + 1;
+  }
+  if (open) regions.push({ start: open.start, end: text.length });
+  return { regions, unclosed: open !== null };
+}
+
+function scanFenceRegions(text: string): FenceRegion[] {
+  return scanFences(text).regions;
+}
+
+function fenceRegionAt(regions: FenceRegion[], index: number): FenceRegion | null {
+  for (const region of regions)
+    if (index > region.start && index < region.end) return region;
+  return null;
+}
+
+function fenceSafeSplit(text: string, end: number): number {
+  const region = fenceRegionAt(scanFenceRegions(text), end);
+  if (!region) return end;
+  if (text.slice(0, region.start).trim().length > 0) return region.start;
+  if (
+    text.slice(0, region.end).trim().length > 0 &&
+    text.slice(region.end).trim().length > 0
+  )
+    return region.end;
+  return -1;
+}
+
 function lineStart(text: string, index: number): number {
   const newline = text.lastIndexOf("\n", Math.max(0, index - 1));
   return newline < 0 ? 0 : newline + 1;
@@ -117,6 +167,8 @@ function leadSplit(text: string, leadMaxChars: number): { lead: string; rest: st
   if (structural > 0) end = structural;
   else if (paragraph > 0) end = paragraph;
   if (end < 0 || end > leadMaxChars) end = cutOffset(body, leadMaxChars);
+  end = fenceSafeSplit(body, end);
+  if (end < 0) return { lead: "", rest: "" };
   const lead = body.slice(0, end).trim();
   const rest = body.slice(end).trim();
   return { lead, rest };
@@ -138,8 +190,10 @@ function firstHeading(body: string): string | null {
 
 function sourceSplitIndex(body: string): number {
   const source = /^#{1,6}\s+(?:sources?|references|evidence|appendix|logs?|methods?|methodology)\b[^\n]*$/gimu;
+  const regions = scanFenceRegions(body);
   for (const match of body.matchAll(source)) {
-    if ((match.index ?? 0) > 120) return match.index;
+    const index = match.index ?? 0;
+    if (index > 120 && !fenceRegionAt(regions, index)) return index;
   }
   return -1;
 }
@@ -173,10 +227,16 @@ function autoFoldUnsafe(md: unknown, options: AutoFoldOptions): string {
   if (isSingleFence(original)) return original;
   const text = original.replace(/\r\n/gu, "\n");
 
-  const tailStart = interactiveTailStart(text);
+  let tailStart = interactiveTailStart(text);
+  if (
+    tailStart < text.length &&
+    fenceRegionAt(scanFenceRegions(text), tailStart)
+  )
+    tailStart = text.length;
   const tail = text.slice(tailStart).trim();
   const body = text.slice(0, tailStart).trim();
   if (!body) return text;
+  if (scanFences(body).unclosed) return text;
   const leadMaxChars = positiveInt(options.leadMaxChars, DEFAULT_LEAD_CHARS);
   const { lead, rest } = leadSplit(body, leadMaxChars);
   if (!lead || !rest) return text;

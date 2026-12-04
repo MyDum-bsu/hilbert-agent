@@ -31,20 +31,52 @@ Derived from [smixs/iva-agent](https://github.com/smixs/iva-agent) (`v0.5.16`, M
 
 ## Architecture
 
-```text
-Telegram  ⇄  poller  ⇄  Eve server                 systemd User=hilbert
-                           ├─ Landlock model turn → selected chat's vault only
-                           ├─ MCP tools (deep_scientific_search, search_knowledge_packs, /crons)
-                           └─ public bearer over loopback
-                                        ↓
-                          read-only Second Brain proxy   systemd User=hilbert-proxy
-                                        ↓
-                          public search index and allowlisted pages
+```mermaid
+flowchart TD
+    TG["Telegram (Owner / Guest DM / Group)"]
+    DF["Owner-Only Darkfactory Bridge (Loopback 2-Step Claim)"]
+
+    subgraph HilbertUnit["systemd User=hilbert (Non-Root)"]
+        Poller["Poller + Access Gate (/invite, /access, Secret Filter)"]
+        Eve["Eve Server + MCP Tools (Scientific Search, FTS5 Packs, /crons)"]
+        Landlock["Linux Landlock ABI ≥ 8 Sandbox"]
+        Vaults["Scoped Vaults (Owner / Guest DM / Group)"]
+        Poller <--> Eve
+        Eve --> Landlock
+        Landlock --> Vaults
+    end
+
+    subgraph ProxyUnit["systemd User=hilbert-proxy (Read-Only)"]
+        Proxy["Read-Only Second Brain Proxy"]
+        Index["SQLite FTS5 + RRF Index (Allowlisted Public Corpus)"]
+        Proxy --> Index
+    end
+
+    TG <--> Poller
+    Eve -->|"Public Bearer (Loopback)"| Proxy
+    Eve -->|"Owner-Only (Hard-Denied for Guests/Groups)"| DF
 ```
 
-The poller and server are **system services** sharing a dedicated non-root identity, never running as the operator. Landlock scopes the model child process to the active principal's vault; it does not act as a network firewall or isolate the two trusted parent services from each other. The bot process has no direct Second Brain filesystem access and never holds owner proxy credentials. Routine proactive messages are **off by default** (replies, explicitly requested reminders/crons, and access notices still go to Telegram, and model calls go to the configured provider).
+The poller and server are **system services** sharing a dedicated non-root identity (`User=hilbert`), never running as the operator. Landlock scopes the model child process to the active principal's vault; it does not act as a network firewall or isolate the two trusted parent services from each other. The bot process has no direct Second Brain filesystem access and never holds owner proxy credentials. Routine proactive messages are **off by default** (replies, explicitly requested reminders/crons, and access notices still go to Telegram, and model calls go to the configured provider).
 
 See [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md) for the complete trust model and [`scripts/deploy/README.md`](scripts/deploy/README.md) for host verification checks.
+
+## Second Brain Memory Retrieval Metrics
+
+> **Scope note:** The metrics below come from the live retrieval benchmark of the **connected companion Second Brain retrieval layer (`personal-intel` / `tg-vault`)** queried by Hilbert through the read-only loopback proxy (`scripts/second-brain-proxy.mjs`). `hilbert-agent` itself remains at `v0.2.0-beta` (pre-`v1.0.0`) pending its live multi-turn red-team gate.
+
+- **Indexed corpus (live SQLite vault, `424 MB`):** `163,543` Telegram posts + `10,975` comments across `100` sources, `259` atomic insight cards (`241` active, `15` contested, `3` superseded), and `15,443` `gemini-embedding-2` (`768d`) vectors (`259` cards + `15,184` posts).
+- **Hybrid retrieval stack:** `SQLite FTS5` lexical search fused via fair **Reciprocal Rank Fusion (RRF)** with `gemini-embedding-2` semantic vectors, **RU/EN stopword hygiene**, and a calibrated **`0.65` cosine abstention floor** (upgraded from `0.35`).
+- **Golden eval suite (`28` queries):** `7` real sanitized owner queries from Hilbert logs + `9` zero-keyword-overlap semantic paraphrases + `7` contested contradiction-recall queries + `5` out-of-corpus abstention queries.
+
+| Metric (`personal-intel` live benchmark) | Baseline (FTS5-only) | Calibrated Hybrid (`FTS5 + RRF`) | Verified Result / Delta |
+| --- | ---: | ---: | --- |
+| **Real owner recall (`Recall@5`, 7 Hilbert log queries)** | `0.0%` | **`85.7%` (`6/7`)** | `+85.7pp` vs FTS5 (`28.6% → 57.1% → 85.7%` across Hybrid stages; `MRR 67.1%`) |
+| **Out-of-corpus `Abstention-Accuracy` (5 queries)** | `100.0%` | **`80.0%` (`4/5`)** | `+80.0pp` vs uncalibrated Hybrid `0.35` floor (`0.0% → 80.0%`) |
+| **`Contradiction-Recall@5` (7 contested queries)** | `100.0%` | **`100.0%`** | `MRR 92.9%` Hybrid |
+| **Overall Pass Rate (`28` golden queries)** | `42.9%` | **`75.0%` (`21/28`)** | `+32.1pp` vs FTS5 (`53.6% → 60.7% → 75.0%` Hybrid; overall `Recall@5 30.4% → 73.9%`) |
+| **Query latency (`p95` / `p50`)** | `534.4ms` → `99.3ms` (`33.0ms` p50) | **`456.4ms`** (`340.2ms` p50) | `-116.1ms` Hybrid `p95` via RU/EN stopword stripping at `15,443` vectors |
+| **Incremental supergroup sync (`17` groups, `2,985` msgs)** | `11.40h` (hung / lock contention) | **`51.37s`** (exit `0`) | **`~799×` faster** via `--chat-days` windowing + `content_sha256` skip (zero lock starvation) |
 
 ## Scientific Search, Knowledge Packs & Custom Crons
 

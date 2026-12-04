@@ -31,18 +31,50 @@
 
 ## Архитектура
 
-```text
-Telegram  ⇄  poller  ⇄  Eve server                 systemd User=hilbert
-                           ├─ Landlock-ход модели → только vault активного чата
-                           ├─ MCP-инструменты (deep_scientific_search, search_knowledge_packs, /crons)
-                           └─ public bearer по loopback
-                                        ↓
-                          read-only Second Brain proxy   systemd User=hilbert-proxy
-                                        ↓
-                          публичный поисковый индекс и allowlist-страницы
+```mermaid
+flowchart TD
+    TG["Telegram (Owner / Guest DM / Group)"]
+    DF["Owner-Only Darkfactory Bridge (Loopback 2-шаговое подтверждение)"]
+
+    subgraph HilbertUnit["systemd User=hilbert (Non-Root)"]
+        Poller["Poller + Access Gate (/invite, /access, фильтр секретов)"]
+        Eve["Eve Server + MCP-инструменты (научный поиск, FTS5-паки, /crons)"]
+        Landlock["Песочница Linux Landlock ABI ≥ 8"]
+        Vaults["Изолированные vault'ы (Owner / Guest DM / Group)"]
+        Poller <--> Eve
+        Eve --> Landlock
+        Landlock --> Vaults
+    end
+
+    subgraph ProxyUnit["systemd User=hilbert-proxy (Read-Only)"]
+        Proxy["Read-Only прокси Второго мозга"]
+        Index["Индекс SQLite FTS5 + RRF (публичный корпус / allowlist)"]
+        Proxy --> Index
+    end
+
+    TG <--> Poller
+    Eve -->|"Public Bearer (Loopback)"| Proxy
+    Eve -->|"Только владелец (запрет для гостей и групп)"| DF
 ```
 
 По умолчанию рутинные проактивные сообщения **выключены**. И поллер, и сервер работают под выделенным непривилегированным системным пользователем `User=hilbert` без прямого доступа к файлам Второго мозга и без owner-секретов прокси. Подробная спецификация границ доверия — в [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md).
+
+## Метрики поиска памяти (Second Brain Proxy)
+
+> **Граница применимости:** метрики ниже относятся к живому бенчмарку **подключаемого слоя памяти Second Brain (`personal-intel` / `tg-vault`)**, к которому Hilbert обращается через read-only loopback-прокси (`scripts/second-brain-proxy.mjs`). Сам `hilbert-agent` остаётся в статусе `v0.2.0-beta` (pre-`v1.0.0`) до прохождения живого многошагового red-team гейта.
+
+- **Индексированный корпус (живая SQLite-база, `424 MB`):** `163 543` Telegram-поста и `10 975` комментариев из `100` источников, `259` атомарных карточек инсайтов (`241` активная, `15` спорных `contested`, `3` устаревших `superseded`) и `15 443` векторных эмбеддинга `gemini-embedding-2` (`768d`: `259` карточек + `15 184` поста).
+- **Стек гибридного поиска:** лексический `SQLite FTS5` + честное слияние **RRF (Reciprocal Rank Fusion)** с векторами `gemini-embedding-2`, очистка **RU/EN стоп-слов** и откалиброванный порог воздержания **`0.65` cosine floor** (поднят с `0.35`).
+- **Золотой бенчмарк (`28` запросов):** `7` реальных санитизированных запросов владельца из логов Hilbert + `9` семантических перефразирований без пересечения по ключевым словам + `7` запросов на противоречивые тезисы (`contradiction_recall`) + `5` внекорпусных запросов на корректный отказ (`out_of_corpus`).
+
+| Метрика (живой бенчмарк `personal-intel`) | Бейзлайн (`FTS5-only`) | Калиброванный Hybrid (`FTS5 + RRF`) | Подтверждённый результат / дельта |
+| --- | ---: | ---: | --- |
+| **Реальные запросы владельца (`Recall@5`, 7 запросов)** | `0.0%` | **`85.7%` (`6/7`)** | `+85.7 п.п.` к FTS5 (`28.6% → 57.1% → 85.7%` по стадиям Hybrid; `MRR 67.1%`) |
+| **Внекорпусный отказ (`Abstention-Accuracy`, 5 запросов)** | `100.0%` | **`80.0%` (`4/5`)** | `+80.0 п.п.` к некалиброванному порогу `0.35` (`0.0% → 80.0%`) |
+| **Поиск противоречий (`Contradiction-Recall@5`, 7 запросов)** | `100.0%` | **`100.0%`** | `MRR 92.9%` в Hybrid |
+| **Общий Pass Rate (`28` золотых запросов)** | `42.9%` | **`75.0%` (`21/28`)** | `+32.1 п.п.` к FTS5 (`53.6% → 60.7% → 75.0%` Hybrid; общий `Recall@5 30.4% → 73.9%`) |
+| **Задержка запроса (`p95` / `p50`)** | `534.4ms` → `99.3ms` (`33.0ms` p50) | **`456.4ms`** (`340.2ms` p50) | `-116.1ms` Hybrid `p95` за счёт очистки RU/EN стоп-слов при `15 443` векторах |
+| **Инкрементальная синхронизация (`17` супергрупп, `2 985` сообщ.)** | `11.40ч` (зависания / блокировки) | **`51.37с`** (код выхода `0`) | **Ускорение `~799×`** за счёт окна `--chat-days` и пропуска по `content_sha256` без голодания SQLite-блокировок |
 
 ## Проверка и сборка
 

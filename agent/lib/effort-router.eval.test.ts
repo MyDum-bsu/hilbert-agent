@@ -333,7 +333,13 @@ test("Tier 1 deep reasoning stays high while short definitions of deep concepts 
     "Compare the architecture trade-offs between SQLite and Postgres for multi-user isolation",
     "Perform a security audit of this fail-closed boundary and check prompt injection bypasses",
     "Compare these 3 papers on verifier calibration and synthesize the evidence",
+    "Compare these three papers on verifier calibration, synthesize the evidence, and explain the methodological trade-offs.",
+    "Compare these two papers on verifier calibration and synthesize the evidence",
+    "Compare several papers on verifier calibration and synthesize the evidence",
+    "Compare multiple papers on verifier calibration and synthesize the evidence",
     "quick search: compare these 3 papers on verifier calibration",
+    "What is the KKT duality gap for $$\\min_x f(x)$$?",
+    "Quick check: find the race condition or deadlock in this distributed lock",
   ];
   for (const query of deepQueries) {
     const decision = routeEffort(query);

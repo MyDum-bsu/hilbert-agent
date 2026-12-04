@@ -33,15 +33,21 @@ test("provisioner creates dedicated non-login accounts and installs system units
   }
   // Audit even an existing account: reject a sudo grant or *any* group beyond its private group.
   const sudoAuditContract = [
-    '  LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1 || true',
+    '  if LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1; then',
+    '    sudo_status=0',
+    '  else',
+    '    sudo_status=$?',
+    '  fi',
     '  denial="^User $user is not allowed to run sudo on [[:alnum:]_.-]+\\.$"',
     '  mapfile -t audit_lines <"$audit"',
+    '  (( sudo_status == 0 || sudo_status == 1 )) ||',
+    '    die "sudo grant or inconclusive audit: $user"',
     '  (( ${#audit_lines[@]} == 1 )) && [[ ${audit_lines[0]} =~ $denial ]] ||',
     '    die "sudo grant or inconclusive audit: $user"',
   ].join("\n");
   assert.ok(
     script.includes(sudoAuditContract),
-    "sudo audit must ignore the exit status, require one exact denial line, and die otherwise",
+    "sudo audit must accept both denial exit statuses, require one exact denial line, and die otherwise",
   );
   assert.match(script, /\[\[?\s+"\$\(id\s+-(?:nG|Gn)\s+([^\s)]+)\)"\s+==?\s+\1\s+\]\]?\s*\|\|\s*(?:die\b|exit 1\b)/, "reject supplementary groups");
   assert.doesNotMatch(script, /(?:>>?\s*|\b(?:tee|install|cp|mv)\s+[^\n;]*)["']?\/etc\/sudoers\b|\busermod\b[^\n;]*\s-\w*G\b|\bsystemctl\s+--user\b/);
@@ -51,13 +57,16 @@ test("provisioner creates dedicated non-login accounts and installs system units
 const sudoAuditBlock = (() => {
   const lines = artifact("provision-nonroot-hilbert.sh").split("\n");
   const start = lines.findIndex(
-    (line) => line.trim() === 'LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1 || true',
+    (line) => line.trim() === 'if LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1; then',
   );
   assert.notEqual(start, -1, "missing portable sudo audit command");
-  const end = lines.findIndex(
-    (line, index) => index > start && line.trim() === 'die "sudo grant or inconclusive audit: $user"',
+  const outputCheck = lines.findIndex(
+    (line, index) => index > start &&
+      line.trim() === '(( ${#audit_lines[@]} == 1 )) && [[ ${audit_lines[0]} =~ $denial ]] ||',
   );
-  assert.notEqual(end, -1, "missing fail-closed sudo audit rejection");
+  assert.notEqual(outputCheck, -1, "missing single-line sudo audit check");
+  const end = outputCheck + 1;
+  assert.equal(lines[end]?.trim(), 'die "sudo grant or inconclusive audit: $user"');
   return lines.slice(start, end + 1).join("\n");
 })();
 
@@ -105,6 +114,10 @@ test("sudo audit accepts sudo 1.8 denial with exit status 1", () => {
 
 test("sudo audit accepts sudo 1.9 denial with exit status 0", () => {
   assertSudoAuditPasses(sudoDenial, 0);
+});
+
+test("sudo audit rejects an unexpected exit status even with the exact denial", () => {
+  for (const sudoStatus of [2, 126, 127]) assertSudoAuditFails(sudoDenial, sudoStatus);
 });
 
 test("sudo audit rejects sudo 1.9 grant output", () => {

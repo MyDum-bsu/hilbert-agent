@@ -101,9 +101,15 @@ for user in hilbert hilbert-proxy; do
   admins=$(awk -F: -v u="$user" 'index("," $3 ",", "," u ",") {print $1}' /etc/gshadow)
   [[ -z $admins ]] || die "group administrator: $user"
   [[ "$(id -nG "$user")" == "$user" ]] || die "extra group: $user"
-  LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1 || true
+  if LC_ALL=C sudo -n -l -U "$user" >"$audit" 2>&1; then
+    sudo_status=0
+  else
+    sudo_status=$?
+  fi
   denial="^User $user is not allowed to run sudo on [[:alnum:]_.-]+\.$"
   mapfile -t audit_lines <"$audit"
+  (( sudo_status == 0 || sudo_status == 1 )) ||
+    die "sudo grant or inconclusive audit: $user"
   (( ${#audit_lines[@]} == 1 )) && [[ ${audit_lines[0]} =~ $denial ]] ||
     die "sudo grant or inconclusive audit: $user"
 done

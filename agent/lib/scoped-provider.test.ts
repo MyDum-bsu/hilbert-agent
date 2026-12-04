@@ -350,3 +350,22 @@ void test("owner prompt and user-placed instructions still reach ACP unchanged",
   assert.equal(session._meta.antigravity.systemPrompt.append, "Private owner customization");
   assert.deepEqual(rows.find(row => row.method === "session/prompt").params.prompt, [{ type: "text", text: "Private owner context" }]);
 });
+
+void test("scoped static prefix includes Telegram editorial style byte-identically across turns", async () => {
+  const [{ SCOPED_STATIC_SYSTEM_PREFIX, scopedGuidance }, { HILBERT_TELEGRAM_STYLE }] =
+    await Promise.all([import("./scoped-prompt.ts"), import("./hilbert-persona.ts")]);
+  assert.ok(SCOPED_STATIC_SYSTEM_PREFIX.includes(HILBERT_TELEGRAM_STYLE));
+  assert.ok(SCOPED_STATIC_SYSTEM_PREFIX.includes("Use no filler openers"));
+
+  const scopeId = "dm-4242";
+  const scopeVault = join(root, "scopes", scopeId);
+  mkdirSync(scopeVault, { recursive: true });
+  writeFileSync(join(scopeVault, "CORE.md"), "first turn memory");
+  const scope = { role: "guest_dm" as const, id: scopeId, vault: scopeVault };
+  const firstTurn = scopedGuidance(scope);
+  writeFileSync(join(scopeVault, "CORE.md"), "second turn memory");
+  writeFileSync(join(scopeVault, "PERSONA.md"), "second turn persona");
+  const secondTurn = scopedGuidance(scope);
+  assert.equal(secondTurn, firstTurn);
+  assert.equal(secondTurn, SCOPED_STATIC_SYSTEM_PREFIX);
+});

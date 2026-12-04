@@ -238,6 +238,44 @@ test("non-owner query_second_brain defaults to fts against the public proxy", as
   assert.deepEqual(bodies.map((body) => body.kind), ["post", "post"]);
 });
 
+test("non-owner query_second_brain accepts a duplicated structured proxy response at the exact byte budget", async (t) => {
+  const dir = makeScratchDir(t, "second-brain-boundary-token-");
+  const tokenFile = join(dir, "proxy.token");
+  writeFileSync(tokenFile, "guest-proxy-token\n", { mode: 0o600 });
+  const hits = Array.from({ length: 12 }, (_, index) => ({
+    id: `post-${String(index + 1).padStart(2, "0")}`,
+    title: "boundary hit",
+    url: "https://t.me/c/1/2",
+    snippet: "x".repeat(918),
+  }));
+  hits[11].snippet = `${hits[11].snippet}xxx`;
+  const data = { count: hits.length, hits };
+  assert.equal(Buffer.byteLength(JSON.stringify(data), "utf8"), 12_000);
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "guest_dm",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    },
+    fetchImpl: () => Promise.resolve(new Response(JSON.stringify({
+      ok: true,
+      trust_level: "DATA_ONLY",
+      executable: false,
+      hits,
+      data,
+    }))),
+  });
+
+  const res = await dispatcher.callTool("query_second_brain", { query: "boundary" });
+  assert.equal(res.isError, undefined);
+  const body = JSON.parse(res.content[0].text) as Record<string, unknown>;
+  assert.equal(body.blocked, false);
+  assert.equal(typeof body.data, "string");
+  assert.equal(Buffer.byteLength(body.data as string, "utf8"), 12_000);
+  assert.equal((JSON.parse(body.data as string) as { hits: unknown[] }).hits.length, 12);
+});
+
 test("query_second_brain preserves ordinary Russian corpus text and mathematical Unicode on the web surface", async () => {
   const corpus = "Русский пост про обучение модели: переменная 𝒙 и оценка 𝒚 без каких-либо инъекций.";
   const dispatcher = createSuperbotDispatcher({

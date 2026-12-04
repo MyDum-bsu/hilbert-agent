@@ -13,7 +13,7 @@ const exec = promisify(execFile);
 const READ = F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK;
 const BODY_LIMIT = 8 * 1024;
 const SEARCH_DEADLINE_MS = 5_000;
-const SEARCH_DATA_BYTES = 12 * 1024;
+const SEARCH_DATA_BYTES = 12_000;
 const MAX_TG_VAULT_CHILDREN = 4;
 const MAX_HIT_STRING_CHARS = 1_000;
 const MAX_HIT_OBJECT_FIELDS = 16;
@@ -142,20 +142,15 @@ function cleanHitValue(value, secrets, depth = 0) {
 
 function boundedSearchHits(rawHits, limit, secrets) {
   const hits = [];
-  // Reserve object/count syntax and measure whole serialized hits only. An
-  // oversized hit is dropped as a unit; JSON is never cut in the middle.
-  let bytes = 2;
-  const hitBudget = SEARCH_DATA_BYTES - 64;
+  // Measure the exact object returned to callers. An oversized hit is dropped
+  // as a unit; JSON is never cut in the middle or allowed to cross the client budget.
   for (const rawHit of rawHits) {
     if (hits.length >= limit) break;
     if (rawHit === null || typeof rawHit !== 'object' || Array.isArray(rawHit)) continue;
     const clean = cleanHitValue(rawHit, secrets);
     if (clean === null || typeof clean !== 'object' || Array.isArray(clean)) continue;
-    const encoded = JSON.stringify(clean);
-    if (!encoded) continue;
-    const extra = Buffer.byteLength(encoded, 'utf8') + (hits.length === 0 ? 0 : 1);
-    if (bytes + extra > hitBudget) continue;
-    bytes += extra;
+    const candidate = [...hits, clean];
+    if (Buffer.byteLength(JSON.stringify({ count: candidate.length, hits: candidate }), 'utf8') > SEARCH_DATA_BYTES) continue;
     hits.push(clean);
   }
   return hits;

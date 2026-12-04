@@ -35,6 +35,134 @@ function longReport(): string {
   return `${LEAD}\n\n## Derivation\n${derivation}\n\n## Sources\n${sources}\n`;
 }
 
+type FenceRegion = { start: number; end: number };
+
+function scanFenceRegions(text: string): FenceRegion[] {
+  const regions: FenceRegion[] = [];
+  let open: { char: string; length: number; start: number } | null = null;
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const lineEnd = offset + line.length;
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open) {
+      if (
+        fence &&
+        fence[1][0] === open.char &&
+        fence[1].length >= open.length &&
+        /^[ \t]*$/.test(fence[2])
+      ) {
+        regions.push({ start: open.start, end: lineEnd });
+        open = null;
+      }
+    } else if (
+      fence &&
+      !(fence[1][0] === "`" && fence[2].includes("`"))
+    ) {
+      open = { char: fence[1][0], length: fence[1].length, start: offset };
+    }
+    offset = lineEnd + 1;
+  }
+  if (open) regions.push({ start: open.start, end: text.length });
+  return regions;
+}
+
+function insideFence(text: string, index: number): boolean {
+  return scanFenceRegions(text).some(
+    (region) => index > region.start && index < region.end,
+  );
+}
+
+function fencesBalanced(segment: string): boolean {
+  let open: { char: string; length: number } | null = null;
+  for (const line of segment.split("\n")) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open) {
+      if (
+        fence &&
+        fence[1][0] === open.char &&
+        fence[1].length >= open.length &&
+        /^[ \t]*$/.test(fence[2])
+      )
+        open = null;
+    } else if (
+      fence &&
+      !(fence[1][0] === "`" && fence[2].includes("`"))
+    ) {
+      open = { char: fence[1][0], length: fence[1].length };
+    }
+  }
+  return open === null;
+}
+
+function foldSegments(folded: string): {
+  lead: string;
+  bodies: string[];
+  tail: string;
+} {
+  const firstOpen = folded.indexOf("<details>");
+  if (firstOpen < 0) return { lead: folded, bodies: [], tail: "" };
+  const lead = folded.slice(0, firstOpen);
+  const bodies: string[] = [];
+  let tail = "";
+  let cursor = firstOpen;
+  for (;;) {
+    const summaryEnd = folded.indexOf("</summary>", cursor);
+    if (summaryEnd < 0) break;
+    const bodyStart = summaryEnd + "</summary>".length;
+    const close = folded.indexOf("</details>", bodyStart);
+    if (close < 0) break;
+    bodies.push(folded.slice(bodyStart, close));
+    const nextOpen = folded.indexOf("<details>", close);
+    if (nextOpen < 0) {
+      tail = folded.slice(close + "</details>".length);
+      break;
+    }
+    cursor = nextOpen;
+  }
+  return { lead, bodies, tail };
+}
+
+function assertFoldFenceIntegrity(folded: string): void {
+  for (const match of folded.matchAll(/<\/?(?:details|summary)\b/gu)) {
+    const index = match.index ?? 0;
+    assert.ok(
+      !insideFence(folded, index),
+      `fold tag ${match[0]} at offset ${index} must never sit inside a code fence`,
+    );
+  }
+  const segments = foldSegments(folded);
+  assert.ok(
+    fencesBalanced(segments.lead),
+    "visible lead must have balanced code fences",
+  );
+  for (const [index, body] of segments.bodies.entries())
+    assert.ok(
+      fencesBalanced(body),
+      `fold body ${index} must have balanced code fences`,
+    );
+  assert.ok(
+    fencesBalanced(segments.tail),
+    "visible tail must have balanced code fences",
+  );
+}
+
+function pythonBlock(lines: number): string {
+  const body = Array.from(
+    { length: lines },
+    (_, index) =>
+      `def pipeline_step_${index + 1}(state):\n    # compute stage ${index + 1} of the drift analysis\n    return state * ${index + 2}`,
+  ).join("\n\n");
+  return `\`\`\`python\nimport numpy as np\n\n# load the matrix snapshot\n${body}\n\`\`\``;
+}
+
+function bashBlock(lines: number): string {
+  const body = Array.from(
+    { length: lines },
+    (_, index) => `echo "stage ${index + 1} complete" # progress marker`,
+  ).join("\n");
+  return `\`\`\`bash\n#!/usr/bin/env bash\nset -euo pipefail\n${body}\n\`\`\``;
+}
+
 void test("short, empty, already folded, and single-fence inputs stay byte-identical", async () => {
   const { autoFoldLongMarkdown } = await shaper();
   const short = "x".repeat(1400);
@@ -89,6 +217,113 @@ void test("auto-folding is idempotent and preserves the interactive question tai
   assert.ok(once.lastIndexOf("</details>") < once.indexOf("Which derivation should I inspect first?"));
   for (let index = 0; index < 5; index += 1)
     assert.equal(autoFoldLongMarkdown(once), once);
+});
+
+void test("lead split never lands inside a python fence with comments and blank lines", async () => {
+  const { autoFoldLongMarkdown } = await shaper();
+  const report =
+    "The pipeline script below reproduces the eigenvector drift analysis end to end.\n\n" +
+    `${pythonBlock(18)}\n\n## Notes\n${"Additional interpretation of the drift outcome. ".repeat(30)}`;
+  assert.ok(report.length > 1400);
+  const fenceStart = report.indexOf("```python");
+  const naiveBreak = report.indexOf("\n\n", fenceStart);
+  assert.ok(naiveBreak > fenceStart, "blank lines exist inside the fence");
+  assert.ok(naiveBreak < 450, "the naive paragraph split lands inside the fence");
+  const folded = autoFoldLongMarkdown(report);
+  assertFoldFenceIntegrity(folded);
+  const segments = foldSegments(folded);
+  if (segments.bodies.length > 0) {
+    assert.ok(
+      !segments.lead.includes("return state *"),
+      "the visible lead must not be severed mid-code",
+    );
+    assert.ok(
+      segments.bodies[0].includes("```python") ||
+        segments.lead.includes("```python"),
+      "the opening fence stays together with its closing fence in one segment",
+    );
+  }
+});
+
+void test("tilde fences spanning the lead boundary are never corrupted by folding", async () => {
+  const { autoFoldLongMarkdown } = await shaper();
+  const tildeBody = Array.from(
+    { length: 34 },
+    (_, index) => `step ${index + 1}: process batch ${index + 1} of the corpus`,
+  ).join("\n\n");
+  const report =
+    "Results summary for the corpus sweep.\n\n" +
+    `~~~text\n${tildeBody}\n~~~\n\n## Follow-up\n${"Follow-up notes on the sweep outcome. ".repeat(25)}`;
+  assert.ok(report.length > 1400);
+  const folded = autoFoldLongMarkdown(report);
+  assertFoldFenceIntegrity(folded);
+});
+
+void test("fence opening the document splits after the closing fence when no lead exists", async () => {
+  const { autoFoldLongMarkdown } = await shaper();
+  const report =
+    `${pythonBlock(16)}\n\n` +
+    `## Interpretation\n${"Detailed interpretation of the script output. ".repeat(30)}`;
+  assert.ok(report.length > 1400);
+  const folded = autoFoldLongMarkdown(report);
+  assertFoldFenceIntegrity(folded);
+  const segments = foldSegments(folded);
+  if (segments.bodies.length > 0)
+    assert.ok(
+      fencesBalanced(segments.lead),
+      "lead built from the whole opening fence stays balanced",
+    );
+});
+
+void test("multi-fold source split ignores a sources heading inside a bash fence", async () => {
+  const { autoFoldLongMarkdown } = await shaper();
+  const bashWithComment = `\`\`\`bash\n#!/usr/bin/env bash\n# Sources of noise are trimmed before aggregation\n${Array.from(
+    { length: 20 },
+    (_, index) => `echo "aggregate batch ${index + 1}"`,
+  ).join("\n")}\n\`\`\``;
+  const report =
+    "Sweep overview for the aggregation pipeline.\n\n" +
+    `${pythonBlock(10)}\n\n## Runner\n${bashWithComment}\n\n` +
+    `## Interpretation\n${"Detailed interpretation of the aggregate output. ".repeat(24)}\n\n` +
+    `## Sources\n- [runner](https://example.com/runner) -- pipeline reference`;
+  assert.ok(report.length > 1400);
+  const folded = autoFoldLongMarkdown(report);
+  assertFoldFenceIntegrity(folded);
+});
+
+void test("unclosable fence input returns unfolded instead of corrupting code", async () => {
+  const { autoFoldLongMarkdown } = await shaper();
+  const unclosed =
+    `\`\`\`python\n# compute stage zero\n` +
+    Array.from(
+      { length: 40 },
+      (_, index) =>
+        `def step_${index + 1}():\n    # compute stage ${index + 1}\n    return ${index + 1}`,
+    ).join("\n\n");
+  assert.ok(unclosed.length > 1400);
+  const folded = autoFoldLongMarkdown(unclosed);
+  assert.equal(folded, unclosed, "no fence-safe split exists, so the text stays unfolded");
+});
+
+void test("mixed python bash and tilde fences keep valid telegram markup after folding", async () => {
+  const { autoFoldLongMarkdown } = await shaper();
+  const report =
+    "End to end reproduction bundle for the drift investigation.\n\n" +
+    `${pythonBlock(8)}\n\n` +
+    `## Runner\n${bashBlock(14)}\n\n` +
+    `~~~text\n${"raw capture line\n".repeat(20)}~~~\n\n` +
+    `## Sources\n- [bundle](https://example.com/bundle) -- reproduction bundle`;
+  assert.ok(report.length > 1400);
+  const folded = autoFoldLongMarkdown(report);
+  assertFoldFenceIntegrity(folded);
+  const html = mdToTelegramHtml(folded);
+  assert.equal(sanitizeTelegramHtml(html), html);
+  for (const chunk of toTelegramHtmlChunks(folded)) {
+    assert.ok(chunk.length <= 4096);
+    assert.equal(sanitizeTelegramHtml(chunk), chunk);
+  }
+  for (let index = 0; index < 3; index += 1)
+    assert.equal(autoFoldLongMarkdown(folded), folded, "folding stays idempotent");
 });
 
 void test("html report attachment decisions respect exact thresholds and group chatter", async () => {

@@ -853,7 +853,7 @@ test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and 
     topic: "contests",
   });
   assert.equal(blocked.isError, true);
-  assert.match(blocked.content[0].text, /ENABLE_SECOND_BRAIN/u);
+  assert.match(blocked.content[0].text, /owner_only_tool/u);
 
   const dir = makeScratchDir(t, "second-brain-radars-");
   mkdirSync(join(dir, "radars"), { recursive: true });

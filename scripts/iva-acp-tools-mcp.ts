@@ -1,7 +1,7 @@
 // Local stdio MCP server exposing Iva's tools to official `agy acp` via `mcpServers`,
 // plus a helper to assemble ACP `mcpServers` entries for `iva-tools` and trusted plugins.
 import "./lib/ts-esm-hooks.ts";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -357,12 +357,43 @@ export function createIvaToolsDispatcher(): IvaToolsDispatcher {
   return dispatcherFor(bridgeActor(process.env));
 }
 
+
+function scopedMemoryVault(actor: ToolActor, role: ReturnType<typeof toolRole>): string | null {
+  if (role !== "guest_dm" && role !== "group") return null;
+  const scopeVault = actor.attributes?.iva_scope_vault;
+  if (typeof scopeVault !== "string" || !scopeVault || !isAbsolute(scopeVault)) return null;
+  let configuredVault: string;
+  try {
+    configuredVault = resolveVaultDir(process.cwd());
+  } catch {
+    return null;
+  }
+  if (resolve(configuredVault) !== resolve(scopeVault)) return null;
+  try {
+    if (!statSync(scopeVault).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  return scopeVault;
+}
+
+function scopedMemoryAccess(actor: ToolActor, role: ReturnType<typeof toolRole>): string | null {
+  const scopeVault = scopedMemoryVault(actor, role);
+  // memory_search honors ASSISTANT_GRAPH_PATH as a process-wide override. A
+  // scoped turn must never inherit that owner/global locator; once the vault
+  // itself is pinned and verified, drop the override so only the default graph
+  // inside scopeVault can be read.
+  if (scopeVault !== null) delete process.env.ASSISTANT_GRAPH_PATH;
+  return scopeVault;
+}
+
 function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
   const role = toolRole(actor);
   const scoped = role === "guest_dm" || role === "group";
+  const memoryAllowed = () => scoped && scopedMemoryAccess(actor, role) !== null;
   const allowed = (name: string) =>
     role === "owner" ||
-    (scoped && name === "memory_search") ||
+    (memoryAllowed() && name === "memory_search") ||
     (role === "guest_dm" && name === "remind");
   const advertised = (name: string) =>
     allowed(name) &&
@@ -384,6 +415,12 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
     ): Promise<McpToolResult> {
       const tools = await getRealIvaTools();
       const tool = tools.get(name);
+      if (name === "memory_search" && scoped && !memoryAllowed()) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: false, error: "scope_vault_mismatch" }) }],
+          isError: true,
+        };
+      }
       if (!tool || !allowed(name)) {
         return {
           content: [

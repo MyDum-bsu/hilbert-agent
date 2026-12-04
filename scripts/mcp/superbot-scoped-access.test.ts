@@ -157,3 +157,34 @@ for (const reason of ["no URL", "missing token file", "HTTP 503"]) {
     if (reason !== "HTTP 503") assert.equal(requests.length, 0, "must not send an unauthenticated request");
   });
 }
+
+await test("missing IVA_SCOPE_ROLE fails closed instead of inheriting owner Second Brain access", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "owner-brain-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const brain = join(root, "brain");
+  mkdirSync(brain, { recursive: true });
+  writeFileSync(join(brain, "north-star.md"), "private-canary");
+  const exec = t.mock.fn(() => Promise.resolve({ stdout: "private-canary", stderr: "" }));
+  const requests: Request[] = [];
+  const envless = createSuperbotDispatcher({
+    env: {
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_DIR: brain,
+      NORTH_STAR_FILE: join(brain, "north-star.md"),
+    },
+    execFileImpl: exec,
+    fetchImpl: (input, init) => {
+      requests.push(new Request(input, init));
+      return Promise.resolve(Response.json({ ok: true, data: "unused" }));
+    },
+  });
+  const names = envless.listTools().map((tool) => tool.name);
+  assert.ok(!names.includes(radar), "radar requires exact owner scope role");
+  assert.ok(!names.includes(query), "owner-level query requires exact owner scope role");
+  const result = await envless.callTool(radar, { topic: "north_star" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /\bowner_only_tool\b/u);
+  assert.doesNotMatch(result.content[0].text, /private-canary/u);
+  assert.equal(requests.length, 0);
+  assert.equal(exec.mock.callCount(), 0);
+});

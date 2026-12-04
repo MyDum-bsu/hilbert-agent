@@ -142,7 +142,7 @@ await test("voice reply redacts spoken text before both Edge and fallback Gemini
 });
 
 await test("radar treats inherited constructor as an unknown topic, not a path", async (t) => {
-  const deps = fixture(t, { ENABLE_SECOND_BRAIN: "1" });
+  const deps = fixture(t, { ENABLE_SECOND_BRAIN: "1", IVA_SCOPE_ROLE: "owner" });
   const result = await createSuperbotDispatcher(deps).callTool(
     "read_second_brain_radar",
     { topic: "constructor" },

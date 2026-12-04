@@ -1233,7 +1233,15 @@ function isScopedRole(env: NodeJS.ProcessEnv): boolean {
 }
 
 function isNonOwnerRole(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_SCOPE_ROLE !== "owner";
+}
+
+function isDefinedNonOwnerRole(env: NodeJS.ProcessEnv): boolean {
   return env.IVA_SCOPE_ROLE !== undefined && env.IVA_SCOPE_ROLE !== "owner";
+}
+
+function hasBaseToolAuthority(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_SCOPE_ROLE === undefined || env.IVA_SCOPE_ROLE === "owner";
 }
 
 function secondBrainSnippet(text: string, cleanField: "data" | "content", clean = (s: string) => s) {
@@ -1686,8 +1694,8 @@ export function createSuperbotDispatcher(
 
   return {
     listTools(): readonly McpToolDefinition[] {
-      const owner = !isNonOwnerRole(env);
-      const tools = owner ? [...BASE_TOOLS] : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
+      const owner = env.IVA_SCOPE_ROLE === "owner";
+      const tools = hasBaseToolAuthority(env) ? [...BASE_TOOLS] : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
         tools.push(...secondBrainTools(owner));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
@@ -1696,7 +1704,7 @@ export function createSuperbotDispatcher(
 
     async callTool(name: string, rawArgs: unknown): Promise<McpToolResult> {
       const args = isRecord(rawArgs) ? rawArgs : {};
-      if (isNonOwnerRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
+      if (isDefinedNonOwnerRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
         return errResult("owner_only_tool");
       }
       try {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { beforeEach } from "node:test";
@@ -94,6 +94,7 @@ function asGroup() {
     dirname(process.env.ASSISTANT_VAULT_DIR!), "scopes",
     `group-${group}`,
   );
+  mkdirSync(process.env.IVA_SCOPE_VAULT, { recursive: true });
   process.env.IVA_CHAT_ID = group;
 }
 
@@ -108,6 +109,7 @@ async function seed(id: string, chatId: string | null) {
 }
 
 void test("guest MCP advertises the scholar toolset and personal text reminders only after an explicit request", async () => {
+  process.env.ASSISTANT_VAULT_DIR = process.env.IVA_SCOPE_VAULT;
   delete process.env.IVA_REMINDER_REQUESTED;
   assert.deepEqual((await createIvaToolsDispatcher().listTools()).map((entry) => entry.name).sort(), [
     "memory_search",
@@ -129,6 +131,7 @@ void test("guest MCP advertises the scholar toolset and personal text reminders 
 for (const role of ["guest_dm", "group"] as const) {
   void test(`${role}: MCP does not advertise privileged tools`, async () => {
     if (role === "group") asGroup();
+    process.env.ASSISTANT_VAULT_DIR = process.env.IVA_SCOPE_VAULT;
     const forbidden = [
       "bash", "schedule", "tasks", "goal", "helper", "write_card", "send_file",
       ...(role === "group" ? ["remind"] : []),
@@ -170,6 +173,101 @@ for (const role of ["guest_dm", "group"] as const) {
     assert.equal(result.isError, true);
   });
 }
+
+function writeMemoryCard(root: string, relative: string, title: string, body: string) {
+  const path = join(root, relative);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, [
+    "---",
+    "type: note",
+    "status: active",
+    `description: ${title}`,
+    "---",
+    "",
+    `# ${title}`,
+    "",
+    body,
+    "",
+  ].join("\n"));
+}
+
+function scopedMemoryFixture() {
+  const scopeVault = process.env.IVA_SCOPE_VAULT!;
+  const root = dirname(dirname(scopeVault));
+  const ownerVault = join(root, "vault");
+  writeMemoryCard(ownerVault, "cards/projects/owner-secret.md", "Owner Secret", "sharedCanary owner-only-secret");
+  writeMemoryCard(scopeVault, "cards/notes/guest-note.md", "Guest Note", "sharedCanary guest-only-note");
+  return { scopeVault, ownerVault };
+}
+
+void test("guest memory_search reads only its authenticated scoped vault", async () => {
+  const { scopeVault } = scopedMemoryFixture();
+  process.env.ASSISTANT_VAULT_DIR = scopeVault;
+  const result = await createIvaToolsDispatcher().callTool("memory_search", {
+    query: "sharedCanary",
+    limit: 10,
+  });
+  assert.ok(!result.isError, result.content[0].text);
+  const answer = JSON.parse(result.content[0].text) as {
+    hits: Array<{ file: string; snippet?: string }>;
+  };
+  assert.ok(answer.hits.some((hit) => hit.file === "cards/notes/guest-note.md"), result.content[0].text);
+  assert.ok(answer.hits.every((hit) => hit.file !== "cards/projects/owner-secret.md"));
+  assert.doesNotMatch(result.content[0].text, /owner-only-secret/u);
+});
+
+void test("group memory_search reads only its authenticated group scoped vault", async () => {
+  asGroup();
+  const { scopeVault } = scopedMemoryFixture();
+  process.env.ASSISTANT_VAULT_DIR = scopeVault;
+  const result = await createIvaToolsDispatcher().callTool("memory_search", {
+    query: "sharedCanary",
+    limit: 10,
+  });
+  assert.ok(!result.isError, result.content[0].text);
+  const answer = JSON.parse(result.content[0].text) as { hits: Array<{ file: string }> };
+  assert.ok(answer.hits.some((hit) => hit.file === "cards/notes/guest-note.md"), result.content[0].text);
+  assert.ok(answer.hits.every((hit) => hit.file !== "cards/projects/owner-secret.md"));
+  assert.doesNotMatch(result.content[0].text, /owner-only-secret/u);
+});
+
+void test("guest memory_search fails closed when the authenticated scoped vault is missing", async () => {
+  const missing = join(process.env.IVA_SCOPE_VAULT!, "missing-child");
+  process.env.IVA_SCOPE_VAULT = missing;
+  process.env.IVA_SCOPE_ID = `dm-${guest}`;
+  process.env.ASSISTANT_VAULT_DIR = missing;
+  assert.ok(!(await createIvaToolsDispatcher().listTools()).some((tool) => tool.name === "memory_search"));
+  const result = await createIvaToolsDispatcher().callTool("memory_search", { query: "sharedCanary" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /scope_vault_mismatch/u);
+});
+
+void test("guest memory_search fails closed when ASSISTANT_VAULT_DIR is the owner vault", async () => {
+  const { scopeVault, ownerVault } = scopedMemoryFixture();
+  process.env.ASSISTANT_VAULT_DIR = scopeVault;
+  const dispatcher = createIvaToolsDispatcher();
+  process.env.ASSISTANT_VAULT_DIR = ownerVault;
+  assert.ok(!(await dispatcher.listTools()).some((tool) => tool.name === "memory_search"));
+  const result = await dispatcher.callTool("memory_search", { query: "sharedCanary" });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /scope_vault_mismatch/u);
+  assert.doesNotMatch(result.content[0].text, /owner-only-secret/u);
+});
+
+void test("guest memory_search ignores a global owner graph override and stays in the scoped vault", async () => {
+  const { scopeVault, ownerVault } = scopedMemoryFixture();
+  process.env.ASSISTANT_VAULT_DIR = scopeVault;
+  process.env.ASSISTANT_GRAPH_PATH = join(ownerVault, ".graph", "vault-graph.json");
+  const dispatcher = createIvaToolsDispatcher();
+  assert.ok((await dispatcher.listTools()).some((tool) => tool.name === "memory_search"));
+  const result = await dispatcher.callTool("memory_search", { query: "sharedCanary" });
+  assert.ok(!result.isError, result.content[0].text);
+  assert.equal(process.env.ASSISTANT_GRAPH_PATH, undefined);
+  const answer = JSON.parse(result.content[0].text) as { hits: Array<{ file: string }> };
+  assert.ok(answer.hits.some((hit) => hit.file === "cards/notes/guest-note.md"), result.content[0].text);
+  assert.ok(answer.hits.every((hit) => hit.file !== "cards/projects/owner-secret.md"));
+  assert.doesNotMatch(result.content[0].text, /owner-only-secret/u);
+});
 
 void test("group MCP rejects even a direct text reminder request", async () => {
   asGroup();

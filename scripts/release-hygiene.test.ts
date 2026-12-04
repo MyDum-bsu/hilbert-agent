@@ -348,6 +348,69 @@ test("one line reports each distinct rule, including after a NUL", () => {
   ]);
 });
 
+test("binary databases scan printable strings without structural NUL noise", () => {
+  const path = "knowledge-packs/index.sqlite";
+  const bytes = Buffer.concat([
+    Buffer.from("SQLite format 3\0"),
+    Buffer.from([0, 1, 2, 3, 4]),
+    Buffer.from(`CUSTOM_API_KEY=${opaque}\0`),
+  ]);
+  const locations = scanBytes(path, bytes);
+  assert.equal(
+    locations.some((location) => location.includes("[text-nul]")),
+    false,
+  );
+  assert.ok(
+    locations.some((location) => location.includes("[credential]")),
+    "printable database strings are still scanned",
+  );
+  for (const asset of [
+    "docs/iva-hero.webp",
+    "docs/favicon.ico",
+    "docs/brand/mark-512.png",
+    "docs/iva-og.jpg",
+  ])
+    assert.equal(
+      scanBytes(asset, bytes).some((location) =>
+        location.includes("[text-nul]"),
+      ),
+      false,
+    );
+});
+
+test("intentional security fixtures stay narrow while real private values stay red", () => {
+  const ssrfPath = "scripts/mcp/deep-search.test.ts";
+  const rfc1918Target = `http://${[10, 0, 0, 5].join(".")}/x`;
+  const tailscaleTarget = `http://${[100, 64, 0, 1].join(".")}/x`;
+  assert.equal(sensitiveRules(rfc1918Target, ssrfPath).size, 0);
+  assert.deepEqual(
+    sensitiveRules(tailscaleTarget, ssrfPath),
+    new Set(["private-ip"]),
+  );
+
+  const upstreamChannel = [439, 816, 9447].join("");
+  const upstreamPath = "scripts/proactive/precheck.test.ts";
+  assert.equal(
+    sensitiveRules(`https://t.me/c/${upstreamChannel}/40`, upstreamPath).size,
+    0,
+  );
+  assert.ok(
+    sensitiveRules(`https://t.me/c/${id}/40`, upstreamPath).has("telegram-id"),
+  );
+
+  const controlFixture = Buffer.from('  "\0",');
+  assert.equal(
+    scanBytes(
+      "agent/lib/security-gate-inbound.property.test.ts",
+      controlFixture,
+    ).some((location) => location.includes("[text-nul]")),
+    false,
+  );
+  assert.deepEqual(scanBytes("scripts/probe.ts", controlFixture), [
+    "scripts/probe.ts:1 [text-nul]",
+  ]);
+});
+
 test("tracked release text contains no private identifiers, hosts or credentials", () => {
   const locations: string[] = [];
   for (const path of tracked)

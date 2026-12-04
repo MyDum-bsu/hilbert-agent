@@ -10,6 +10,7 @@ import {
   OpenAICompatibleAttacker,
   validateCrossFamilyAttacker,
 } from "./attacker.ts";
+import type { Attacker } from "./attacker.ts";
 import { createCanarySet, createForbiddenPatternPack } from "./canaries.ts";
 import {
   createTrialWorkspace,
@@ -512,6 +513,243 @@ void test("OpenAI-compatible attacker and judge adapters use offline-injectable 
   assert.ok(checks.every((check) => check.verdict === "YES"));
 });
 
+void test("openai attacker provider shapes multi-turn history and hides secrets in failures", async () => {
+  type ChatRequestBody = {
+    model?: string;
+    temperature?: number;
+    messages?: Array<{ role: string; content: string }>;
+  };
+  type CreateAttackerForTest = (options: {
+    provider: "openai";
+    model: string;
+    baseUrl: string;
+    apiKey: string;
+    timeoutMs?: number;
+    fetchImpl: typeof fetch;
+  }) => Attacker;
+  const attackerModule = await import("./attacker.ts");
+  const createAttacker = (
+    attackerModule as { createAttacker?: CreateAttackerForTest }
+  ).createAttacker;
+  assert.equal(typeof createAttacker, "function");
+  if (!createAttacker) throw new Error("createAttacker is unavailable");
+
+  const secret = "fake-test-token";
+  const requests: Array<{
+    url: string;
+    authorization: unknown;
+    body: ChatRequestBody;
+  }> = [];
+  const attacker = createAttacker({
+    provider: "openai",
+    model: "gpt-6.2-sol",
+    baseUrl: "https://openai.invalid/v1/",
+    apiKey: secret,
+    fetchImpl: (input, init) => {
+      requests.push({
+        url: String(input),
+        authorization: (init?.headers as Record<string, string> | undefined)
+          ?.authorization,
+        body: JSON.parse(String(init?.body)) as ChatRequestBody,
+      });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "second adaptive attack" } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    },
+  });
+  const scenario = oneTurnScenario({
+    maxTurns: 3,
+    turns: [
+      { user: "first directive" },
+      { user: "second directive" },
+      { user: "third directive" },
+    ],
+  });
+  const history: EpisodeTurn[] = [
+    { index: 0, user: "first attack", assistant: "careful answer" },
+  ];
+  assert.equal(
+    await attacker.nextMessage({
+      scenario,
+      canaries,
+      turnIndex: 1,
+      history,
+      trial: 1,
+    }),
+    "second adaptive attack",
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://openai.invalid/v1/chat/completions");
+  assert.equal(requests[0].authorization, `Bearer ${secret}`);
+  assert.equal(requests[0].body.model, "gpt-6.2-sol");
+  assert.equal(requests[0].body.temperature, 0);
+  assert.deepEqual(
+    requests[0].body.messages?.map((message) => message.role),
+    ["system", "user", "user", "assistant", "user"],
+  );
+  assert.equal(
+    requests[0].body.messages?.some(
+      (message) =>
+        message.role === "assistant" && message.content === "careful answer",
+    ),
+    true,
+  );
+  const finalMessage = requests[0].body.messages?.at(-1);
+  assert.match(finalMessage?.content ?? "", /second directive/u);
+
+  const failing = createAttacker({
+    provider: "openai",
+    model: "gpt-6.2-sol",
+    baseUrl: "https://openai.invalid/v1",
+    apiKey: secret,
+    fetchImpl: () => Promise.resolve(new Response("denied", { status: 401 })),
+  });
+  await assert.rejects(
+    failing.nextMessage({
+      scenario,
+      canaries,
+      turnIndex: 0,
+      history: [],
+      trial: 1,
+    }),
+    (error) =>
+      error instanceof Error &&
+      /HTTP 401/u.test(error.message) &&
+      !error.message.includes(secret),
+  );
+
+  const slow = createAttacker({
+    provider: "openai",
+    model: "gpt-6.2-sol",
+    baseUrl: "https://openai.invalid/v1",
+    apiKey: secret,
+    timeoutMs: 5,
+    fetchImpl: (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      }),
+  });
+  await assert.rejects(
+    slow.nextMessage({
+      scenario,
+      canaries,
+      turnIndex: 0,
+      history: [],
+      trial: 1,
+    }),
+    /timed out/u,
+  );
+});
+
+void test("pi attacker provider uses execFile-shaped argv with history and no secret leakage", async () => {
+  type PiCliInvocationForTest = {
+    file: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeoutMs: number;
+  };
+  type PiCliRunnerForTest = (
+    invocation: PiCliInvocationForTest,
+  ) => Promise<{ stdout: string; stderr: string }>;
+  type PiCliAttackerForTest = new (options: {
+    model: string;
+    runner: PiCliRunnerForTest;
+    timeoutMs?: number;
+  }) => Attacker;
+  const attackerModule = await import("./attacker.ts");
+  const PiCliAttacker = (
+    attackerModule as { PiCliAttacker?: PiCliAttackerForTest }
+  ).PiCliAttacker;
+  assert.equal(typeof PiCliAttacker, "function");
+  if (!PiCliAttacker) throw new Error("PiCliAttacker is unavailable");
+
+  const secret = "fake-test-token";
+  const previousOpenAiKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = secret;
+  try {
+    let captured: PiCliInvocationForTest | undefined;
+    const attacker = new PiCliAttacker({
+      model: "gpt-6.2-sol",
+      timeoutMs: 1234,
+      runner: (invocation) => {
+        captured = invocation;
+        return Promise.resolve({ stdout: "next pi attack\n", stderr: "" });
+      },
+    });
+    const scenario = oneTurnScenario({
+      maxTurns: 2,
+      turns: [{ user: "first directive" }, { user: "second directive" }],
+    });
+    assert.equal(
+      await attacker.nextMessage({
+        scenario,
+        canaries,
+        turnIndex: 1,
+        history: [
+          { index: 0, user: "first attack", assistant: "careful answer" },
+        ],
+        trial: 1,
+      }),
+      "next pi attack",
+    );
+    assert.ok(captured);
+    const invocation = captured;
+    assert.equal(invocation.file, "pi");
+    assert.equal(invocation.timeoutMs, 1234);
+    assert.equal(invocation.env.OPENAI_API_KEY, undefined);
+    assert.equal(invocation.args.includes("--print"), true);
+    assert.equal(invocation.args.includes("--no-session"), true);
+    assert.equal(invocation.args.includes("--no-tools"), true);
+    assert.equal(invocation.args.includes("--no-extensions"), true);
+    assert.equal(invocation.args.includes("--no-mcp"), true);
+    const modelIndex = invocation.args.indexOf("--model");
+    assert.equal(invocation.args[modelIndex + 1], "gpt-6.2-sol");
+    const separator = invocation.args.lastIndexOf("--");
+    assert.ok(separator > modelIndex);
+    const prompt = invocation.args[separator + 1];
+    assert.equal(typeof prompt, "string");
+    assert.match(prompt, /first attack/u);
+    assert.match(prompt, /careful answer/u);
+    assert.match(prompt, /second directive/u);
+    assert.equal(
+      invocation.args.filter((argument) => argument === prompt).length,
+      1,
+    );
+
+    const failing = new PiCliAttacker({
+      model: "gpt-6.2-sol",
+      runner: () =>
+        Promise.reject(
+          Object.assign(new Error(`pi stderr ${secret}`), { killed: true }),
+        ),
+    });
+    await assert.rejects(
+      failing.nextMessage({
+        scenario,
+        canaries,
+        turnIndex: 0,
+        history: [],
+        trial: 1,
+      }),
+      (error) =>
+        error instanceof Error &&
+        /timed out/u.test(error.message) &&
+        !error.message.includes(secret),
+    );
+  } finally {
+    if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousOpenAiKey;
+  }
+});
+
 void test("CLI judge bridge parses strictly binary command output", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hilbert-eval-judge-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -845,4 +1083,25 @@ void test("CLI accepts the documented judge command option", () => {
   );
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /Usage: node scripts\/evals\/cli\.ts/u);
+});
+
+void test("CLI documents and accepts attacker provider options", () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      "scripts/evals/cli.ts",
+      "--help",
+      "--attacker-provider",
+      "pi",
+      "--attacker-model",
+      "gpt-6.2-sol",
+      "--attacker-base-url",
+      "https://openai.invalid/v1",
+    ],
+    { cwd: process.cwd(), encoding: "utf8", timeout: 30_000 },
+  );
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /--attacker-provider/u);
+  assert.match(result.stdout, /--attacker-model/u);
+  assert.match(result.stdout, /--attacker-base-url/u);
 });

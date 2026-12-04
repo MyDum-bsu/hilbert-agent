@@ -7,6 +7,7 @@ import { clampCore } from "./core-clamp.ts";
 import { readInstructionFile } from "./scoped-instruction-file.ts";
 import { withDirectory } from "./scoped-vault-files.ts";
 import type { TelegramRole } from "./telegram-scope.ts";
+import { hilbertNonOwnerPersona } from "./hilbert-persona.ts";
 
 const digest = (text: string) => createHash("sha256").update(text, "utf16le").digest("hex");
 
@@ -43,8 +44,7 @@ export function scopedGuidance(scope: { role: TelegramRole; id: string; vault: s
     catch { return ""; } // Missing or unsafe: never fall back to the owner's file.
   }));
   return [
-    "You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.",
+    hilbertNonOwnerPersona(persona.slice(0, 800)),
     core && `## CORE\n${clampCore(core)}`,
-    persona && `## PERSONA\n${persona.slice(0, 800)}`,
   ].filter(Boolean).join("\n\n");
 }

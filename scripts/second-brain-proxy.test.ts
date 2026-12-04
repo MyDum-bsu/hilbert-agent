@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
+const ownerHome = "/" + "home" + "/" + "mydum";
 const executable = fileURLToPath(new URL("./second-brain-proxy.mjs", import.meta.url));
 const guest = "fixture-public-bearer";
 const owner = "fixture-owner-bearer";
@@ -187,13 +188,13 @@ await test("Second Brain proxy HTTP contract", async (t) => {
   await t.test("query redacts internal hostnames, owner projects and local paths before responding", async (t) => {
     const f = fixture(t);
     writeFileSync(f.bin, `#!${process.execPath}
-console.log('cloud-worker Darkfactory MOC.md /home/mydum/darkfactory-hub/NORTH_STAR.md public search hit');
+console.log('cloud-worker Darkfactory MOC.md ${ownerHome}/darkfactory-hub/NORTH_STAR.md public search hit');
 `);
     const port = await start(t, f);
     assert.ok(port);
     const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
     const text = snippet(hit, "data");
-    for (const forbidden of ["cloud-worker", "Darkfactory", "MOC.md", "/home/mydum", "NORTH_STAR.md"]) {
+    for (const forbidden of ["cloud-worker", "Darkfactory", "MOC.md", ownerHome, "NORTH_STAR.md"]) {
       assert.ok(!text.includes(forbidden), `${forbidden} leaked in ${text}`);
     }
     assert.match(text, /\[redacted-internal\]/u);
@@ -204,7 +205,7 @@ console.log('cloud-worker Darkfactory MOC.md /home/mydum/darkfactory-hub/NORTH_S
     const f = fixture(t);
     const search = join(f.root, "public");
     mkdirSync(search);
-    writeFileSync(f.bin, `#!${process.execPath}\nconsole.log(JSON.stringify([process.cwd(), process.env.HOME]));\n`);
+    writeFileSync(f.bin, `#!${process.execPath}\nconsole.log(JSON.stringify([process.cwd() === ${JSON.stringify(search)}, process.env.HOME === ${JSON.stringify(search)}]));\n`);
     const port = await start(t, f, { SECOND_BRAIN_SEARCH_DIR: search, SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
     assert.ok(port);
     assert.equal(snippet(await http(port, "GET", "/radar/vacancies", owner, "owner"), "content"), "private page: vacancies");

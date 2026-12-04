@@ -8,6 +8,10 @@ import {
   vaultMisconfiguredMarkdown,
 } from "../lib/vault-error.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
+import {
+  HILBERT_SCOPE_GUIDANCE,
+  hilbertNonOwnerPersona,
+} from "../lib/hilbert-persona.ts";
 
 // Динамическая инструкция: каждый турн инжектит PERSONA Ивы (vault/PERSONA.md) в
 // системный промпт — тон, инициативность, стиль ответов, настроенные тестом-квизом в
@@ -17,27 +21,32 @@ import { resolveVaultDir } from "@iva/vault-dir";
 // турне). Самодостаточна — только eve + node fs/path (гоча eve 0.11.4).
 const MAX_CHARS = 800; // жёсткий лимит персоны — держим always-on пол плоским.
 
-const SCOPED_GUIDANCE = "You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.";
+const SCOPED_GUIDANCE = HILBERT_SCOPE_GUIDANCE;
 
 function personaMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
   let guidance = "";
   let persona: string;
   try {
     const scope = instructionScope(ctx, resolveVaultDir(process.cwd()));
-    if (!scope) return SCOPED_GUIDANCE;
+    if (!scope) return hilbertNonOwnerPersona();
     if (scope.role !== "owner") guidance = SCOPED_GUIDANCE;
     persona = readInstructionFile(join(scope.vault, "PERSONA.md"), scope.role).trim();
   } catch (error) {
     // Неверная настройка — блок с причиной владельцу; отсутствие файла — тишина.
     if (vaultDirErrorText(error) !== null)
       return vaultMisconfiguredMarkdown(error);
-    return guidance;
+    return guidance ? hilbertNonOwnerPersona() : guidance;
   }
-  if (!persona) return guidance;
+  if (guidance) {
+    if (persona.length > MAX_CHARS)
+      persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
+    return hilbertNonOwnerPersona(persona);
+  }
+  if (!persona) return "";
   if (persona.length > MAX_CHARS) {
     persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
   }
-  return [`## PERSONA\n${persona}`, guidance].filter(Boolean).join("\n\n");
+  return `## PERSONA\n${persona}`;
 }
 
 export default defineDynamic({

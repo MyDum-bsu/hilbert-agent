@@ -111,14 +111,12 @@ void test("guest MCP advertises the scholar toolset and personal text reminders 
   delete process.env.IVA_REMINDER_REQUESTED;
   assert.deepEqual((await createIvaToolsDispatcher().listTools()).map((entry) => entry.name).sort(), [
     "memory_search",
-    "web_search",
   ]);
   process.env.IVA_REMINDER_REQUESTED = "1";
   const tools = await createIvaToolsDispatcher().listTools();
   assert.deepEqual(tools.map((entry) => entry.name).sort(), [
     "memory_search",
     "remind",
-    "web_search",
   ]);
   const tool = tools.find((entry) => entry.name === "remind");
   assert.ok(tool, "a guest DM can request a personal text reminder");
@@ -142,7 +140,7 @@ for (const role of ["guest_dm", "group"] as const) {
       names.filter((name) => forbidden.includes(name)),
       [],
     );
-    for (const required of ["memory_search", "web_search"]) {
+    for (const required of ["memory_search"]) {
       assert.ok(names.includes(required), `${role} is missing ${required}`);
     }
   });

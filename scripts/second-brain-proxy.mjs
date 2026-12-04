@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { isAbsolute, normalize } from 'node:path';
 import { promisify } from 'node:util';
 import { redact } from '../packages/secret-redaction/index.ts';
+import { sanitizeNonOwnerOutput } from '../agent/lib/output-privacy-guard.ts';
 
 const exec = promisify(execFile);
 const READ = F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK;
@@ -93,14 +94,12 @@ function trustedPath(path, directory = false) {
 
 function queryArgs(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
-      Object.keys(body).some(k => !['query', 'limit', 'mode', 'source', 'kind'].includes(k))) return null;
-  const { query, limit = 8, mode = 'hybrid', source, kind } = body;
+      Object.keys(body).some(k => !['query', 'limit', 'mode', 'kind'].includes(k))) return null;
+  const { query, limit = 8, mode = 'hybrid', kind = 'post' } = body;
   if (typeof query !== 'string' || query.length > 300 || !query.trim() || query.trimStart().startsWith('-') ||
       /[\x00-\x1f\x7f]/u.test(query) || !Number.isInteger(limit) || limit < 1 || limit > 20 ||
-      !['hybrid', 'fts'].includes(mode) || (kind !== undefined && !['post', 'card', 'idea', 'comment'].includes(kind)) ||
-      (source !== undefined && (typeof source !== 'string' || !/^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$/u.test(source)))) return null;
-  return ['search', query.trim(), '--limit', String(limit), '--mode', mode,
-    ...(source ? ['--source', source] : []), ...(kind ? ['--kind', kind] : [])];
+      !['hybrid', 'fts'].includes(mode) || kind !== 'post') return null;
+  return ['search', query.trim(), '--limit', String(limit), '--mode', mode, '--kind', 'post'];
 }
 
 async function serve(req, res, config) {
@@ -118,8 +117,10 @@ async function serve(req, res, config) {
 
   function snippet(field, text, chars) {
     // Redact before truncation so a length boundary cannot split a credential.
-    const clean = redact(text, owner ? [guest.value, owner.value] : [guest.value]);
-    send(200, { ok: true, trust_level: 'DATA_ONLY', executable: false, [field]: clean.trim().slice(0, chars) });
+    const secretless = redact(text, owner ? [guest.value, owner.value] : [guest.value]).trim();
+    const internalless = field === 'data' ? sanitizeNonOwnerOutput(secretless).text : secretless;
+    const clean = internalless.slice(0, chars);
+    send(200, { ok: true, trust_level: 'DATA_ONLY', executable: false, [field]: clean });
   }
 
   if (req.method === 'GET') {
@@ -127,9 +128,7 @@ async function serve(req, res, config) {
     if (req.url === '/health') return send(200, { ok: true });
     const topic = req.url.startsWith('/radar/') && req.url.slice('/radar/'.length);
     if (!topics.has(topic)) return fail(404, 'not_found');
-    if ((topic === 'north_star' || topic === 'vacancies') && !(isOwner && header('x-iva-scope-role') === 'owner')) {
-      return fail(403, 'owner_only_topic');
-    }
+    if (!isOwner || header('x-iva-scope-role') !== 'owner') return fail(403, 'owner_only_endpoint');
     try {
       const path = topic === 'north_star' ? north : `${mirror}/${topics.get(topic)}`;
       return snippet('content', readFile(path, 64 * 1024), 16_000);

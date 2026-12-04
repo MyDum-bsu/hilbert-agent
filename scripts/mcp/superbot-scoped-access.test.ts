@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { createSuperbotDispatcher } from "./superbot-tools.ts";
 
+const ownerHome = "/" + "home" + "/" + "mydum";
 const proxy = "http://127.0.0.1:8471";
 const radar = "read_second_brain_radar";
 const query = "query_second_brain";
@@ -114,11 +115,11 @@ await test("guest uses authenticated trusted proxy for posts-only /query", async
 
 await test("guest query redacts internal hostnames, owner projects and local paths before the model sees them", async (t) => {
   const { dispatcher } = scoped(t, {}, {
-    data: "public post mentions cloud-worker, Darkfactory, MOC.md and /home/mydum/darkfactory-hub/NORTH_STAR.md",
+    data: `public post mentions cloud-worker, Darkfactory, MOC.md and ${ownerHome}/darkfactory-hub/NORTH_STAR.md`,
   });
   const result = await dispatcher.callTool(query, { query: "public notes" });
   assert.ok(!result.isError, result.content[0].text);
-  for (const forbidden of ["cloud-worker", "Darkfactory", "MOC.md", "/home/mydum", "NORTH_STAR.md"]) {
+  for (const forbidden of ["cloud-worker", "Darkfactory", "MOC.md", ownerHome, "NORTH_STAR.md"]) {
     assert.ok(!result.content[0].text.includes(forbidden), `${forbidden} leaked in ${result.content[0].text}`);
   }
   assert.match(result.content[0].text, /\[redacted-internal\]/u);

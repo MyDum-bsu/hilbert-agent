@@ -359,12 +359,18 @@ export function createIvaToolsDispatcher(): IvaToolsDispatcher {
 
 function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
   const role = toolRole(actor);
-  // Memory tools also use global data outside the vault; do not delegate them.
-  const allowed = (name: string) => role === "owner" || (role === "guest_dm" && name === "remind");
+  const scoped = role === "guest_dm" || role === "group";
+  const allowed = (name: string) =>
+    role === "owner" ||
+    (scoped && name === "memory_search") ||
+    (role === "guest_dm" && name === "remind");
+  const advertised = (name: string) =>
+    allowed(name) &&
+    (name !== "remind" || role !== "guest_dm" || process.env.IVA_REMINDER_REQUESTED === "1");
   return {
     async listTools(): Promise<readonly McpToolDefinition[]> {
       const tools = await getRealIvaTools();
-      return [...tools.values()].filter((tool) => allowed(tool.name)).map((tool) => role === "guest_dm" ? guestReminder(tool) : ({
+      return [...tools.values()].filter((tool) => advertised(tool.name)).map((tool) => role === "guest_dm" && tool.name === "remind" ? guestReminder(tool) : ({
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,

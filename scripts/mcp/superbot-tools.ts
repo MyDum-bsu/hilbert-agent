@@ -39,6 +39,7 @@ import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-pi
 import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
 import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
+import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -1264,7 +1265,11 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     if (!token || /\s/u.test(token)) return failure();
     const response = await fetchImpl(url, {
       method: topic ? "GET" : "POST",
-      headers: { Authorization: `Bearer ${token}`, ...(topic ? {} : { "Content-Type": "application/json" }) },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Iva-Scope-Role": env.IVA_SCOPE_ROLE ?? "",
+        ...(topic ? {} : { "Content-Type": "application/json" }),
+      },
       body: topic ? undefined : JSON.stringify(query),
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -1284,7 +1289,9 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     const field = topic ? "content" : "data";
     if (!isRecord(payload) || payload.ok !== true || payload.blocked === true || typeof payload[field] !== "string") return failure();
     const snippet = secondBrainSnippet(payload[field], field, (s) =>
-      redactNotice(redactSecretValues(redactSecrets(s, env), [token])).slice(0, topic ? MAX_RADAR_CHARS : MAX_SECOND_BRAIN_CHARS));
+      sanitizeNonOwnerOutput(
+        redactNotice(redactSecretValues(redactSecrets(s, env), [token])),
+      ).text.slice(0, topic ? MAX_RADAR_CHARS : MAX_SECOND_BRAIN_CHARS));
     return okResult({ source: "second-brain-proxy", ...(topic ? { topic } : {}), ...snippet });
   } catch {
     // Parser, transport and file errors may contain the upstream body or a credential.
@@ -1322,7 +1329,9 @@ async function handleQuerySecondBrain(
       : undefined;
 
   if (deps.env.IVA_SCOPE_ROLE !== "owner") {
-    return publicBrainRequest(deps, null, { query, limit, mode, source, kind });
+    if (source !== undefined || (args.kind !== undefined && kind !== "post"))
+      return errResult("public_posts_only");
+    return publicBrainRequest(deps, null, { query, limit, mode, kind: "post" });
   }
 
   const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
@@ -1384,6 +1393,7 @@ async function handleReadSecondBrainRadar(
   deps: ProxyDeps,
 ): Promise<McpToolResult> {
   const { env } = deps;
+  if (env.IVA_SCOPE_ROLE !== "owner") return errResult("owner_only_tool");
   if (!isSecondBrainEnabled(env)) {
     return errResult(
       "read_second_brain_radar is disabled (ENABLE_SECOND_BRAIN!=1)",
@@ -1393,11 +1403,6 @@ async function handleReadSecondBrainRadar(
     typeof args.topic === "string" ? args.topic.trim().toLowerCase() : "moc";
   if (!Object.hasOwn(RADAR_TOPICS, topic)) {
     return errResult(`Unknown topic "${topic}".`);
-  }
-
-  if (env.IVA_SCOPE_ROLE !== "owner") {
-    if (!PUBLIC_RADAR_TOPICS.includes(topic)) return errResult("owner_only_topic");
-    return publicBrainRequest(deps, topic);
   }
 
   const rel = RADAR_TOPICS[topic];
@@ -1616,39 +1621,50 @@ async function handleFactory(name: string, rawArgs: unknown, deps: ProxyDeps, st
   return okResult({ token: record.token, preview: { target_topic, kind, title, summary } });
 }
 
-const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => [
-  {
+const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => {
+  const queryTool: McpToolDefinition = {
     name: "query_second_brain",
-    description:
-      "Query Dmitry's Second Brain Telegram knowledge vault (tg-vault hybrid search).",
+    description: owner
+      ? "Query Dmitry's Second Brain Telegram knowledge vault (tg-vault hybrid search)."
+      : "Search Hilbert's public channel posts knowledge brain.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string" },
         limit: { type: "integer" },
         mode: { type: "string", enum: ["hybrid", "fts"] },
-        source: { type: "string" },
-        kind: { type: "string", enum: ["post", "card", "idea", "comment"] },
+        ...(owner
+          ? {
+              source: { type: "string" },
+              kind: { type: "string", enum: ["post", "card", "idea", "comment"] },
+            }
+          : {}),
       },
       required: ["query"],
     },
-  },
-  {
-    name: "read_second_brain_radar",
-    description:
-      "Read a Second Brain radar or map of content.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        topic: {
-          type: "string",
-          enum: owner ? Object.keys(RADAR_TOPICS) : [...PUBLIC_RADAR_TOPICS],
-        },
+  };
+  if (!owner) return [queryTool];
+  return [
+    queryTool,
+    {
+      name: "read_second_brain_radar",
+      description: "Read a Second Brain radar or map of content.",
+      inputSchema: {
+        type: "object",
+        properties: { topic: { type: "string", enum: Object.keys(RADAR_TOPICS) } },
+        required: ["topic"],
       },
-      required: ["topic"],
     },
-  },
-];
+  ];
+};
+
+const NONOWNER_SUPERBOT_TOOLS = new Set([
+  "send_voice_reply",
+  "generate_image",
+  "react_emoji",
+  "web_search",
+  "query_second_brain",
+]);
 
 export function createSuperbotDispatcher(
   deps: SuperbotToolsDeps = {},
@@ -1666,15 +1682,19 @@ export function createSuperbotDispatcher(
 
   return {
     listTools(): readonly McpToolDefinition[] {
-      const tools = [...BASE_TOOLS];
-      if (isSecondBrainEnabled(env) && (env.IVA_SCOPE_ROLE === "owner" || isScopedRole(env)))
-        tools.push(...secondBrainTools(env.IVA_SCOPE_ROLE === "owner"));
+      const owner = env.IVA_SCOPE_ROLE === "owner";
+      const tools = owner ? [...BASE_TOOLS] : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
+      if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
+        tools.push(...secondBrainTools(owner));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
       return tools;
     },
 
     async callTool(name: string, rawArgs: unknown): Promise<McpToolResult> {
       const args = isRecord(rawArgs) ? rawArgs : {};
+      if (isScopedRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
+        return errResult(name === "read_second_brain_radar" ? "owner_only_tool" : "tool_not_available");
+      }
       try {
         switch (name) {
           case FACTORY_PREPARE:

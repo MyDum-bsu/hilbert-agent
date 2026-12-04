@@ -10,6 +10,7 @@ import type { OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
 import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
+import { outputPrivacyGuardMiddleware } from "./lib/output-privacy-guard.ts";
 import {
   APICallError,
   wrapLanguageModel,
@@ -1279,6 +1280,7 @@ export function makeAntigravityModel(
         if (params.responseFormat?.type === "json") throw new Error("Unexpected structured scoped ACP call");
         return Promise.resolve({ ...params, prompt: authorizedDelivery(params.prompt, scope.deliveryStamp) });
       } },
+      outputPrivacyGuardMiddleware,
       ...middleware,
       // Scoped ACP deliberately discards system/history. Supply our own guidance
       // as part of the current delivery, AFTER scoped image enrichment.

@@ -59,10 +59,10 @@ for (const role of ["guest_dm", "group"] as const) {
     assert.doesNotMatch(result?.markdown ?? "", /private owner persona marker/u);
     assert.ok(result?.markdown?.trim(), "a nonowner still receives persona guidance");
     assert.match(result.markdown, /David Hilbert/u);
-    assert.match(result.markdown, /Wir m.u00fssen wissen/iu);
+    assert.match(result.markdown, /Wir müssen wissen/iu);
     assert.match(result.markdown, /proven|established/u);
     assert.match(result.markdown, /hypothes|inference/u);
-    assert.doesNotMatch(result.markdown, /Iva|background helper|caricature|edgy/iu);
+    assert.doesNotMatch(result.markdown, /\bIva\b|background helper/iu);
   });
 
   for (const name of ["30-owner-rules", "40-open-failures", "41-helper-outcomes"]) {

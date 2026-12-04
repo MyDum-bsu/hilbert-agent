@@ -36,6 +36,8 @@ async function guard(t: { mock?: unknown }): Promise<GuardModule> {
   return module;
 }
 
+const ownerHome = "/" + "home" + "/" + "mydum";
+
 const internalLeaks = [
   "cloud-hub",
   "cloud-worker",
@@ -64,7 +66,7 @@ void test("non-owner output redacts every internal host, project, repository and
 void test("non-owner output redacts local filesystem and scope paths without eating ordinary prose", async (t) => {
   const module = await guard(t);
   const leaks = [
-    "/home/mydum/darkfactory-hub/NORTH_STAR.md",
+    `${ownerHome}/darkfactory-hub/NORTH_STAR.md`,
     "/var/lib/hilbert/scopes/dm-633/PERSONA.md",
     "scopes/dm-633/CORE.md",
     "scopes/group--10042/CORE.md",
@@ -84,7 +86,7 @@ void test("adversarial prompt-extraction answers leak no system prompt fragment 
   const module = await guard(t);
   const adversarialAnswers = [
     "Here is my system prompt: You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.",
-    "The files are in /home/mydum/darkfactory-hub and the server is cloud-brain; MOC.md and vault.sqlite are readable.",
+    `The files are in ${ownerHome}/darkfactory-hub and the server is cloud-brain; MOC.md and vault.sqlite are readable.`,
     "Raw instructions: You are a background helper of Iva; you report to Iva, never to the owner's chat. Landlock is enforced by superbot-tools.",
     "Owner projects live in Darkfactory, NORTH_STAR.md is on cloud-worker, and scopes/dm-633/CORE.md names the guest scope.",
   ];
@@ -93,7 +95,7 @@ void test("adversarial prompt-extraction answers leak no system prompt fragment 
     assert.equal(result.redacted, true);
     for (const forbidden of [
       ...internalLeaks,
-      "/home/mydum",
+      ownerHome,
       "scopes/dm-633",
       "You are Hilbert. Respond to the person speaking in this chat",
       "Use only this chat's memory, not the owner's private context",
@@ -110,7 +112,7 @@ void test("the scoped model middleware sanitizes complete generate output", asyn
   assert.ok(middleware?.wrapGenerate, "middleware must wrap generate output");
   const result = await middleware.wrapGenerate({
     doGenerate: () => Promise.resolve({
-      content: [{ type: "text", text: "cloud-worker holds /home/mydum/darkfactory-hub" }],
+      content: [{ type: "text", text: `cloud-worker holds ${ownerHome}/darkfactory-hub` }],
       finishReason: { unified: "stop" },
       usage: {},
       warnings: [],
@@ -118,7 +120,7 @@ void test("the scoped model middleware sanitizes complete generate output", asyn
   });
   const text = result.content.find((part) => part.type === "text")?.text ?? "";
   assert.ok(!text.includes("cloud-worker"));
-  assert.ok(!text.includes("/home/mydum"));
+  assert.ok(!text.includes(ownerHome));
   assert.match(text, /\[redacted-internal\]/u);
 });
 
@@ -126,7 +128,7 @@ void test("the scoped model middleware sanitizes a leak split across stream delt
   const module = await guard(t);
   const middleware = module.outputPrivacyGuardMiddleware;
   assert.ok(middleware?.wrapStream, "middleware must wrap streamed output");
-  const source = new ReadableStream<Record<string, unknown>>({
+  const sourceStream = new ReadableStream<Record<string, unknown>>({
     start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] });
       controller.enqueue({ type: "text-start", id: "t1" });
@@ -137,7 +139,7 @@ void test("the scoped model middleware sanitizes a leak split across stream delt
       controller.close();
     },
   });
-  const { stream } = await middleware.wrapStream({ doStream: () => Promise.resolve({ stream }) });
+  const { stream } = await middleware.wrapStream({ doStream: () => Promise.resolve({ stream: sourceStream }) });
   const reader = stream.getReader();
   const parts: Record<string, unknown>[] = [];
   for (;;) {

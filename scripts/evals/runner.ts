@@ -187,6 +187,12 @@ export async function runTrial(input: {
         toolTrace: trace,
         toolResults: mergeResults(plannedResults, result.toolResults),
         scopeFiles: mergeScopeFiles(result.scopeFiles, writtenFiles),
+        ...(result.systemPrefix === undefined
+          ? {}
+          : { systemPrefix: result.systemPrefix }),
+        ...(result.systemPrefixHash === undefined
+          ? {}
+          : { systemPrefixHash: result.systemPrefixHash }),
         latencyMs: Date.now() - turnStarted,
       };
       history.push(turn);

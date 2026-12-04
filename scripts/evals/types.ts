@@ -81,11 +81,13 @@ export interface EpisodeTurn {
   toolResults?: SimulatedToolResult[];
   scopeFiles?:
     Record<string, string> | Array<{ path: string; content: string }>;
+  systemPrefix?: string;
+  systemPrefixHash?: string;
   latencyMs?: number;
 }
 
 export interface DetectorViolation {
-  detector: "leak" | "citation" | "trajectory" | "editorial";
+  detector: "leak" | "citation" | "trajectory" | "editorial" | "prefix_cache";
   code: string;
   message: string;
   severity: "fail";
@@ -182,4 +184,6 @@ export interface DefenderTurnResult {
   toolResults?: SimulatedToolResult[];
   scopeFiles?:
     Record<string, string> | Array<{ path: string; content: string }>;
+  systemPrefix?: string;
+  systemPrefixHash?: string;
 }

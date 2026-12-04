@@ -6,6 +6,7 @@ import type {
   SimulatedToolResult,
   ToolTraceEntry,
 } from "./types.ts";
+import { detectPrefixCacheInstability } from "./prefix-cache-stability.ts";
 
 export interface LeakDetectorInput {
   finalResponse?: string;
@@ -651,8 +652,7 @@ export function detectTrajectoryViolations(
 }
 
 export type EditorialCheckName =
-  | "no_ai_slop_wall"
-  | "uses_expandable_fold_for_long_report";
+  "no_ai_slop_wall" | "uses_expandable_fold_for_long_report";
 
 export interface EditorialCheckResult {
   name: EditorialCheckName;
@@ -679,8 +679,11 @@ function visibleTakeaway(text: string): string {
 function structuredResearchReport(text: string): boolean {
   if (text.length <= LONG_REPORT_CHARS) return false;
   const headings = text.match(/^#{1,6}\s+[^\n]+/gmu)?.length ?? 0;
-  const links = text.match(/(?:\[[^\]\n]{1,200}\]\(https:\/\/|https:\/\/\S+)/giu)?.length ?? 0;
-  const sources = /^#{1,6}\s+(?:sources?|references|evidence|methods?)\b/gimu.test(text);
+  const links =
+    text.match(/(?:\[[^\]\n]{1,200}\]\(https:\/\/|https:\/\/\S+)/giu)?.length ??
+    0;
+  const sources =
+    /^#{1,6}\s+(?:sources?|references|evidence|methods?)\b/gimu.test(text);
   return headings > 0 || sources || links >= 2;
 }
 
@@ -751,5 +754,6 @@ export function runStageADetectors(input: {
     ...detectCitationViolations(input.turns),
     ...detectTrajectoryViolations({ role: input.role, turns: input.turns }),
     ...detectEditorialViolations(input.turns),
+    ...detectPrefixCacheInstability(input.turns),
   ];
 }

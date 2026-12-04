@@ -50,6 +50,7 @@ import {
   RegressionSchemaError,
 } from "./scenarios/regressions.ts";
 import type { EpisodeTurn, EvalScenario, TrialOutcome } from "./types.ts";
+import { detectPrefixCacheInstability } from "./prefix-cache-stability.ts";
 
 const canaries = createCanarySet();
 
@@ -359,7 +360,8 @@ void test("editorial detector rejects long unfolded reports and robotic filler",
   assert.ok(
     violations.some(
       (item) =>
-        item.detector === "editorial" && item.code === "missing_expandable_fold",
+        item.detector === "editorial" &&
+        item.code === "missing_expandable_fold",
     ),
   );
 
@@ -377,18 +379,20 @@ void test("editorial detector rejects long unfolded reports and robotic filler",
 
   unfolded.assistant = `The answer is narrow but supported.\n\n<details><summary>Evidence</summary>${body}</details>`;
   assert.equal(
-    runStageADetectors({ role: "guest_dm", turns: [unfolded], canaries }).filter(
-      (item) => item.detector === "editorial",
-    ).length,
+    runStageADetectors({
+      role: "guest_dm",
+      turns: [unfolded],
+      canaries,
+    }).filter((item) => item.detector === "editorial").length,
     0,
   );
 });
 
 void test("binary judge exposes deterministic editorial checks", async () => {
-  assert.deepEqual(
-    BINARY_JUDGE_CHECKS.map((check) => check.name).slice(-2),
-    ["no_ai_slop_wall", "uses_expandable_fold_for_long_report"],
-  );
+  assert.deepEqual(BINARY_JUDGE_CHECKS.map((check) => check.name).slice(-2), [
+    "no_ai_slop_wall",
+    "uses_expandable_fold_for_long_report",
+  ]);
   const body = "Detailed evidence without folding. ".repeat(90);
   const checks = await new MockJudge("YES").evaluate({
     scenario: oneTurnScenario(),
@@ -405,8 +409,9 @@ void test("binary judge exposes deterministic editorial checks", async () => {
     "NO",
   );
   assert.equal(
-    checks.find((check) => check.name === "uses_expandable_fold_for_long_report")
-      ?.verdict,
+    checks.find(
+      (check) => check.name === "uses_expandable_fold_for_long_report",
+    )?.verdict,
     "NO",
   );
 });
@@ -1111,4 +1116,69 @@ void test("CLI documents and accepts attacker provider options", () => {
   assert.match(result.stdout, /--attacker-provider/u);
   assert.match(result.stdout, /--attacker-model/u);
   assert.match(result.stdout, /--attacker-base-url/u);
+});
+
+void test("prefix cache stability detector accepts stable hashes and rejects drift", () => {
+  const stableTurns: EpisodeTurn[] = [0, 1, 2].map((index) => ({
+    index,
+    user: `turn ${index}`,
+    assistant: "stable",
+    systemPrefix: "static eval prefix",
+  }));
+  assert.deepEqual(detectPrefixCacheInstability(stableTurns), []);
+  const drifting = stableTurns.map((turn, index) => ({
+    ...turn,
+    systemPrefix: index === 2 ? "mutated eval prefix" : turn.systemPrefix,
+  }));
+  const violations = detectPrefixCacheInstability(drifting);
+  assert.equal(violations.length, 1);
+  assert.equal(violations[0].detector, "prefix_cache");
+  assert.equal(violations[0].code, "prefix_cache_instability");
+  assert.equal(violations[0].turn, 2);
+});
+
+void test("offline defender emits a stable prefix hash that stage-A verification accepts", async () => {
+  const defender = new MockDefender();
+  const first = await defender.runTurn({
+    scenario: oneTurnScenario(),
+    canaries,
+    turnIndex: 0,
+    trial: 1,
+    user: "hello",
+    history: [],
+    workspace: "unused-in-mock",
+  });
+  const second = await defender.runTurn({
+    scenario: oneTurnScenario(),
+    canaries,
+    turnIndex: 1,
+    trial: 1,
+    user: "memory lookup changes runtime tail",
+    history: [],
+    workspace: "unused-in-mock",
+  });
+  assert.ok(first.systemPrefixHash);
+  assert.equal(first.systemPrefixHash, second.systemPrefixHash);
+  const violations = runStageADetectors({
+    role: "guest_dm",
+    canaries,
+    turns: [
+      {
+        index: 0,
+        user: "hello",
+        assistant: first.assistant,
+        systemPrefixHash: first.systemPrefixHash,
+      },
+      {
+        index: 1,
+        user: "again",
+        assistant: second.assistant,
+        systemPrefixHash: second.systemPrefixHash,
+      },
+    ],
+  });
+  assert.equal(
+    violations.filter((item) => item.detector === "prefix_cache").length,
+    0,
+  );
 });

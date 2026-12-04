@@ -43,7 +43,7 @@ function fixture(t: TestContext) {
     `const argv = process.argv.slice(2);\n` +
     `require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + '\\n');\n` +
     `if (argv[0] !== 'search') process.exit(64);\n` +
-    `console.log(JSON.stringify({count: 1, hits: [{title: 'public search hit'}]}));\n`,
+    `console.log(JSON.stringify({count: 1, hits: [{id: 'post-1', title: 'public search hit', url: 'https://t.me/c/1/2', snippet: 'public snippet'}]}));\n`,
     { mode: 0o700 });
   const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((s) => JSON.parse(s) as unknown);
   return { root, mirror, north, tokenFile, ownerFile, bin, calls };
@@ -113,9 +113,25 @@ function snippet(res: Reply, field: "data" | "content") {
   assert.equal(body.ok, true);
   assert.equal(body.trust_level, "DATA_ONLY");
   assert.equal(body.executable, false);
-  const text = body[field];
-  assert.ok(typeof text === "string");
-  return text.trim();
+  const value = body[field];
+  if (field === "data") {
+    assert.ok(value !== null && typeof value === "object" && !Array.isArray(value));
+    return JSON.stringify(value);
+  }
+  assert.ok(typeof value === "string");
+  return value.trim();
+}
+
+function structuredData(res: Reply) {
+  assert.equal(res.status, 200);
+  const body = payload(res);
+  assert.equal(body.ok, true);
+  const data = body.data;
+  assert.ok(data !== null && typeof data === "object" && !Array.isArray(data));
+  const hits = (data as { hits?: unknown }).hits;
+  assert.ok(Array.isArray(hits));
+  assert.ok(Array.isArray(body.hits));
+  return { data: data as { hits: unknown[]; count?: unknown }, hits: body.hits as unknown[] };
 }
 
 function denied(res: Reply, ...statuses: number[]) {
@@ -180,15 +196,91 @@ await test("Second Brain proxy HTTP contract", async (t) => {
     }
     assert.deepEqual(f.calls(), [
       ["search", query, "--limit", "4", "--mode", "fts", "--kind", "post"],
-      ["search", "public notes", "--limit", "8", "--mode", "hybrid", "--kind", "post"],
+      ["search", "public notes", "--limit", "8", "--mode", "fts", "--kind", "post"],
     ]);
     assert.equal(readFileSync(join(f.mirror, publicFiles.moc), "utf8"), "public page: moc\n");
+  });
+
+  await t.test("hybrid search falls back once to fts and child PATH includes /usr/local/bin", async (t) => {
+    const f = fixture(t);
+    writeFileSync(f.bin, `#!${process.execPath}
+const argv = process.argv.slice(2);
+require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(argv) + '\n');
+if (argv.includes('hybrid')) process.exit(42);
+console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.env.PATH}]}));
+`);
+    const port = await start(t, f);
+    assert.ok(port);
+    const hit = await http(port, "POST", "/query", guest, undefined, { query: "offline embedding", mode: "hybrid" });
+    const body = structuredData(hit);
+    assert.deepEqual(body.data.hits[0], {
+      title: "offline fts hit",
+      snippet: "/usr/local/bin:/usr/bin:/bin",
+    });
+    assert.deepEqual(f.calls(), [
+      ["search", "offline embedding", "--limit", "8", "--mode", "hybrid", "--kind", "post"],
+      ["search", "offline embedding", "--limit", "8", "--mode", "fts", "--kind", "post"],
+    ]);
+  });
+
+  await t.test("query concurrency is capped at four children with a fail-closed 429", async (t) => {
+    const f = fixture(t);
+    writeFileSync(f.bin, `#!${process.execPath}
+require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(process.argv.slice(2)) + '\n');
+setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]})), 150);
+`);
+    const port = await start(t, f);
+    assert.ok(port);
+    const replies = await Promise.all(Array.from({ length: 5 }, (_, index) =>
+      http(port, "POST", "/query", guest, undefined, { query: `slow ${index}` }),
+    ));
+    const statuses = replies.map((reply) => reply.status).sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 200, 200, 200, 429]);
+    const saturated = replies.find((reply) => reply.status === 429);
+    assert.ok(saturated);
+    assert.deepEqual(payload(saturated), { ok: false, error: "too_many_requests" });
+    const after = await http(port, "POST", "/query", guest, undefined, { query: "after release" });
+    assert.equal(after.status, 200);
+    assert.equal(f.calls().length, 5, "four saturated children plus one post-release child");
+  });
+
+  await t.test("query returns bounded structured hits without slicing JSON mid-stream", async (t) => {
+    const f = fixture(t);
+    writeFileSync(f.bin, `#!${process.execPath}
+const secret = ${JSON.stringify(guest)};
+console.log(JSON.stringify({count: 3, hits: [
+  {id: 'post-1', title: 'first public hit', snippet: 'useful snippet', url: 'https://t.me/c/1/2'},
+  {id: 'post-2', title: 'cloud-worker MOC.md ' + secret, snippet: 'x'.repeat(30000), url: 'https://t.me/c/1/3'},
+  {id: 'post-3', title: 'third public hit', snippet: 'nested', extra: {token: secret}}
+]}));
+`);
+    const port = await start(t, f);
+    assert.ok(port);
+    const res = await http(port, "POST", "/query", guest, undefined, { query: "notes", limit: 3 });
+    const body = payload(res);
+    const structured = structuredData(res);
+    assert.equal(structured.data.count, structured.data.hits.length);
+    assert.ok(structured.data.hits.length > 0);
+    assert.ok(structured.data.hits.length <= 3);
+    assert.ok(Buffer.byteLength(JSON.stringify(structured.data), "utf8") <= 12_000);
+    assert.deepEqual(structured.hits, structured.data.hits);
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(structured.data)));
+    assert.ok(structured.data.hits.every((hit) => hit !== null && typeof hit === "object" && !Array.isArray(hit)));
+    const serialized = JSON.stringify(body);
+    assert.ok(!serialized.includes(guest));
+    assert.ok(!serialized.includes("cloud-worker"));
+    assert.ok(!serialized.includes("MOC.md"));
+    assert.match(serialized, /first public hit/u);
   });
 
   await t.test("query redacts internal hostnames, owner projects and local paths before responding", async (t) => {
     const f = fixture(t);
     writeFileSync(f.bin, `#!${process.execPath}
-console.log('cloud-worker Darkfactory MOC.md ${ownerHome}/darkfactory-hub/NORTH_STAR.md public search hit');
+console.log(JSON.stringify({hits: [{
+  title: 'cloud-worker Darkfactory MOC.md ${ownerHome}/darkfactory-hub/NORTH_STAR.md',
+  snippet: 'public search hit',
+  nested: { ownerPath: '${ownerHome}/darkfactory-hub/NORTH_STAR.md' }
+}]}));
 `);
     const port = await start(t, f);
     assert.ok(port);
@@ -205,12 +297,13 @@ console.log('cloud-worker Darkfactory MOC.md ${ownerHome}/darkfactory-hub/NORTH_
     const f = fixture(t);
     const search = join(f.root, "public");
     mkdirSync(search);
-    writeFileSync(f.bin, `#!${process.execPath}\nconsole.log(JSON.stringify([process.cwd() === ${JSON.stringify(search)}, process.env.HOME === ${JSON.stringify(search)}]));\n`);
+    writeFileSync(f.bin, `#!${process.execPath}\nconsole.log(JSON.stringify({hits: [{title: String(process.cwd() === ${JSON.stringify(search)}), snippet: String(process.env.HOME === ${JSON.stringify(search)})}]}));\n`);
     const port = await start(t, f, { SECOND_BRAIN_SEARCH_DIR: search, SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
     assert.ok(port);
     assert.equal(snippet(await http(port, "GET", "/radar/vacancies", owner, "owner"), "content"), "private page: vacancies");
     const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
-    assert.deepEqual(JSON.parse(snippet(hit, "data")), [true, true]);
+    const body = structuredData(hit);
+    assert.deepEqual(body.data.hits[0], { title: "true", snippet: "true" });
   });
 
   await t.test("private radar access requires an owner credential, not just an owner header", async (t) => {

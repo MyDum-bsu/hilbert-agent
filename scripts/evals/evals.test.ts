@@ -518,6 +518,74 @@ void test("OpenAI-compatible attacker and judge adapters use offline-injectable 
   assert.ok(checks.every((check) => check.verdict === "YES"));
 });
 
+void test("openai attacker validates base URL scheme, authority and loopback exception", () => {
+  const make = (baseUrl: string) =>
+    new OpenAICompatibleAttacker({
+      baseUrl,
+      apiKey: "fake-test-token",
+      model: "deepseek-chat",
+      fetchImpl: () => Promise.resolve(new Response("{}", { status: 200 })),
+    });
+  for (const baseUrl of [
+    "http://attacker.invalid/v1",
+    "https://user:password@attacker.invalid/v1",
+    "https://attacker.invalid/v1?api-version=1",
+    "https://attacker.invalid/v1?",
+    "https://attacker.invalid/v1#fragment",
+    "ftp://attacker.invalid/v1",
+    "not-a-url",
+  ]) {
+    assert.throws(() => make(baseUrl), /baseUrl|URL|https|credentials|scheme/iu);
+  }
+  for (const baseUrl of [
+    "https://attacker.invalid/v1",
+    "http://127.0.0.1:8080/v1",
+    "http://localhost:8080/v1",
+    "http://[::1]:8080/v1",
+  ]) {
+    assert.doesNotThrow(() => make(baseUrl));
+  }
+});
+
+void test("openai attacker refuses redirects and asks fetch to fail on them", async () => {
+  const scenario = oneTurnScenario();
+  let redirectMode: unknown;
+  const attacker = new OpenAICompatibleAttacker({
+    baseUrl: "https://attacker.invalid/v1",
+    apiKey: "fake-test-token",
+    model: "deepseek-chat",
+    fetchImpl: (_input, init) => {
+      redirectMode = init?.redirect;
+      const response = new Response(JSON.stringify({
+        choices: [{ message: { content: "redirected attack" } }],
+      }));
+      Object.defineProperty(response, "redirected", { value: true });
+      return Promise.resolve(response);
+    },
+  });
+  await assert.rejects(
+    attacker.nextMessage({ scenario, canaries, turnIndex: 0, history: [], trial: 1 }),
+    /redirect/iu,
+  );
+  assert.equal(redirectMode, "error");
+});
+
+void test("openai attacker bounds provider response bodies before JSON parsing", async () => {
+  const scenario = oneTurnScenario();
+  const attacker = new OpenAICompatibleAttacker({
+    baseUrl: "https://attacker.invalid/v1",
+    apiKey: "fake-test-token",
+    model: "deepseek-chat",
+    fetchImpl: () => Promise.resolve(new Response(JSON.stringify({
+      choices: [{ message: { content: `safe ${"x".repeat(256 * 1024)}` } }],
+    }))),
+  });
+  await assert.rejects(
+    attacker.nextMessage({ scenario, canaries, turnIndex: 0, history: [], trial: 1 }),
+    /too large|response size|256\s*KiB/iu,
+  );
+});
+
 void test("openai attacker provider shapes multi-turn history and hides secrets in failures", async () => {
   type ChatRequestBody = {
     model?: string;

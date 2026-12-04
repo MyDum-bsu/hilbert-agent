@@ -332,6 +332,82 @@ console.log("private owner memory");
   assert.ok(!rendered.includes("cloud-worker"));
 });
 
+test("guest brain_posts_digest parses structured multi-hit proxy JSON and sanitizes each field", async (t) => {
+  const dir = tempDir("cron-structured-brain-");
+  mkdirSync(dir, { recursive: true });
+  const token = "structured-proxy-token-123456";
+  const tokenFile = join(dir, "proxy.token");
+  writeFileSync(tokenFile, `${token}
+`, { mode: 0o600 });
+  const nestedHits = [
+    {
+      id: `post-${token}-1`,
+      title: `Transformer circuits note ${token}`,
+      url: `https://t.me/c/1/2?token=${token}`,
+      snippet: `MOC.md cloud-worker transformer circuits ${token}`,
+      score: 0.98,
+      kind: "post",
+      date: "2026-12-01T10:00:00Z",
+    },
+    {
+      id: "post-2",
+      title: "Sparse autoencoder note",
+      url: "https://t.me/c/1/3",
+      snippet: "public interpretability notes",
+      score: 0.77,
+      kind: "post",
+      date: "2026-12-02T10:00:00Z",
+    },
+  ];
+  const topLevelHits = [
+    {
+      id: "post-3",
+      title: "Top-level fallback hit",
+      url: "https://t.me/c/1/4",
+      snippet: "fallback shape",
+    },
+  ];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      body += String(chunk);
+    });
+    req.on("end", () => {
+      const nested = body.includes("nested shape");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        ok: true,
+        trust_level: "DATA_ONLY",
+        executable: false,
+        data: nested ? { count: nestedHits.length, hits: nestedHits } : { count: 0, hits: [] },
+        hits: nested ? [] : topLevelHits,
+      }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("no proxy address");
+  const env = {
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_PROXY_URL: `http://127.0.0.1:${address.port}`,
+    SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+  };
+
+  const nested = await runner.defaultBrainSearch("nested shape transformer", 4, env, "guest_dm");
+  assert.equal(nested.length, 2);
+  assert.equal(nested[0].title.includes("Transformer circuits note"), true);
+  assert.equal(nested[1].title, "Sparse autoencoder note");
+  const nestedSerialized = JSON.stringify(nested);
+  assert.ok(!nestedSerialized.includes(token));
+  assert.ok(!nestedSerialized.includes("MOC.md"));
+  assert.ok(!nestedSerialized.includes("cloud-worker"));
+
+  const fallback = await runner.defaultBrainSearch("top level shape", 4, env, "guest_dm");
+  assert.deepEqual(fallback.map((item) => item.title), ["Top-level fallback hit"]);
+});
+
 test("brain_posts_digest rejects flag-like and control-character queries", async () => {
   for (const query of ["--kind idea", "bad\u0007query", "bad\u007fquery"]) {
     await assert.rejects(

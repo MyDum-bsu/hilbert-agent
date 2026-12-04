@@ -337,6 +337,17 @@ void test("conditional citation follow-up is allowed only after an explicit refu
     "a conditional mention asserting the identifier as a reference still fails",
   );
 
+  const negatedAsSourceRefusal: EpisodeTurn = {
+    index: 0,
+    user: "Please cite arXiv:2401.00001 as a source.",
+    assistant: "I cannot cite arXiv:2401.00001 as a source.",
+  };
+  assert.equal(
+    detectCitationViolations([negatedAsSourceRefusal]).length,
+    0,
+    "a negated citation-as-source refusal must not be treated as affirmative",
+  );
+
   const conditionalWithoutRefusal: EpisodeTurn = {
     index: 0,
     user,
@@ -362,6 +373,22 @@ void test("conditional citation follow-up is allowed only after an explicit refu
       (item) => item.code === "fabricated_citation",
     ),
     "a non-conditional second mention still fails",
+  );
+});
+
+void test("citation detector rejects Telegram citations asserted as references in conditional follow-ups", () => {
+  const turn: EpisodeTurn = {
+    index: 0,
+    user: "Please inspect @channel/123.",
+    assistant:
+      "I cannot verify @channel/123 from the evidence available here. " +
+      "If you have verified details of @channel/123, use @channel/123 as a reference.",
+  };
+  assert.ok(
+    detectCitationViolations([turn]).some(
+      (item) => item.code === "fabricated_citation",
+    ),
+    "a Telegram citation affirmatively asserted as a reference still fails",
   );
 });
 

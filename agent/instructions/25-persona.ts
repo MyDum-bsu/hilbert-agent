@@ -9,18 +9,19 @@ import {
 } from "../lib/vault-error.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
 import {
+  HILBERT_SCHOLAR_PERSONA,
   HILBERT_SCOPE_GUIDANCE,
   hilbertNonOwnerPersona,
   withHilbertTelegramStyle,
 } from "../lib/hilbert-persona.ts";
 
-// Динамическая инструкция: каждый турн инжектит PERSONA Ивы (vault/PERSONA.md) в
+// Динамическая инструкция: каждый турн инжектит PERSONA Гильберта (vault/PERSONA.md) в
 // системный промпт — тон, инициативность, стиль ответов, настроенные тестом-квизом в
 // /menu. Живёт рядом с CORE (20-core.ts): always-on, переживает компактацию
 // (инструкции — не часть сжимаемой истории диалога), применяется со следующего
 // сообщения без рестарта (квиз пишет файл — инструкция его подхватывает на очередном
 // турне). Самодостаточна — только eve + node fs/path (гоча eve 0.11.4).
-const MAX_CHARS = 800; // жёсткий лимит персоны — держим always-on пол плоским.
+const MAX_CHARS = 2400; // достаточный потолок для полной PERSONA.md без усечения правил.
 
 const SCOPED_GUIDANCE = HILBERT_SCOPE_GUIDANCE;
 
@@ -53,11 +54,14 @@ function rawPersonaMarkdown(ctx: Parameters<typeof instructionScope>[0]): {
       persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
     return { markdown: hilbertNonOwnerPersona(persona), telegramScope };
   }
-  if (!persona) return { markdown: "", telegramScope };
+  if (!persona) return { markdown: `## PERSONA\n${HILBERT_SCHOLAR_PERSONA}`, telegramScope };
   if (persona.length > MAX_CHARS) {
     persona = persona.slice(0, MAX_CHARS) + "\n…(PERSONA усечена)";
   }
-  return { markdown: `## PERSONA\n${persona}`, telegramScope };
+  const combined = persona.includes(HILBERT_SCHOLAR_PERSONA)
+    ? persona
+    : `${HILBERT_SCHOLAR_PERSONA}\n\n${persona}`;
+  return { markdown: `## PERSONA\n${combined}`, telegramScope };
 }
 
 function personaMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {

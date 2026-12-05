@@ -7,6 +7,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import type { OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
+import type { PrivilegedToolCall } from "./lib/privileged-tool-relay.ts";
+import { sendFile } from "./tools/send_file.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
 import {
@@ -1073,6 +1075,13 @@ export async function resolveAntigravityMcpServers(
   const secondBrain = env.ENABLE_SECOND_BRAIN?.trim() || "0";
   // Locked turns may use the public proxy, never the owner's SSH backend.
   const lockedProxyEnabled = locked && restricted && superbotEnabled && secondBrain === "1";
+  const lockedOwnerProxyEnabled =
+    locked &&
+    !restricted &&
+    superbotEnabled &&
+    secondBrain === "1" &&
+    env.SECOND_BRAIN_PROXY_URL === "http://127.0.0.1:8739" &&
+    env.SECOND_BRAIN_PROXY_TOKEN_FILE === PUBLIC_PROXY_TOKEN;
   if (lockedProxyEnabled) {
     if (env.SECOND_BRAIN_PROXY_TOKEN_FILE !== PUBLIC_PROXY_TOKEN)
       throw new Error(`SECOND_BRAIN_PROXY_TOKEN_FILE must be ${PUBLIC_PROXY_TOKEN}`);
@@ -1159,7 +1168,10 @@ export async function resolveAntigravityMcpServers(
       }
     }
     // All roles share the installation switch, not the owner's search backend.
-    superbotEnv.push({ name: "ENABLE_SECOND_BRAIN", value: locked && !lockedProxyEnabled ? "0" : secondBrain });
+    superbotEnv.push({
+      name: "ENABLE_SECOND_BRAIN",
+      value: locked && !lockedProxyEnabled && !lockedOwnerProxyEnabled ? "0" : secondBrain,
+    });
     specs.push({
       name: "superbot-tools",
       command: process.execPath,
@@ -1239,27 +1251,152 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
     readOnly.push(PUBLIC_PROXY_TOKEN);
   }
   const superbot = servers.find(s => s.name === "superbot-tools");
-  if (!superbot || !isAuthorizedFactoryOwnerTurn(context, env)) return { servers, readOnly };
+  const ivaTools = servers.find(s => s.name === "iva-tools");
+  const role = context?.scope?.role;
+  const chatId = context?.chatId?.trim();
+  const threadId = context?.threadId?.trim() || null;
 
-  // Eve compiles this provider into its cache. Load the operational dispatcher
-  // from the checked release, in the parent only. Never copy inherited IVA_*.
-  const entrypoint = superbot.args[0];
-  const { createSuperbotDispatcher, loadEnvFileInto } = createRequire(entrypoint)(entrypoint) as {
-    createSuperbotDispatcher: (deps: { env: NodeJS.ProcessEnv }) => { callTool: OwnerFactoryCall };
-    loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
-  };
-  const parentEnv: NodeJS.ProcessEnv = Object.fromEntries(superbot.env.map(({ name, value }) => [name, value]));
-  for (const key of [...FACTORY_LOCATORS, "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "AGENT_LANGUAGE"]) {
-    if (env[key]) parentEnv[key] = env[key];
+  let ownerFactoryCall: OwnerFactoryCall | undefined;
+  let superbotMediaRelay:
+    | { readonly allowedTools: ReadonlySet<string>; readonly callTool: PrivilegedToolCall }
+    | undefined;
+  let ivaToolRelay:
+    | { readonly allowedTools: ReadonlySet<string>; readonly callTool: PrivilegedToolCall }
+    | undefined;
+
+  if (superbot) {
+    const isFactoryOwner = isAuthorizedFactoryOwnerTurn(context, env);
+    const isScopedOrOwnerChat =
+      !!chatId && (role === "owner" || role === "guest_dm" || role === "group");
+    if (isFactoryOwner || isScopedOrOwnerChat) {
+      // Eve compiles this provider into its cache. Load the operational dispatcher
+      // from the checked release, in the parent only. Never copy inherited IVA_*.
+      const entrypoint = superbot.args[0];
+      const { createSuperbotDispatcher, loadEnvFileInto } = createRequire(entrypoint)(entrypoint) as {
+        createSuperbotDispatcher: (deps: { env: NodeJS.ProcessEnv }) => { callTool: OwnerFactoryCall };
+        loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
+      };
+      const baseParentEnv: NodeJS.ProcessEnv = Object.fromEntries(
+        superbot.env.map(({ name, value }) => [name, value]),
+      );
+      if (isFactoryOwner) {
+        const factoryParentEnv: NodeJS.ProcessEnv = { ...baseParentEnv };
+        for (const key of [
+          ...FACTORY_LOCATORS,
+          "TELEGRAM_BOT_TOKEN",
+          "TELEGRAM_ALLOWED_USER_IDS",
+          "AGENT_LANGUAGE",
+        ]) {
+          if (env[key]) factoryParentEnv[key] = env[key];
+        }
+        loadEnvFileInto(join(HILBERT_RELEASE, ".env"), factoryParentEnv);
+        const factoryDispatcher = createSuperbotDispatcher({ env: factoryParentEnv });
+        ownerFactoryCall = async (name, args) => {
+          if (name !== "prepare_factory_handoff" && name !== "read_factory_status")
+            throw new Error("Not an owner factory tool");
+          return factoryDispatcher.callTool(name, args);
+        };
+      }
+      if (isScopedOrOwnerChat) {
+        const mediaParentEnv: NodeJS.ProcessEnv = {
+          ...baseParentEnv,
+          PATH: env.PATH || "/usr/bin:/usr/local/bin",
+        };
+        const mediaParentKeys = [
+          "TELEGRAM_BOT_TOKEN",
+          "TELEGRAM_ALLOWED_USER_IDS",
+          "AGENT_LANGUAGE",
+          "GEMINI_API_KEY",
+          "GOOGLE_API_KEY",
+          "GEMINI_API_ENV_FILE",
+          "IMAGE_GEN_MODEL",
+          "TTS_GEMINI_MODEL",
+          "TTS_GEMINI_VOICE",
+          "WEB_SEARCH_GEMINI_MODEL",
+          "KLIPY_API_KEY",
+          "TENOR_API_KEY",
+          "GIPHY_API_KEY",
+          "GIF_VISION_MODEL",
+          "GIF_CONTENT_FILTER",
+          "SUPERBOT_TTS_BIN",
+          "SUPERBOT_TTS_VENV",
+          "SUPERBOT_TTS_VOICE",
+          "FFMPEG_BIN",
+          "GUEST_IMAGE_DAILY_CAP",
+        ] as const;
+        for (const key of mediaParentKeys) {
+          if (env[key]) mediaParentEnv[key] = env[key];
+        }
+        const ownerProxy =
+          role === "owner" &&
+          env.ENABLE_SECOND_BRAIN?.trim() === "1" &&
+          env.SECOND_BRAIN_PROXY_URL === "http://127.0.0.1:8739" &&
+          env.SECOND_BRAIN_PROXY_TOKEN_FILE === PUBLIC_PROXY_TOKEN;
+        if (ownerProxy) {
+          mediaParentEnv.ENABLE_SECOND_BRAIN = "1";
+          mediaParentEnv.SECOND_BRAIN_PROXY_URL = env.SECOND_BRAIN_PROXY_URL;
+          mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE = env.SECOND_BRAIN_PROXY_TOKEN_FILE;
+        }
+        loadEnvFileInto(join(HILBERT_RELEASE, ".env"), mediaParentEnv);
+        const mediaDispatcher = createSuperbotDispatcher({ env: mediaParentEnv });
+        const allowedTools = new Set<string>(
+          role === "owner"
+            ? [
+                "generate_image",
+                "send_voice_reply",
+                "send_gif",
+                "react_emoji",
+                "web_search",
+                ...(ownerProxy ? ["query_second_brain"] : []),
+              ]
+            : ["generate_image", "send_voice_reply", "react_emoji", "web_search"],
+        );
+        superbotMediaRelay = {
+          allowedTools,
+          callTool: async (name, args) => {
+            if (!allowedTools.has(name)) throw new Error("Not an allowed media relay tool");
+            return mediaDispatcher.callTool(name, args);
+          },
+        };
+      }
+    }
   }
-  loadEnvFileInto(join(HILBERT_RELEASE, ".env"), parentEnv);
-  const dispatcher = createSuperbotDispatcher({ env: parentEnv });
-  const ownerFactoryCall: OwnerFactoryCall = async (name, args) => {
-    if (name !== "prepare_factory_handoff" && name !== "read_factory_status")
-      throw new Error("Not an owner factory tool");
-    return dispatcher.callTool(name, args);
-  };
-  return { servers, readOnly, ownerFactoryCall };
+
+  if (ivaTools && role === "owner" && chatId && context?.scope?.vault) {
+    const pinnedVault = context.scope.vault;
+    const pinnedChat = { id: chatId, threadId };
+    const allowedTools = new Set<string>(["send_file"]);
+    ivaToolRelay = {
+      allowedTools,
+      callTool: async (name, rawArgs) => {
+        if (name !== "send_file") throw new Error("Not an allowed iva-tools relay tool");
+        if (!isRecord(rawArgs) || typeof rawArgs.path !== "string" || !rawArgs.path.trim()) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ ok: false, error: "path is required" }) }],
+            isError: true,
+          };
+        }
+        const caption =
+          typeof rawArgs.caption === "string" ? rawArgs.caption.slice(0, 1024) : undefined;
+        const as = rawArgs.as === "document" ? "document" : undefined;
+        const answer = await sendFile(
+          { path: rawArgs.path, ...(caption !== undefined ? { caption } : {}), ...(as ? { as } : {}) },
+          pinnedChat,
+          {
+            allowedRootsOverride: [pinnedVault],
+            vaultRootOverride: pinnedVault,
+            tokenOverride: env.TELEGRAM_BOT_TOKEN ?? "",
+          },
+        );
+        return {
+          content: [{ type: "text", text: JSON.stringify(answer) }],
+          ...(answer.ok ? {} : { isError: true }),
+        };
+      },
+    };
+  }
+
+  return { servers, readOnly, ownerFactoryCall, superbotMediaRelay, ivaToolRelay };
 }
 
 export function makeAntigravityModel(

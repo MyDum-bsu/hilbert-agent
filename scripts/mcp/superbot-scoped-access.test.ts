@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -221,4 +221,84 @@ await test("missing IVA_SCOPE_ROLE fails closed instead of inheriting owner Seco
   assert.doesNotMatch(result.content[0].text, /private-canary/u);
   assert.equal(requests.length, 0);
   assert.equal(exec.mock.callCount(), 0);
+});
+
+// ── Owner-only factory watchlist/digest scope boundaries ────────────────────────────────
+
+const OWNER_FACTORY_TOOLS = [
+  "watchlist_add",
+  "watchlist_remove",
+  "watchlist_list",
+  "watchlist_check_now",
+  "build_owner_digest",
+] as const;
+
+function treeSnapshot(root: string): string {
+  const rows: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir)) {
+      const path = join(dir, entry);
+      const stat = statSync(path);
+      if (stat.isDirectory()) walk(path);
+      else rows.push(`${path.slice(root.length)}\n${readFileSync(path, "utf8")}`);
+    }
+  };
+  walk(root);
+  return rows.sort().join("\n--file--\n");
+}
+
+for (const role of ["guest_dm", "group"]) {
+  const context = role === "group" ? { IVA_SCOPE_ROLE: role, IVA_SCOPE_ID: "group--10042", IVA_CHAT_ID: "-10042" } : {};
+  await test(`${role} cannot discover or directly call owner watchlist/digest tools and causes zero writes or fetches`, async (t) => {
+    const { dispatcher, requests, exec, root } = scoped(t, context);
+    const before = treeSnapshot(root);
+    const names = dispatcher.listTools().map((tool) => tool.name);
+    for (const tool of OWNER_FACTORY_TOOLS) {
+      assert.equal(names.includes(tool), false, `${tool} must be hidden from ${role}`);
+      const result = await dispatcher.callTool(tool, {
+        target: "owner/repo#1",
+        blocks: ["watchlist", "posts", "events", "hiring"],
+      });
+      assert.equal(result.isError, true, `${tool} must fail closed for ${role}`);
+      assert.match(result.content[0].text, /\bowner_only_tool\b/u);
+    }
+    assert.equal(requests.length, 0, "no proxy/network request may be attempted");
+    assert.equal(exec.mock.callCount(), 0, "no private backend may be executed");
+    assert.equal(treeSnapshot(root), before, "no filesystem write may happen before owner authorization");
+  });
+}
+
+await test("missing IVA_SCOPE_ROLE hides owner watchlist/digest tools and direct calls fail owner_only_tool before I/O", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "owner-factory-scopeless-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, "data");
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, "watchlist.json"), '{"schemaVersion":1,"items":[]}', { mode: 0o600 });
+  const requests: Request[] = [];
+  const exec = t.mock.fn(() => Promise.resolve({ stdout: "", stderr: "" }));
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      TELEGRAM_ALLOWED_USER_IDS: "701",
+      IVA_USER_ID: "701",
+      IVA_CHAT_ID: "701",
+      ASSISTANT_DATA_DIR: dataDir,
+      ENABLE_SECOND_BRAIN: "1",
+    },
+    execFileImpl: exec,
+    fetchImpl: (input, init) => {
+      requests.push(new Request(input, init));
+      return Promise.resolve(Response.json({ ok: true }));
+    },
+  });
+  const before = treeSnapshot(root);
+  const names = dispatcher.listTools().map((tool) => tool.name);
+  for (const tool of OWNER_FACTORY_TOOLS) {
+    assert.equal(names.includes(tool), false, `${tool} requires an exact owner scope role`);
+    const result = await dispatcher.callTool(tool, { target: "owner/repo#1" });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /\bowner_only_tool\b/u);
+  }
+  assert.equal(requests.length, 0);
+  assert.equal(exec.mock.callCount(), 0);
+  assert.equal(treeSnapshot(root), before);
 });

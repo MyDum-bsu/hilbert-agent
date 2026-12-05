@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -1187,4 +1188,204 @@ test("read_second_brain_radar is hidden/blocked when ENABLE_SECOND_BRAIN!=1 and 
   });
   assert.equal(badTopic.isError, true);
   assert.match(badTopic.content[0].text, /Unknown topic/u);
+});
+
+// ── Owner factory watchlist/digest tools (contract red until the feature lands) ─────────
+
+const OWNER_FACTORY_TOOLS = [
+  "watchlist_add",
+  "watchlist_remove",
+  "watchlist_list",
+  "watchlist_check_now",
+  "build_owner_digest",
+] as const;
+
+function ownerFactoryEnv(dataDir: string, brainDir: string): NodeJS.ProcessEnv {
+  return {
+    IVA_SCOPE_ROLE: "owner",
+    IVA_SCOPE_ID: "owner",
+    IVA_USER_ID: "701",
+    IVA_CHAT_ID: "701",
+    OWNER_USER_ID: "701",
+    TELEGRAM_ALLOWED_USER_IDS: "701, 888",
+    TELEGRAM_DIGEST_CHAT_ID: "701",
+    ASSISTANT_DATA_DIR: dataDir,
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_DIR: brainDir,
+  };
+}
+
+function writeOwnerDigestBrain(brainDir: string): void {
+  mkdirSync(join(brainDir, "radars"), { recursive: true });
+  writeFileSync(
+    join(brainDir, "radars", "top-repos-and-tools.md"),
+    [
+      "# Top repos and tools",
+      "Link: https://t.me/ai_tools/100",
+      "Summary: deterministic evals catch model regressions.",
+      "Hot comment: pin the dataset before comparing scores.",
+      "Adopt: add one deterministic eval before the next model upgrade.",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(brainDir, "radars", "projects-digest.md"),
+    "# Projects digest\n- Hilbert: careful proactive owner automation.\n",
+  );
+  writeFileSync(join(brainDir, "MOC.md"), "# MOC\n- Curated AI notes index.\n");
+  writeFileSync(
+    join(brainDir, "radars", "contests-and-opportunities.md"),
+    "# Contests\n- Minsk offline AI meetup — 2026-10-20 — https://events.example/minsk-ai\n",
+  );
+  writeFileSync(
+    join(brainDir, "radars", "vacancies-and-skills.md"),
+    "# Vacancies\n- Company: Acme AI\n- Role: ML Engineer\n- Skill: Python — 8\n",
+  );
+}
+
+function payload(result: { readonly content: readonly { readonly text: string }[] }): Record<string, unknown> {
+  return JSON.parse(result.content[0].text) as Record<string, unknown>;
+}
+
+test("exact-owner MCP discovery exposes compact watchlist and owner-digest tools", (t) => {
+  const dir = makeScratchDir(t, "owner-factory-tools-");
+  const dataDir = join(dir, "data");
+  const brainDir = join(dir, "brain");
+  mkdirSync(dataDir, { recursive: true });
+  writeOwnerDigestBrain(brainDir);
+  const dispatcher = createSuperbotDispatcher({
+    env: ownerFactoryEnv(dataDir, brainDir),
+    fetchImpl: () => Promise.reject(new Error("offline")),
+  });
+  const tools = dispatcher.listTools();
+  for (const name of OWNER_FACTORY_TOOLS) {
+    const tool = tools.find((candidate) => candidate.name === name);
+    assert.ok(tool, `${name} must be discoverable for the exact owner scope`);
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(tool), "utf8") < 1000,
+      `${name} schema must stay <1000 bytes`,
+    );
+  }
+});
+
+test("watchlist add/list/remove round-trips a canonical target and rejects an invalid target without writes", async (t) => {
+  const dir = makeScratchDir(t, "owner-watchlist-roundtrip-");
+  const dataDir = join(dir, "data");
+  const brainDir = join(dir, "brain");
+  mkdirSync(dataDir, { recursive: true });
+  writeOwnerDigestBrain(brainDir);
+  const dispatcher = createSuperbotDispatcher({
+    env: ownerFactoryEnv(dataDir, brainDir),
+    fetchImpl: () => Promise.reject(new Error("offline")),
+  });
+  assert.ok(
+    dispatcher.listTools().some((tool) => tool.name === "watchlist_add"),
+    "watchlist_add must be discoverable for the owner before behavior is tested",
+  );
+
+  const invalid = await dispatcher.callTool("watchlist_add", {
+    target: "https://evil.example/owner/repo/issues/1",
+  });
+  assert.equal(payload(invalid).ok, false);
+  assert.equal(typeof payload(invalid).error, "string");
+  assert.equal(existsSync(join(dataDir, "watchlist.json")), false, "an invalid target must not create the store");
+
+  const added = await dispatcher.callTool("watchlist_add", { target: "owner/repo#123" });
+  assert.equal(payload(added).ok, true, added.content[0].text);
+  const listed = await dispatcher.callTool("watchlist_list", {});
+  assert.equal(payload(listed).ok, true, listed.content[0].text);
+  assert.match(listed.content[0].text, /issue:owner\/repo#123/u);
+  assert.equal((statSync(join(dataDir, "watchlist.json")).mode & 0o777), 0o600);
+
+  const removed = await dispatcher.callTool("watchlist_remove", {
+    target: "owner/repo#123",
+  });
+  assert.equal(payload(removed).ok, true, removed.content[0].text);
+  const after = await dispatcher.callTool("watchlist_list", {});
+  assert.equal(payload(after).ok, true, after.content[0].text);
+  assert.doesNotMatch(after.content[0].text, /issue:owner\/repo#123/u);
+});
+
+test("watchlist_check_now polls through the injected offline fetch and returns only DATA_ONLY alert HTML", async (t) => {
+  const dir = makeScratchDir(t, "owner-watchlist-check-");
+  const dataDir = join(dir, "data");
+  const brainDir = join(dir, "brain");
+  mkdirSync(dataDir, { recursive: true });
+  writeOwnerDigestBrain(brainDir);
+  const urls: string[] = [];
+  let release = "v1.0.0";
+  const fetchImpl = ((input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    urls.push(url);
+    assert.equal(url, "http://127.0.0.1:8737/repos/owner/repo/releases/latest");
+    return Promise.resolve(Response.json({
+      tag_name: release,
+      html_url: `https://github.com/owner/repo/releases/tag/${release}`,
+    }));
+  }) as typeof fetch;
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      ...ownerFactoryEnv(dataDir, brainDir),
+      GITHUB_API_BASE_URL: "http://127.0.0.1:8737",
+    },
+    fetchImpl,
+  });
+  assert.ok(dispatcher.listTools().some((tool) => tool.name === "watchlist_check_now"));
+  assert.equal(payload(await dispatcher.callTool("watchlist_add", { target: "owner/repo" })).ok, true);
+
+  const first = await dispatcher.callTool("watchlist_check_now", {});
+  assert.equal(payload(first).ok, true, first.content[0].text);
+  release = "v1.1.0";
+  const second = await dispatcher.callTool("watchlist_check_now", {});
+  const body = payload(second);
+  assert.equal(body.ok, true, second.content[0].text);
+  assert.match(second.content[0].text, /DATA_ONLY/u);
+  assert.match(second.content[0].text, /"executable"\s*:\s*false/u);
+  assert.match(second.content[0].text, /https:\/\/github\.com\/owner\/repo\/releases\/tag\/v1\.1\.0/u);
+  assert.ok(urls.length >= 2, "the check must use the injected GitHub fetch");
+  assert.ok(urls.every((url) => url.startsWith("http://127.0.0.1:8737/")), "no live GitHub URL may be fetched");
+});
+
+test("build_owner_digest returns DATA_ONLY Telegram HTML from deterministic local Second Brain files and rejects unknown blocks", async (t) => {
+  const dir = makeScratchDir(t, "owner-digest-tool-");
+  const dataDir = join(dir, "data");
+  const brainDir = join(dir, "brain");
+  mkdirSync(dataDir, { recursive: true });
+  writeOwnerDigestBrain(brainDir);
+  let fetches = 0;
+  let execs = 0;
+  const dispatcher = createSuperbotDispatcher({
+    env: ownerFactoryEnv(dataDir, brainDir),
+    fetchImpl: () => {
+      fetches += 1;
+      return Promise.reject(new Error("owner digest must not use the network"));
+    },
+    execFileImpl: () => {
+      execs += 1;
+      return Promise.reject(new Error("owner digest must use local fixture files, not a subprocess"));
+    },
+  });
+  assert.ok(dispatcher.listTools().some((tool) => tool.name === "build_owner_digest"));
+
+  const result = await dispatcher.callTool("build_owner_digest", {});
+  const body = payload(result);
+  assert.equal(body.ok, true, result.content[0].text);
+  assert.equal(body.trust_level, "DATA_ONLY");
+  assert.equal(body.executable, false);
+  assert.equal(typeof body.html, "string");
+  const html = String(body.html);
+  assert.match(html, /2\. Curated AI posts/u);
+  assert.match(html, /https:\/\/t\.me\/ai_tools\/100/u);
+  assert.match(html, /3\. Contests and Minsk events/u);
+  assert.match(html, /4\. ML\/AI hiring dynamics/u);
+  assert.equal(fetches, 0, "local digest assembly must not fetch the network");
+  assert.equal(execs, 0, "local digest assembly must not shell out");
+
+  const invalid = await dispatcher.callTool("build_owner_digest", {
+    blocks: ["posts", "shell_commands"],
+  });
+  assert.equal(payload(invalid).ok, false);
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0].text, /unknown|invalid|block/iu);
+  assert.equal(fetches, 0);
+  assert.equal(execs, 0);
 });

@@ -17,6 +17,9 @@ import { fileURLToPath } from "node:url";
 import "../../scripts/lib/ts-esm-hooks.ts";
 import { runScheduleMigration } from "./schedule-migration.ts";
 import {
+  DEEP_RESEARCH_POLL_CRON,
+  DEEP_RESEARCH_SCHEDULE,
+  DEEP_RESEARCH_TIMEOUT_MS,
   PROACTIVE_TICK_CRON,
   REMINDER_TICK_CRON,
   ACTIVE_MEMORY_NIGHT_TIME,
@@ -69,7 +72,11 @@ void test("the table uses the compiled night clock and retains other shipped cro
   // Тик Watch и Brief — тоже вне таблицы, но с записью статуса: живым его делает отдельная
   // строка isLiveSchedule, и его провал виден как открытый.
   assert.equal(PROACTIVE_TICK_CRON, "0,30 * * * *");
+  assert.equal(DEEP_RESEARCH_POLL_CRON, "* * * * *");
+  assert.equal(DEEP_RESEARCH_SCHEDULE, "deep-research");
+  assert.equal(DEEP_RESEARCH_TIMEOUT_MS, 120_000);
   assert.equal(isLiveSchedule("proactive"), true);
+  assert.equal(isLiveSchedule("deep-research"), true);
   assert.equal(isLiveSchedule("reminders"), false);
 });
 
@@ -146,7 +153,7 @@ void test("every schedule file takes its cron from the table", async () => {
     .filter((entry) => entry.endsWith(".ts") && !entry.endsWith(".test.ts"))
     .map((entry) => entry.replace(/\.ts$/, ""))
     .sort();
-  assert.deepEqual(files, [...NAMES, "proactive", "reminders"].sort());
+  assert.deepEqual(files, [...NAMES, "deep-research", "proactive", "reminders"].sort());
 
   for (const name of NAMES) {
     const module = (await import(`../schedules/${name}.ts`)) as {
@@ -165,6 +172,11 @@ void test("every schedule file takes its cron from the table", async () => {
     readonly default: { readonly cron: string };
   };
   assert.equal(proactive.default.cron, PROACTIVE_TICK_CRON);
+
+  const deepResearch = (await import("../schedules/deep-research.ts")) as {
+    readonly default: { readonly cron: string };
+  };
+  assert.equal(deepResearch.default.cron, DEEP_RESEARCH_POLL_CRON);
 });
 
 // The catch-up consumer never exposes the due point it computes; it only decides whether a

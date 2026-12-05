@@ -48,6 +48,7 @@ const {
   MODEL_FIRST_CHUNK_TIMEOUT_MS,
   modelFirstChunkDeadlineMiddleware,
   reasoningReplayMiddleware,
+  resolveAntigravityMcpServers,
   withReplayableReasoning,
 } = await import("./provider.ts");
 const { MAX_ATTACHED_IMAGES, MAX_IMAGE_BYTES } =
@@ -2517,4 +2518,39 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     "group surface must use group-casual-banter routing rather than DM default-balanced",
   );
   assert.equal(routed?.value, "gemini-4-hydrogen");
+});
+
+
+void test("resolveAntigravityMcpServers forwards non-secret deep research config without API keys", async () => {
+  const specs = await resolveAntigravityMcpServers(
+    {
+      ASSISTANT_DATA_DIR: "data",
+      ASSISTANT_VAULT_DIR: "vault",
+      GEMINI_API_KEY: "AIza_deep_research_secret_never_forwarded",
+      TELEGRAM_BOT_TOKEN: "123456:deep_research_secret_never_forwarded",
+      GEMINI_API_BASE_URL: "http://127.0.0.1:4512",
+      DEEP_RESEARCH_DAILY_BUDGET_EUR: "2.5",
+      DEEP_RESEARCH_GUEST_BUDGET_EUR: "0.4",
+      DEEP_RESEARCH_OWNER_DAILY_CAP: "8",
+      DEEP_RESEARCH_GUEST_DAILY_CAP: "2",
+      DEEP_RESEARCH_JOB_TIMEOUT_MS: "900000",
+      ENABLE_SECOND_BRAIN: "0",
+    },
+    {
+      scope: { role: "guest_dm", id: "dm-42", vault: "vault/scopes/dm-42" },
+      chatId: "42",
+      userId: "42",
+    },
+  );
+  const superbot = specs.find((spec) => spec.name === "superbot-tools");
+  assert.ok(superbot);
+  const envMap = Object.fromEntries(superbot.env.map((entry) => [entry.name, entry.value]));
+  assert.equal(envMap.GEMINI_API_BASE_URL, "http://127.0.0.1:4512");
+  assert.equal(envMap.DEEP_RESEARCH_DAILY_BUDGET_EUR, "2.5");
+  assert.equal(envMap.DEEP_RESEARCH_GUEST_BUDGET_EUR, "0.4");
+  assert.equal(envMap.DEEP_RESEARCH_OWNER_DAILY_CAP, "8");
+  assert.equal(envMap.DEEP_RESEARCH_GUEST_DAILY_CAP, "2");
+  assert.equal(envMap.DEEP_RESEARCH_JOB_TIMEOUT_MS, "900000");
+  const serialized = JSON.stringify(specs);
+  assert.ok(!serialized.includes("deep_research_secret_never_forwarded"));
 });

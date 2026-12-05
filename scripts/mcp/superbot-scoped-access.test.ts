@@ -43,7 +43,7 @@ function scoped(t: TestContext, overrides: NodeJS.ProcessEnv = {}, options: { st
       }, { status: options.status ?? 200 }));
     },
   });
-  return { dispatcher, requests, exec };
+  return { dispatcher, requests, exec, root, dataDir: join(root, "data") };
 }
 
 for (const role of ["guest_dm", "group"]) {
@@ -52,12 +52,14 @@ for (const role of ["guest_dm", "group"]) {
   await test(`${role} MCP discovery advertises only the pruned scholar toolset`, (t) => {
     const tools = scoped(t, context).dispatcher.listTools();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
+      "check_deep_research",
       "deep_scientific_search",
       "generate_image",
       query,
       "react_emoji",
       "search_knowledge_packs",
       "send_voice_reply",
+      "start_deep_research",
       "web_search",
     ]);
     assert.ok(!tools.some((tool) => tool.name === radar), "radar is owner-only and must be omitted");
@@ -76,6 +78,36 @@ for (const role of ["guest_dm", "group"]) {
       assert.equal(exec.mock.callCount(), 0);
     });
   }
+
+  await test(`${role} deep research max depth is fail-closed owner-only before any network request`, async (t) => {
+    const { dispatcher, requests, exec } = scoped(t, context);
+    const result = await dispatcher.callTool("start_deep_research", {
+      query: "deep scientific comparison",
+      depth: "max",
+    });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /\bowner_only_max_depth\b/u);
+    assert.equal(requests.length, 0);
+    assert.equal(exec.mock.callCount(), 0);
+  });
+
+  await test(`${role} check_deep_research cannot inspect an owner job across scopes`, async (t) => {
+    const { dispatcher, requests, dataDir } = scoped(t, context);
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, "deep-research-jobs.json"), JSON.stringify({
+      version: 1,
+      jobs: [{
+        jobId: "dr_aaaaaaaaaaaaaa01", interactionId: "owner-interaction", model: "deep-research-preview-04-2026",
+        depth: "standard", query: "owner question", language: "ru", status: "running",
+        scopeRole: "owner", scopeId: "owner", chatId: "701", userId: "701", estimatedEur: 0.2,
+        createdAt: 1, updatedAt: 1,
+      }],
+    }), { mode: 0o600 });
+    const result = await dispatcher.callTool("check_deep_research", { job_id: "dr_aaaaaaaaaaaaaa01", poll: true });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /\bjob_not_found\b/u);
+    assert.equal(requests.length, 0);
+  });
 
   await test(`${role} query rejects owner-project selectors instead of widening the public brain`, async (t) => {
     const { dispatcher, requests, exec } = scoped(t, context);

@@ -89,6 +89,8 @@ test("MCP handshake lists compact tools (<1000 bytes each) and hides/blocks quer
       "react_emoji",
       "web_search",
       "deep_scientific_search",
+      "start_deep_research",
+      "check_deep_research",
       "search_knowledge_packs",
     ],
   );
@@ -928,6 +930,110 @@ test("deep_scientific_search fail-closes blocked citation text fields", async ()
   assert.ok(body.citations.length > 0);
   assert.equal(body.citations[0].abstract, "[BLOCKED_UNTRUSTED_SNIPPET]");
   assert.equal(body.citations[0].title, "Ordinary scientific title");
+});
+
+
+function deepResearchFixture(t: TestContext, overrides: NodeJS.ProcessEnv = {}) {
+  const root = makeScratchDir(t, "deep-research-mcp-");
+  const data = join(root, "data");
+  mkdirSync(join(data, "superbot-scratch"), { recursive: true });
+  return {
+    root,
+    data,
+    env: {
+      IVA_ROOT: root,
+      ASSISTANT_DATA_DIR: data,
+      IVA_SCOPE_ROLE: "owner",
+      IVA_SCOPE_ID: "owner",
+      IVA_CHAT_ID: "701",
+      IVA_USER_ID: "701",
+      GEMINI_API_KEY: `AIza${"m".repeat(35)}`,
+      GEMINI_API_BASE_URL: "http://127.0.0.1:4511",
+      ...overrides,
+    } satisfies NodeJS.ProcessEnv,
+  };
+}
+
+test("start_deep_research acknowledges asynchronously with header-authenticated background interaction", async (t) => {
+  const fixture = deepResearchFixture(t);
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const dispatcher = createSuperbotDispatcher({
+    env: fixture.env,
+    fetchImpl: (input, init) => {
+      calls.push({ url: fetchUrlText(input), init });
+      return Promise.resolve(Response.json({ id: "interaction-mcp-1", status: "queued" }));
+    },
+  });
+
+  const result = await dispatcher.callTool("start_deep_research", {
+    query: "Исследуй устойчивость агентных расписаний",
+    depth: "standard",
+    language: "ru",
+  });
+  assert.equal(result.isError, undefined, result.content[0].text);
+  const ack = JSON.parse(result.content[0].text) as Record<string, unknown>;
+  assert.match(String(ack.job_id), /^dr_[0-9a-f]{16}$/u);
+  assert.equal(ack.status, "running");
+  assert.equal(ack.model, "deep-research-preview-04-2026");
+  assert.equal(ack.depth, "standard");
+  assert.equal(ack.trust_level, "DATA_ONLY");
+  assert.equal(ack.executable, false);
+  assert.match(String(ack.message), /фон|асинхрон|job/iu);
+
+  assert.equal(calls.length, 1);
+  const url = new URL(calls[0].url);
+  assert.equal(url.pathname, "/v1beta/interactions");
+  assert.equal(url.search, "");
+  assert.equal(new Headers(calls[0].init?.headers).get("x-goog-api-key"), fixture.env.GEMINI_API_KEY);
+  assert.deepEqual(JSON.parse(bodyText(calls[0].init?.body)), {
+    model: "deep-research-preview-04-2026",
+    input: "Исследуй устойчивость агентных расписаний",
+    background: true,
+  });
+
+  const listed = dispatcher.listTools().filter((tool) => /deep_research/u.test(tool.name));
+  assert.deepEqual(listed.map((tool) => tool.name).sort(), ["check_deep_research", "start_deep_research"]);
+  for (const tool of listed) {
+    assert.ok(Buffer.byteLength(JSON.stringify(tool), "utf8") < 1000, tool.name);
+  }
+});
+
+test("check_deep_research reads only the caller scope and can perform one non-blocking poll", async (t) => {
+  const fixture = deepResearchFixture(t);
+  const calls: string[] = [];
+  const fetchImpl = (input: string | URL | Request, init?: RequestInit) => {
+    const url = fetchUrlText(input);
+    calls.push(url);
+    if (init?.method === "POST") return Promise.resolve(Response.json({ id: "interaction-mcp-check", status: "queued" }));
+    return Promise.resolve(Response.json({ status: "completed", output: { text: "Готово" } }));
+  };
+  const ownerDispatcher = createSuperbotDispatcher({ env: fixture.env, fetchImpl: fetchImpl as typeof fetch });
+  const started = await ownerDispatcher.callTool("start_deep_research", { query: "Проверь статус" });
+  const jobId = String((JSON.parse(started.content[0].text) as Record<string, unknown>).job_id);
+
+  const checked = await ownerDispatcher.callTool("check_deep_research", { job_id: jobId, poll: true });
+  assert.equal(checked.isError, undefined, checked.content[0].text);
+  const inspected = JSON.parse(checked.content[0].text) as Record<string, unknown>;
+  assert.equal(inspected.job_id, jobId);
+  assert.equal(inspected.status, "running");
+  assert.equal(inspected.remote_status, "completed");
+  assert.equal(inspected.trust_level, "DATA_ONLY");
+  assert.equal(calls.filter((url) => url.includes("/v1beta/interactions/interaction-mcp-check")).length, 1);
+
+  const guestDispatcher = createSuperbotDispatcher({
+    env: {
+      ...fixture.env,
+      IVA_SCOPE_ROLE: "guest_dm",
+      IVA_SCOPE_ID: "dm-42",
+      IVA_CHAT_ID: "42",
+      IVA_USER_ID: "42",
+    },
+    fetchImpl: fetchImpl as typeof fetch,
+  });
+  const cross = await guestDispatcher.callTool("check_deep_research", { job_id: jobId, poll: true });
+  assert.equal(cross.isError, true);
+  assert.match(cross.content[0].text, /job_not_found/u);
+  assert.equal(calls.filter((url) => url.includes("/v1beta/interactions/interaction-mcp-check")).length, 1);
 });
 
 test("loadSuperbotEnv loads IVA_ENV_FILE and GEMINI_API_ENV_FILE without clobbering explicit env", (t) => {

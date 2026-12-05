@@ -788,7 +788,7 @@ function renderEvent(event: MinskEvent): string {
     body = body.replace(escapedDate, `<b>${escapedDate}</b>`);
   }
   const link = event.url
-    ? ` <a href="${event.url}">${escapeHtml(event.url)}</a>`
+    ? ` <a href="${escapeHtml(event.url)}">${escapeHtml(event.url)}</a>`
     : "";
   return `• ${body}${link}`;
 }

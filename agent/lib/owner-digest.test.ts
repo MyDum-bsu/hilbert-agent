@@ -428,6 +428,7 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
   const mod = await loadOwnerDigest();
   const { root, dataDir, brainDir } = scratch(t);
   writeBrainFixture(brainDir);
+  writeFileSync(join(brainDir, "radars", "vacancies-and-skills.md"), "# empty\n");
   writeFileSync(
     join(dataDir, "digest-vacancy-snapshot.json"),
     JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),

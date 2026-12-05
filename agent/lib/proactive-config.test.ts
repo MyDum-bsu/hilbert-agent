@@ -147,7 +147,7 @@ test("owner digest proactiveValue values round-trip through settings parsing", (
 
   const settings = withProactive(
     { language: "ru" },
-    "ownerDigestTime" as (typeof PROACTIVE_KEYS)[number],
+    "ownerDigestTime",
     "09:30",
   );
   assert.equal(

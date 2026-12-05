@@ -15,7 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
-import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
+import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { allowedTelegramUsers, isOwnerUserId } from "./telegram-allowlist.ts";
 import { listWatchItems, pollWatchlist } from "./watchlist.ts";
 
@@ -117,8 +117,15 @@ function secretValuesOf(
  * One untrusted external line through secret redaction and the inbound gate.
  * Lines that the gate flags as attack-carrying are omitted entirely (null).
  */
+function redactExternalText(line: string, secrets: readonly string[]): string {
+  let redacted = line;
+  for (const secret of secrets)
+    if (secret.length >= 8) redacted = redacted.split(secret).join("[REDACTED_SECRET]");
+  return scanAndRedactInboundSecrets(redacted).redactedText;
+}
+
 function cleanExternalLine(line: string, secrets: readonly string[]): string | null {
-  const redacted = secrets.length > 0 ? redactSecretValues(line, secrets) : line;
+  const redacted = redactExternalText(line, secrets);
   const sanitized = sanitizeInbound(redacted, 2_000, { surface: "web" });
   if (sanitized.blocked || hasInboundAttackSignal(sanitized)) return null;
   return sanitized.text;
@@ -361,6 +368,18 @@ function extractCuratedPosts(
     if (link) {
       flush();
       current = { url: link[0] };
+      // Curated radar lines often carry the post summary on the same line as the
+      // link (`- https://t.me/channel/12 — why it matters`). Keep that text as the
+      // summary instead of reducing the post to a bare URL.
+      const residue = line
+        .replace(link[0], "")
+        .replace(/^\s*(?:[-*•]\s*)?(?:link\s*:\s*)?/iu, "")
+        .replace(/^\s*[—–-]\s*/u, "")
+        .trim();
+      if (residue !== "") {
+        const cleaned = cleanExternalLine(residue, secrets);
+        if (cleaned !== null && cleaned.trim() !== "") current.summary = cleaned;
+      }
       continue;
     }
     if (current === null) continue;
@@ -804,7 +823,7 @@ function vacancyLinesFromDiff(diff: VacancyDiff): string[] {
   return lines;
 }
 
-function vacanciesBlock(deps: OwnerDigestDeps): string[] {
+async function vacanciesBlock(deps: OwnerDigestDeps): Promise<string[]> {
   const env = deps.env ?? process.env;
   const secrets = secretValuesOf(env);
   const enabled = (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
@@ -812,6 +831,15 @@ function vacanciesBlock(deps: OwnerDigestDeps): string[] {
   let markdown = "";
   if (enabled && brainDir !== "")
     markdown = readBrainFile(brainDir, join("radars", "vacancies-and-skills.md"));
+  if (
+    parseVacancySnapshot(markdown).companies.length === 0 &&
+    parseVacancySnapshot(markdown).roles.length === 0 &&
+    Object.keys(parseVacancySnapshot(markdown).skills).length === 0 &&
+    (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "" &&
+    deps.fetchImpl
+  ) {
+    markdown = await fetchOwnerProxyRadar(env, deps.fetchImpl, "/radar/vacancies");
+  }
   const cleaned = markdown
     .split("\n")
     .map((line) => cleanExternalLine(line, secrets))
@@ -880,7 +908,7 @@ export async function assembleOwnerMorningDigest(
           ? await postsBlock(deps)
           : name === "events"
             ? await eventsBlock(deps)
-            : vacanciesBlock(deps);
+            : await vacanciesBlock(deps);
     if (lines.length > 0) sections.push({ name, lines });
   }
   if (sections.length === 0)

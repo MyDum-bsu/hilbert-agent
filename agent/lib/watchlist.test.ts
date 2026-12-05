@@ -578,8 +578,24 @@ test("pollWatchlist redacts the configured token from transport error text", asy
   const result = await mod.pollWatchlist(dir, {
     env: { GITHUB_TOKEN: token },
     fetchImpl: (() =>
-      Promise.reject(new Error(`connect failed with ${token}`))) as typeof fetch,
+      Promise.reject(new Error(`connect failed with ${token}`))),
     now: NOW,
   });
   assert.doesNotMatch(JSON.stringify(result), /opaque-owner-token-canary-123456/u);
+});
+
+test("a corrupt watchlist store fails closed and is never overwritten", async (t) => {
+  const mod = await loadWatchlist();
+  const dir = scratch(t);
+  const storeFile = join(dir, "watchlist.json");
+  writeFileSync(storeFile, "{not json", { mode: 0o600 });
+  await assert.rejects(
+    mod.pollWatchlist(dir, {
+      env: {},
+      fetchImpl: () => Promise.resolve(jsonResponse({})),
+      now: NOW,
+    }),
+    /corrupt|invalid|watchlist/iu,
+  );
+  assert.equal(readFileSync(storeFile, "utf8"), "{not json");
 });

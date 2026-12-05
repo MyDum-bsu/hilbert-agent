@@ -19,7 +19,7 @@ import {
   writeFileAtomicSync,
 } from "./fs-atomic.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
-import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
+import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 
 export type WatchKind = "github_issue" | "github_repo" | "tool_watch";
 
@@ -148,8 +148,12 @@ function parseUrl(raw: string): WatchTarget | null {
   if (url.username !== "" || url.password !== "") return null;
   if (url.search !== "" || url.hash !== "") return null;
   if (url.port !== "") return null;
-  const path = url.pathname;
-  if (path !== "/" && path.endsWith("/")) return null;
+  let path = url.pathname;
+  if (path !== "/" && path.endsWith("/")) {
+    // One trailing slash is the same resource, not an identity-altering extra.
+    if (path.endsWith("//")) return null;
+    path = path.slice(0, -1);
+  }
   const parts = path.split("/").filter((part) => part !== "");
   if (parts.length !== path.split("/").length - 1) return null; // empty segment inside
   if (parts.some((part) => part.includes("%") || part !== decodeURIComponentSafe(part)))
@@ -244,40 +248,46 @@ function isStoreItem(value: unknown): value is StoreItem {
 function readStore(dataDir: string): Store {
   const file = storePath(dataDir);
   if (!existsSync(file)) return emptyStore();
+  // Owner state is fail-closed, never self-healing by deletion: a corrupt or wrongly
+  // shaped store must stay on disk for inspection instead of being overwritten by
+  // the first poll with an empty list.
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (typeof parsed !== "object" || parsed === null) return emptyStore();
-    const raw = parsed as Record<string, unknown>;
-    const items = Array.isArray(raw.items) ? raw.items.filter(isStoreItem) : [];
-    return {
-      schemaVersion: SCHEMA_VERSION,
-      ...(typeof raw.rateLimitedUntil === "number" && Number.isFinite(raw.rateLimitedUntil)
-        ? { rateLimitedUntil: raw.rateLimitedUntil }
-        : {}),
-      items: items.map((item) => ({
-        key: item.key,
-        kind: item.kind,
-        ...(item.owner === undefined ? {} : { owner: item.owner }),
-        ...(item.repo === undefined ? {} : { repo: item.repo }),
-        ...(item.issue === undefined ? {} : { issue: item.issue }),
-        ...(item.slug === undefined ? {} : { slug: item.slug }),
-        ...(item.keyword === undefined ? {} : { keyword: item.keyword }),
-        addedAt: typeof item.addedAt === "number" ? item.addedAt : 0,
-        lastCheckedAt: typeof item.lastCheckedAt === "number" ? item.lastCheckedAt : null,
-        etags:
-          typeof item.etags === "object" && item.etags !== null ? item.etags : {},
-        snapshot:
-          typeof item.snapshot === "object" ? item.snapshot : null,
-        recentDeltas: Array.isArray(item.recentDeltas) ? item.recentDeltas : [],
-        ...(typeof item.rateLimitedUntil === "number"
-          ? { rateLimitedUntil: item.rateLimitedUntil }
-          : {}),
-      })),
-    };
+    parsed = JSON.parse(readFileSync(file, "utf8"));
   } catch {
-    // A corrupt store fails closed: the watchlist reads as empty rather than guessing.
-    return emptyStore();
+    throw new Error("watchlist_store_corrupt: invalid JSON");
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    throw new Error("watchlist_store_corrupt: root is not an object");
+  const raw = parsed as Record<string, unknown>;
+  if (!Array.isArray(raw.items))
+    throw new Error("watchlist_store_corrupt: items is not an array");
+  const items = raw.items.filter(isStoreItem);
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    ...(typeof raw.rateLimitedUntil === "number" && Number.isFinite(raw.rateLimitedUntil)
+      ? { rateLimitedUntil: raw.rateLimitedUntil }
+      : {}),
+    items: items.map((item) => ({
+      key: item.key,
+      kind: item.kind,
+      ...(item.owner === undefined ? {} : { owner: item.owner }),
+      ...(item.repo === undefined ? {} : { repo: item.repo }),
+      ...(item.issue === undefined ? {} : { issue: item.issue }),
+      ...(item.slug === undefined ? {} : { slug: item.slug }),
+      ...(item.keyword === undefined ? {} : { keyword: item.keyword }),
+      addedAt: typeof item.addedAt === "number" ? item.addedAt : 0,
+      lastCheckedAt: typeof item.lastCheckedAt === "number" ? item.lastCheckedAt : null,
+      etags:
+        typeof item.etags === "object" && item.etags !== null ? item.etags : {},
+      snapshot:
+        typeof item.snapshot === "object" ? item.snapshot : null,
+      recentDeltas: Array.isArray(item.recentDeltas) ? item.recentDeltas : [],
+      ...(typeof item.rateLimitedUntil === "number"
+        ? { rateLimitedUntil: item.rateLimitedUntil }
+        : {}),
+    })),
+  };
 }
 
 function writeStore(dataDir: string, store: Store): void {
@@ -528,10 +538,18 @@ function resolveToken(
   }
 }
 
+/** Exact configured-secret removal plus the shared inbound secret scanner. */
+function redactRemoteText(text: string, secrets: readonly string[]): string {
+  let redacted = text;
+  for (const secret of secrets)
+    if (secret.length >= 8) redacted = redacted.split(secret).join("[REDACTED_SECRET]");
+  return scanAndRedactInboundSecrets(redacted).redactedText;
+}
+
 /** Secret redaction plus the inbound gate; attack-carrying fields are omitted. */
 function cleanRemoteString(value: unknown, token: string): string | null {
   if (typeof value !== "string") return null;
-  const redacted = token ? redactSecretValues(value, [token]) : value;
+  const redacted = redactRemoteText(value, token ? [token] : []);
   const sanitized = sanitizeInbound(redacted, 4_000, { surface: "web" });
   if (sanitized.blocked || hasInboundAttackSignal(sanitized)) return null;
   return sanitized.text;
@@ -623,7 +641,10 @@ async function fetchEndpoint(
   } catch (error) {
     return {
       kind: "error",
-      message: error instanceof Error ? error.message : String(error),
+      message: redactRemoteText(
+        error instanceof Error ? error.message : String(error),
+        token ? [token] : [],
+      ),
     };
   }
   if (response.status === 304) return { kind: "not-modified" };

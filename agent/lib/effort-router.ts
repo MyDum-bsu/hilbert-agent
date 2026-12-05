@@ -43,6 +43,57 @@ export type ExplicitThinkPin =
   | { readonly hasExplicitPin: false }
   | { readonly hasExplicitPin: true; readonly effort: EffortLevel };
 
+export const DEFAULT_FAST_ANTIGRAVITY_MODEL = "gemini-4-hydrogen";
+
+const DISABLED_FAST_MODEL_VALUES = new Set(["off", "none", "disabled"]);
+const INVALID_MODEL_ID_CHARS_RE = /[\p{C}\s]/u;
+
+export function resolveFastAntigravityModel(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const raw = env.ANTIGRAVITY_FAST_MODEL;
+  if (raw === undefined || raw.trim().length === 0) {
+    return DEFAULT_FAST_ANTIGRAVITY_MODEL;
+  }
+  const trimmed = raw.trim();
+  if (DISABLED_FAST_MODEL_VALUES.has(trimmed.toLowerCase())) return "";
+  return INVALID_MODEL_ID_CHARS_RE.test(trimmed) ? "" : trimmed;
+}
+
+export type RoutedAntigravityModel = {
+  readonly model: string;
+  readonly primaryModel: string;
+  readonly fallbackModel: string;
+  readonly isFastModel: boolean;
+  readonly effort: EffortLevel;
+  readonly tier: EffortTier;
+  readonly reason: string;
+};
+
+export function selectRoutedAntigravityModel(params: {
+  readonly primaryModel: string;
+  readonly decision: EffortRouteDecision;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): RoutedAntigravityModel {
+  const primaryModel = params.primaryModel.trim();
+  const fastModel = resolveFastAntigravityModel(params.env ?? process.env);
+  const useFastModel =
+    params.decision.effort === "low" &&
+    params.decision.override === true &&
+    primaryModel.length > 0 &&
+    fastModel.length > 0 &&
+    fastModel !== primaryModel;
+  return {
+    model: useFastModel ? fastModel : primaryModel,
+    primaryModel,
+    fallbackModel: primaryModel,
+    isFastModel: useFastModel,
+    effort: params.decision.effort,
+    tier: params.decision.tier,
+    reason: params.decision.reason,
+  };
+}
+
 export function normalizeEffortLevel(
   raw: unknown,
 ): EffortLevel | undefined {

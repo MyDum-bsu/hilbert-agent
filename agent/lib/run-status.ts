@@ -53,6 +53,9 @@ const turnFields = {
   firstOutputAt: num,
   latencyLogged: mark,
   progressClaimed: mark,
+  routedModel: text,
+  routedEffort: text,
+  routedFallback: bool,
 };
 /** Отметки: переживают конец хода и не говорят, занят ли чат. */
 const markFields = {
@@ -238,6 +241,9 @@ export const TURN_FIELDS_CLEARED = {
   firstOutputAt: null,
   latencyLogged: null,
   progressClaimed: null,
+  routedModel: null,
+  routedEffort: null,
+  routedFallback: null,
 } as const satisfies Record<TurnField, null>;
 
 // Ход длиннее этого считаем зависшим/осиротевшим (упал без terminal-события):

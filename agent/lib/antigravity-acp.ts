@@ -126,6 +126,14 @@ export type AntigravityAcpModelOptions = {
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
   readonly thinkingEffort?: AcpThinkingEffort;
+  /** Best-effort per-turn routing telemetry emitted before the stream closes. */
+  readonly onTurnModelResolved?: (info: {
+    readonly routedModel: string;
+    readonly requestedModel: string;
+    readonly primaryModel: string;
+    readonly effort?: AcpThinkingEffort;
+    readonly fallbackUsed: boolean;
+  }) => void;
   /** Hard bound after routing, explicit pins, and provider capability negotiation. */
   readonly maxEffort?: AcpThinkingEffort;
   /** Use a canonical scoped cwd and a credential-free child environment. */
@@ -408,6 +416,33 @@ function resolveThinkingEffort(
     return callReasoning as AcpThinkingEffort;
   }
   return undefined;
+}
+
+type AcpModelRouting = {
+  readonly requestedModel: string;
+  readonly primaryModel: string;
+  readonly fallbackModel: string;
+};
+
+function trimmedModelId(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function resolveAcpModelRouting(
+  model: string,
+  providerOptions?: LanguageModelV4CallOptions["providerOptions"],
+): AcpModelRouting {
+  const agOptions = isRecord(providerOptions?.antigravity)
+    ? providerOptions.antigravity
+    : undefined;
+  const baseModel = model.trim();
+  return {
+    requestedModel: trimmedModelId(agOptions?.model) ?? baseModel,
+    primaryModel: trimmedModelId(agOptions?.primaryModel) ?? baseModel,
+    fallbackModel: trimmedModelId(agOptions?.fallbackModel) ?? baseModel,
+  };
 }
 
 function buildAcpArgs(
@@ -1158,6 +1193,10 @@ class AcpProcess {
     return this.exited;
   }
 
+  get isWritable(): boolean {
+    return !this.exited && !this.closed && this.child.stdin.writable;
+  }
+
   setNotificationHandler(
     handler: ((method: string, params: unknown) => void) | null,
   ): void {
@@ -1688,6 +1727,7 @@ class AcpStreamEmitter {
   private readonly controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>;
   private activeKind: "text" | "reasoning" | null = null;
   private activeId: string | null = null;
+  private emittedText = false;
 
   constructor(
     controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>,
@@ -1697,6 +1737,7 @@ class AcpStreamEmitter {
 
   pushText(delta: string): void {
     if (delta.length === 0) return;
+    this.emittedText = true;
     if (this.activeKind === "reasoning") this.closeActive();
     if (this.activeKind !== "text") {
       const id = `txt-${randomUUID()}`;
@@ -1725,6 +1766,10 @@ class AcpStreamEmitter {
       id: this.activeId!,
       delta,
     });
+  }
+
+  get hasEmittedText(): boolean {
+    return this.activeKind === "text" || this.emittedText;
   }
 
   closeActive(): void {
@@ -1865,6 +1910,16 @@ async function runAcpTurn(params: {
       callOptions.reasoning,
       callOptions.providerOptions,
     );
+    const modelRouting = resolveAcpModelRouting(
+      model,
+      callOptions.providerOptions,
+    );
+    const requestedModel = modelRouting.requestedModel;
+    const primaryModel = modelRouting.primaryModel;
+    const fallbackModel = modelRouting.fallbackModel;
+    let activeModel = requestedModel;
+    let actualModelUsed = requestedModel;
+    let fallbackUsed = false;
 
     const args = buildAcpArgs(
       modelOptions.baseArgs ?? [],
@@ -1884,18 +1939,12 @@ async function runAcpTurn(params: {
       ? lockedLaunch(modelOptions, inheritedEnv, args, builtins?.readOnly ?? [])
       : unlockedLaunch(modelOptions, inheritedEnv, args);
     const { cwd } = launch;
-    proc = new AcpProcess({
-      ...launch,
-      permissions,
-      allowedSandboxMcpServers,
-      exitGraceMs,
-    });
 
     const emitter = new AcpStreamEmitter(controller);
     let streamingActive = false;
     let streamedUsage: AcpUsage | undefined;
 
-    proc.setNotificationHandler((method, notificationParams) => {
+    const notificationHandler = (method: string, notificationParams: unknown): void => {
       if (!streamingActive) return;
       if (
         method !== "session/update" ||
@@ -1921,13 +1970,26 @@ async function runAcpTurn(params: {
         const parsed = parseAcpUsage(update.usage ?? update);
         if (parsed !== undefined) streamedUsage = parsed;
       }
-    });
+    };
+
+    const startProcess = (): AcpProcess => {
+      const started = new AcpProcess({
+        ...launch,
+        permissions,
+        allowedSandboxMcpServers,
+        exitGraceMs,
+      });
+      started.setNotificationHandler(notificationHandler);
+      return started;
+    };
+    proc = startProcess();
 
     const triggerAbort = (): void => {
       void relay?.close();
-      if (proc === undefined) return;
+      const current = proc;
+      if (current === undefined) return;
       if (acpSessionId !== undefined) {
-        proc.notify("session/cancel", { sessionId: acpSessionId });
+        current.notify("session/cancel", { sessionId: acpSessionId });
         if (cancelGraceTimer === undefined) {
           cancelGraceTimer = setTimeout(() => {
             void proc?.close();
@@ -1935,7 +1997,7 @@ async function runAcpTurn(params: {
           cancelGraceTimer.unref();
         }
       } else {
-        void proc.close();
+        void current.close();
       }
     };
 
@@ -1946,16 +2008,19 @@ async function runAcpTurn(params: {
       throw abortReasonOf(signal);
     }
 
-    await proc.request(
-      "initialize",
-      {
-        protocolVersion: ACP_PROTOCOL_VERSION,
-        clientCapabilities: {},
-        clientInfo: { name: "iva", version: "1.0.0" },
-      },
-      controlTimeoutMs,
-    );
-    if (signal.aborted) throw abortReasonOf(signal);
+    const initializeProcess = async (target: AcpProcess): Promise<void> => {
+      await target.request(
+        "initialize",
+        {
+          protocolVersion: ACP_PROTOCOL_VERSION,
+          clientCapabilities: {},
+          clientInfo: { name: "iva", version: "1.0.0" },
+        },
+        controlTimeoutMs,
+      );
+      if (signal.aborted) throw abortReasonOf(signal);
+    };
+    await initializeProcess(proc);
 
     const store = isDurable ? resolveSessionStore(modelOptions) : undefined;
     const savedSession =
@@ -1975,7 +2040,7 @@ async function runAcpTurn(params: {
       }
     }
 
-    const createNewSession = async (): Promise<string> => {
+    const createNewSession = async (target: AcpProcess): Promise<string> => {
       const newParams: JsonRecord = { cwd, mcpServers };
       if (extracted.systemPrompt.length > 0) {
         newParams._meta = {
@@ -1986,7 +2051,7 @@ async function runAcpTurn(params: {
           },
         };
       }
-      const rawNew = await proc!.request(
+      const rawNew = await target.request(
         "session/new",
         newParams,
         controlTimeoutMs,
@@ -1994,109 +2059,179 @@ async function runAcpTurn(params: {
       return parseSessionId(rawNew, "session/new");
     };
 
-    let didResume = false;
-    if (savedSession !== undefined) {
-      try {
-        const rawResumed = await proc.request(
-          "session/resume",
-          {
-            sessionId: savedSession.acpSessionId,
-            cwd,
-            mcpServers,
-          },
-          controlTimeoutMs,
-        );
-        acpSessionId = parseSessionId(rawResumed, "session/resume");
-        didResume = true;
-      } catch (resumeError) {
-        if (signal.aborted) throw abortReasonOf(signal);
-        if (!isRecoverableResumeError(resumeError, proc)) {
-          throw resumeError;
+    const openSession = async (
+      target: AcpProcess,
+      resumeSessionId?: string,
+    ): Promise<{ readonly sessionId: string; readonly didResume: boolean }> => {
+      if (resumeSessionId !== undefined) {
+        try {
+          const rawResumed = await target.request(
+            "session/resume",
+            {
+              sessionId: resumeSessionId,
+              cwd,
+              mcpServers,
+            },
+            controlTimeoutMs,
+          );
+          return {
+            sessionId: parseSessionId(rawResumed, "session/resume"),
+            didResume: true,
+          };
+        } catch (resumeError) {
+          if (signal.aborted) throw abortReasonOf(signal);
+          if (!isRecoverableResumeError(resumeError, target)) {
+            throw resumeError;
+          }
+          // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
         }
-        // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
-        acpSessionId = await createNewSession();
-        didResume = false;
       }
-    } else {
-      acpSessionId = await createNewSession();
-      didResume = false;
-    }
+      return { sessionId: await createNewSession(target), didResume: false };
+    };
+
+    const opened = await openSession(proc, savedSession?.acpSessionId);
+    acpSessionId = opened.sessionId;
+    let didResume = opened.didResume;
+    const originallyResumed = opened.didResume;
 
     if (signal.aborted) throw abortReasonOf(signal);
 
-    const trimmedModel = model.trim();
-    let modelConfigResult: unknown;
-    if (trimmedModel.length > 0) {
-      modelConfigResult = await proc.request(
+    let resolvedThoughtLevel: AcpThinkingEffort | undefined;
+    const applyModelConfig = async (modelId: string): Promise<unknown> => {
+      if (modelId.length === 0) return undefined;
+      return proc!.request(
         "session/set_config_option",
         {
-          sessionId: acpSessionId,
+          sessionId: acpSessionId!,
           configId: "model",
-          value: trimmedModel,
+          value: modelId,
         },
         controlTimeoutMs,
       );
-    }
-    const resolvedThoughtLevel = resolveAcpThoughtLevel(
-      thinkingEffort,
-      modelConfigResult,
-      modelOptions.maxEffort,
-    );
-    if (resolvedThoughtLevel !== undefined) {
-      try {
-        await proc.request(
-          "session/set_config_option",
-          {
-            sessionId: acpSessionId,
-            configId: "thought_level",
-            value: resolvedThoughtLevel,
-          },
-          controlTimeoutMs,
-        );
-      } catch (error) {
-        if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
+    };
+    const applyThoughtLevel = async (modelConfigResult: unknown): Promise<void> => {
+      resolvedThoughtLevel = resolveAcpThoughtLevel(
+        thinkingEffort,
+        modelConfigResult,
+        modelOptions.maxEffort,
+      ) as AcpThinkingEffort | undefined;
+      if (resolvedThoughtLevel !== undefined) {
+        try {
+          await proc!.request(
+            "session/set_config_option",
+            {
+              sessionId: acpSessionId!,
+              configId: "thought_level",
+              value: resolvedThoughtLevel,
+            },
+            controlTimeoutMs,
+          );
+        } catch (error) {
+          if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
+        }
       }
-    }
+    };
 
-    if (signal.aborted) throw abortReasonOf(signal);
-
-    if (isDurable && store !== undefined) {
+    const persistSession = (): void => {
+      if (!isDurable || store === undefined) return;
+      if (acpSessionId === undefined) {
+        throw new AntigravityAcpError("Antigravity ACP session was not opened");
+      }
       store.set(normalizedSessionId, {
         acpSessionId,
-        model: trimmedModel || "default",
+        model: actualModelUsed || "default",
         ...(resolvedThoughtLevel !== undefined
           ? { thoughtLevel: resolvedThoughtLevel }
           : {}),
       });
+    };
+
+    const restartExitedProcess = async (): Promise<void> => {
+      if (proc === undefined || proc.isWritable) return;
+      const previousSessionId = acpSessionId;
+      const previousProcess = proc;
+      await previousProcess.close();
+      proc = startProcess();
+      await initializeProcess(proc);
+      const reopened = await openSession(proc, previousSessionId);
+      acpSessionId = reopened.sessionId;
+      didResume = reopened.didResume;
+    };
+
+    const switchToPrimaryModel = async (): Promise<void> => {
+      fallbackUsed = true;
+      const targetModel = fallbackModel.length > 0 ? fallbackModel : primaryModel;
+      activeModel = targetModel;
+      actualModelUsed = targetModel;
+      streamedUsage = undefined;
+      if (signal.aborted) throw abortReasonOf(signal);
+      await restartExitedProcess();
+      if (signal.aborted) throw abortReasonOf(signal);
+      const modelConfigResult = await applyModelConfig(activeModel);
+      await applyThoughtLevel(modelConfigResult);
+      persistSession();
+    };
+
+    const canFallbackToPrimary = (error: unknown): error is AntigravityAcpError =>
+      requestedModel !== primaryModel &&
+      !fallbackUsed &&
+      error instanceof AntigravityAcpError &&
+      !signal.aborted &&
+      !error.authRequired &&
+      !emitter.hasEmittedText;
+
+    let initialModelConfigResult: unknown;
+    try {
+      initialModelConfigResult = await applyModelConfig(activeModel);
+    } catch (error) {
+      if (!canFallbackToPrimary(error)) throw error;
+      await switchToPrimaryModel();
     }
+    if (!fallbackUsed) await applyThoughtLevel(initialModelConfigResult);
 
-    const promptBlocks = buildPromptBlocks(extracted, {
-      includeHistory: !modelOptions.scoped && !didResume,
-      responseFormat: callOptions.responseFormat,
-    });
+    if (signal.aborted) throw abortReasonOf(signal);
+    persistSession();
 
-    streamingActive = true;
+    const buildCurrentPromptBlocks = () =>
+      buildPromptBlocks(extracted, {
+        includeHistory:
+          !modelOptions.scoped && (!originallyResumed || !didResume),
+        responseFormat: callOptions.responseFormat,
+      });
+    let promptBlocks = buildCurrentPromptBlocks();
+
+    const executePrompt = async (blocks: typeof promptBlocks): Promise<unknown> => {
+      streamingActive = true;
+      try {
+        return await proc!.request(
+          "session/prompt",
+          {
+            sessionId: acpSessionId!,
+            prompt: blocks,
+          },
+          promptTimeoutMs,
+          { resetOnActivity: true },
+        );
+      } finally {
+        streamingActive = false;
+        if (cancelGraceTimer !== undefined) {
+          clearTimeout(cancelGraceTimer);
+          cancelGraceTimer = undefined;
+        }
+      }
+    };
+
     let rawPromptResult: unknown;
     try {
-      rawPromptResult = await proc.request(
-        "session/prompt",
-        {
-          sessionId: acpSessionId,
-          prompt: promptBlocks,
-        },
-        promptTimeoutMs,
-        { resetOnActivity: true },
-      );
+      rawPromptResult = await executePrompt(promptBlocks);
     } catch (error) {
       if (signal.aborted) throw abortReasonOf(signal);
       proc.notify("session/cancel", { sessionId: acpSessionId });
-      throw error;
-    } finally {
-      streamingActive = false;
-      if (cancelGraceTimer !== undefined) {
-        clearTimeout(cancelGraceTimer);
-        cancelGraceTimer = undefined;
-      }
+      if (!canFallbackToPrimary(error)) throw error;
+      await switchToPrimaryModel();
+      if (signal.aborted) throw abortReasonOf(signal);
+      promptBlocks = buildCurrentPromptBlocks();
+      rawPromptResult = await executePrompt(promptBlocks);
     }
 
     if (signal.aborted) throw abortReasonOf(signal);
@@ -2134,7 +2269,7 @@ async function runAcpTurn(params: {
       type: "response-metadata",
       id: acpSessionId,
       timestamp: new Date(),
-      modelId: trimmedModel || "default",
+      modelId: actualModelUsed || "default",
     });
     controller.enqueue({
       type: "finish",
@@ -2146,9 +2281,25 @@ async function runAcpTurn(params: {
           stopReason: rawStopReason,
           resumed: didResume,
           permissionDenials,
+          routedModel: actualModelUsed || "default",
+          requestedModel: requestedModel || "default",
+          primaryModel: primaryModel || "default",
+          effort: resolvedThoughtLevel ?? thinkingEffort,
+          fallbackUsed,
         },
       },
     });
+    try {
+      modelOptions.onTurnModelResolved?.({
+        routedModel: actualModelUsed || "default",
+        requestedModel: requestedModel || "default",
+        primaryModel: primaryModel || "default",
+        effort: resolvedThoughtLevel ?? thinkingEffort,
+        fallbackUsed,
+      });
+    } catch {
+      // Routing telemetry is best-effort and must never break delivery.
+    }
     controller.close();
   } catch (error) {
     // RPC errors and stderr from the child can quote the entire MCP spec.

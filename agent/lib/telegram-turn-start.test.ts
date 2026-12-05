@@ -18,6 +18,7 @@ import {
   markTelegramTurnAlive,
   publishTelegramEarlyStatus,
   publishTelegramTurnStarted,
+  recordTelegramRoutedModel,
   takeOverTelegramChat,
   type TurnHeartbeat,
 } from "./telegram-turn-start.ts";
@@ -924,21 +925,14 @@ void test("a started reminder clears the previous Stop fact", async () => {
   assert.equal(store.get().wasCancelled, undefined);
 });
 
-void test("routed model telemetry is atomically recorded and included in latency JSON", async () => {
-  const turnStart = (await import("./telegram-turn-start.ts")) as {
-    recordTelegramRoutedModel?: (options: Record<string, unknown>) => boolean;
-  };
-  assert.ok(
-    turnStart.recordTelegramRoutedModel,
-    "recordTelegramRoutedModel export missing",
-  );
+void test("routed model telemetry is atomically recorded and included in latency JSON", () => {
   const store = statusStore({
     status: "running",
     sessionId: "session-routed",
     ingressAt: 1_000,
     turnAt: 1_100,
   });
-  const record = turnStart.recordTelegramRoutedModel;
+  const record = recordTelegramRoutedModel;
 
   assert.equal(
     record({

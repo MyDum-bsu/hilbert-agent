@@ -703,6 +703,9 @@ for await (const line of rl) {
   const thoughtLevels = events
     .filter((e) => e.method === "set_config" && e.configId === "thought_level")
     .map((e) => ({ sid: e.sid, value: e.value }));
+  const selectedModels = events
+    .filter((e) => e.method === "set_config" && e.configId === "model")
+    .map((e) => ({ sid: e.sid, value: e.value }));
 
   // Exact ACP session cache invariant: 1 creation, 3 resumes, all on acp-sess-1!
   assert.equal(sessionCreations.length, 1);
@@ -712,6 +715,12 @@ for await (const line of rl) {
     { sid: "acp-sess-1", value: "medium" },
     { sid: "acp-sess-1", value: "high" },
     { sid: "acp-sess-1", value: "xhigh" },
+  ]);
+  assert.deepEqual(selectedModels, [
+    { sid: "acp-sess-1", value: "gemini-4-hydrogen" },
+    { sid: "acp-sess-1", value: "gemini-4-neon" },
+    { sid: "acp-sess-1", value: "gemini-4-neon" },
+    { sid: "acp-sess-1", value: "gemini-4-neon" },
   ]);
 });
 
@@ -736,7 +745,7 @@ type FastRouterTestApi = {
 };
 
 async function fastRouterApi(): Promise<FastRouterTestApi> {
-  return (await import("./effort-router.ts")) as FastRouterTestApi;
+  return await import("./effort-router.ts");
 }
 
 test("fast antigravity model resolution defaults to hydrogen, honors overrides, and can be disabled", async () => {

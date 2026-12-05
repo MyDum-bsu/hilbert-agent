@@ -2409,19 +2409,18 @@ void test("effortRouterMiddleware writes the routed fast model and primary fallb
   assert.equal(pinned.isFastModel, false);
 });
 
-void test("effortRouterMiddleware leaves json-mode and disabled calls untouched", () => {
+void test("effortRouterMiddleware leaves json-mode and disabled calls untouched", async () => {
   const middleware = effortRouterMiddleware({
     enabled: false,
     primaryModel: "gemini-4-neon",
   });
   const params = { prompt: [userText("привет")] };
-  return middleware
-    .transformParams?.({
-      type: "generate",
-      params,
-      model: new MockLanguageModelV4(),
-    })
-    .then((transformed) => assert.equal(transformed, params));
+  const transformed = await middleware.transformParams?.({
+    type: "generate",
+    params,
+    model: new MockLanguageModelV4(),
+  });
+  assert.equal(transformed, params);
 });
 
 void test("makeTextModel forwards group scope into live effort routing", async (t) => {

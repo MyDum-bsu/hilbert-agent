@@ -44,7 +44,10 @@ import {
   normalizeEffortLevel,
   readExplicitThinkPin,
   routeEffort,
+  selectRoutedAntigravityModel,
   type EffortLevel,
+  type EffortRouteDecision,
+  type RoutedAntigravityModel,
 } from "./lib/effort-router.ts";
 import { readPluginEnv } from "./lib/plugin-config.ts";
 import { expandPluginPlaceholders, readPlugin } from "./lib/plugin-reader.ts";
@@ -71,6 +74,12 @@ import { repeatGuardMiddleware } from "./lib/repeat-guard.ts";
 import { generateViaStream } from "./lib/generate-via-stream.ts";
 import { compactionUsageMiddleware, type UsageLabel } from "./lib/usage-tap.ts";
 import { isRecord } from "../packages/guards/index.ts";
+import {
+  chatKeyOf,
+  getChatStatus,
+  setChatStatusIf,
+} from "./lib/run-status.ts";
+import { recordTelegramRoutedModel } from "./lib/telegram-turn-start.ts";
 
 type WrappableModel = Parameters<typeof wrapLanguageModel>[0]["model"];
 type ModelStreamPart =
@@ -844,12 +853,21 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
     return Promise.resolve(params);
   },
 });
+export type EffortRouteDecisionInfo = {
+  readonly decision: EffortRouteDecision;
+  readonly routed: RoutedAntigravityModel;
+};
+
 export function effortRouterMiddleware(
   options: {
     readonly enabled?: boolean;
     readonly settingsFile?: string;
     readonly fallbackEffort?: EffortLevel;
     readonly env?: NodeJS.ProcessEnv;
+    readonly primaryModel?: string;
+    readonly surface?: "group" | "dm";
+    readonly role?: "owner" | "guest_dm" | "group";
+    readonly onRouteDecision?: (info: EffortRouteDecisionInfo) => void;
   } = {},
 ): LanguageModelMiddleware {
   return {
@@ -870,7 +888,19 @@ export function effortRouterMiddleware(
         hasExplicitPin: pin.hasExplicitPin,
         explicitPinEffort: pin.hasExplicitPin ? pin.effort : undefined,
         fallbackEffort: fallback,
+        surface: options.surface,
+        role: options.role,
       });
+      const primaryModel =
+        options.primaryModel ??
+        MODEL_PROVIDERS.antigravity.defaultModel ??
+        "gemini-4-neon";
+      const routed = selectRoutedAntigravityModel({
+        primaryModel,
+        decision,
+        env,
+      });
+      options.onRouteDecision?.({ decision, routed });
       const prevAntigravity = isRecord(params.providerOptions?.antigravity)
         ? params.providerOptions.antigravity
         : {};
@@ -881,6 +911,12 @@ export function effortRouterMiddleware(
           antigravity: {
             ...prevAntigravity,
             thinkingEffort: decision.effort,
+            model: routed.model,
+            primaryModel: routed.primaryModel,
+            fallbackModel: routed.fallbackModel,
+            effortTier: decision.tier,
+            effortReason: decision.reason,
+            isFastModel: routed.isFastModel,
           },
         },
       });
@@ -911,7 +947,12 @@ export function makeTextModel(options: AntigravityTurnContext & {
         ? []
         : [modelFirstChunkDeadlineMiddleware]),
       ...(providerName === "antigravity" && autoEffortEnabled
-        ? [effortRouterMiddleware({ enabled: true })]
+        ? [effortRouterMiddleware({
+            enabled: true,
+            primaryModel: model,
+            surface: options.scope?.role === "group" ? "group" : "dm",
+            role: options.scope?.role,
+          })]
         : []),
       adjacentUserMessagesMiddleware,
       // Порядок свободен: кодирование идемпотентно, других читателей toolName в цепочке нет.
@@ -1279,6 +1320,8 @@ export function makeAntigravityModel(
   const restricted = scope !== undefined && scope.role !== "owner";
   const vault = scope?.vault ?? resolve(root, rawVault || "vault");
   const data = resolve(root, dataDir());
+  const telegramChatId = options.turnContext?.chatId;
+  const telegramSessionId = options.sessionId;
   const acp = makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
     // Earlier scoped sessions may already contain private system instructions.
@@ -1291,6 +1334,27 @@ export function makeAntigravityModel(
     permissions: restricted ? "sandbox" : antigravityPermissions(env),
     disableDefaultCustomizations: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || antigravityDisableDefaultCustomizations(env),
     env,
+    onTurnModelResolved:
+      telegramChatId && telegramSessionId
+        ? (info) => {
+            try {
+              recordTelegramRoutedModel({
+                chatKey: chatKeyOf(
+                  telegramChatId,
+                  options.turnContext?.threadId,
+                ),
+                sessionId: telegramSessionId,
+                routedModel: info.routedModel,
+                effort: info.effort,
+                fallbackUsed: info.fallbackUsed,
+                getStatusImpl: getChatStatus,
+                setStatusIfImpl: setChatStatusIf,
+              });
+            } catch {
+              // Routing telemetry is best-effort and must never break delivery.
+            }
+          }
+        : undefined,
     landlockMcp: options.withTools === false ? undefined : () => landlockBuiltinMcp(env, options.turnContext),
     mcpServers:
       options.withTools === false

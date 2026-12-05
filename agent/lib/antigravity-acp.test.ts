@@ -195,24 +195,24 @@ function handleRequest(msg) {
           message: config.setConfigFailureMessage ?? "fast model unavailable",
         },
       });
-      return;
+    } else {
+      const state = readState();
+      const sess = state.sessions[params.sessionId];
+      if (sess) {
+        if (params.configId === "model") sess.model = params.value;
+        if (params.configId === "thought_level") sess.thoughtLevel = params.value;
+        writeState(state);
+      }
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          configOptions: [
+            { id: params.configId, currentValue: params.value },
+          ],
+        },
+      });
     }
-    const state = readState();
-    const sess = state.sessions[params.sessionId];
-    if (sess) {
-      if (params.configId === "model") sess.model = params.value;
-      if (params.configId === "thought_level") sess.thoughtLevel = params.value;
-      writeState(state);
-    }
-    send({
-      jsonrpc: "2.0",
-      id,
-      result: {
-        configOptions: [
-          { id: params.configId, currentValue: params.value },
-        ],
-      },
-    });
     return;
   }
 
@@ -284,48 +284,47 @@ function handleRequest(msg) {
       const currentModel = currentState.sessions[params.sessionId]?.model ?? "";
       if ((config.failPromptForModels ?? []).includes(currentModel)) {
         failPrompt();
-        return;
-      }
-      const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
-      for (const chunk of thoughts) {
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_thought_chunk",
-              content: { type: "text", text: chunk },
-            },
-          },
-        });
-      }
-      const textChunks = config.textChunks ?? ["Hello ", "from ACP!"];
-      for (const chunk of textChunks) {
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: chunk },
-            },
-          },
-        });
-      }
-
-      if (config.hangUntilCancel) {
-        activePromptId = id;
-        return;
-      }
-
-      const delayMs = config.promptDelayMs ?? 0;
-      if (delayMs > 0) {
-        activePromptId = id;
-        activePromptTimer = setTimeout(() => finishPrompt("end_turn"), delayMs);
       } else {
-        finishPrompt("end_turn");
+        const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
+        for (const chunk of thoughts) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: chunk },
+              },
+            },
+          });
+        }
+        const textChunks = config.textChunks ?? ["Hello ", "from ACP!"];
+        for (const chunk of textChunks) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: chunk },
+              },
+            },
+          });
+        }
+
+        if (config.hangUntilCancel) {
+          activePromptId = id;
+        } else {
+          const delayMs = config.promptDelayMs ?? 0;
+          if (delayMs > 0) {
+            activePromptId = id;
+            activePromptTimer = setTimeout(() => finishPrompt("end_turn"), delayMs);
+          } else {
+            finishPrompt("end_turn");
+          }
+        }
       }
     };
 
@@ -2375,7 +2374,7 @@ function finishAntigravityMetadata(
   assert.ok(finish !== undefined);
   const metadata = finish.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID];
   assert.ok(metadata !== undefined && typeof metadata === "object");
-  return metadata as Record<string, unknown>;
+  return metadata;
 }
 
 test("a fast-model set_config_option failure falls back once to the primary model", async () => {

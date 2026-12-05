@@ -56,7 +56,7 @@ type Body = {
   chat_id?: string | number; message_id?: number; text?: string;
   reply_markup?: { inline_keyboard: { text: string; callback_data: string }[][] };
 };
-function wire(t: TestContext, ambiguous = false) {
+function wire(t: TestContext, ambiguous = false, previewChat: { id: number; type: string } = { id: owner, type: "private" }) {
   const tg: { method: string; body: Body }[] = [];
   const posts: unknown[] = [];
   const receive: RequestListener = (req, res) => {
@@ -74,8 +74,10 @@ function wire(t: TestContext, ambiguous = false) {
     const req = new Request(input, init);
     const url = new URL(req.url);
     assert.equal(url.origin, "https://api.telegram.org", "unexpected outbound request");
-    tg.push({ method: url.pathname.split("/").at(-1)!, body: await req.json() as Body });
-    return Response.json({ ok: true, result: receipt });
+    const method = url.pathname.split("/").at(-1)!;
+    tg.push({ method, body: await req.json() as Body });
+    if (method === "getChatMemberCount") return Response.json({ ok: true, result: 4 });
+    return Response.json({ ok: true, result: { message_id: messageId, chat: previewChat } });
   });
   async function prepare() {
     // Exercise the trusted prepare caller: directly rendering a fixture would miss
@@ -85,7 +87,7 @@ function wire(t: TestContext, ambiguous = false) {
     assert.equal(cards.length, 1, `prepare must issue one preview; result: ${JSON.stringify(result.content)}`);
     assert.ok(!result.isError);
     const card = cards[0].body;
-    assert.equal(String(card.chat_id), String(owner), "never send the preview to the digest group");
+    assert.equal(String(card.chat_id), String(previewChat.id), "preview must stay in the pinned owner chat");
     for (const value of [draft.target_topic, draft.kind, draft.title, draft.summary])
       assert.ok(card.text?.includes(value), `preview missing ${value}`);
     const buttons = card.reply_markup?.inline_keyboard.flat() ?? [];
@@ -109,7 +111,7 @@ function wire(t: TestContext, ambiguous = false) {
       "poller must consume the tap, not turn it into model input");
   }
   const edits = () => tg.filter(c => c.method === "editMessageText" &&
-    String(c.body.chat_id) === String(owner) && c.body.message_id === messageId);
+    String(c.body.chat_id) === String(previewChat.id) && c.body.message_id === messageId);
   return { tg, posts, prepare, tap, edits };
 }
 
@@ -260,4 +262,42 @@ void test("durable replay drops handoff callbacks at the poller's final delivery
       assert.equal(result, "handled", "release obsolete work instead of retrying it");
     }
   }
+});
+
+void test("factory-group prepare stays behind its SHA-256 card and rejects non-owner taps", async t => {
+  const group = -100900;
+  const keys = ["OWNER_FACTORY_GROUP_ID", "IVA_OWNER_FACTORY_GROUP", "IVA_CHAT_ID"] as const;
+  const old = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  process.env.OWNER_FACTORY_GROUP_ID = String(group);
+  process.env.IVA_OWNER_FACTORY_GROUP = "1";
+  process.env.IVA_CHAT_ID = String(group);
+  t.after(() => {
+    for (const key of keys) {
+      if (old[key] === undefined) delete process.env[key];
+      else process.env[key] = old[key];
+    }
+  });
+  const { clearOwnerFactoryGroupMemberCountCache } = await import("#lib/telegram-allowlist.ts").catch(() => ({}));
+  (clearOwnerFactoryGroupMemberCountCache as (() => void) | undefined)?.();
+  t.after(() => (clearOwnerFactoryGroupMemberCountCache as (() => void) | undefined)?.());
+
+  const w = wire(t, false, { id: group, type: "supergroup" });
+  const buttons = await w.prepare();
+  const card = w.tg.find(c => c.method === "sendMessage")?.body;
+  assert.equal(String(card?.chat_id), String(group));
+  assert.match(card?.text ?? "", /SHA-256: [0-9a-f]{64}/u);
+  assert.deepEqual(w.posts, [], "the preview alone must never reach /api/hilbert-handoff");
+
+  const groupMessage = { message_id: messageId, chat: { type: "supergroup", id: group }, text: "Preview" };
+  for (const override of [
+    { from: { id: 77, is_bot: false }, message: groupMessage },
+    { from: { id: owner, is_bot: true }, message: groupMessage },
+    { message: { message_id: messageId, chat: { type: "supergroup", id: group - 1 }, text: "Preview" } },
+  ]) {
+    await w.tap(buttons.confirm, override);
+  }
+  assert.deepEqual(w.posts, [], "non-owner, bot, and wrong-chat taps are not confirmation");
+  await w.tap(buttons.confirm, { message: groupMessage });
+  assert.deepEqual(w.posts, [buttons.payload], "only the verified owner tap releases the exact payload");
+  assert.equal(w.edits().at(-1)?.body.text, "Sent to #index");
 });

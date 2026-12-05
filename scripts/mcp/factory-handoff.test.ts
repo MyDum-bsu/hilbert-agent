@@ -286,3 +286,63 @@ for (const role of ["guest_dm", "group", "absent"] as const) {
     });
   }
 }
+
+void test("a verified owner factory-group turn forwards only the stamped group authority", async t => {
+  const f = fixture(t);
+  const chat = "-100900";
+  const oldFactoryGroup = process.env.OWNER_FACTORY_GROUP_ID;
+  process.env.OWNER_FACTORY_GROUP_ID = chat;
+  t.after(() => {
+    if (oldFactoryGroup === undefined) delete process.env.OWNER_FACTORY_GROUP_ID;
+    else process.env.OWNER_FACTORY_GROUP_ID = oldFactoryGroup;
+  });
+  const vault = join(f.dir, "vault");
+  const actor = { authenticator: "telegram-webhook", attributes: {
+    chat_type: "supergroup", user_id: owner, chat_id: chat,
+    iva_role: "owner", iva_scope_id: "owner", iva_scope_vault: vault,
+    iva_owner_factory_group: "true",
+  } };
+  const turn = stepModelChoice({ session: { id: "factory-group", auth: { current: actor, initiator: actor } } });
+  const specs = await resolveAntigravityMcpServers({
+    ASSISTANT_VAULT_DIR: vault,
+    ASSISTANT_DATA_DIR: f.data,
+    ...f.config,
+    IVA_ENV_FILE: f.envFile,
+    OWNER_FACTORY_GROUP_ID: chat,
+  }, turn);
+  const spec = specs.find(s => s.name === "superbot-tools");
+  assert.ok(spec);
+  const env = Object.fromEntries(spec.env.map(({ name, value }) => [name, value]));
+  assert.equal(env.IVA_CHAT_ID, chat);
+  assert.equal(env.IVA_USER_ID, owner);
+  assert.equal(env.IVA_OWNER_FACTORY_GROUP, "1");
+  assert.equal(env.OWNER_FACTORY_GROUP_ID, chat);
+  for (const [key, value] of Object.entries(f.config)) assert.equal(env[key], value, key);
+
+  loadSuperbotEnv(f.dir, env);
+  const sent: TelegramCard[] = [];
+  const fetcher = (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    assert.equal(req.url, "https://api.telegram.org/bot12345:test-bot/sendMessage");
+    return req.json().then(body => {
+      sent.push(body as TelegramCard);
+      return Response.json({ ok: true, result: { message_id: 321, chat: { id: Number(chat), type: "supergroup" } } });
+    });
+  };
+  const dispatcher = f.dispatch(env, fetcher);
+  assert.deepEqual(dispatcher.listTools().filter(x => /factory|handoff/.test(x.name)).map(x => x.name).sort(), [prepare, status]);
+  const result = await dispatcher.callTool(prepare, draft);
+  assert.ok(!result.isError, result.content[0].text);
+  assert.equal(sent.length, 1, "prepare must stop at a SHA-256 confirmation card");
+  assert.equal(String(sent[0].chat_id), chat);
+  assert.match(sent[0].text, /SHA-256: [0-9a-f]{64}/u);
+});
+
+void test("installation env files cannot mint the owner factory-group turn pin", async t => {
+  const f = fixture(t);
+  const target: NodeJS.ProcessEnv = {};
+  writeFileSync(f.envFile, "IVA_OWNER_FACTORY_GROUP=1\nOWNER_FACTORY_GROUP_ID=-100900\n");
+  loadSuperbotEnv(f.dir, target);
+  assert.equal(target.IVA_OWNER_FACTORY_GROUP, undefined);
+  assert.equal(target.OWNER_FACTORY_GROUP_ID, "-100900");
+});

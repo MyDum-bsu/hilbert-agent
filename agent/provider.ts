@@ -1091,6 +1091,15 @@ const SCOPED_PROXY_ENV = [
   "GUEST_IMAGE_DAILY_CAP",
 ] as const;
 
+const DEEP_RESEARCH_FORWARDED_NONSECRET_ENV = [
+  "GEMINI_API_BASE_URL",
+  "DEEP_RESEARCH_DAILY_BUDGET_EUR",
+  "DEEP_RESEARCH_GUEST_BUDGET_EUR",
+  "DEEP_RESEARCH_OWNER_DAILY_CAP",
+  "DEEP_RESEARCH_GUEST_DAILY_CAP",
+  "DEEP_RESEARCH_JOB_TIMEOUT_MS",
+] as const;
+
 export async function resolveAntigravityMcpServers(
   env: NodeJS.ProcessEnv,
   turnContext: AntigravityTurnContext = {},
@@ -1191,6 +1200,14 @@ export async function resolveAntigravityMcpServers(
       }
     }
     const seen = new Set(superbotEnv.map((e) => e.name));
+    for (const key of DEEP_RESEARCH_FORWARDED_NONSECRET_ENV) {
+      if (seen.has(key)) continue;
+      const val = (env[key] ?? "").trim();
+      if (val) {
+        superbotEnv.push({ name: key, value: val });
+        seen.add(key);
+      }
+    }
     for (const key of privateConfig ? SUPERBOT_FORWARDED_NONSECRET_ENV : []) {
       if (seen.has(key)) continue;
       const val = (env[key] ?? "").trim();

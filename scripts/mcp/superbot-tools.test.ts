@@ -1007,7 +1007,7 @@ test("check_deep_research reads only the caller scope and can perform one non-bl
     if (init?.method === "POST") return Promise.resolve(Response.json({ id: "interaction-mcp-check", status: "queued" }));
     return Promise.resolve(Response.json({ status: "completed", output: { text: "Готово" } }));
   };
-  const ownerDispatcher = createSuperbotDispatcher({ env: fixture.env, fetchImpl: fetchImpl as typeof fetch });
+  const ownerDispatcher = createSuperbotDispatcher({ env: fixture.env, fetchImpl: fetchImpl });
   const started = await ownerDispatcher.callTool("start_deep_research", { query: "Проверь статус" });
   const jobId = String((JSON.parse(started.content[0].text) as Record<string, unknown>).job_id);
 
@@ -1028,7 +1028,7 @@ test("check_deep_research reads only the caller scope and can perform one non-bl
       IVA_CHAT_ID: "42",
       IVA_USER_ID: "42",
     },
-    fetchImpl: fetchImpl as typeof fetch,
+    fetchImpl: fetchImpl,
   });
   const cross = await guestDispatcher.callTool("check_deep_research", { job_id: jobId, poll: true });
   assert.equal(cross.isError, true);

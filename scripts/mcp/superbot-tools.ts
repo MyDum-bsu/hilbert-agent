@@ -45,6 +45,14 @@ import {
 } from "#lib/telegram-allowlist.ts";
 import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts";
 import { deepScientificSearch } from "./deep-search.ts";
+import {
+  DeepResearchError,
+  getDeepResearchJob,
+  listDeepResearchJobs,
+  pollDeepResearchInteraction,
+  startDeepResearchJob,
+  type DeepResearchJob,
+} from "../../agent/lib/deep-research.ts";
 import { searchKnowledgePacks } from "../../agent/lib/knowledge-packs.ts";
 
 const execFileAsync = promisify(execFileCb);
@@ -1569,6 +1577,128 @@ function handleSearchKnowledgePacks(
   }
 }
 
+function deepResearchScope(env: NodeJS.ProcessEnv):
+  | { scopeRole: "owner" | "guest_dm" | "group"; scopeId: string; chatId: string; threadId?: string; userId?: string }
+  | null {
+  const role = env.IVA_SCOPE_ROLE?.trim();
+  const scopeId = env.IVA_SCOPE_ID?.trim();
+  const chatId = env.IVA_CHAT_ID?.trim();
+  if ((role !== "owner" && role !== "guest_dm" && role !== "group") || !scopeId || !chatId) return null;
+  return {
+    scopeRole: role,
+    scopeId,
+    chatId,
+    ...(env.IVA_THREAD_ID?.trim() ? { threadId: env.IVA_THREAD_ID.trim() } : {}),
+    ...(env.IVA_USER_ID?.trim() ? { userId: env.IVA_USER_ID.trim() } : {}),
+  };
+}
+
+function deepResearchDataDir(env: NodeJS.ProcessEnv): string {
+  return resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+}
+
+function deepResearchErrResult(error: string, details?: Record<string, unknown>): McpToolResult {
+  return {
+    content: [{
+      type: "text",
+      text: JSON.stringify({
+        ok: false,
+        error,
+        ...details,
+        trust_level: "DATA_ONLY",
+        executable: false,
+      }),
+    }],
+    isError: true,
+  };
+}
+
+function deepResearchFailure(error: unknown): McpToolResult {
+  if (error instanceof DeepResearchError) return deepResearchErrResult(error.code);
+  throw error;
+}
+
+function publicDeepResearchJob(job: DeepResearchJob): Record<string, unknown> {
+  return {
+    job_id: job.jobId,
+    status: job.status,
+    model: job.model,
+    depth: job.depth,
+    query: job.query,
+    language: job.language,
+    created_at: job.createdAt,
+    updated_at: job.updatedAt,
+    ...(job.completedAt === undefined ? {} : { completed_at: job.completedAt }),
+    ...(job.deliveredAt === undefined ? {} : { delivered_at: job.deliveredAt }),
+    ...(job.errorCode === undefined ? {} : { error_code: job.errorCode }),
+  };
+}
+
+async function handleStartDeepResearch(
+  args: Record<string, unknown>,
+  deps: Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>,
+): Promise<McpToolResult> {
+  const scope = deepResearchScope(deps.env);
+  if (!scope) return deepResearchErrResult("deep_research_requires_authorized_scope");
+  try {
+    const job = await startDeepResearchJob(
+      deepResearchDataDir(deps.env),
+      {
+        query: typeof args.query === "string" ? args.query : "",
+        ...(args.depth === undefined ? {} : { depth: args.depth as "standard" | "max" }),
+        ...(args.language === undefined ? {} : { language: args.language as "ru" | "en" }),
+        ...scope,
+      },
+      { env: deps.env, fetchImpl: deps.fetchImpl },
+    );
+    return okResult({
+      job_id: job.jobId,
+      status: job.status,
+      model: job.model,
+      depth: job.depth,
+      message: "Deep Research запущен в фоне. Когда отчёт будет готов, я пришлю краткое резюме и HTML-файл в этот чат.",
+      trust_level: "DATA_ONLY",
+      executable: false,
+    });
+  } catch (error) {
+    return deepResearchFailure(error);
+  }
+}
+
+async function handleCheckDeepResearch(
+  args: Record<string, unknown>,
+  deps: Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>,
+): Promise<McpToolResult> {
+  const scope = deepResearchScope(deps.env);
+  if (!scope) return deepResearchErrResult("deep_research_requires_authorized_scope");
+  const dataDir = deepResearchDataDir(deps.env);
+  const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+  if (!jobId) {
+    return okResult({
+      jobs: listDeepResearchJobs(dataDir, scope, 10).map(publicDeepResearchJob),
+      trust_level: "DATA_ONLY",
+      executable: false,
+    });
+  }
+  const job = getDeepResearchJob(dataDir, jobId, scope);
+  if (!job) return deepResearchErrResult("job_not_found");
+  const payload = publicDeepResearchJob(job);
+  if (args.poll === true && job.status === "running" && job.interactionId) {
+    try {
+      const remote = await pollDeepResearchInteraction(job.interactionId, {
+        env: deps.env,
+        fetchImpl: deps.fetchImpl,
+      });
+      payload.remote_status = remote.status;
+      if (remote.errorCode) payload.remote_error_code = remote.errorCode;
+    } catch (error) {
+      if (error instanceof DeepResearchError) payload.poll_error = error.code;
+      else throw error;
+    }
+  }
+  return okResult({ ...payload, trust_level: "DATA_ONLY", executable: false });
+}
+
 const BASE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "send_voice_reply",
@@ -1658,6 +1788,32 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
         include_web: { type: "boolean" },
       },
       required: ["query"],
+    },
+  },
+  {
+    name: "start_deep_research",
+    description: "Start asynchronous Gemini Deep Research; the report arrives later in Telegram.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", maxLength: 2000 },
+        depth: { type: "string", enum: ["standard", "max"] },
+        language: { type: "string", enum: ["ru", "en"] },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "check_deep_research",
+    description: "Inspect own-scope Deep Research jobs; optionally poll one job once.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        job_id: { type: "string" },
+        poll: { type: "boolean" },
+      },
     },
   },
   {
@@ -1839,6 +1995,8 @@ const NONOWNER_SUPERBOT_TOOLS = new Set([
   "web_search",
   "query_second_brain",
   "deep_scientific_search",
+  "start_deep_research",
+  "check_deep_research",
   "search_knowledge_packs",
 ]);
 
@@ -1890,6 +2048,10 @@ export function createSuperbotDispatcher(
             return await handleWebSearch(args, { env, fetchImpl });
           case "deep_scientific_search":
             return await handleDeepScientificSearch(args, { env, fetchImpl });
+          case "start_deep_research":
+            return await handleStartDeepResearch(args, { env, fetchImpl });
+          case "check_deep_research":
+            return await handleCheckDeepResearch(args, { env, fetchImpl });
           case "search_knowledge_packs":
             return handleSearchKnowledgePacks(args, env);
           case "query_second_brain":

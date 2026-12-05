@@ -35,12 +35,20 @@ export const PROACTIVE_SCHEDULE = "proactive";
 // Срок тика Watch и Brief: столько же держится его бронь.
 export const PROACTIVE_TIMEOUT_MS = 30 * 60_000;
 
+export const DEEP_RESEARCH_POLL_CRON = "* * * * *";
+export const DEEP_RESEARCH_SCHEDULE = "deep-research";
+export const DEEP_RESEARCH_TIMEOUT_MS = 120_000;
+
 export type ScheduleName = keyof typeof SCHEDULE_CRON;
 
 /** Живое расписание. Снятые (memory-daily, -weekly, -monthly, -yearly ушли в ночь)
  * остаются в jobs.json навсегда; сигналом о провале не служат нигде (doctor, ход, сторож). */
 export function isLiveSchedule(name: string): boolean {
-  return Object.hasOwn(SCHEDULE_CRON, name) || name === PROACTIVE_SCHEDULE;
+  return (
+    Object.hasOwn(SCHEDULE_CRON, name) ||
+    name === PROACTIVE_SCHEDULE ||
+    name === DEEP_RESEARCH_SCHEDULE
+  );
 }
 
 // The cron fields, for the consumer that has to place a fire time on the calendar itself

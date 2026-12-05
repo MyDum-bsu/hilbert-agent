@@ -839,6 +839,32 @@ export class MockTelegramServer {
     return [...this.chatsByKey.values()].map((chat) => this.snapshotChat(chat));
   }
 
+  resetChat(roomOrChatId: string | number): SimulatedChatState {
+    const chat =
+      typeof roomOrChatId === "number"
+        ? this.chatsById.get(roomOrChatId)
+        : this.chatsByKey.get(roomOrChatId);
+    if (!chat)
+      throw new SandboxError(
+        "E_SIM_ROOM_NOT_FOUND",
+        "Unknown sandbox room",
+        404,
+      );
+    chat.messages.clear();
+    chat.actions.length = 0;
+    chat.callbackQueries.clear();
+    chat.attachments.clear();
+    chat.threads.clear();
+    chat.nextMessageId = 1;
+    this.emit({
+      type: "chat_reset",
+      chatId: chat.config.chatId,
+      roomKey: chat.config.key,
+      data: { roomKey: chat.config.key },
+    });
+    return this.snapshotChat(chat);
+  }
+
   private snapshotChat(chat: ChatRuntime): SimulatedChatState {
     return {
       key: chat.config.key,

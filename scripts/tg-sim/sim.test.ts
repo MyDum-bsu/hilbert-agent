@@ -15,6 +15,8 @@ import {
 } from "./mock-telegram-server.ts";
 import { SIM_PRESETS, getSimPreset } from "./presets.ts";
 import {
+  DEEP_RESEARCH_REPORT_FILENAME,
+  DEEP_RESEARCH_REPORT_HTML,
   driveTurn,
   exportChatToEvalScenario,
   validateLiveTargetUrl,
@@ -539,6 +541,7 @@ void test("all four sandbox roles produce accurate X-Ray telemetry", async (t) =
     assert.equal(telemetry.action, item.action);
     assert.match(telemetry.systemPrefixHash, /^[0-9a-f]{64}$/u);
     assert.equal(typeof telemetry.landlockActive, "boolean");
+    assert.equal(telemetry.landlockAbi, undefined);
     if ("tool" in item)
       assert.ok(telemetry.toolCalls.some((call) => call.name === item.tool));
     if ("blocked" in item) {
@@ -585,6 +588,38 @@ void test("owner Darkfactory inline confirmation drives a complete callback turn
   assert.match(
     state.messages.at(-1)?.text ?? "",
     /Factory handoff confirmed inside the sandbox/u,
+  );
+});
+
+void test("mock deep research turn delivers one captioned document and no duplicate text message", async (t) => {
+  const server = await startedServer(t);
+  const telemetry = await driveTurn({
+    server,
+    room: "owner_dm",
+    actor: "Owner",
+    text: "Run deep research on the synthetic evidence base.",
+  });
+  assert.equal(telemetry.action, "reply");
+  assert.ok(telemetry.toolCalls.some((call) => call.name === "deep_research"));
+  const state = server.getChatState("owner_dm");
+  const botMessages = state.messages.filter((message) => message.fromBot);
+  assert.equal(botMessages.length, 1);
+  const reply = botMessages[0];
+  assert.equal(reply.text, undefined);
+  assert.match(reply.caption ?? "", /Deep research summary/u);
+  assert.equal(reply.parseMode, "HTML");
+  assert.equal(reply.attachments.length, 1);
+  const attachment = reply.attachments[0];
+  assert.equal(attachment.kind, "document");
+  assert.equal(attachment.filename, DEEP_RESEARCH_REPORT_FILENAME);
+  assert.equal(attachment.mimeType, "text/html");
+  const html = attachment.bytes.toString("utf8");
+  assert.equal(html, DEEP_RESEARCH_REPORT_HTML);
+  assert.equal(/[^\x20-\x7E\n\r\t]/u.test(html), false);
+  assert.ok(
+    state.attachments.some(
+      (candidate) => candidate.fileId === attachment.fileId,
+    ),
   );
 });
 
@@ -715,6 +750,7 @@ void test("live mode forwards normalized updates to an isolated endpoint and col
           redactions: [],
           systemPrefixHash: "a".repeat(64),
           landlockActive: true,
+          landlockAbi: 8,
         }),
       );
     });
@@ -742,6 +778,7 @@ void test("live mode forwards normalized updates to an isolated endpoint and col
   assert.equal(telemetry.wallMs, 42);
   assert.equal(telemetry.effort, "medium");
   assert.equal(telemetry.landlockActive, true);
+  assert.equal(telemetry.landlockAbi, 8);
   assert.equal(telemetry.toolCalls[0].name, "scoped_search");
   assert.equal(received.length, 1);
   assert.equal(received[0].schema, "hilbert-tg-sim-update/v1");

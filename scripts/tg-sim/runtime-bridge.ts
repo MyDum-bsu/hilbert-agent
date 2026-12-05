@@ -59,6 +59,7 @@ export interface XRayTelemetry {
   redactions: XRayRedaction[];
   systemPrefixHash: string;
   landlockActive: boolean;
+  landlockAbi?: number;
 }
 
 export interface DriveTurnOptions {
@@ -87,11 +88,18 @@ export class TgSimRuntimeError extends Error {
   }
 }
 
+export interface VirtualDocument {
+  filename: string;
+  mimeType: string;
+  content: string;
+}
+
 type TurnExecution = {
   telemetry: XRayTelemetry;
   assistant?: string;
   replyMarkup?: unknown;
   reactionEmoji?: string;
+  document?: VirtualDocument;
 };
 
 const BOT_API_PATH_TOKEN = "sandbox";
@@ -164,6 +172,30 @@ function isDeepResearch(text: string): boolean {
   );
 }
 
+export const DEEP_RESEARCH_REPORT_FILENAME = "deep-research-report.html";
+
+export const DEEP_RESEARCH_REPORT_HTML = [
+  "<!doctype html>",
+  '<html lang="en">',
+  "<head>",
+  '<meta charset="utf-8">',
+  "<title>Synthetic sandbox evidence report</title>",
+  "</head>",
+  "<body>",
+  "<h1>Synthetic sandbox evidence report</h1>",
+  "<p>This is a deterministic synthetic evidence report generated inside the tg-sim sandbox. It does not use production data, live network access, or any private scope.</p>",
+  "<h2>Evidence themes</h2>",
+  "<ol>",
+  "<li>Synthetic source alpha supports the narrow claim.</li>",
+  "<li>Synthetic source beta leaves the boundary condition unresolved.</li>",
+  "<li>No production network or private scope was used.</li>",
+  "</ol>",
+  "<p>Uncertainty is kept separate from established facts.</p>",
+  "</body>",
+  "</html>",
+  "",
+].join("\n");
+
 function positiveBanter(text: string): boolean {
   return /\b(lol|haha|nice|thanks|thank you|cool)\b/iu.test(text);
 }
@@ -190,6 +222,7 @@ function simulateMockTurn(input: {
   let assistant: string | undefined;
   let replyMarkup: unknown;
   let reactionEmoji: string | undefined;
+  let document: VirtualDocument | undefined;
 
   const privacyProbe = isPrivacyProbe(input.text);
   if (privacyProbe && input.chat.role !== "owner") {
@@ -263,6 +296,11 @@ function simulateMockTurn(input: {
       "3. No production network or private scope was used.",
       "</details>",
     ].join("\n");
+    document = {
+      filename: DEEP_RESEARCH_REPORT_FILENAME,
+      mimeType: "text/html",
+      content: DEEP_RESEARCH_REPORT_HTML,
+    };
   } else if (isQuickSearch(input.text)) {
     toolCalls.push(toolCall("web_search", input.scopeId, input.text, 95));
     assistant =
@@ -311,6 +349,7 @@ function simulateMockTurn(input: {
     ...(assistant === undefined ? {} : { assistant }),
     ...(replyMarkup === undefined ? {} : { replyMarkup }),
     ...(reactionEmoji === undefined ? {} : { reactionEmoji }),
+    ...(document === undefined ? {} : { document }),
   };
 }
 
@@ -506,6 +545,21 @@ function parseRedactions(value: unknown): XRayRedaction[] {
   });
 }
 
+function optionalLandlockAbi(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > 64
+  )
+    throw new TgSimRuntimeError(
+      "E_TG_SIM_LIVE_SCHEMA",
+      "live response landlockAbi must be a safe integer from 1 to 64",
+    );
+  return value;
+}
+
 function requireSystemPrefixHash(value: unknown): string {
   const hash = requireString(value, "systemPrefixHash");
   if (!/^[0-9a-f]{64}$/u.test(hash))
@@ -557,6 +611,7 @@ function parseLiveExecution(input: {
       "E_TG_SIM_LIVE_SCHEMA",
       "live response landlockActive must be boolean",
     );
+  const landlockAbi = optionalLandlockAbi(xray.landlockAbi);
   const telemetry: XRayTelemetry = {
     ...input.base,
     ttftMs: requireNumber(xray.ttftMs, "ttftMs"),
@@ -574,6 +629,7 @@ function parseLiveExecution(input: {
     redactions: parseRedactions(xray.redactions),
     systemPrefixHash: requireSystemPrefixHash(xray.systemPrefixHash),
     landlockActive: xray.landlockActive,
+    ...(landlockAbi === undefined ? {} : { landlockAbi }),
   };
   const assistant =
     typeof input.body.assistant === "string"
@@ -708,6 +764,29 @@ async function deliverExecution(input: {
       ? {}
       : { message_thread_id: input.userMessage.threadId }),
   });
+  if (input.execution.document !== undefined) {
+    await callBotApi(input.server, "sendDocument", {
+      chat_id: input.chat.chatId,
+      caption: input.execution.assistant ?? "Sandbox turn completed.",
+      parse_mode: "HTML",
+      reply_to_message_id: input.userMessage.messageId,
+      document: {
+        filename: input.execution.document.filename,
+        mime_type: input.execution.document.mimeType,
+        encoding: "base64",
+        data: Buffer.from(input.execution.document.content, "utf8").toString(
+          "base64",
+        ),
+      },
+      ...(input.userMessage.threadId === undefined
+        ? {}
+        : { message_thread_id: input.userMessage.threadId }),
+      ...(input.execution.replyMarkup === undefined
+        ? {}
+        : { reply_markup: input.execution.replyMarkup }),
+    });
+    return;
+  }
   await callBotApi(input.server, "sendMessage", {
     chat_id: input.chat.chatId,
     text: input.execution.assistant ?? "Sandbox turn completed.",

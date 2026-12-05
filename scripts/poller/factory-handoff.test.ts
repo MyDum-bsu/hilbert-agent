@@ -309,3 +309,191 @@ void test("factory-group prepare stays behind its SHA-256 card and rejects non-o
   assert.deepEqual(w.posts, [buttons.payload], "only the verified owner tap releases the exact payload");
   assert.equal(w.edits().at(-1)?.body.text, "Sent to #index");
 });
+
+// ── Owner factory operator confirmation cards ───────────────────────────────
+
+const operatorCalls = [
+  ["factory_enqueue_draft", "enqueue_draft", {
+    repo_id: "factory-repo", channel: "ops/factory", title: "Queue draft",
+    summary: "Prepare the bounded change.", brief: "Use the normal draft lane.", priority: "high", needs: ["task-1"],
+  }],
+  ["factory_prioritize", "prioritize", {
+    repo_id: "factory-repo", task_id: "task-42", priority: "high", reason: "Owner-marked urgent work.",
+  }],
+  ["factory_pause_slot", "pause_slot", { repo_id: "factory-repo", reason: "Pause for owner review." }],
+  ["factory_unblock_slot", "unblock_slot", { repo_id: "factory-repo", task_id: "task-42", reason: "The blocker is cleared." }],
+] as const;
+
+function wireOperator(t: TestContext, previewChat: { id: number; type: string } = { id: owner, type: "private" }) {
+  let memberCount = 4;
+  const tg: { method: string; body: Body }[] = [];
+  const posts: unknown[] = [];
+  const receive: RequestListener = (req, res) => {
+    assert.equal(req.url, "/api/factory-operator-action");
+    assert.equal(req.method, "POST");
+    void json(req).then(body => {
+      posts.push(body);
+      res.end('{"ok":true}');
+    });
+  };
+  factory.on("request", receive);
+  t.after(() => { factory.off("request", receive); });
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    assert.equal(url.origin, "https://api.telegram.org", "unexpected outbound request");
+    const method = url.pathname.split("/").at(-1)!;
+    tg.push({ method, body: await req.json() as Body });
+    if (method === "getChatMemberCount") return Response.json({ ok: true, result: memberCount });
+    return Response.json({ ok: true, result: { message_id: messageId, chat: previewChat } });
+  });
+  async function prepare(name: string, args: unknown) {
+    const beforePosts = posts.length;
+    const result = await createSuperbotDispatcher({ env: process.env }).callTool(name, args);
+    assert.ok(!result.isError, `${name}: ${result.content[0].text}`);
+    assert.equal(posts.length, beforePosts, "staging must not call the factory operator endpoint");
+    const card = tg.filter(c => c.method === "sendMessage").at(-1)?.body;
+    assert.ok(card, `${name} did not send a Telegram preview`);
+    assert.equal(String(card.chat_id), String(previewChat.id));
+    assert.match(card.text ?? "", /Action:/u);
+    assert.match(card.text ?? "", /Target:/u);
+    assert.match(card.text ?? "", /SHA-256: [0-9a-f]{16}/u);
+    assert.match(card.text ?? "", /TTL: 15m/u);
+    const buttons = card.reply_markup?.inline_keyboard.flat() ?? [];
+    assert.deepEqual(buttons.map(button => button.text), ["✅ Выполнить", "❌ Отмена"]);
+    const confirm = buttons[0]?.callback_data;
+    const cancel = buttons[1]?.callback_data;
+    assert.ok(confirm && /^fa:confirm:fa_[0-9a-f]{32}$/u.test(confirm));
+    assert.equal(cancel, confirm.replace(":confirm:", ":cancel:"));
+    return { confirm, cancel, token: confirm.slice("fa:confirm:".length) };
+  }
+  async function tap(data: string, overrides?: Partial<TelegramCallbackQuery>) {
+    const cb = callback(data, overrides);
+    assert.equal(await handleControl({ update_id: ++seq, callback_query: cb }), true,
+      "operator confirmations must stay out of model input");
+  }
+  const edits = () => tg.filter(c => c.method === "editMessageText" &&
+    String(c.body.chat_id) === String(previewChat.id) && c.body.message_id === messageId);
+  return {
+    tg, posts, prepare, tap, edits,
+    setMemberCount(count: number) { memberCount = count; },
+  };
+}
+
+void test("all four owner operator tools stage only bounded 1-click cards", async t => {
+  const w = wireOperator(t);
+  const tokens = new Set<string>();
+  for (const [tool, action, args] of operatorCalls) {
+    const staged = await w.prepare(tool, args);
+    assert.ok(!tokens.has(staged.token));
+    tokens.add(staged.token);
+    const card = w.tg.filter(c => c.method === "sendMessage").at(-1)?.body;
+    assert.ok(card?.text?.includes(`Action: ${action}`), `${tool} missing its action label`);
+    assert.ok(card.text.includes(args.repo_id));
+    if ("reason" in args) assert.ok(card.text.includes("Reason:"));
+    else assert.ok(card.text.includes("Summary:"));
+  }
+  assert.deepEqual(w.posts, []);
+});
+
+void test("owner confirm delivers exactly once; copied cards, cancel and replay deliver zero", async t => {
+  const w = wireOperator(t);
+  const [tool, action, args] = operatorCalls[0];
+  const staged = await w.prepare(tool, args);
+  const copy = { message: { message_id: messageId + 1, chat: { type: "private", id: owner } } };
+  await w.tap(staged.confirm, copy);
+  await w.tap(staged.cancel, copy);
+  assert.deepEqual(w.posts, [], "a copied message_id is not authority");
+
+  await w.tap(staged.confirm);
+  assert.equal(w.posts.length, 1, "owner confirm must deliver once");
+  const delivered = w.posts[0] as Record<string, unknown>;
+  assert.equal(delivered.action, action);
+  assert.deepEqual(delivered.params, args);
+  assert.equal(delivered.owner_confirmed, true);
+  assert.equal(delivered.idempotency_key, staged.token);
+  assert.match(String(delivered.payload_sha256), /^[0-9a-f]{64}$/u);
+  const edit = w.edits().at(-1)?.body;
+  assert.equal(edit?.text, "Executed enqueue_draft");
+  assert.deepEqual(edit?.reply_markup, { inline_keyboard: [] });
+
+  await w.tap(staged.confirm);
+  await w.tap(staged.cancel);
+  assert.equal(w.posts.length, 1, "double-click replay and late cancel must not deliver again");
+  assert.equal(w.edits().length, 1, "terminal replays must not rewrite the outcome");
+
+  const cancelStage = await w.prepare(operatorCalls[2][0], operatorCalls[2][2]);
+  await w.tap(cancelStage.cancel);
+  assert.equal(w.posts.length, 1, "cancel must never deliver");
+});
+
+void test("guests and non-owner group members cannot consume operator cards", async t => {
+  const w = wireOperator(t);
+  const [tool, , args] = operatorCalls[1];
+  const staged = await w.prepare(tool, args);
+  for (const override of [
+    { from: { id: 77, is_bot: false }, message: { message_id: messageId, chat: { type: "private", id: 77 } } },
+    { from: { id: owner, is_bot: true } },
+    { message: { message_id: messageId, chat: { type: "supergroup", id: -100987 } } },
+    { message: undefined, inline_message_id: "inline" },
+  ]) {
+    await w.tap(staged.confirm, override);
+    await w.tap(staged.cancel, override);
+  }
+  assert.deepEqual(w.posts, []);
+  assert.deepEqual(w.edits(), []);
+  await w.tap(staged.confirm);
+  assert.equal(w.posts.length, 1, "denied taps must neither execute nor consume the pending action");
+});
+
+void test("durable replay drops operator callbacks at the final delivery boundary", async t => {
+  const outbound = t.mock.method(globalThis, "fetch", () => Promise.resolve(Response.json({ ok: true })));
+  const token = `fa_${"0123456789abcdef".repeat(2)}`;
+  for (const action of ["confirm", "cancel"]) {
+    const data = `fa:${action}:${token}`;
+    for (const cb of [callback(data), callback(data, { message: undefined, inline_message_id: "inline" })]) {
+      const result = await deliver({ update_id: ++seq, callback_query: cb }, { retry: false });
+      assert.equal(outbound.mock.callCount(), 0, "no fa: callback may reach Eve");
+      assert.equal(result, "handled");
+    }
+  }
+});
+
+void test("verified owner factory group can confirm operator cards but non-owner members cannot", async t => {
+  const group = -100900;
+  const keys = ["OWNER_FACTORY_GROUP_ID", "IVA_OWNER_FACTORY_GROUP", "IVA_CHAT_ID"] as const;
+  const old = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  process.env.OWNER_FACTORY_GROUP_ID = String(group);
+  process.env.IVA_OWNER_FACTORY_GROUP = "1";
+  process.env.IVA_CHAT_ID = String(group);
+  t.after(() => {
+    for (const key of keys) {
+      if (old[key] === undefined) delete process.env[key];
+      else process.env[key] = old[key];
+    }
+  });
+  const { clearOwnerFactoryGroupMemberCountCache } = await import("#lib/telegram-allowlist.ts");
+  clearOwnerFactoryGroupMemberCountCache();
+  t.after(() => clearOwnerFactoryGroupMemberCountCache());
+
+  const w = wireOperator(t, { id: group, type: "supergroup" });
+  const staged = await w.prepare(operatorCalls[3][0], operatorCalls[3][2]);
+  const card = w.tg.filter(c => c.method === "sendMessage").at(-1)?.body;
+  assert.equal(String(card?.chat_id), String(group));
+  assert.deepEqual(w.posts, []);
+  const groupMessage = { message_id: messageId, chat: { type: "supergroup", id: group }, text: "Preview" };
+  for (const override of [
+    { from: { id: 77, is_bot: false }, message: groupMessage },
+    { from: { id: owner, is_bot: true }, message: groupMessage },
+    { message: { message_id: messageId, chat: { type: "supergroup", id: group - 1 }, text: "Preview" } },
+  ]) {
+    await w.tap(staged.confirm, override);
+  }
+  assert.deepEqual(w.posts, [], "non-owner, bot, and wrong-chat taps are not operator confirmation");
+  w.setMemberCount(5);
+  await w.tap(staged.confirm, { message: groupMessage });
+  assert.deepEqual(w.posts, [], "a group over the member cap is not operator confirmation");
+  w.setMemberCount(4);
+  await w.tap(staged.confirm, { message: groupMessage });
+  assert.equal(w.posts.length, 1, "only the verified owner tap releases the operator action");
+});

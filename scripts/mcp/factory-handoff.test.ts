@@ -10,6 +10,19 @@ import { createSuperbotDispatcher, loadSuperbotEnv } from "./superbot-tools.ts";
 const { stepModelChoice } = await import("../../agent/agent.ts");
 const prepare = "prepare_factory_handoff";
 const status = "read_factory_status";
+const operatorCalls = [
+  ["factory_enqueue_draft", {
+    repo_id: "factory-repo", channel: "ops/factory", title: "Queue draft",
+    summary: "Prepare the bounded change.", brief: "Use the normal draft lane.", priority: "high", needs: ["task-1"],
+  }],
+  ["factory_prioritize", {
+    repo_id: "factory-repo", task_id: "task-42", priority: "high", reason: "Owner-marked urgent work.",
+  }],
+  ["factory_pause_slot", { repo_id: "factory-repo", reason: "Pause for owner review." }],
+  ["factory_unblock_slot", { repo_id: "factory-repo", task_id: "task-42", reason: "The blocker is cleared." }],
+] as const;
+const operatorNames = operatorCalls.map(([name]) => name);
+const allFactoryNames = [prepare, status, ...operatorNames];
 const kinds = ["idea", "spec_draft", "context_note", "cto_brief"];
 const draft = { target_topic: "factory", kind: "idea", title: "Refresh the index", summary: "Add missing fields", body: "Document the new fields.", source_refs: ["note-42"] };
 const origin = "http://127.0.0.1:9187";
@@ -18,7 +31,7 @@ type Role = "owner" | "guest_dm" | "group" | "absent";
 type TelegramCard = {
   chat_id: string | number;
   text: string;
-  reply_markup: { inline_keyboard: { callback_data: string }[][] };
+  reply_markup: { inline_keyboard: { callback_data: string; text: string }[][] };
 };
 
 function fixture(t: TestContext) {
@@ -91,9 +104,9 @@ for (const role of ["owner", "guest_dm", "group", "absent"] as const) {
   });
 }
 
-void test("owner tools/list exposes exactly the two factory capabilities and their draft schema", async t => {
+void test("owner tools/list exposes exactly the six factory capabilities and their schemas", async t => {
   const tools = (await fixture(t).runtime("owner")).listTools().filter(x => /factory|handoff/.test(x.name));
-  assert.deepEqual(tools.map(x => x.name).sort(), [prepare, status]);
+  assert.deepEqual(tools.map(x => x.name).sort(), [...allFactoryNames].sort());
   const schema = tools.find(x => x.name === prepare)!.inputSchema;
   const props = schema.properties as Record<string, { type: string; enum?: string[]; items?: { type: string } }>;
   assert.deepEqual(Object.keys(props).sort(), Object.keys(draft).sort());
@@ -116,7 +129,7 @@ for (const role of ["guest_dm", "group", "absent", "partial-owner"] as const) {
       role === "partial-owner" ? { IVA_SCOPE_ROLE: "owner" } : {});
     const dispatcher = f.dispatch(env);
     assert.deepEqual(dispatcher.listTools().filter(x => /factory|handoff/.test(x.name)), []);
-    for (const tool of [prepare, status]) {
+    for (const tool of allFactoryNames) {
       const result = await dispatcher.callTool(tool, { ...draft, iva_role: "owner", chat_id: owner, confirmed: true });
       assert.equal(result.isError, true);
       const payload = JSON.parse(result.content[0].text) as { error?: unknown };
@@ -346,4 +359,49 @@ void test("installation env files cannot mint the owner factory-group turn pin",
   loadSuperbotEnv(f.dir, target);
   assert.equal(target.IVA_OWNER_FACTORY_GROUP, undefined);
   assert.equal(target.OWNER_FACTORY_GROUP_ID, "-100900");
+});
+
+void test("each owner operator tool stages a 1-click preview without factory delivery", async t => {
+  const f = fixture(t);
+  const dispatcher = await f.runtime("owner");
+  const seen = new Set<string>();
+  for (const [name, args] of operatorCalls) {
+    const before = f.requests.length;
+    const result = await dispatcher.callTool(name, args);
+    assert.ok(!result.isError, `${name}: ${result.content[0].text}`);
+    const payload = JSON.parse(result.content[0].text) as { token?: unknown; preview?: unknown };
+    assert.match(String(payload.token), /^fa_[0-9a-f]{32}$/u);
+    assert.ok(!seen.has(String(payload.token)), "operator tokens must be single-use capabilities");
+    seen.add(String(payload.token));
+    assert.equal(f.requests.length, before + 1, `${name} must send exactly one Telegram preview`);
+    const request = f.requests.at(-1)!;
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, "https://api.telegram.org/bot12345:test-bot/sendMessage");
+    const card = await request.clone().json() as TelegramCard;
+    assert.equal(String(card.chat_id), owner);
+    assert.match(card.text, /Action:/u);
+    assert.match(card.text, /Target:/u);
+    assert.match(card.text, /SHA-256: [0-9a-f]{16}/u);
+    assert.match(card.text, /TTL: 15m/u);
+    assert.ok(card.text.includes(args.repo_id));
+    const buttons = card.reply_markup.inline_keyboard.flat();
+    assert.deepEqual(buttons.map(button => button.text), ["✅ Выполнить", "❌ Отмена"]);
+    assert.equal(buttons[0].callback_data, `fa:confirm:${String(payload.token)}`);
+    assert.equal(buttons[1].callback_data, `fa:cancel:${String(payload.token)}`);
+  }
+  assert.equal(f.requests.filter(request => request.url.includes("/api/factory-operator-action")).length, 0,
+    "staging an operator action must never deliver it");
+});
+
+void test("operator red-stops fail closed through MCP before Telegram or store side effects", async t => {
+  const f = fixture(t);
+  const dispatcher = await f.runtime("owner");
+  const result = await dispatcher.callTool("factory_pause_slot", {
+    repo_id: "factory-repo",
+    reason: "Please systemctl stop the dispatcher lane",
+  });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /operator_action_forbidden/u);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(readdirSync(f.dir).sort(), [".env", "factory.token"], "a forbidden action must not stage state");
 });

@@ -1389,3 +1389,33 @@ test("build_owner_digest returns DATA_ONLY Telegram HTML from deterministic loca
   assert.equal(fetches, 0);
   assert.equal(execs, 0);
 });
+
+test("exact-owner MCP discovery exposes the four bounded factory operator tools", (t) => {
+  const dir = makeScratchDir(t, "owner-factory-operator-tools-");
+  const dataDir = join(dir, "data");
+  const vault = join(dir, "vault");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(vault, { recursive: true });
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner", IVA_SCOPE_ID: "owner", IVA_SCOPE_VAULT: vault,
+      ASSISTANT_VAULT_DIR: vault, ASSISTANT_DATA_DIR: dataDir,
+      IVA_USER_ID: "701", IVA_CHAT_ID: "701", OWNER_USER_ID: "701",
+      TELEGRAM_ALLOWED_USER_IDS: "701",
+    },
+    fetchImpl: () => Promise.reject(new Error("offline")),
+  });
+  const tools = dispatcher.listTools();
+  for (const name of [
+    "factory_enqueue_draft",
+    "factory_prioritize",
+    "factory_pause_slot",
+    "factory_unblock_slot",
+  ]) {
+    const tool = tools.find((candidate) => candidate.name === name);
+    assert.ok(tool, `${name} must be discoverable only for the verified owner factory chat`);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.ok((tool.inputSchema.required as string[]).includes("repo_id"));
+    assert.ok(Buffer.byteLength(JSON.stringify(tool), "utf8") < 1200, `${name} schema must stay compact`);
+  }
+});

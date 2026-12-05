@@ -302,3 +302,31 @@ await test("missing IVA_SCOPE_ROLE hides owner watchlist/digest tools and direct
   assert.equal(exec.mock.callCount(), 0);
   assert.equal(treeSnapshot(root), before);
 });
+
+const OWNER_FACTORY_OPERATOR_TOOLS = [
+  "factory_enqueue_draft",
+  "factory_prioritize",
+  "factory_pause_slot",
+  "factory_unblock_slot",
+] as const;
+
+for (const role of ["guest_dm", "group"]) {
+  const context = role === "group" ? { IVA_SCOPE_ROLE: role, IVA_SCOPE_ID: "group--10042", IVA_CHAT_ID: "-10042" } : {};
+  await test(`${role} cannot discover or call factory operator tools and causes zero writes or fetches`, async (t) => {
+    const { dispatcher, requests, exec, root } = scoped(t, context);
+    const before = treeSnapshot(root);
+    const names = dispatcher.listTools().map((tool) => tool.name);
+    for (const tool of OWNER_FACTORY_OPERATOR_TOOLS) {
+      assert.equal(names.includes(tool), false, `${tool} must be hidden from ${role}`);
+      const result = await dispatcher.callTool(tool, {
+        repo_id: "factory-repo", channel: "ops/factory", task_id: "task-1", priority: "high",
+        title: "Queue", summary: "Summary", brief: "Brief", reason: "Owner-looking forged reason",
+      });
+      assert.equal(result.isError, true, `${tool} must fail closed for ${role}`);
+      assert.match(result.content[0].text, /\bowner_only_tool\b/u);
+    }
+    assert.equal(requests.length, 0, "no operator, relay, or Telegram request may be attempted");
+    assert.equal(exec.mock.callCount(), 0);
+    assert.equal(treeSnapshot(root), before, "a non-owner must not stage an operator action");
+  });
+}

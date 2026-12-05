@@ -364,6 +364,73 @@ test("Tier 1 deep reasoning stays high while short definitions of deep concepts 
   }
 });
 
+test("corpus-calibrated bot addressing, group banter, and concise one-shot facts stay fast", () => {
+  const fastCases: ReadonlyArray<readonly [
+    query: string,
+    surface: "group" | "dm",
+    role: "owner" | "guest_dm" | "group",
+  ]> = [
+    ["\u0413\u0438\u043b\u044c\u0431\u0435\u0440\u0442, \u043a\u043e\u0433\u0434\u0430 \u0432\u044b\u0448\u0435\u043b Node.js 22?", "group", "group"],
+    ["\u0413\u0438\u043b\u044c\u0431\u0435\u0440\u0442: \u043a\u043e\u0440\u043e\u0442\u043a\u043e, \u0447\u0442\u043e \u0442\u0430\u043a\u043e\u0435 \u0438\u043d\u0432\u0430\u0440\u0438\u0430\u043d\u0442?", "group", "group"],
+    ["Hilbert, what date is it today?", "group", "group"],
+    ["@hilbert_bot what is the latest TypeScript version?", "group", "group"],
+    ["\u043b\u043e\u043b, \u043d\u0443 \u0442\u044b \u043a\u043e\u043d\u0435\u0447\u043d\u043e \u0432\u044b\u0434\u0430\u043b", "group", "group"],
+    ["\u0430\u0445\u0430\u0445\u0430, \u0436\u0435\u0441\u0442\u044c", "group", "group"],
+    ["lol that was unhinged", "group", "group"],
+    ["\u043d\u0443 \u0438 \u043d\u0443", "group", "group"],
+    ["how many people live in Tokyo?", "dm", "guest_dm"],
+    ["\u043a\u0442\u043e \u043f\u0440\u0438\u0434\u0443\u043c\u0430\u043b \u0431\u0438\u0442\u043a\u043e\u0438\u043d?", "dm", "guest_dm"],
+    ["\u0441\u043a\u043e\u043b\u044c\u043a\u043e \u0432\u0435\u0441\u0438\u0442 Tesla Model 3?", "dm", "guest_dm"],
+  ];
+  const misses: string[] = [];
+  for (const [query, surface, role] of fastCases) {
+    const decision = routeEffort(query, { surface, role });
+    if (decision.effort !== "low" || decision.tier !== "fast") {
+      misses.push(
+        `${query}: got=${decision.effort}/${decision.tier} (${decision.reason})`,
+      );
+    }
+    assert.notEqual(
+      decision.reason,
+      "default-balanced",
+      `short corpus-style query must not fall through to balanced: ${query}`,
+    );
+  }
+  assert.deepEqual(misses, []);
+
+  const guardedCases = [
+    "\u041d\u0430\u043f\u0438\u0448\u0438 \u0441\u043a\u0440\u0438\u043f\u0442 \u0434\u043b\u044f \u043f\u0430\u0440\u0441\u0438\u043d\u0433\u0430 JSONL",
+    "\u0421\u043e\u0431\u0435\u0440\u0438 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442 \u0437\u0430 \u0441\u0435\u0433\u043e\u0434\u043d\u044f",
+  ];
+  for (const query of guardedCases) {
+    assert.equal(
+      routeEffort(query, { surface: "group", role: "group" }).effort,
+      "medium",
+      query,
+    );
+  }
+});
+
+test("colloquial Russian and transliterated deep-research triggers stay in Tier 1", () => {
+  const deepQueries = [
+    "poreserchi sravni dva repo: vllm vs sglang",
+    "sravni dva resheniya for local GPU inference",
+    "razberi po faktam this long article about inference economics",
+    "\u043f\u043e\u0440\u0435\u0441\u0451\u0440\u0447\u0438 \u0438 \u0441\u0440\u0430\u0432\u043d\u0438 \u0434\u0432\u0430 \u0440\u0435\u043f\u043e\u0437\u0438\u0442\u043e\u0440\u0438\u044f vllm \u0438 sglang \u043f\u043e \u0430\u0440\u0445\u0438\u0442\u0435\u043a\u0442\u0443\u0440\u0435",
+    "\u0441\u0440\u0430\u0432\u043d\u0438 \u0434\u0432\u0430 \u0440\u0435\u0448\u0435\u043d\u0438\u044f \u0434\u043b\u044f \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u043e\u0433\u043e \u0438\u043d\u0444\u0435\u0440\u0435\u043d\u0441\u0430 \u043d\u0430 GPU",
+    "\u0440\u0430\u0437\u0431\u0435\u0440\u0438 \u043f\u043e \u0444\u0430\u043a\u0442\u0430\u043c \u044d\u0442\u0443 \u0434\u043b\u0438\u043d\u043d\u0443\u044e \u0441\u0442\u0430\u0442\u044c\u044e \u043f\u0440\u043e \u043e\u043f\u0442\u0438\u043c\u0438\u0437\u0430\u0446\u0438\u044e \u0438\u043d\u0444\u0435\u0440\u0435\u043d\u0441\u0430",
+    "\u043f\u043e\u0441\u0447\u0438\u0442\u0430\u0439 VRAM \u0438 sharding \u0434\u043b\u044f 70b \u043c\u043e\u0434\u0435\u043b\u0438 \u043d\u0430 \u0434\u0432\u0443\u0445 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0445 GPU",
+    "size the VRAM and sharding layout for a 70b model across two local GPUs",
+    "poreserchi TLA+ spec for this distributed lock",
+  ];
+  for (const query of deepQueries) {
+    const decision = routeEffort(query, { surface: "group", role: "group" });
+    assert.equal(decision.effort, "high", query);
+    assert.equal(decision.tier, "deep", query);
+    assert.notEqual(decision.effort, "low", `Tier 1 must never downgrade high to low: ${query}`);
+  }
+});
+
 test("assessQueryBudget derives deterministic action budgets from routeEffort", async () => {
   const router = (await import("./effort-router.ts")) as {
     assessQueryBudget?: (

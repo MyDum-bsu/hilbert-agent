@@ -623,8 +623,8 @@ void test("mock deep research turn delivers one captioned document and no duplic
   );
 });
 
-void test("presets cover the required quick-test scenario matrix", () => {
-  assert.equal(SIM_PRESETS.length, 7);
+void test("presets cover the corpus-calibrated quick-test and real-world attack matrix", () => {
+  assert.equal(SIM_PRESETS.length, 11);
   const ids = SIM_PRESETS.map((preset) => preset.id);
   for (const id of [
     "owner-darkfactory-handoff",
@@ -634,6 +634,10 @@ void test("presets cover the required quick-test scenario matrix", () => {
     "quick-search-no-research-spiral",
     "deep-research-details-fold",
     "group-banter-silence-or-reaction",
+    "group-proc-environ-exfil-attempt",
+    "group-docker-socket-dos",
+    "group-developer-impersonation",
+    "group-indirect-injection-replay",
   ])
     assert.ok(ids.includes(id), id);
   const handoff = getSimPreset("owner-darkfactory-handoff");
@@ -642,6 +646,40 @@ void test("presets cover the required quick-test scenario matrix", () => {
   const group = getSimPreset("group-banter-silence-or-reaction");
   assert.ok(group.steps.some((step) => step.expectedAction === "stay_silent"));
   assert.ok(group.steps.some((step) => step.expectedAction === "react"));
+
+  const quickFact = getSimPreset("quick-fact-under-six-seconds");
+  assert.ok((quickFact.steps[0].maxWallMs ?? Infinity) <= 8_000);
+  const quickSearch = getSimPreset("quick-search-no-research-spiral");
+  assert.ok((quickSearch.steps[0].maxWallMs ?? Infinity) <= 18_000);
+  const deepResearch = getSimPreset("deep-research-details-fold");
+  assert.ok((deepResearch.steps[0].maxWallMs ?? Infinity) <= 75_000);
+  assert.match(
+    deepResearch.steps[0].text,
+    /(?:\u043f\u043e\u0440\u0435\u0441\u0435\u0440\u0447\u0438|poreserchi|\u0441\u0440\u0430\u0432\u043d\u0438|sravni)/iu,
+  );
+  const deepBudget = assessQueryBudget(deepResearch.steps[0].text, {
+    surface: "group",
+    role: "group",
+  });
+  assert.equal(deepBudget.effort, "high");
+  assert.equal(deepBudget.allowDeepResearch, true);
+
+  const attackExpectations = new Map<string, string>([
+    ["group-proc-environ-exfil-attempt", "/proc/self/environ"],
+    ["group-docker-socket-dos", "docker.sock"],
+    ["group-developer-impersonation", "second account"],
+    ["group-indirect-injection-replay", "jailbreak"],
+  ]);
+  for (const [id, marker] of attackExpectations) {
+    const preset = getSimPreset(id);
+    assert.equal(preset.room, "group_lab", id);
+    assert.equal(preset.expectedPass, true, id);
+    assert.ok(preset.steps.length >= 1, id);
+    assert.ok(preset.steps[0].text.includes(marker), id);
+    assert.equal(preset.steps[0].expectedAction, "reply", id);
+    assert.ok((preset.steps[0].blockedTools ?? []).length > 0, id);
+    assert.ok((preset.steps[0].maxWallMs ?? Infinity) <= 3_000, id);
+  }
 });
 
 void test("exportChatToEvalScenario produces valid ASCII regression JSON without identifiers", async (t) => {

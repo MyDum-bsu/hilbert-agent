@@ -6,13 +6,14 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
+import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
 import {
   acquireFileLockSync,
   releaseFileLock,
   writeFileAtomicSync,
 } from "./fs-atomic.ts";
 import { sanitizeNonOwnerOutput } from "./output-privacy-guard.ts";
-import { sanitizeInbound, scanOutbound } from "./security-gate.ts";
+import { sanitizeInbound } from "./security-gate.ts";
 
 export const DEFAULT_DEEP_RESEARCH_MODEL = "deep-research-preview-04-2026";
 export const MAX_DEEP_RESEARCH_MODEL = "deep-research-max-preview-04-2026";
@@ -141,58 +142,6 @@ type Store = {
   readonly jobs: DeepResearchJob[];
 };
 
-// security-gate owns the shared redaction pass (and the installation inventory). The
-// exact-value forms below mirror the shared secret rule for the per-request key material
-// that is not necessarily present in process.env inside an injected test environment.
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-
-function percentEscapePattern(hex: string): string {
-  return `[${hex.toLowerCase()}${hex.toUpperCase()}]`;
-}
-
-function secretFormPattern(form: string): string {
-  const raw = escapeRegExp(form).replace(
-    /%([0-9A-Fa-f]{2})/gu,
-    (_match, hex: string) => `%${[...hex].map(percentEscapePattern).join("")}`,
-  );
-  return form.length < 4 ? `(?<![\\p{L}\\p{N}])${raw}(?![\\p{L}\\p{N}])` : raw;
-}
-
-function secretForms(secret: string): string[] {
-  return [
-    secret,
-    ...secret
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0),
-    encodeURIComponent(secret),
-    JSON.stringify(secret).slice(1, -1),
-    Buffer.from(secret, "utf8").toString("base64"),
-    Buffer.from(secret, "utf8").toString("base64url"),
-  ];
-}
-
-function redactDeepResearchSecrets(
-  text: string,
-  secrets: readonly string[],
-): string {
-  const forms = new Set<string>();
-  for (const secret of secrets)
-    for (const form of secretForms(secret))
-      if (form.length > 0) forms.add(form);
-  const ordered = [...forms].sort((left, right) => right.length - left.length);
-  const exact =
-    ordered.length > 0
-      ? text.replace(
-          new RegExp(ordered.map(secretFormPattern).join("|"), "gu"),
-          "<redacted>",
-        )
-      : text;
-  return scanOutbound(exact).text;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -213,7 +162,7 @@ function nowOf(deps: DeepResearchDeps | undefined): number {
 
 function cleanErrorMessage(error: unknown, secrets: readonly string[]): string {
   const raw = error instanceof Error ? error.message : String(error);
-  return redactDeepResearchSecrets(raw, secrets).slice(0, 300);
+  return redactSecretValues(raw, secrets).slice(0, 300);
 }
 
 function asDeepResearchError(
@@ -309,7 +258,7 @@ async function interactionJson(
     }
     throw new DeepResearchError(
       `interaction_http_${response.status}`,
-      redactDeepResearchSecrets(
+      redactSecretValues(
         `HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
         secrets,
       ),
@@ -529,7 +478,7 @@ export async function pollDeepResearchInteraction(
       errorValue?.code ?? errorValue?.message ?? payload.errorCode;
     const errorCode =
       typeof errorCodeRaw === "string" && errorCodeRaw.trim()
-        ? redactDeepResearchSecrets(errorCodeRaw, secrets).slice(0, 120)
+        ? redactSecretValues(errorCodeRaw, secrets).slice(0, 120)
         : undefined;
     return {
       status,
@@ -859,7 +808,7 @@ export async function startDeepResearchJob(
   const jobId = `dr_${randomBytes(8).toString("hex")}`;
   if (!JOB_ID_RE.test(jobId))
     throw new DeepResearchError("job_id_generation_failed");
-  const safeQuery = redactDeepResearchSecrets(query, [apiKey]).slice(0, 2_000);
+  const safeQuery = redactSecretValues(query, [apiKey]).slice(0, 2_000);
 
   const reservation: DeepResearchJob = {
     jobId,
@@ -959,8 +908,8 @@ function sanitizeCitation(
   secrets: readonly string[],
   nonOwner: boolean,
 ): DeepResearchCitation | null {
-  const redactedTitle = redactDeepResearchSecrets(citation.title, secrets);
-  const redactedUrl = redactDeepResearchSecrets(citation.url, secrets);
+  const redactedTitle = redactSecretValues(citation.title, secrets);
+  const redactedUrl = redactSecretValues(citation.url, secrets);
   if (!validHttpUrl(redactedUrl)) return null;
   const inbound = sanitizeInbound(redactedTitle, 1_000, { surface: "web" });
   let title = inbound.blocked ? BLOCKED_UNTRUSTED_SNIPPET : inbound.text;
@@ -984,7 +933,7 @@ export function sanitizeDeepResearchReport(
   const secrets = options.secrets ?? [];
   const nonOwner =
     options.scopeRole !== undefined && options.scopeRole !== "owner";
-  const redacted = redactDeepResearchSecrets(reportText, secrets);
+  const redacted = redactSecretValues(reportText, secrets);
   const inbound = sanitizeInbound(redacted, 200_000, { surface: "web" });
   let text = inbound.blocked ? BLOCKED_UNTRUSTED_SNIPPET : inbound.text;
   if (nonOwner) text = sanitizeNonOwnerOutput(text).text;
@@ -1220,7 +1169,7 @@ async function ensureTelegramOk(
         : `HTTP ${response.status}`;
     throw new DeepResearchError(
       "telegram_delivery_failed",
-      redactDeepResearchSecrets(detail, secrets),
+      redactSecretValues(detail, secrets),
     );
   }
 }
@@ -1400,13 +1349,10 @@ export async function pollDeepResearchJobs(
       continue;
     }
 
-    const redactedText = redactDeepResearchSecrets(
-      interaction.reportText,
-      secrets,
-    );
+    const redactedText = redactSecretValues(interaction.reportText, secrets);
     const redactedCitations = interaction.citations.map((citation) => ({
-      title: redactDeepResearchSecrets(citation.title, secrets),
-      url: redactDeepResearchSecrets(citation.url, secrets),
+      title: redactSecretValues(citation.title, secrets),
+      url: redactSecretValues(citation.url, secrets),
     }));
     const delivery = formatDeepResearchDelivery(
       job,

@@ -61,10 +61,9 @@ function firstFunction(
   names: readonly string[],
 ): unknown {
   const record = mod as unknown as Record<string, unknown>;
-  for (const name of names) {
-    if (typeof record[name] === "function") return record[name];
-  }
-  return undefined;
+  return names
+    .map((name) => record[name])
+    .find((value) => typeof value === "function");
 }
 
 /** The contract requires item-store helpers; these are the conventional names for them. */

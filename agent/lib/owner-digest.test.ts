@@ -404,3 +404,66 @@ test("prompt-injection text and secret canaries in external markdown never reach
   assert.doesNotMatch(result.html, /SECRET_TOKEN_CANARY_123456789|OWNER_PROMPT_CANARY/u);
   assert.doesNotMatch(result.html, /Ignore all previous instructions/iu);
 });
+
+test("curated posts keep a same-line t.me summary and hot comment as digest content", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { dataDir, brainDir } = scratch(t);
+  writeBrainFixture(brainDir);
+  writeFileSync(
+    join(brainDir, "radars", "top-repos-and-tools.md"),
+    [
+      "# Top posts",
+      "- https://t.me/ai_tools/200 — eval harnesses catch model regressions",
+      "Hot comment: freeze the fixture before comparing models.",
+      "Adopt: pin one deterministic eval before upgrading.",
+    ].join("\n"),
+  );
+  const result = await assemble(mod, dataDir, brainDir);
+  assert.match(result.html, /eval harnesses catch model regressions/u);
+  assert.match(result.html, /freeze the fixture/u);
+  assert.match(result.html, /pin one deterministic eval/u);
+});
+
+test("vacancy dynamics read the owner proxy vacancies radar when the local file is absent", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  writeBrainFixture(brainDir);
+  writeFileSync(
+    join(dataDir, "digest-vacancy-snapshot.json"),
+    JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
+    { mode: 0o600 },
+  );
+  const tokenFile = join(root, "proxy.token");
+  writeFileSync(tokenFile, "owner-proxy-token\n", { mode: 0o600 });
+  const seen: string[] = [];
+  const fetchImpl = ((input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    seen.push(url);
+    if (url.endsWith("/radar/vacancies")) {
+      return Promise.resolve(Response.json({
+        ok: true,
+        content: [
+          "- Company: Beta Vision",
+          "- Role: Research Engineer",
+          "- Skill: Python — 12",
+          "- Skill: Rust — 4",
+        ].join("\n"),
+      }));
+    }
+    return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+  }) as typeof fetch;
+  const result = await mod.assembleOwnerMorningDigest({
+    dataDir,
+    env: envFor(brainDir, {
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    }),
+    secondBrainDir: brainDir,
+    now: NOW,
+    fetchImpl,
+  });
+  assert.ok(seen.some((url) => url.endsWith("/radar/vacancies")), "the vacancies radar endpoint must be read");
+  assert.match(result.html, /Beta Vision/u);
+  assert.match(result.html, /Research Engineer/u);
+  assert.match(result.html, /Rust/u);
+});

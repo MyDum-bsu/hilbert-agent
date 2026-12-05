@@ -557,3 +557,29 @@ test("403/429 rate limits persist fail-closed backoff and produce no alert or fo
     assert.equal(second.changed, false);
   }
 });
+
+test("parseWatchTarget normalizes one trailing slash on repository and issue URLs", async () => {
+  const mod = await loadWatchlist();
+  assert.equal(
+    mod.parseWatchTarget("https://github.com/owner/repo/")?.key,
+    "repo:owner/repo",
+  );
+  assert.equal(
+    mod.parseWatchTarget("https://github.com/owner/repo/issues/123/")?.key,
+    "issue:owner/repo#123",
+  );
+});
+
+test("pollWatchlist redacts the configured token from transport error text", async (t) => {
+  const mod = await loadWatchlist();
+  const dir = scratch(t);
+  await addTarget(mod, dir, "owner/repo#1");
+  const token = "opaque-owner-token-canary-123456";
+  const result = await mod.pollWatchlist(dir, {
+    env: { GITHUB_TOKEN: token },
+    fetchImpl: (() =>
+      Promise.reject(new Error(`connect failed with ${token}`))) as typeof fetch,
+    now: NOW,
+  });
+  assert.doesNotMatch(JSON.stringify(result), /opaque-owner-token-canary-123456/u);
+});

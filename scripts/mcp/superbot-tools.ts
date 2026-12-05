@@ -54,6 +54,16 @@ import {
   type DeepResearchJob,
 } from "../../agent/lib/deep-research.ts";
 import { searchKnowledgePacks } from "../../agent/lib/knowledge-packs.ts";
+import {
+  addWatchItem,
+  listWatchItems,
+  parseWatchTarget,
+  pollWatchlist,
+  removeWatchItem,
+  type WatchKind,
+  type WatchTarget,
+} from "#lib/watchlist.ts";
+import { assembleOwnerMorningDigest } from "#lib/owner-digest.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -2000,6 +2010,289 @@ const NONOWNER_SUPERBOT_TOOLS = new Set([
   "search_knowledge_packs",
 ]);
 
+// ── Owner-only watchlist & morning digest tools ──────────────────────────────
+// These five are fail-closed exact-owner tools: any role other than "owner" — including a
+// missing scope — returns owner_only_tool before the first byte of I/O, and listTools
+// exposes them only to the exact owner. Watchlist state lives only under the resolved
+// data dir; digest assembly is local-only unless the caller explicitly asks for a
+// watchlist check. All payloads are DATA_ONLY/non-executable.
+
+const OWNER_WATCH_TOOLS = new Set([
+  "watchlist_add",
+  "watchlist_remove",
+  "watchlist_list",
+  "watchlist_check_now",
+  "build_owner_digest",
+]);
+
+const ownerWatchTools: readonly McpToolDefinition[] = [
+  {
+    name: "watchlist_add",
+    description:
+      "Owner-only: add a watch target — GitHub issue (owner/repo#123 or URL), repository (owner/repo) or tool watch. Alerts arrive as DATA_ONLY.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        target: { type: "string", description: "owner/repo#123, owner/repo, GitHub URL, or tool slug" },
+        kind: { type: "string", enum: ["issue", "repo", "tool"] },
+        repo: { type: "string", description: "tool watch: backing owner/repo" },
+        keyword: { type: "string", description: "tool watch: radar keyword" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "watchlist_remove",
+    description: "Owner-only: remove one watch target by its target or canonical key.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        target: { type: "string" },
+        kind: { type: "string", enum: ["issue", "repo", "tool"] },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "watchlist_list",
+    description: "Owner-only: list the current watch targets.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "watchlist_check_now",
+    description: "Owner-only: poll all watch targets now and return DATA_ONLY alerts.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "build_owner_digest",
+    description:
+      "Owner-only: assemble the owner morning digest from local Second Brain files. Output is DATA_ONLY, never executed.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        include_watchlist_check: { type: "boolean" },
+        blocks: {
+          type: "array",
+          items: { type: "string", enum: ["watchlist", "posts", "events", "vacancies"] },
+        },
+      },
+    },
+  },
+];
+
+const MCP_WATCH_KINDS: Record<string, WatchKind> = {
+  issue: "github_issue",
+  repo: "github_repo",
+  tool: "tool_watch",
+};
+
+const WATCH_SEGMENT = /^[A-Za-z0-9_.-]{1,100}$/u;
+const OWNER_DIGEST_BLOCKS = new Set(["watchlist", "posts", "events", "vacancies"]);
+
+function ownerWatchDataDir(
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  return resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+}
+
+/**
+ * Backing repository of a tool watch: strict `owner/repo` shorthand or a strict
+ * `https://github.com/owner/repo` URL — no extra path segments, no query, hash,
+ * userinfo, port or trailing slash. Anything looser (non-GitHub hosts included)
+ * rejects rather than silently backing the tool with an attacker-chosen repository.
+ */
+function parseBackingRepo(raw: string): string | null {
+  const pair = /^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/u.exec(raw);
+  if (pair !== null) return `${pair[1]}/${pair[2]}`;
+  if (!/^https:\/\//iu.test(raw)) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.hostname !== "github.com") return null;
+  if (url.username !== "" || url.password !== "" || url.port !== "") return null;
+  if (url.search !== "" || url.hash !== "") return null;
+  if (url.pathname !== "/" && url.pathname.endsWith("/")) return null;
+  const parts = url.pathname.split("/").filter((part) => part !== "");
+  if (parts.length !== 2) return null;
+  const owner = parts[0] ?? "";
+  const repo = parts[1] ?? "";
+  return WATCH_SEGMENT.test(owner) && WATCH_SEGMENT.test(repo) ? `${owner}/${repo}` : null;
+}
+
+/**
+ * Tool-watch targets are exactly a slug or `tool:slug` — never a URL or a repository
+ * pair, so a loose `https://evil.example/foo/bar` can never become a repo-backed watch.
+ * The backing repository comes only from the explicit `repo` argument.
+ */
+function parseMcpToolTarget(
+  target: string,
+  repoArg: string | undefined,
+): WatchTarget | null {
+  let slug = target;
+  if (slug.startsWith("tool:")) slug = slug.slice("tool:".length);
+  if (!WATCH_SEGMENT.test(slug)) return null;
+  let backing = "";
+  if (repoArg !== undefined && repoArg.trim() !== "") {
+    const parsed = parseBackingRepo(repoArg.trim());
+    if (parsed === null) return null;
+    backing = parsed;
+  }
+  return {
+    kind: "tool_watch",
+    key: `tool:${slug}`,
+    slug,
+    ...(backing === "" ? {} : { repo: backing }),
+  };
+}
+
+function parseMcpWatchTarget(
+  target: unknown,
+  kind: unknown,
+  repoArg: unknown,
+): WatchTarget | "invalid_kind" | null {
+  if (typeof target !== "string" || target === "") return null;
+  if (kind !== undefined) {
+    if (typeof kind !== "string" || !(kind in MCP_WATCH_KINDS)) return "invalid_kind";
+    if (kind === "tool") {
+      return parseMcpToolTarget(
+        target,
+        typeof repoArg === "string" ? repoArg : undefined,
+      );
+    }
+    return parseWatchTarget(target, MCP_WATCH_KINDS[kind]);
+  }
+  return parseWatchTarget(target);
+}
+
+function handleWatchlistAdd(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  // Validate before any write: an invalid target must not even create watchlist.json.
+  if (
+    args.keyword !== undefined &&
+    (typeof args.keyword !== "string" || !/^[A-Za-z0-9_. -]{1,100}$/u.test(args.keyword.trim()))
+  )
+    return errResult("invalid_keyword: 1-100 chars of letters, digits, underscore, dash, dot, space");
+  const parsed = parseMcpWatchTarget(args.target, args.kind, args.repo);
+  if (parsed === null || parsed === "invalid_kind")
+    return errResult(
+      parsed === "invalid_kind"
+        ? "invalid_target: kind must be issue, repo or tool"
+        : "invalid_target: cannot parse watch target",
+    );
+  const keyword = typeof args.keyword === "string" ? args.keyword : undefined;
+  try {
+    const item = addWatchItem(
+      ownerWatchDataDir(env),
+      keyword === undefined ? parsed : { ...parsed, keyword },
+    );
+    return okResult({
+      key: item.key,
+      kind: item.kind,
+      trust_level: "DATA_ONLY",
+      executable: false,
+    });
+  } catch (error) {
+    return errResult(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function handleWatchlistRemove(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  const parsed = parseMcpWatchTarget(args.target, args.kind, undefined);
+  if (parsed === null || parsed === "invalid_kind")
+    return errResult("invalid_target: cannot parse watch target");
+  try {
+    const removed = removeWatchItem(ownerWatchDataDir(env), parsed.key);
+    return okResult({ removed, key: parsed.key });
+  } catch (error) {
+    return errResult(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function handleWatchlistList(
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  const items = listWatchItems(ownerWatchDataDir(env)).map((item) => ({
+    key: item.key,
+    kind:
+      item.kind === "github_issue" ? "issue" : item.kind === "github_repo" ? "repo" : "tool",
+    ...(item.kind === "github_issue" && item.owner && item.repo
+      ? { repo_key: `repo:${item.owner}/${item.repo}` }
+      : {}),
+    ...(item.repo === undefined ? {} : { repo: item.repo }),
+    ...(item.slug === undefined ? {} : { slug: item.slug }),
+    ...(item.keyword === undefined ? {} : { keyword: item.keyword }),
+    added_at: item.addedAt,
+  }));
+  return okResult({ count: items.length, items });
+}
+
+async function handleWatchlistCheckNow(
+  env: Readonly<Record<string, string | undefined>>,
+  fetchImpl: typeof fetch,
+): Promise<McpToolResult> {
+  const result = await pollWatchlist(ownerWatchDataDir(env), { env, fetchImpl });
+  return okResult({
+    alerts: result.alerts,
+    changed: result.changed,
+    checked: result.checked,
+    errors: result.errors,
+    rate_limited: result.rateLimited,
+    trust_level: "DATA_ONLY",
+    executable: false,
+  });
+}
+
+async function handleBuildOwnerDigest(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+  fetchImpl: typeof fetch,
+): Promise<McpToolResult> {
+  // Validate block names before the first read or fetch.
+  let blocks: string[] | undefined;
+  if (args.blocks !== undefined) {
+    if (
+      !Array.isArray(args.blocks) ||
+      args.blocks.some(
+        (block) => typeof block !== "string" || !OWNER_DIGEST_BLOCKS.has(block),
+      )
+    )
+      return errResult(
+        "invalid blocks: unknown digest block; valid names are watchlist, posts, events, vacancies",
+      );
+    blocks = args.blocks as string[];
+  }
+  if (
+    args.include_watchlist_check !== undefined &&
+    typeof args.include_watchlist_check !== "boolean"
+  )
+    return errResult("invalid include_watchlist_check: expected a boolean");
+  const digest = await assembleOwnerMorningDigest({
+    dataDir: ownerWatchDataDir(env),
+    env,
+    secondBrainDir: (env.SECOND_BRAIN_DIR ?? "").trim() || undefined,
+    fetchImpl,
+    includeWatchlistCheck: args.include_watchlist_check === true,
+    ...(blocks === undefined ? {} : { blocks }),
+  });
+  return okResult({
+    send: digest.send,
+    html: digest.html,
+    trust_level: "DATA_ONLY",
+    executable: false,
+  });
+}
+
 export function createSuperbotDispatcher(
   deps: SuperbotToolsDeps = {},
 ): SuperbotDispatcher {
@@ -2021,16 +2314,32 @@ export function createSuperbotDispatcher(
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
         tools.push(...secondBrainTools(owner));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
+      if (owner) tools.push(...ownerWatchTools);
       return tools;
     },
 
     async callTool(name: string, rawArgs: unknown): Promise<McpToolResult> {
       const args = isRecord(rawArgs) ? rawArgs : {};
+      // Exact-owner watchlist/digest tools fail closed before the first byte of I/O —
+      // a missing scope is a denial, not an owner.
+      if (OWNER_WATCH_TOOLS.has(name) && env.IVA_SCOPE_ROLE !== "owner") {
+        return errResult("owner_only_tool");
+      }
       if (isDefinedNonOwnerRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
         return errResult("owner_only_tool");
       }
       try {
         switch (name) {
+          case "watchlist_add":
+            return handleWatchlistAdd(args, env);
+          case "watchlist_remove":
+            return handleWatchlistRemove(args, env);
+          case "watchlist_list":
+            return handleWatchlistList(env);
+          case "watchlist_check_now":
+            return await handleWatchlistCheckNow(env, fetchImpl);
+          case "build_owner_digest":
+            return await handleBuildOwnerDigest(args, env, fetchImpl);
           case FACTORY_PREPARE:
           case FACTORY_STATUS:
             return await handleFactory(name, rawArgs, { env, fetchImpl }, deps.fetchImpl);

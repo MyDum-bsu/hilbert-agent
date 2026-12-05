@@ -12,6 +12,8 @@
 // «нового нет»), 1 — ошибка (факт в jobs.json, агент видит открытый провал).
 import { join } from "node:path";
 import { dataDir } from "#lib/data-dir.ts";
+import { pollWatchlist } from "#lib/watchlist.ts";
+import { prepareOwnerDigest } from "./owner-digest.ts";
 import { isEmptyModelResponse, stepLimitNotice } from "#lib/model-response.ts";
 import { acquireFileLock, releaseFileLock } from "#lib/fs-atomic.ts";
 import { pluginTreeDigest } from "#lib/plugin-reader.ts";
@@ -123,9 +125,30 @@ export type TickDeps = {
   /** Одна часть в личный чат владельца; `source` — имя хода в журнале доставки. */
   readonly send: (
     part: string,
-    source: "watch" | "brief" | "insight",
+    source: "watch" | "brief" | "insight" | "watchlist" | "owner_digest",
     options?: Pick<TelegramSendOptions, "beforeAttempt" | "onAcknowledged">,
   ) => Promise<{ ok: boolean; error: string; messageIds?: readonly number[] }>;
+  /**
+   * Детерминированный опрос watchlist владельца: без модели и wake-бюджета, на каждом тике
+   * независимо от мастер-тумблера. Каждый alert уходит через send с источником watchlist.
+   */
+  readonly watchlistPoll?: () => Promise<{
+    readonly alerts: readonly { readonly html: string }[];
+  }>;
+  /**
+   * Утренний дайджест владельца: проверка слота и сборка без модели. При due+send+html
+   * сообщение идёт с источником owner_digest, а markDelivered зовётся только после
+   * подтверждённой отправки.
+   */
+  readonly ownerDigest?: (input: {
+    readonly now: number;
+    readonly config: ProactiveConfig;
+  }) => Promise<{
+    readonly due: boolean;
+    readonly send: boolean;
+    readonly html?: string;
+    readonly markDelivered?: () => void | Promise<void>;
+  }>;
   readonly translate: () => Promise<Translate>;
   /** Отметка дросселя Alert для сбоя, доставленного владельцу (T3); false — не записалась. */
   readonly recordAlert?: (key: string, essence: string) => boolean;
@@ -1169,6 +1192,57 @@ async function startTick(
   }
 }
 
+/**
+ * Watchlist-алерты и утренний дайджест владельца: опрос и сборка идут без модели, каждая
+ * часть — только через deps.send со своим источником. Отказ доставки watchlist-алерта или
+ * дайджеста и брошенная проверка цели дайджеста — провал прогона без отправки; markDelivered
+ * зовётся лишь после подтверждённой отправки.
+ */
+async function deterministicAutomations(
+  deps: TickDeps,
+  now: number,
+  config: ProactiveConfig,
+  log: (line: string) => void,
+): Promise<number> {
+  let failed = false;
+  if (deps.watchlistPoll !== undefined) {
+    try {
+      const result = await deps.watchlistPoll();
+      for (const alert of result.alerts) {
+        const ack = await deps.send(alert.html, "watchlist").catch(
+          (error: unknown) => ({ ok: false, error: message(error) }),
+        );
+        if (!ack.ok) {
+          log(`proactive: a watchlist alert was not delivered: ${ack.error}`);
+          failed = true;
+        }
+      }
+    } catch (error) {
+      log(`proactive: watchlist poll failed: ${message(error)}`);
+      failed = true;
+    }
+  }
+  if (deps.ownerDigest !== undefined) {
+    try {
+      const digest = await deps.ownerDigest({ now, config });
+      if (digest.due && digest.send && digest.html) {
+        const ack = await deps.send(digest.html, "owner_digest").catch(
+          (error: unknown) => ({ ok: false, error: message(error) }),
+        );
+        if (ack.ok) await digest.markDelivered?.();
+        else {
+          log(`proactive: the owner digest was not delivered: ${ack.error}`);
+          failed = true;
+        }
+      }
+    } catch (error) {
+      log(`proactive: owner digest failed: ${message(error)}`);
+      failed = true;
+    }
+  }
+  return failed ? 1 : 0;
+}
+
 async function tick(
   now: number,
   deps: TickDeps,
@@ -1183,6 +1257,9 @@ async function tick(
   const run = { state, stored, clock };
   const config = await ceiled(deps, deps.config(), run, log, reached);
   let failed = closed.failed;
+  // Детерминированные автоматизации владельца идут на каждом тике, независимо от
+  // мастер-тумблера proactive, и никогда не будят модель и не тратят wake-бюджеты.
+  if ((await deterministicAutomations(deps, now, config, log)) !== 0) failed = true;
   const slot = briefSlot(config, state, clock);
   if (slot !== null) {
     const result = await brief(
@@ -1613,6 +1690,15 @@ export async function main(
           0,
           12,
         ),
+      // Детерминированные автоматизации владельца: опрос watchlist и слот утреннего
+      // дайджеста тем же dataDir/env и личным чатом владельца, без ходов модели.
+      watchlistPoll: () => pollWatchlist(dir, { env, now }),
+      ownerDigest: prepareOwnerDigest({
+        dataDir: dir,
+        env,
+        chatId: chat,
+        userId: chat,
+      }),
       ...overrides,
     });
   } finally {

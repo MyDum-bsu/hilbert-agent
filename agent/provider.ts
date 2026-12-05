@@ -1080,6 +1080,15 @@ const SUPERBOT_FORWARDED_NONSECRET_ENV = [
   "SECOND_BRAIN_HOST",
   "SECOND_BRAIN_BIN",
   "SECOND_BRAIN_REMOTE_BIN",
+  // Owner-only watchlist/digest wiring in the private owner config: non-secret config
+  // only. GITHUB_TOKEN itself is never forwarded; the child reads the token file path.
+  "GITHUB_API_BASE_URL",
+  "GITHUB_TOKEN_FILE",
+  "OWNER_DIGEST_ENABLED",
+  "SECOND_BRAIN_DIR",
+  "SECOND_BRAIN_PROXY_URL",
+  "SECOND_BRAIN_PROXY_TOKEN_FILE",
+  "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
 ] as const;
 
 const HILBERT_RELEASE = "/opt/hilbert-bot";

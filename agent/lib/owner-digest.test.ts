@@ -518,3 +518,26 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
   assert.match(result.html, /proxy eval post/u);
   assert.match(result.html, /Beta Vision/u);
 });
+
+test("event query links remain valid Telegram HTML through the Markdown wire conversion", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { dataDir, brainDir } = scratch(t);
+  writeBrainFixture(brainDir);
+  writeFileSync(
+    join(brainDir, "radars", "contests-and-opportunities.md"),
+    "- Minsk offline AI meetup — 2026-10-20 — https://events.example/minsk-ai?a=1&b=2\n",
+  );
+  const result = await assemble(mod, dataDir, brainDir);
+  assert.match(
+    result.html,
+    /href="https:\/\/events\.example\/minsk-ai\?a=1&amp;b=2"/u,
+    "ampersands in href attributes must be valid escaped Telegram HTML",
+  );
+  const convert = (mod as unknown as Record<string, unknown>).ownerDigestHtmlToMarkdown;
+  assert.equal(typeof convert, "function");
+  const { toTelegramHtmlChunks } = await import("#lib/telegram-format.ts");
+  const rendered = toTelegramHtmlChunks(
+    (convert as (html: string) => string)(result.html),
+  ).join("\n");
+  assert.match(rendered, /href="https:\/\/events\.example\/minsk-ai\?a=1&amp;b=2"/u);
+});

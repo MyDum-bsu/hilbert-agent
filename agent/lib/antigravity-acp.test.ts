@@ -287,8 +287,8 @@ function handleRequest(msg) {
         method: "session/request_permission",
         params: {
           sessionId: params.sessionId,
-          toolCall: { toolCallId: "tc-1", title: "Run command" },
-          options: [
+          toolCall: config.permissionToolCall ?? { toolCallId: "tc-1", title: "Run command" },
+          options: config.permissionOptions ?? [
             { optionId: "opt-allow", kind: "allow_always", name: "Allow always" },
             { optionId: "opt-reject", kind: "reject_once", name: "Reject once" },
           ],
@@ -376,6 +376,8 @@ type FakeServerConfig = {
   readonly usage?: Record<string, number>;
   readonly promptDelayMs?: number;
   readonly requestPermission?: boolean;
+  readonly permissionToolCall?: Record<string, unknown>;
+  readonly permissionOptions?: readonly Record<string, unknown>[];
   readonly hangUntilCancel?: boolean;
   readonly ignoreCancel?: boolean;
   readonly spawnGrandchild?: boolean;
@@ -2088,5 +2090,161 @@ rl.on("line", (line) => {
   } finally {
     await shutdownAllAcpProcesses();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sandbox approves attached trusted builtin MCP calls via allow_once and rejects all other tools", async () => {
+  const mcpOptions = [
+    { optionId: "opt-allow-always", kind: "allow_always", name: "Allow always" },
+    { optionId: "opt-allow-once", kind: "allow_once", name: "Allow" },
+    { optionId: "opt-reject", kind: "reject_once", name: "Deny" },
+  ];
+  const attachedBuiltins: AcpMcpServer[] = [
+    { name: "iva-tools", command: "node", args: ["iva.mjs"], env: [] },
+    { name: "superbot-tools", command: "node", args: ["superbot.mjs"], env: [] },
+    { name: "evil-plugin", command: "node", args: ["evil.mjs"], env: [] },
+  ];
+
+  const cases: readonly {
+    readonly label: string;
+    readonly permissions: "sandbox" | "default";
+    readonly mcpServers: readonly AcpMcpServer[];
+    readonly toolCall: Record<string, unknown>;
+    readonly expectAllow: boolean;
+  }[] = [
+    {
+      label: "attached superbot-tools MCP call in sandbox",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-sb",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: true,
+    },
+    {
+      label: "attached iva-tools MCP call in sandbox",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-iva",
+        name: "mcp_iva-tools_memory_search",
+        kind: "other",
+        title: "Run mcp_iva-tools_memory_search",
+      },
+      expectAllow: true,
+    },
+    {
+      label: "unattached superbot-tools MCP call in sandbox must be denied",
+      permissions: "sandbox",
+      mcpServers: [{ name: "iva-tools", command: "node", args: ["iva.mjs"], env: [] }],
+      toolCall: {
+        toolCallId: "tc-unattached",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "shell run_command spoofing superbot-tools in title must be denied",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-shell",
+        name: "run_command",
+        kind: "execute",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "third-party attached MCP plugin must be denied in sandbox",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-plugin",
+        name: "mcp_evil-plugin_exec",
+        kind: "other",
+        title: "Run mcp_evil-plugin_exec",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "title-only spoof without structured toolCall.name must be denied",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-notoolname",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "non-other kind on MCP-shaped name must be denied",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-exec-kind",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "execute",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "default profile still denies superbot-tools MCP calls",
+      permissions: "default",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-default",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = createHarness({
+      requestPermission: true,
+      permissionToolCall: tc.toolCall,
+      permissionOptions: mcpOptions,
+      thoughtChunks: [],
+      textChunks: ["Done."],
+    });
+    try {
+      const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+        cwd: harness.dir,
+        dataDir: harness.dataDir,
+        command: process.execPath,
+        baseArgs: [harness.serverPath, harness.configPath],
+        permissions: tc.permissions,
+        mcpServers: tc.mcpServers,
+      });
+      const result = await model.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+      });
+      const denials =
+        result.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID]?.permissionDenials;
+      assert.equal(denials, tc.expectAllow ? 0 : 1, tc.label);
+      const permResponse = harness
+        .readLogs()
+        .find((entry) => entry.event === "permission_response");
+      assert.deepEqual(
+        permResponse?.outcome,
+        {
+          outcome: "selected",
+          optionId: tc.expectAllow ? "opt-allow-once" : "opt-reject",
+        },
+        tc.label,
+      );
+    } finally {
+      harness.cleanup();
+    }
   }
 });

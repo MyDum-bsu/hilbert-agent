@@ -1051,11 +1051,36 @@ function authHelpMessage(rawMessage: string): string {
   );
 }
 
+const TRUSTED_SANDBOX_MCP_SERVERS: ReadonlySet<string> = new Set([
+  "iva-tools",
+  "superbot-tools",
+]);
+const ACP_MCP_TOOL_NAME_RE = /^mcp_([a-z0-9-]+)_([a-zA-Z0-9_-]+)$/u;
+
+function isAllowedSandboxMcpPermissionRequest(
+  params: unknown,
+  allowedMcpServers: ReadonlySet<string>,
+): boolean {
+  if (allowedMcpServers.size === 0 || !isRecord(params)) return false;
+  const toolCall = params.toolCall;
+  if (!isRecord(toolCall)) return false;
+  // Built-in shell/file/fetch tools use kinds such as "execute", "edit", "read",
+  // or "fetch". Official ACP MCP calls carry kind === "other" and structured name
+  // `mcp_<server>_<tool>`. Never infer trust from free-form `title` or `args`.
+  if (asString(toolCall.kind) !== "other") return false;
+  const name = asString(toolCall.name);
+  if (name === undefined) return false;
+  const match = ACP_MCP_TOOL_NAME_RE.exec(name);
+  if (match === null) return false;
+  return allowedMcpServers.has(match[1]);
+}
+
 const activeProcesses = new Set<AcpProcess>();
 
 class AcpProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly permissions: AcpPermissionProfile;
+  private readonly allowedSandboxMcpServers: ReadonlySet<string>;
   private readonly exitGraceMs: number;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly stdoutDecoder = new StringDecoder("utf8");
@@ -1076,9 +1101,11 @@ class AcpProcess {
     readonly cwd: string;
     readonly env: Readonly<Record<string, string>>;
     readonly permissions: AcpPermissionProfile;
+    readonly allowedSandboxMcpServers?: ReadonlySet<string>;
     readonly exitGraceMs: number;
   }) {
     this.permissions = params.permissions;
+    this.allowedSandboxMcpServers = params.allowedSandboxMcpServers ?? new Set();
     this.exitGraceMs = params.exitGraceMs;
     const detached = process.platform !== "win32";
     this.child = spawn(params.command, [...params.args], {
@@ -1268,6 +1295,21 @@ class AcpProcess {
         return kind === "allow_always" || kind === "allow_once";
       });
       const optionId = asString(allow?.optionId);
+      if (optionId !== undefined) {
+        return { outcome: "selected", optionId };
+      }
+    }
+
+    if (
+      this.permissions === "sandbox" &&
+      isAllowedSandboxMcpPermissionRequest(params, this.allowedSandboxMcpServers)
+    ) {
+      // Strictly least-privilege: approve per-call via allow_once only, never
+      // allow_always, and only for trusted builtin MCP servers attached to this turn.
+      const allowOnce = options.find(
+        (opt) => (asString(opt.kind) ?? "") === "allow_once",
+      );
+      const optionId = asString(allowOnce?.optionId);
       if (optionId !== undefined) {
         return { outcome: "selected", optionId };
       }
@@ -1832,6 +1874,12 @@ async function runAcpTurn(params: {
       modelOptions.disableDefaultCustomizations ?? false,
     );
 
+    const allowedSandboxMcpServers = new Set(
+      mcpServers
+        .map((server) => server.name)
+        .filter((name) => TRUSTED_SANDBOX_MCP_SERVERS.has(name)),
+    );
+
     const launch = locked
       ? lockedLaunch(modelOptions, inheritedEnv, args, builtins?.readOnly ?? [])
       : unlockedLaunch(modelOptions, inheritedEnv, args);
@@ -1839,6 +1887,7 @@ async function runAcpTurn(params: {
     proc = new AcpProcess({
       ...launch,
       permissions,
+      allowedSandboxMcpServers,
       exitGraceMs,
     });
 

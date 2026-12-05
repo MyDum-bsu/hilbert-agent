@@ -452,7 +452,7 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
       }));
     }
     return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
-  }) as typeof fetch;
+  });
   const result = await mod.assembleOwnerMorningDigest({
     dataDir,
     env: envFor(brainDir, {
@@ -497,7 +497,7 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
             : "";
     if (url.pathname === "/query") return Promise.resolve(Response.json({ ok: true, data: "" }));
     return Promise.resolve(Response.json({ ok: true, content }));
-  }) as typeof fetch;
+  });
   const result = await mod.assembleOwnerMorningDigest({
     dataDir,
     env: envFor(brainDir, {

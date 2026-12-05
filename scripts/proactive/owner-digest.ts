@@ -20,6 +20,7 @@ import { readSettingsState } from "#lib/settings.ts";
 import {
   assertOwnerDigestTarget,
   assembleOwnerMorningDigest,
+  ownerDigestHtmlToMarkdown,
 } from "#lib/owner-digest.ts";
 import { ownerChat } from "../../packages/notification-chat/index.ts";
 import { sendTelegramHtml } from "../lib/telegram-send.ts";
@@ -166,7 +167,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     console.log("owner-digest: every block is empty, nothing sent");
     return 0;
   }
-  const ack = await sendTelegramHtml(token, chat, result.html, {
+  const ack = await sendTelegramHtml(token, chat, ownerDigestHtmlToMarkdown(result.html), {
     retryTransient: true,
     rich: true,
     trace: { source: "owner_digest" },

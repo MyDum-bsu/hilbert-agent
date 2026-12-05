@@ -141,6 +141,54 @@ function escapeHtml(text: string): string {
 
 const SAFE_HTTPS_URL = /^https:\/\/[^\s<>"'\\]{1,300}$/u;
 
+// ── Telegram wire form ───────────────────────────────────────────────────────
+
+function decodeGeneratedHtmlEntities(text: string): string {
+  return text
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&amp;", "&");
+}
+
+/** Escape every Markdown control character the Telegram converter treats specially. */
+function escapeTelegramMarkdown(text: string): string {
+  return decodeGeneratedHtmlEntities(text).replace(/([\\`*_[\]()#|~$&])/gu, "\\$1");
+}
+
+function markdownLinkTarget(url: string): string {
+  return decodeGeneratedHtmlEntities(url).replaceAll("(", "%28").replaceAll(")", "%29");
+}
+
+const GENERATED_HTML_TAG =
+  /<a href="(https:\/\/[^\s<>"'\\]{1,300})">([^<]*)<\/a>|<b>([^<]*)<\/b>|<blockquote expandable>|<\/blockquote>/gu;
+
+/**
+ * Converts this module's tightly constrained, already sanitized Telegram HTML into
+ * the Markdown dialect expected by sendTelegramHtml/Outbox. The outbound converter
+ * deliberately escapes pre-rendered HTML; sending this Markdown form is what makes
+ * bold headings, strict https links and expandable blockquotes arrive as real
+ * Telegram entities. Untrusted text is escaped as Markdown before it is inserted.
+ */
+export function ownerDigestHtmlToMarkdown(html: string): string {
+  let markdown = "";
+  let position = 0;
+  for (const match of html.matchAll(GENERATED_HTML_TAG)) {
+    const index = match.index ?? 0;
+    markdown += escapeTelegramMarkdown(html.slice(position, index));
+    const [token, url, linkLabel, boldText] = match;
+    if (typeof url === "string") {
+      const label = escapeTelegramMarkdown(linkLabel ?? "");
+      markdown += `[${label}](${markdownLinkTarget(url)})`;
+    } else if (typeof boldText === "string") {
+      markdown += `**${escapeTelegramMarkdown(boldText)}**`;
+    } else if (token === "<blockquote expandable>") markdown += "<details>\n";
+    else markdown += "\n</details>";
+    position = index + token.length;
+  }
+  return markdown + escapeTelegramMarkdown(html.slice(position));
+}
+
 // ── Minsk events ─────────────────────────────────────────────────────────────
 
 const MINSK_LOCATION = /minsk|belarus|минск|беларус/iu;
@@ -694,14 +742,15 @@ async function postsBlock(deps: OwnerDigestDeps): Promise<string[]> {
     ].join("\n");
   }
   let posts = extractCuratedPosts(markdown, secrets);
-  if (posts.length === 0 && (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "" && deps.fetchImpl) {
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  if (posts.length === 0 && (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "") {
     const remote = [
-      await fetchOwnerProxyRadar(env, deps.fetchImpl, "/radar/repos"),
-      await fetchOwnerProxyRadar(env, deps.fetchImpl, "/radar/projects"),
-      await fetchOwnerProxyRadar(env, deps.fetchImpl, "/radar/moc"),
+      await fetchOwnerProxyRadar(env, fetchImpl, "/radar/repos"),
+      await fetchOwnerProxyRadar(env, fetchImpl, "/radar/projects"),
+      await fetchOwnerProxyRadar(env, fetchImpl, "/radar/moc"),
       await fetchOwnerProxyQuery(
         env,
-        deps.fetchImpl,
+        fetchImpl,
         "curated AI posts: notable recent AI/ML tool, model and repository posts with " +
           "direct t.me links, short summaries, hot comments and practical takeaways",
       ),
@@ -764,14 +813,14 @@ async function eventsBlock(deps: OwnerDigestDeps): Promise<string[]> {
   );
   if (
     minsk.length + hot.length === 0 &&
-    (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "" &&
-    deps.fetchImpl
+    (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== ""
   ) {
+    const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
     const remote = [
-      await fetchOwnerProxyRadar(env, deps.fetchImpl, "/radar/contests"),
+      await fetchOwnerProxyRadar(env, fetchImpl, "/radar/contests"),
       await fetchOwnerProxyQuery(
         env,
-        deps.fetchImpl,
+        fetchImpl,
         "offline tech and AI meetups, hackathons and contests in Minsk and Belarus, " +
           "with dates, deadlines and links",
       ),
@@ -835,10 +884,13 @@ async function vacanciesBlock(deps: OwnerDigestDeps): Promise<string[]> {
     parseVacancySnapshot(markdown).companies.length === 0 &&
     parseVacancySnapshot(markdown).roles.length === 0 &&
     Object.keys(parseVacancySnapshot(markdown).skills).length === 0 &&
-    (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "" &&
-    deps.fetchImpl
+    (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== ""
   ) {
-    markdown = await fetchOwnerProxyRadar(env, deps.fetchImpl, "/radar/vacancies");
+    markdown = await fetchOwnerProxyRadar(
+      env,
+      deps.fetchImpl ?? globalThis.fetch,
+      "/radar/vacancies",
+    );
   }
   const cleaned = markdown
     .split("\n")

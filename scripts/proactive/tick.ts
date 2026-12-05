@@ -13,6 +13,7 @@
 import { join } from "node:path";
 import { dataDir } from "#lib/data-dir.ts";
 import { pollWatchlist } from "#lib/watchlist.ts";
+import { ownerDigestHtmlToMarkdown } from "#lib/owner-digest.ts";
 import { prepareOwnerDigest } from "./owner-digest.ts";
 import { isEmptyModelResponse, stepLimitNotice } from "#lib/model-response.ts";
 import { acquireFileLock, releaseFileLock } from "#lib/fs-atomic.ts";
@@ -1193,6 +1194,21 @@ async function startTick(
 }
 
 /**
+ * Wire text for the deterministic owner automations. Their assembly contract is
+ * sanitized Telegram HTML for MCP/UI callers, while sendTelegramHtml consumes
+ * Markdown; converting here keeps bold headings, strict links and expandable
+ * blockquotes as real Telegram entities instead of escaped tag text.
+ */
+export function proactiveDeliveryText(
+  part: string,
+  source: "watch" | "brief" | "insight" | "watchlist" | "owner_digest",
+): string {
+  return source === "watchlist" || source === "owner_digest"
+    ? ownerDigestHtmlToMarkdown(part)
+    : part;
+}
+
+/**
  * Watchlist-алерты и утренний дайджест владельца: опрос и сборка идут без модели, каждая
  * часть — только через deps.send со своим источником. Отказ доставки watchlist-алерта или
  * дайджеста и брошенная проверка цели дайджеста — провал прогона без отправки; markDelivered
@@ -1665,7 +1681,7 @@ export async function main(
         runReminderTurn(prompt, reminderClientOptions(env, kind), { signal }),
       signal: runDeadline(env[JOB_STOP_AT_ENV]),
       send: (part, source, options) =>
-        sendTelegramHtml(token, chat, part, {
+        sendTelegramHtml(token, chat, proactiveDeliveryText(part, source), {
           ...options,
           retryTransient: true,
           rich: true,

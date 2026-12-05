@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -43,6 +44,7 @@ const {
   attachImagesMiddleware,
   attachVaultImages,
   codexFetch,
+  effortRouterMiddleware,
   MODEL_FIRST_CHUNK_TIMEOUT_MS,
   modelFirstChunkDeadlineMiddleware,
   reasoningReplayMiddleware,
@@ -2346,4 +2348,174 @@ await test("codex: generateText с молчащим потоком обрыва�
   await waitForImmediate();
   await rejected;
   assert.equal(providerSignal?.aborted, true);
+});
+
+// --- 3-tier effort routing: fast model selection and group surface forwarding ---------------
+void test("effortRouterMiddleware writes the routed fast model and primary fallback metadata", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-effort-middleware-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsFile = join(dir, "settings.json");
+  const dummyModel = new MockLanguageModelV4();
+  const transform = async (
+    text: string,
+    env: Record<string, string | undefined> = {},
+  ) => {
+    const middleware = effortRouterMiddleware({
+      enabled: true,
+      settingsFile,
+      fallbackEffort: "medium",
+      primaryModel: "gemini-4-neon",
+      env,
+    });
+    const transformed = await middleware.transformParams?.({
+      type: "generate",
+      params: { prompt: [userText(text)] },
+      model: dummyModel,
+    });
+    assert.ok(transformed);
+    return transformed.providerOptions?.antigravity as Record<string, unknown>;
+  };
+
+  assert.deepEqual(await transform("привет"), {
+    thinkingEffort: "low",
+    model: "gemini-4-hydrogen",
+    primaryModel: "gemini-4-neon",
+    fallbackModel: "gemini-4-neon",
+    effortTier: "fast",
+    effortReason: "greeting-or-ack",
+    isFastModel: true,
+  });
+  assert.equal(
+    (await transform("привет", { ANTIGRAVITY_FAST_MODEL: "gemini-4-hydrogen-fast" })).model,
+    "gemini-4-hydrogen-fast",
+  );
+  assert.equal(
+    (await transform("привет", { ANTIGRAVITY_FAST_MODEL: "off" })).model,
+    "gemini-4-neon",
+  );
+  assert.equal(
+    (await transform("Собери короткий дайджест по моим задачам и обзору дня")).model,
+    "gemini-4-neon",
+  );
+  assert.equal(
+    (await transform("Докажи верхнюю оценку для ARO 1-closure envelope")).model,
+    "gemini-4-neon",
+  );
+
+  writeFileSync(settingsFile, JSON.stringify({ thinkingEffort: "low" }));
+  const pinned = await transform("привет");
+  assert.equal(pinned.thinkingEffort, "low");
+  assert.equal(pinned.model, "gemini-4-neon");
+  assert.equal(pinned.isFastModel, false);
+});
+
+void test("effortRouterMiddleware leaves json-mode and disabled calls untouched", () => {
+  const middleware = effortRouterMiddleware({
+    enabled: false,
+    primaryModel: "gemini-4-neon",
+  });
+  const params = { prompt: [userText("привет")] };
+  return middleware
+    .transformParams?.({
+      type: "generate",
+      params,
+      model: new MockLanguageModelV4(),
+    })
+    .then((transformed) => assert.equal(transformed, params));
+});
+
+void test("makeTextModel forwards group scope into live effort routing", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-antigravity-group-route-"));
+  const ownerVault = join(dir, "vault");
+  const scopeId = "group--1001";
+  const groupVault = join(dir, "scopes", scopeId);
+  const logFile = join(dir, "acp-events.jsonl");
+  const fakeAgy = join(dir, "fake-agy.mjs");
+  mkdirSync(ownerVault, { recursive: true });
+  mkdirSync(groupVault, { recursive: true });
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const logPath = ${JSON.stringify(logFile)};
+let nextSession = 1;
+const log = (event) => appendFileSync(logPath, JSON.stringify(event) + "\\n");
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") reply(msg.id, { protocolVersion: 1 });
+  else if (msg.method === "session/new") {
+    const sessionId = "acp-group-" + (nextSession++);
+    log({ method: "session/new", sessionId });
+    reply(msg.id, { sessionId });
+  } else if (msg.method === "session/resume") {
+    log({ method: "session/resume", sessionId: msg.params.sessionId });
+    reply(msg.id, { sessionId: msg.params.sessionId });
+  } else if (msg.method === "session/set_config_option") {
+    log({ method: "set_config", configId: msg.params.configId, value: msg.params.value });
+    reply(msg.id, { configOptions: [{ id: "thought_level", options: [{ value: "low" }, { value: "medium" }] }] });
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+    }) + "\\n");
+    reply(msg.id, { stopReason: "end_turn" });
+  } else if (msg.method === "session/close") reply(msg.id, {});
+}
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const savedEnv = {
+    ANTIGRAVITY_COMMAND: process.env.ANTIGRAVITY_COMMAND,
+    ASSISTANT_VAULT_DIR: process.env.ASSISTANT_VAULT_DIR,
+  };
+  process.env.ANTIGRAVITY_COMMAND = fakeAgy;
+  process.env.ASSISTANT_VAULT_DIR = ownerVault;
+  t.after(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const antigravity = await loadProviderAs("antigravity");
+  const { deliveryStamp } = await import("./lib/scoped-prompt.ts");
+  const text = "we are hanging out in this chat";
+  const model = antigravity.makeTextModel({
+    model: "gemini-4-neon",
+    sessionId: "eve-group-route-test",
+    autoEffortRouter: true,
+    chatModelSeesImages: blindToImages,
+    chatId: "-1001",
+    threadId: "77",
+    scope: {
+      role: "group",
+      id: scopeId,
+      vault: groupVault,
+      deliveryStamp: deliveryStamp([text], scopeId),
+    },
+  });
+
+  await generateText({ model, prompt: text, maxRetries: 0 });
+  const events = readFileSync(logFile, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const thought = events.find(
+    (event) => event.method === "set_config" && event.configId === "thought_level",
+  );
+  const routed = events.find(
+    (event) => event.method === "set_config" && event.configId === "model",
+  );
+  assert.equal(
+    thought?.value,
+    "low",
+    "group surface must use group-casual-banter routing rather than DM default-balanced",
+  );
+  assert.equal(routed?.value, "gemini-4-hydrogen");
 });

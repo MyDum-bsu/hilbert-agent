@@ -714,3 +714,134 @@ for await (const line of rl) {
     { sid: "acp-sess-1", value: "xhigh" },
   ]);
 });
+
+type FastRouterTestApi = {
+  readonly DEFAULT_FAST_ANTIGRAVITY_MODEL?: string;
+  readonly resolveFastAntigravityModel?: (
+    env?: Readonly<Record<string, string | undefined>>,
+  ) => string;
+  readonly selectRoutedAntigravityModel?: (params: {
+    readonly primaryModel: string;
+    readonly decision: ReturnType<typeof routeEffort>;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  }) => {
+    readonly model: string;
+    readonly primaryModel: string;
+    readonly fallbackModel: string;
+    readonly isFastModel: boolean;
+    readonly effort: EffortLevel;
+    readonly tier: EffortTier;
+    readonly reason: string;
+  };
+};
+
+async function fastRouterApi(): Promise<FastRouterTestApi> {
+  return (await import("./effort-router.ts")) as FastRouterTestApi;
+}
+
+test("fast antigravity model resolution defaults to hydrogen, honors overrides, and can be disabled", async () => {
+  const router = await fastRouterApi();
+  assert.equal(router.DEFAULT_FAST_ANTIGRAVITY_MODEL, "gemini-4-hydrogen");
+  assert.ok(
+    router.resolveFastAntigravityModel,
+    "resolveFastAntigravityModel export missing",
+  );
+  const resolveFast = router.resolveFastAntigravityModel;
+
+  assert.equal(resolveFast({}), "gemini-4-hydrogen");
+  assert.equal(
+    resolveFast({ ANTIGRAVITY_FAST_MODEL: "   " }),
+    "gemini-4-hydrogen",
+  );
+  assert.equal(
+    resolveFast({ ANTIGRAVITY_FAST_MODEL: " gemini-4-hydrogen-fast " }),
+    "gemini-4-hydrogen-fast",
+  );
+  for (const disabled of ["off", "NONE", " Disabled "]) {
+    assert.equal(
+      resolveFast({ ANTIGRAVITY_FAST_MODEL: disabled }),
+      "",
+      disabled,
+    );
+  }
+  for (const invalid of ["bad model", "bad\nmodel", "bad\u0007model"]) {
+    assert.equal(
+      resolveFast({ ANTIGRAVITY_FAST_MODEL: invalid }),
+      "",
+      invalid,
+    );
+  }
+});
+
+test("selectRoutedAntigravityModel sends only automatic low-effort turns to the fast model", async () => {
+  const router = await fastRouterApi();
+  assert.ok(
+    router.selectRoutedAntigravityModel,
+    "selectRoutedAntigravityModel export missing",
+  );
+  const select = router.selectRoutedAntigravityModel;
+  const primaryModel = "gemini-4-neon";
+
+  const low = routeEffort("привет");
+  assert.equal(low.effort, "low");
+  assert.equal(low.override, true);
+  assert.deepEqual(select({ primaryModel, decision: low }), {
+    model: "gemini-4-hydrogen",
+    primaryModel,
+    fallbackModel: primaryModel,
+    isFastModel: true,
+    effort: "low",
+    tier: "fast",
+    reason: low.reason,
+  });
+
+  assert.deepEqual(
+    select({
+      primaryModel,
+      decision: low,
+      env: { ANTIGRAVITY_FAST_MODEL: "gemini-4-hydrogen-fast" },
+    }).model,
+    "gemini-4-hydrogen-fast",
+  );
+  assert.equal(
+    select({
+      primaryModel,
+      decision: low,
+      env: { ANTIGRAVITY_FAST_MODEL: "off" },
+    }).model,
+    primaryModel,
+  );
+  assert.equal(
+    select({
+      primaryModel,
+      decision: low,
+      env: { ANTIGRAVITY_FAST_MODEL: primaryModel },
+    }).isFastModel,
+    false,
+  );
+
+  const pinnedLow: ReturnType<typeof routeEffort> = {
+    effort: "low",
+    tier: "fast",
+    reason: "explicit-pin",
+    override: false,
+  };
+  assert.equal(
+    select({ primaryModel, decision: pinnedLow }).model,
+    primaryModel,
+    "an explicit /think low pin must stay on the primary model",
+  );
+
+  for (const effort of ["medium", "high", "xhigh"] as const) {
+    const decision: ReturnType<typeof routeEffort> = {
+      effort,
+      tier: effort === "medium" ? "balanced" : "deep",
+      reason: `${effort}-fixture`,
+      override: true,
+    };
+    const routed = select({ primaryModel, decision });
+    assert.equal(routed.model, primaryModel, effort);
+    assert.equal(routed.isFastModel, false, effort);
+    assert.equal(routed.fallbackModel, primaryModel, effort);
+  }
+});

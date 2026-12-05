@@ -5,7 +5,12 @@ import {
   transitionHandoff,
   type Handoff,
 } from "#lib/factory-handoff.ts";
-import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
+import {
+  allowedTelegramUsers,
+  isGroupChatType,
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "#lib/telegram-allowlist.ts";
 import { redactTelegramBody } from "../lib/notice.ts";
 
 // Keep each model-authored field on its own labeled line. In particular,
@@ -26,13 +31,16 @@ export async function sendFactoryHandoffPreview(
     fetchImpl?: typeof fetch;
   },
 ): Promise<void> {
+  const pinnedDm = /^[1-9]\d*$/u.test(ownerChatId) && env.IVA_USER_ID === ownerChatId;
+  const ownerFactoryGroup = env.IVA_OWNER_FACTORY_GROUP === "1" &&
+    ownerChatId === ownerFactoryGroupId(env);
   if (
     env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
     !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
-    !/^[1-9]\d*$/u.test(ownerChatId) || env.IVA_CHAT_ID !== ownerChatId ||
-    env.IVA_USER_ID !== ownerChatId || !allowedTelegramUsers(env).has(ownerChatId)
+    env.IVA_CHAT_ID !== ownerChatId || (!pinnedDm && !ownerFactoryGroup) ||
+    !isOwnerUserId(env.IVA_USER_ID, env, allowedTelegramUsers(env))
   )
-    throw new Error("Pinned owner DM required");
+    throw new Error("Pinned owner chat required");
   const botToken = env.TELEGRAM_BOT_TOKEN ?? "";
   const bot = /^([1-9]\d*):[\w-]+$/u.exec(botToken);
   if (!bot || (env.IVA_BOT_ID !== undefined && env.IVA_BOT_ID !== bot[1]))
@@ -68,14 +76,15 @@ export async function sendFactoryHandoffPreview(
       ok?: boolean; result?: { message_id?: number; chat?: { id?: number; type?: string } };
     };
     const { message_id: id, chat } = result.result ?? {};
+    const receiptChatType = ownerFactoryGroup ? isGroupChatType(chat?.type) : chat?.type === "private";
     if (
       result.ok !== true || id === undefined || !Number.isSafeInteger(id) || id <= 0 ||
-      chat?.type !== "private" || !Number.isSafeInteger(chat.id) || String(chat.id) !== ownerChatId
+      !receiptChatType || !Number.isSafeInteger(chat?.id) || String(chat?.id) !== ownerChatId
     ) throw new Error("Invalid preview receipt");
     await bindHandoffPreview(dataDir, token, ownerChatId, id);
   } catch {
     // Never reflect Telegram errors/URLs. An unbound card is not authority.
-    throw new Error("Could not verify handoff preview delivery and binding; check the owner DM.");
+    throw new Error("Could not verify handoff preview delivery and binding; check the owner chat.");
   }
 }
 

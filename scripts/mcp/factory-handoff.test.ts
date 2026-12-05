@@ -308,6 +308,7 @@ void test("a verified owner factory-group turn forwards only the stamped group a
     ASSISTANT_DATA_DIR: f.data,
     ...f.config,
     IVA_ENV_FILE: f.envFile,
+    TELEGRAM_ALLOWED_USER_IDS: owner,
     OWNER_FACTORY_GROUP_ID: chat,
   }, turn);
   const spec = specs.find(s => s.name === "superbot-tools");
@@ -338,7 +339,7 @@ void test("a verified owner factory-group turn forwards only the stamped group a
   assert.match(sent[0].text, /SHA-256: [0-9a-f]{64}/u);
 });
 
-void test("installation env files cannot mint the owner factory-group turn pin", async t => {
+void test("installation env files cannot mint the owner factory-group turn pin", t => {
   const f = fixture(t);
   const target: NodeJS.ProcessEnv = {};
   writeFileSync(f.envFile, "IVA_OWNER_FACTORY_GROUP=1\nOWNER_FACTORY_GROUP_ID=-100900\n");

@@ -1,5 +1,10 @@
 import { resolveScopeVaultDir } from "./access-registry.ts";
-import { allowedTelegramUsers, isGroupChatType } from "./telegram-allowlist.ts";
+import {
+  allowedTelegramUsers,
+  isGroupChatType,
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "./telegram-allowlist.ts";
 import { resolveVaultToolRoot } from "./vault-file-search.ts";
 import { deliveryStampScopeId } from "./scoped-prompt.ts";
 
@@ -52,9 +57,14 @@ export function instructionScope(ctx: Context | undefined, base: string) {
     typeof a.user_id !== "string"
   )
     return null;
+  const factoryStamp = a.iva_owner_factory_group === "true";
   const role = isGroupChatType(String(a.chat_type))
-    ? "group"
-    : a.chat_type !== "private"
+    ? factoryStamp
+      ? a.chat_id === ownerFactoryGroupId() && isOwnerUserId(a.user_id)
+        ? "owner"
+        : null
+      : "group"
+    : a.chat_type !== "private" || factoryStamp
       ? null
       : allowedTelegramUsers().has(a.user_id)
         ? "owner"

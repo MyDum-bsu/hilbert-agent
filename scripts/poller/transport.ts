@@ -3,7 +3,10 @@ import { execFile } from "node:child_process";
 import { screenPayload } from "../lib/telegram-buttons.ts";
 import { redactTelegramBody } from "../lib/notice.ts";
 import { API, CONFIGURED_BOT_USERNAME, TOKEN, log } from "./config.ts";
-import { isGroupChatType } from "#lib/telegram-allowlist.ts";
+import {
+  isGroupChatType,
+  ownerFactoryGroupId,
+} from "#lib/telegram-allowlist.ts";
 import type { TelegramQueueMessage } from "../lib/telegram-queue.ts";
 import { ownBotUsername, mayTargetUsername } from "#lib/telegram-bot-identity.ts";
 import { serviceManager } from "../lib/service-manager.ts";
@@ -59,8 +62,9 @@ export function resolveBotUsername() {
 
 export function groupMentionUsername(msg?: TelegramQueueMessage, groups?: ReadonlySet<string>) {
   if (CONFIGURED_BOT_USERNAME) return CONFIGURED_BOT_USERNAME;
+  const chatId = String(msg?.chat?.id ?? "");
   if (!TOKEN || !msg?.from?.id || msg.from.is_bot || !isGroupChatType(msg.chat?.type) ||
-      (groups && !groups.has(String(msg.chat?.id)))) return undefined;
+      (groups && !groups.has(chatId) && chatId !== ownerFactoryGroupId())) return undefined;
   const parts = Array.isArray(msg.iva_parts) ? msg.iva_parts : [msg];
   return parts.some(part => mayTargetUsername(part?.text ?? part?.caption ?? ""))
     ? resolveBotUsername() : undefined;

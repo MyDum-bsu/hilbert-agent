@@ -57,6 +57,7 @@ type Body = {
   reply_markup?: { inline_keyboard: { text: string; callback_data: string }[][] };
 };
 function wire(t: TestContext, ambiguous = false, previewChat: { id: number; type: string } = { id: owner, type: "private" }) {
+  let memberCount = 4;
   const tg: { method: string; body: Body }[] = [];
   const posts: unknown[] = [];
   const receive: RequestListener = (req, res) => {
@@ -76,7 +77,7 @@ function wire(t: TestContext, ambiguous = false, previewChat: { id: number; type
     assert.equal(url.origin, "https://api.telegram.org", "unexpected outbound request");
     const method = url.pathname.split("/").at(-1)!;
     tg.push({ method, body: await req.json() as Body });
-    if (method === "getChatMemberCount") return Response.json({ ok: true, result: 4 });
+    if (method === "getChatMemberCount") return Response.json({ ok: true, result: memberCount });
     return Response.json({ ok: true, result: { message_id: messageId, chat: previewChat } });
   });
   async function prepare() {
@@ -112,7 +113,10 @@ function wire(t: TestContext, ambiguous = false, previewChat: { id: number; type
   }
   const edits = () => tg.filter(c => c.method === "editMessageText" &&
     String(c.body.chat_id) === String(previewChat.id) && c.body.message_id === messageId);
-  return { tg, posts, prepare, tap, edits };
+  return {
+    tg, posts, prepare, tap, edits,
+    setMemberCount(count: number) { memberCount = count; },
+  };
 }
 
 void test("the preview sender refuses missing, mismatched, and revoked owner pins before Telegram I/O", async t => {
@@ -277,9 +281,9 @@ void test("factory-group prepare stays behind its SHA-256 card and rejects non-o
       else process.env[key] = old[key];
     }
   });
-  const { clearOwnerFactoryGroupMemberCountCache } = await import("#lib/telegram-allowlist.ts").catch(() => ({}));
-  (clearOwnerFactoryGroupMemberCountCache as (() => void) | undefined)?.();
-  t.after(() => (clearOwnerFactoryGroupMemberCountCache as (() => void) | undefined)?.());
+  const { clearOwnerFactoryGroupMemberCountCache } = await import("#lib/telegram-allowlist.ts");
+  clearOwnerFactoryGroupMemberCountCache();
+  t.after(() => clearOwnerFactoryGroupMemberCountCache());
 
   const w = wire(t, false, { id: group, type: "supergroup" });
   const buttons = await w.prepare();
@@ -297,6 +301,10 @@ void test("factory-group prepare stays behind its SHA-256 card and rejects non-o
     await w.tap(buttons.confirm, override);
   }
   assert.deepEqual(w.posts, [], "non-owner, bot, and wrong-chat taps are not confirmation");
+  w.setMemberCount(5);
+  await w.tap(buttons.confirm, { message: groupMessage });
+  assert.deepEqual(w.posts, [], "a group over the member cap is not confirmation");
+  w.setMemberCount(4);
   await w.tap(buttons.confirm, { message: groupMessage });
   assert.deepEqual(w.posts, [buttons.payload], "only the verified owner tap releases the exact payload");
   assert.equal(w.edits().at(-1)?.body.text, "Sent to #index");

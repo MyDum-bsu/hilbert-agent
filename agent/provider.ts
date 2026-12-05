@@ -9,6 +9,10 @@ import { createRequire } from "node:module";
 import type { OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
+import {
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "./lib/telegram-allowlist.ts";
 import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
 import { outputPrivacyGuardMiddleware } from "./lib/output-privacy-guard.ts";
 import {
@@ -998,6 +1002,7 @@ export type AntigravityTurnContext = {
   readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string; readonly deliveryStamp?: string };
   readonly userId?: string;
   readonly reminderRequested?: boolean;
+  readonly ownerFactoryGroup?: boolean;
   readonly chatId?: string;
   readonly threadId?: string;
   readonly messageId?: string;
@@ -1006,6 +1011,17 @@ export type AntigravityTurnContext = {
 function isPinnedOwnerDm(turn?: AntigravityTurnContext): boolean {
   return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
     !!turn.userId && /^[1-9]\d*$/u.test(turn.userId) && turn.chatId === turn.userId;
+}
+
+function isAuthorizedFactoryOwnerTurn(
+  turn: AntigravityTurnContext | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (isPinnedOwnerDm(turn)) return true;
+  const factoryGroup = ownerFactoryGroupId(env);
+  return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
+    turn.ownerFactoryGroup === true && factoryGroup !== null &&
+    turn.chatId === factoryGroup && isOwnerUserId(turn.userId, env);
 }
 
 const FACTORY_LOCATORS = ["FACTORY_HANDOFF_URL", "FACTORY_HANDOFF_TOKEN_FILE"] as const;
@@ -1080,6 +1096,12 @@ export async function resolveAntigravityMcpServers(
       if (userId) entries.push({ name: "IVA_USER_ID", value: userId });
       if (scope.role === "guest_dm" && turnContext.reminderRequested === true)
         entries.push({ name: "IVA_REMINDER_REQUESTED", value: "1" });
+      if (turnContext.ownerFactoryGroup === true && isAuthorizedFactoryOwnerTurn(turnContext, env)) {
+        entries.push({ name: "IVA_OWNER_FACTORY_GROUP", value: "1" });
+        const factoryGroup = ownerFactoryGroupId(env);
+        if (factoryGroup !== null)
+          entries.push({ name: "OWNER_FACTORY_GROUP_ID", value: factoryGroup });
+      }
       if (restricted) {
         for (const name of SCOPED_PROXY_ENV) {
           const value = env[name]?.trim();
@@ -1121,7 +1143,7 @@ export async function resolveAntigravityMcpServers(
   );
   if (superbotEnabled && existsSync(superbotScript)) {
     const superbotEnv = sharedLocatorEnv();
-    if (!locked && isPinnedOwnerDm(turnContext)) {
+    if (!locked && isAuthorizedFactoryOwnerTurn(turnContext, env)) {
       for (const name of FACTORY_LOCATORS) {
         const value = env[name]?.trim();
         if (value) superbotEnv.push({ name, value });
@@ -1217,7 +1239,7 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
     readOnly.push(PUBLIC_PROXY_TOKEN);
   }
   const superbot = servers.find(s => s.name === "superbot-tools");
-  if (!superbot || !isPinnedOwnerDm(context)) return { servers, readOnly };
+  if (!superbot || !isAuthorizedFactoryOwnerTurn(context, env)) return { servers, readOnly };
 
   // Eve compiles this provider into its cache. Load the operational dispatcher
   // from the checked release, in the parent only. Never copy inherited IVA_*.

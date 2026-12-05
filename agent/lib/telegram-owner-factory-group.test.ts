@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,10 +17,11 @@ process.env.TELEGRAM_BOT_USERNAME = "factory_bot";
 
 const allowlist = await import("./telegram-allowlist.ts");
 const inbound = await import("./telegram-inbound.ts");
+const { noticeSender } = await import("./outbox.ts");
 
 const owner = "42";
 const factoryChat = "-100900";
-const vault = process.env.ASSISTANT_VAULT_DIR!;
+const vault = process.env.ASSISTANT_VAULT_DIR ?? "";
 
 type InboundMessage = Parameters<typeof inbound.runTelegramInbound>[0];
 type InboundEffects = Parameters<typeof inbound.runTelegramInbound>[1];
@@ -71,10 +72,10 @@ function harness(outcome: { count?: number; error?: boolean } = {}) {
       }
       return Promise.resolve({ body: { result: {} } });
     },
-    sendMessage: (text) => {
+    sendMessage: noticeSender((text) => {
       sent.push(String(text));
       return Promise.resolve(null);
-    },
+    }),
     startTyping: () => Promise.resolve(),
     describeImage: () => Promise.resolve("unused"),
     chatModelSeesImages: () => Promise.resolve(false),
@@ -177,6 +178,7 @@ await test("an unaddressed owner factory message never starts an owner turn", as
   const h = harness({ count: 4 });
   const turn = await inbound.runTelegramInbound(factoryMessage("ordinary private chatter"), h.effects);
   assert.equal(turn, null);
+  assert.equal(h.countBodies.length, 0, "unaddressed chatter is not owner verification");
   assert.equal(h.sent.length, 0);
 });
 

@@ -19,14 +19,24 @@ import {
 import {
   allowedTelegramUsers,
   extractTelegramCommand,
+  isAuthorizedOwnerFactoryGroup,
   isGroupChatType,
+  isOwnerFactoryGroupCandidate,
   isOwnerOnlyTelegramCommand,
+  isOwnerUserId,
+  ownerFactoryGroupId,
 } from "#lib/telegram-allowlist.ts";
 import {
   addressesGroupBot,
+  isReplyToBot,
   replayableCallback,
+  type TelegramQueueMessage,
   type TelegramQueueUpdate,
 } from "../lib/telegram-queue.ts";
+import {
+  TELEGRAM_MESSAGE_ENVELOPE_KEYS,
+  TELEGRAM_MESSAGE_TEXT_KEYS,
+} from "#lib/telegram-parts.ts";
 import {
   BOT_USER_ID,
   currentGuests,
@@ -237,6 +247,63 @@ export async function handleOwnerAccessCommand(id: number, owner: string, text: 
   return true;
 }
 
+function factoryCommandTargetsBot(text: string, botUsername: unknown): boolean {
+  const match = /^\/[A-Za-z0-9_]+(?:@(?<target>[A-Za-z0-9_]+))?(?=\s|$)/u.exec(
+    text.trimStart(),
+  );
+  if (!match) return false;
+  const target = match.groups?.target;
+  if (target === undefined) return true;
+  const username = typeof botUsername === "string"
+    ? botUsername.trim().replace(/^@/u, "")
+    : "";
+  return username !== "" && target.toLowerCase() === username.toLowerCase();
+}
+
+function factoryMessagePayload(part: TelegramQueueMessage): boolean {
+  const text = part.text ?? part.caption ?? "";
+  if (text.trim()) return true;
+  return Object.keys(part).some(
+    (key) =>
+      part[key] !== undefined &&
+      !TELEGRAM_MESSAGE_ENVELOPE_KEYS.has(key) &&
+      !TELEGRAM_MESSAGE_TEXT_KEYS.has(key),
+  );
+}
+
+export function ownerFactoryGroupAddressed(
+  message: TelegramQueueMessage,
+  botUsername: unknown,
+): boolean {
+  const parts = Array.isArray(message.iva_parts) ? message.iva_parts : [message];
+  if (!parts.some(factoryMessagePayload)) return false;
+  return parts.some((part) => {
+    const text = part?.text ?? part?.caption ?? "";
+    if (text.trimStart().startsWith("/"))
+      return factoryCommandTargetsBot(text, botUsername);
+    return isReplyToBot(message) || addressesGroupBot(part, botUsername);
+  });
+}
+
+async function verifyOwnerFactoryGroupMembership(options: {
+  readonly chatType: string | undefined;
+  readonly chatId: string | number | undefined;
+  readonly userId: string | number | undefined;
+  readonly isBot?: boolean;
+  readonly owners: ReadonlySet<string>;
+}): Promise<boolean> {
+  return isAuthorizedOwnerFactoryGroup({
+    ...options,
+    allowedUsers: options.owners,
+    getChatMemberCount: async (chatId) => {
+      const response = await tg("getChatMemberCount", { chat_id: chatId }) as {
+        result?: unknown;
+      };
+      return response?.result;
+    },
+  });
+}
+
 // Only "control" can enter the owner's out-of-band command/wizard dispatcher.
 export async function accessIngress(
   update: TelegramQueueUpdate,
@@ -279,14 +346,31 @@ export async function accessIngress(
       String(cb.message.chat.id) === uid;
     if (cb.data?.startsWith("hf:")) {
       const messageId = cb.message?.message_id;
-      if (!owner || cb.from?.is_bot !== false || cb.inline_message_id !== undefined ||
+      if (cb.inline_message_id !== undefined ||
           messageId === undefined || !Number.isSafeInteger(messageId) || messageId <= 0)
         return "consumed";
-      const text = await decideFactoryHandoff(DATA_DIR, cb.data, { chatId: uid, messageId })
+      let preview: { chatId: string; messageId: number } | null = null;
+      if (owner && cb.from?.is_bot === false) {
+        preview = { chatId: uid, messageId };
+      } else if (cb.message?.chat) {
+        const chatId = String(cb.message.chat.id);
+        const factoryTap = cb.from?.is_bot === false &&
+          isOwnerUserId(uid, process.env, owners) &&
+          await verifyOwnerFactoryGroupMembership({
+            chatType: cb.message.chat.type,
+            chatId,
+            userId: uid,
+            isBot: cb.from.is_bot,
+            owners,
+          });
+        if (factoryTap) preview = { chatId, messageId };
+      }
+      if (!preview) return "consumed";
+      const text = await decideFactoryHandoff(DATA_DIR, cb.data, preview)
         .catch(() => undefined); // stale, expired, wrong card, or store unavailable
       if (text) {
         await tg("editMessageText", {
-          chat_id: uid, message_id: messageId, text,
+          chat_id: preview.chatId, message_id: messageId, text,
           link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: [] },
         }).catch(() => {});
       }
@@ -319,6 +403,28 @@ export async function accessIngress(
   if (msg.from?.is_bot || !/^[1-9]\d*$/u.test(uid)) return "consumed";
   const text = (msg.text ?? msg.caption ?? "").trim();
   if (isGroupChatType(msg.chat?.type)) {
+    if (chat === ownerFactoryGroupId()) {
+      const username = await groupMentionUsername(msg);
+      const ownerCandidate = isOwnerFactoryGroupCandidate({
+        chatType: msg.chat?.type,
+        chatId: chat,
+        userId: uid,
+        isBot: msg.from?.is_bot,
+        allowedUsers: owners,
+      });
+      if (
+        ownerCandidate &&
+        ownerFactoryGroupAddressed(msg, username) &&
+        await verifyOwnerFactoryGroupMembership({
+          chatType: msg.chat?.type,
+          chatId: chat,
+          userId: uid,
+          isBot: msg.from?.is_bot,
+          owners,
+        })
+      ) return "inbox";
+      if (!currentGroups().has(chat)) return "consumed";
+    }
     if (!currentGroups().has(chat)) {
       if (/^-[1-9]\d*$/u.test(chat) && addressesGroupBot(msg, await groupMentionUsername(msg)))
         await publish(update.update_id, () =>

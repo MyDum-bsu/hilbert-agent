@@ -29,10 +29,18 @@ import { appendDaily, localStamp, saveBlob } from "./vault-daily.ts";
 import type { TelegramRawMedia, TelegramRawMessage } from "./telegram-parts.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
 
+type TelegramBotApiJson =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly TelegramBotApiJson[]
+  | { readonly [key: string]: TelegramBotApiJson };
+
 export type TelegramMediaEffects = {
   readonly request: (
     method: string,
-    body?: { file_id: string },
+    body?: { readonly [key: string]: TelegramBotApiJson },
   ) => Promise<{ body: unknown }>;
   // Служебная реплика самого канала (файл >20MB, сбой обработки) — мимо Outbox, но
   // не мимо гейта: отправку канал обязан отдать через noticeSender (см. outbox.ts).

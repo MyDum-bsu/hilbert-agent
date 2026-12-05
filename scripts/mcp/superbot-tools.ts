@@ -38,7 +38,11 @@ import { isRecord } from "../../packages/guards/index.ts";
 import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-picker.ts";
 import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
-import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
+import {
+  allowedTelegramUsers,
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "#lib/telegram-allowlist.ts";
 import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts";
 import { deepScientificSearch } from "./deep-search.ts";
 import { searchKnowledgePacks } from "../../agent/lib/knowledge-packs.ts";
@@ -124,7 +128,7 @@ export function loadEnvFileInto(
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
     // Files supply installation settings, never missing turn identity or routing pins.
-    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*)$/u.test(key)) continue;
+    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
     if ((key === "FACTORY_HANDOFF_URL" || key === "FACTORY_HANDOFF_TOKEN_FILE") && targetEnv.IVA_SCOPE_ROLE !== "owner") continue;
@@ -1701,12 +1705,28 @@ function usesFactoryRelay(env: NodeJS.ProcessEnv): boolean {
 }
 
 function factoryOwnerChat(env: NodeJS.ProcessEnv): string | undefined {
-  const chat = env.IVA_CHAT_ID;
-  return env.IVA_SCOPE_ROLE === "owner" && env.IVA_SCOPE_ID === "owner" &&
-    !!env.IVA_SCOPE_VAULT && env.IVA_SCOPE_VAULT === env.ASSISTANT_VAULT_DIR &&
-    chat && /^[1-9]\d*$/u.test(chat) && chat === env.IVA_USER_ID &&
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    !chat || !user || !/^[1-9]\d*$/u.test(user)
+  ) return undefined;
+  const pinnedDm = /^[1-9]\d*$/u.test(chat) && chat === user;
+  const ownerFactoryGroup = env.IVA_OWNER_FACTORY_GROUP === "1" &&
+    chat === ownerFactoryGroupId(env);
+  if (!pinnedDm && !ownerFactoryGroup) return undefined;
+
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin && (!/^[1-9]\d*$/u.test(ownerPin) || user !== ownerPin)) return undefined;
+  if (usesFactoryRelay(env)) {
     // The locked child only delegates; its trusted parent owns the installer allowlist.
-    (usesFactoryRelay(env) || allowedTelegramUsers(env).has(chat)) ? chat : undefined;
+    // If that allowlist is present here, it still constrains the delegated identity.
+    if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim() && !allowedTelegramUsers(env).has(user))
+      return undefined;
+    return chat;
+  }
+  return isOwnerUserId(user, env, allowedTelegramUsers(env)) ? chat : undefined;
 }
 
 function isToolResult(value: unknown): value is McpToolResult {

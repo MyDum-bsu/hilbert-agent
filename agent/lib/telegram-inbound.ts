@@ -20,6 +20,9 @@ import {
   allowedTelegramGroups,
   allowedTelegramGuests,
   allowedTelegramUsers,
+  isAuthorizedOwnerFactoryGroup,
+  isGroupChatType,
+  isOwnerFactoryGroupCandidate,
   isOwnerOnlyTelegramCommand,
   isTelegramAccessAllowed,
 } from "./telegram-allowlist.ts";
@@ -384,6 +387,7 @@ function directReminderRequest(msg: TelegramInboundMessage): boolean {
 function buildAuth(
   msg: TelegramInboundMessage,
   scope: ReturnType<typeof telegramScope>,
+  ownerFactoryGroup = false,
 ): TelegramInboundAuth | null {
   const u = msg.from;
   if (!u) return null;
@@ -399,6 +403,7 @@ function buildAuth(
     ...(scope.role === "guest_dm" && directReminderRequest(msg)
       ? { iva_reminder_requested: "true" }
       : {}),
+    ...(ownerFactoryGroup ? { iva_owner_factory_group: "true" } : {}),
   };
   if (msg.chat.title !== undefined) attributes.chat_title = msg.chat.title;
   if (msg.messageThreadId !== undefined)
@@ -683,8 +688,17 @@ export async function runTelegramInbound(
     caption: "",
   });
 
+  if (message.from?.isBot === true) return null;
+
   // 1. Allowlist — главный барьер доступа (DM строго по TELEGRAM_ALLOWED_USER_IDS;
   //    группы — по TELEGRAM_ALLOWED_GROUP_IDS с fail-closed для не перечисленных).
+  const ownerFactoryCandidate = isOwnerFactoryGroupCandidate({
+    chatType: message.chat.type,
+    chatId: message.chat.id,
+    userId,
+    isBot: message.from?.isBot,
+    allowedUsers: allowedTelegramUsers(),
+  });
   const allowed = allowedTelegramUsers();
   const allowedGroups = allowedTelegramGroups();
   const access = isTelegramAccessAllowed({
@@ -696,28 +710,13 @@ export async function runTelegramInbound(
     allowedGuests: allowedTelegramGuests(),
     allowedGroups,
   });
-  if (!access.allowed) {
+  if (!access.allowed && !ownerFactoryCandidate) {
     await noAccessNote(message, effects, allowed.size === 0);
     return null; // дропаем апдейт
   }
 
   if (!userId) return null;
-  const role = access.isAllowedGroup
-    ? "group"
-    : access.isOwner
-      ? "owner"
-      : "guest_dm";
-  // The channel's fallback vision callback has no turn identity. Give it only
-  // to owner DMs, never to a guest or a group (even if the sender is the owner).
-  const mediaEffects =
-    role === "owner" ? effects : { ...effects, describeImage: undefined };
-  const scope = telegramScope(role, userId, message.chat.id);
-  const vaultDir = scope.vault;
-  const storage =
-    role === "owner"
-      ? { vaultDir }
-      : { vaultDir, cacheDataDir: join(dataDir(), "scopes", scope.id) };
-  const auth = buildAuth(message, scope);
+  const groupChat = isGroupChatType(message.chat.type);
   const raw: TelegramRawMessage = message.raw;
   const partsRaw = messageParts(raw);
   // A collected carrier represents one sender in one chat, never a delegation.
@@ -745,11 +744,6 @@ export async function runTelegramInbound(
     message.caption,
     ...readings.flatMap((r) => [r.text, r.caption]),
   ];
-  const forbiddenCommand =
-    role !== "owner" &&
-    turnTexts.some((text) =>
-      isOwnerOnlyTelegramCommand(text, message.chat.type),
-    );
   const singleReading = partsRaw.length === 1 ? readings[0] : null;
   const carrierReading =
     singleReading ??
@@ -766,7 +760,8 @@ export async function runTelegramInbound(
   const botUsername =
     configured ||
     (effects.botUsername !== "my_bot" ? effects.botUsername : undefined) ||
-    (role === "group" && turnTexts.some((text) => mayTargetUsername(text ?? ""))
+    ((access.isAllowedGroup || ownerFactoryCandidate) &&
+    turnTexts.some((text) => mayTargetUsername(text ?? ""))
       ? await ownBotUsername(async () => (await effects.request("getMe")).body)
       : undefined);
   // Passive group history never claims a turn or starts media processing.
@@ -804,10 +799,57 @@ export async function runTelegramInbound(
             ? shouldDispatchMedia(partMessage, botUsername)
             : shouldDispatch(partMessage, botUsername);
         });
+  // Verification is part of dispatch authorization, not passive-group admission.
+  // Unaddressed chatter never touches the owner vault, even when it came from the owner.
+  const ownerFactoryVerified =
+    shouldDispatchAny &&
+    ownerFactoryCandidate &&
+    (await isAuthorizedOwnerFactoryGroup({
+      chatType: message.chat.type,
+      chatId: message.chat.id,
+      userId,
+      isBot: message.from?.isBot,
+      allowedUsers: allowed,
+      getChatMemberCount: async () => {
+        const response = await effects.request("getChatMemberCount", {
+          chat_id: message.chat.id,
+        });
+        return (response.body as { result?: unknown } | null)?.result;
+      },
+    }));
+  if (!access.allowed && !ownerFactoryVerified) {
+    if (shouldDispatchAny) await noAccessNote(message, effects, allowed.size === 0);
+    return null;
+  }
+
+  const role = ownerFactoryVerified
+    ? "owner"
+    : access.isAllowedGroup
+      ? "group"
+      : access.isOwner
+        ? "owner"
+        : "guest_dm";
+  // The channel's fallback vision callback has no turn identity. Give it only
+  // to owner DMs, never to a guest or a group (even if the sender is the owner).
+  const mediaEffects =
+    role === "owner" ? effects : { ...effects, describeImage: undefined };
+  const scope = telegramScope(role, userId, message.chat.id);
+  const vaultDir = scope.vault;
+  const storage =
+    role === "owner"
+      ? { vaultDir }
+      : { vaultDir, cacheDataDir: join(dataDir(), "scopes", scope.id) };
+  const auth = buildAuth(message, scope, ownerFactoryVerified);
+  const forbiddenCommand =
+    role !== "owner" &&
+    turnTexts.some((text) =>
+      isOwnerOnlyTelegramCommand(text, message.chat.type),
+    );
+
   if (!shouldDispatchAny) {
     if (forbiddenCommand) return null;
     appendNonFileParts(partsRaw, vaultDir);
-    if (access.isAllowedGroup && isGroupPassiveLogEnabled()) {
+    if (groupChat && isGroupPassiveLogEnabled()) {
       for (const [partIndex, partRaw] of partsRaw.entries()) {
         const passiveText = (
           readings[partIndex].text || readings[partIndex].caption
@@ -856,10 +898,10 @@ export async function runTelegramInbound(
   const claimTurn = !forbiddenCommand && forgetMeCmd === null;
   if (claimTurn) await effects.onAccepted();
 
-  const groupSender = access.isAllowedGroup
+  const groupSender = groupChat
     ? senderInfoOf(message, raw)
     : undefined;
-  const dailyTag = access.isAllowedGroup
+  const dailyTag = groupChat
     ? `[group:${formatGroupSenderTag(groupSender)}]`
     : role === "guest_dm"
       ? `[user:${userId}]`
@@ -986,7 +1028,7 @@ export async function runTelegramInbound(
   // bounded and attributed. Foreign quotes stay untrusted; the bot ID is the
   // numeric identity in this installation's Bot API token, never a username.
   const preContext = [...operationalPreContext];
-  if (access.isAllowedGroup) {
+  if (groupChat) {
     if (isGroupPassiveLogEnabled()) {
       const recentGroupContext = readRecentPassiveGroupContext({ vaultDir });
       if (recentGroupContext !== null) preContext.push(recentGroupContext);

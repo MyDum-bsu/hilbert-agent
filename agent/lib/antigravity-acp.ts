@@ -39,6 +39,7 @@ import { dataDir as defaultDataDir, resolveDataDir } from "./data-dir.ts";
 import { resolveScopeVaultDir } from "./access-registry.ts";
 import { resolveVaultToolRoot } from "./vault-file-search.ts";
 import type { TelegramRole } from "./telegram-scope.ts";
+import { ownerFactoryGroupId } from "./telegram-allowlist.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
 import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
@@ -1730,13 +1731,22 @@ async function resolveMcpServers(
 }
 
 // Only consult the installation-built MCP spec, never inherited env or prompt data.
-function hasOwnerDmPins(server: AcpMcpServer, vault: string): boolean {
+function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
   const pins = new Map(server.env.map(({ name, value }) => [name, value]));
   const user = pins.get("IVA_USER_ID") ?? "";
-  return pins.size === server.env.length && pins.get("IVA_SCOPE_ROLE") === "owner" &&
-    pins.get("IVA_SCOPE_ID") === "owner" && pins.get("IVA_SCOPE_VAULT") === vault &&
-    /^[1-9]\d*$/u.test(user) && pins.get("IVA_CHAT_ID") === user &&
-    !pins.has("IVA_FACTORY_RELAY_URL") && !pins.has("IVA_FACTORY_RELAY_TOKEN");
+  const chat = pins.get("IVA_CHAT_ID") ?? "";
+  if (
+    pins.size !== server.env.length || pins.get("IVA_SCOPE_ROLE") !== "owner" ||
+    pins.get("IVA_SCOPE_ID") !== "owner" || pins.get("IVA_SCOPE_VAULT") !== vault ||
+    !/^[1-9]\d*$/u.test(user) ||
+    pins.has("IVA_FACTORY_RELAY_URL") || pins.has("IVA_FACTORY_RELAY_TOKEN")
+  ) return false;
+  if (chat === user) return true;
+  const factoryGroup = ownerFactoryGroupId({
+    OWNER_FACTORY_GROUP_ID: pins.get("OWNER_FACTORY_GROUP_ID"),
+  });
+  return pins.get("IVA_OWNER_FACTORY_GROUP") === "1" &&
+    factoryGroup !== null && chat === factoryGroup;
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -1906,7 +1916,7 @@ async function runAcpTurn(params: {
 
     if (locked && modelOptions.scope?.role === "owner" && builtins?.ownerFactoryCall) {
       const targets = mcpServers.filter(s => s.name === "superbot-tools");
-      if (targets.length === 1 && hasOwnerDmPins(targets[0], cwd)) {
+      if (targets.length === 1 && hasOwnerFactoryPins(targets[0], cwd)) {
         relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall);
         if (signal.aborted) throw abortReasonOf(signal);
         targets[0].env.push(

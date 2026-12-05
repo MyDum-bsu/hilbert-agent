@@ -36,6 +36,110 @@ export function allowedTelegramGroups(env: Env = process.env): ReadonlySet<strin
   return allowed;
 }
 
+export const OWNER_FACTORY_GROUP_MAX_MEMBERS = 4;
+
+type OwnerFactoryEnv = Readonly<Record<string, string | undefined>>;
+
+function positiveTelegramUserId(userId: string | number | undefined): string | null {
+  if (typeof userId === "number" && (!Number.isSafeInteger(userId) || userId <= 0))
+    return null;
+  const id = String(userId ?? "").trim();
+  return /^[1-9]\d*$/u.test(id) ? id : null;
+}
+
+export function ownerFactoryGroupId(
+  env: OwnerFactoryEnv = process.env,
+): string | null {
+  const id = (env.OWNER_FACTORY_GROUP_ID ?? "").trim();
+  return /^-[1-9]\d*$/u.test(id) ? id : null;
+}
+
+export function isOwnerUserId(
+  userId: string | number | undefined,
+  env: OwnerFactoryEnv = process.env,
+  allowedUsers: ReadonlySet<string> = allowedTelegramUsers(env),
+): boolean {
+  const id = positiveTelegramUserId(userId);
+  if (!id) return false;
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin) {
+    if (!/^[1-9]\d*$/u.test(ownerPin) || id !== ownerPin) return false;
+  }
+  if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim()) return allowedUsers.has(id);
+  return ownerPin !== "" && id === ownerPin;
+}
+
+export function isOwnerFactoryGroupCandidate(options: {
+  readonly chatType: string | undefined;
+  readonly chatId: string | number | undefined;
+  readonly userId: string | number | undefined;
+  readonly isBot?: boolean;
+  readonly env?: OwnerFactoryEnv;
+  readonly allowedUsers?: ReadonlySet<string>;
+}): boolean {
+  const env = options.env ?? process.env;
+  const factoryGroup = ownerFactoryGroupId(env);
+  return factoryGroup !== null &&
+    isGroupChatType(options.chatType) &&
+    options.chatId !== undefined &&
+    String(options.chatId) === factoryGroup &&
+    options.isBot !== true &&
+    isOwnerUserId(
+      options.userId,
+      env,
+      options.allowedUsers ?? allowedTelegramUsers(env),
+    );
+}
+
+const ownerFactoryMemberCounts = new Map<string, { expiresAt: number }>();
+
+export function clearOwnerFactoryGroupMemberCountCache(): void {
+  ownerFactoryMemberCounts.clear();
+}
+
+export async function isAuthorizedOwnerFactoryGroup(options: {
+  readonly chatType: string | undefined;
+  readonly chatId: string | number | undefined;
+  readonly userId: string | number | undefined;
+  readonly isBot?: boolean;
+  readonly env?: OwnerFactoryEnv;
+  readonly allowedUsers?: ReadonlySet<string>;
+  readonly getChatMemberCount: (chatId: string) => unknown;
+  readonly ttlMs?: number;
+  readonly now?: () => number;
+}): Promise<boolean> {
+  if (!isOwnerFactoryGroupCandidate(options)) return false;
+  const chatId = String(options.chatId);
+  const now = options.now ?? Date.now;
+  const ttlMs = options.ttlMs ?? 60_000;
+  const cached = ownerFactoryMemberCounts.get(chatId);
+  const started = now();
+  if (cached) {
+    if (started < cached.expiresAt) return true;
+    ownerFactoryMemberCounts.delete(chatId);
+  }
+  let count: unknown;
+  try {
+    count = await options.getChatMemberCount(chatId);
+  } catch {
+    ownerFactoryMemberCounts.delete(chatId);
+    return false;
+  }
+  if (
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    count > OWNER_FACTORY_GROUP_MAX_MEMBERS
+  ) {
+    ownerFactoryMemberCounts.delete(chatId);
+    return false;
+  }
+  if (ttlMs > 0) {
+    ownerFactoryMemberCounts.set(chatId, { expiresAt: now() + ttlMs });
+  }
+  return true;
+}
+
 export function isGroupChatType(chatType: string | undefined): boolean {
   return chatType === "group" || chatType === "supergroup";
 }

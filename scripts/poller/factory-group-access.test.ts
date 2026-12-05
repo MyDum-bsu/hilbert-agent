@@ -23,6 +23,7 @@ Object.assign(process.env, {
 
 const { accessIngress } = await import("./access-control.ts");
 const { admitTelegramUpdate } = await import("./inbox.ts");
+const { routeMessageUpdate } = await import("./routing.ts");
 const allowlist = await import("#lib/telegram-allowlist.ts");
 
 test.after(() => rmSync(root, { recursive: true, force: true }));
@@ -44,7 +45,7 @@ function update(text: string, userId = owner, chat = factoryChat): TelegramQueue
 function mockMemberCount(t: TestContext, count: number) {
   const methods: string[] = [];
   t.mock.method(globalThis, "fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
+    const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
     methods.push(url.slice(url.lastIndexOf("/") + 1));
     assert.equal(init?.method, "POST");
     return Promise.resolve(Response.json({ ok: true, result: count }));
@@ -62,7 +63,7 @@ await test("access ingress admits only an addressed human owner message in the c
   assert.equal(await accessIngress(update("ordinary chatter")), "consumed");
   assert.equal(await accessIngress(update("@factory_bot prepare a card", owner + 1)), "consumed");
   assert.equal(await accessIngress(update("@factory_bot prepare a card", owner, factoryChat - 1)), "consumed");
-  assert.deepEqual(methods, ["getChatMemberCount"]);
+  assert.deepEqual(methods.filter(method => method === "getChatMemberCount"), ["getChatMemberCount"]);
 });
 
 await test("durable inbox admission owns the addressed factory-group message for final inbound verification", async () => {
@@ -80,6 +81,43 @@ await test("durable inbox admission owns the addressed factory-group message for
   assert.equal(enqueued.length, 1);
   assert.equal(
     await admitTelegramUpdate(update("ordinary chatter"), {
+      botUsername: "factory_bot",
+      enqueueImpl: () => Promise.resolve(),
+    }),
+    "terminal-drop",
+  );
+});
+
+await test("busy routing retains addressed factory-group owner messages for final verification", async () => {
+  const routeBusy = (candidate: TelegramQueueUpdate) =>
+    routeMessageUpdate(candidate, {
+      turnPolicyImpl: () => "queue",
+      runningImpl: () => true,
+      loadQueueImpl: () => ({ version: 1, queues: {} }),
+      deliverImpl: () => assert.fail("a busy chat must not bypass its queue"),
+      enqueueImpl: () => ({ count: 1 }),
+      acknowledgeImpl: () => {},
+      allowedUserIds: new Set([String(owner)]),
+      allowedGroupIds: new Set(),
+      botUsername: "factory_bot",
+      logImpl: () => {},
+      traceQueuedImpl: () => {},
+    });
+  assert.equal(await routeBusy(update("@factory_bot prepare a card")), "queued");
+  assert.equal(await routeBusy(update("ordinary chatter")), "dropped");
+  assert.equal(await routeBusy(update("@factory_bot prepare a card", owner + 1)), "dropped");
+});
+
+await test("an empty reply carrier is not explicit factory-group addressing", async () => {
+  const emptyReply = update("", owner);
+  emptyReply.message!.reply_to_message = {
+    message_id: 88,
+    from: { id: 990, is_bot: true },
+    chat: { id: factoryChat, type: "supergroup" },
+  };
+  assert.equal(await accessIngress(emptyReply), "consumed");
+  assert.equal(
+    await admitTelegramUpdate(emptyReply, {
       botUsername: "factory_bot",
       enqueueImpl: () => Promise.resolve(),
     }),

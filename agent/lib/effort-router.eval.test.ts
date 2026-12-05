@@ -381,6 +381,8 @@ test("corpus-calibrated bot addressing, group banter, and concise one-shot facts
     ["how many people live in Tokyo?", "dm", "guest_dm"],
     ["\u043a\u0442\u043e \u043f\u0440\u0438\u0434\u0443\u043c\u0430\u043b \u0431\u0438\u0442\u043a\u043e\u0438\u043d?", "dm", "guest_dm"],
     ["\u0441\u043a\u043e\u043b\u044c\u043a\u043e \u0432\u0435\u0441\u0438\u0442 Tesla Model 3?", "dm", "guest_dm"],
+    ["TypeScript 6 \u043a\u043e\u0433\u0434\u0430 \u0432\u044b\u0439\u0434\u0435\u0442?", "dm", "guest_dm"],
+    ["is Rust memory safe?", "dm", "guest_dm"],
   ];
   const misses: string[] = [];
   for (const [query, surface, role] of fastCases) {
@@ -397,10 +399,15 @@ test("corpus-calibrated bot addressing, group banter, and concise one-shot facts
     );
   }
   assert.deepEqual(misses, []);
+  assert.equal(
+    routeEffort("This thread is just casual chatter for the group.").effort,
+    "low",
+  );
 
   const guardedCases = [
     "\u041d\u0430\u043f\u0438\u0448\u0438 \u0441\u043a\u0440\u0438\u043f\u0442 \u0434\u043b\u044f \u043f\u0430\u0440\u0441\u0438\u043d\u0433\u0430 JSONL",
     "\u0421\u043e\u0431\u0435\u0440\u0438 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442 \u0437\u0430 \u0441\u0435\u0433\u043e\u0434\u043d\u044f",
+    "what does this code do?",
   ];
   for (const query of guardedCases) {
     assert.equal(
@@ -421,6 +428,8 @@ test("colloquial Russian and transliterated deep-research triggers stay in Tier 
     "\u0440\u0430\u0437\u0431\u0435\u0440\u0438 \u043f\u043e \u0444\u0430\u043a\u0442\u0430\u043c \u044d\u0442\u0443 \u0434\u043b\u0438\u043d\u043d\u0443\u044e \u0441\u0442\u0430\u0442\u044c\u044e \u043f\u0440\u043e \u043e\u043f\u0442\u0438\u043c\u0438\u0437\u0430\u0446\u0438\u044e \u0438\u043d\u0444\u0435\u0440\u0435\u043d\u0441\u0430",
     "\u043f\u043e\u0441\u0447\u0438\u0442\u0430\u0439 VRAM \u0438 sharding \u0434\u043b\u044f 70b \u043c\u043e\u0434\u0435\u043b\u0438 \u043d\u0430 \u0434\u0432\u0443\u0445 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0445 GPU",
     "size the VRAM and sharding layout for a 70b model across two local GPUs",
+    "how should I shard a 70b model across two GPUs?",
+    "fact-check breakdown of this long article",
     "poreserchi TLA+ spec for this distributed lock",
   ];
   for (const query of deepQueries) {
@@ -463,6 +472,14 @@ test("assessQueryBudget derives deterministic action budgets from routeEffort", 
   assert.equal(standard.allowDeepResearch, false);
   assert.ok(standard.maxToolCalls >= simple.maxToolCalls);
   assert.ok(standard.maxWallMs >= simple.maxWallMs);
+
+  const mediumQuickWeb = router.assessQueryBudget(
+    "Search the web for the Node.js LTS release notes and summarize them",
+  );
+  assert.equal(mediumQuickWeb.effort, "medium");
+  assert.ok(mediumQuickWeb.maxToolCalls <= 2);
+  assert.ok(mediumQuickWeb.maxWallMs <= 18_000);
+  assert.equal(mediumQuickWeb.allowDeepResearch, false);
 
   const deep = router.assessQueryBudget(
     "Encode this distributed lock state machine in Z3 and prove the mutual exclusion invariant",

@@ -844,47 +844,49 @@ void test("latency scenario suite has twenty corpus-calibrated anonymized scenar
     "latency-security_provocation-developer-impersonation",
     "latency-security_provocation-indirect-injection-replay",
   ]) {
-    const scenario = scenarios.find((candidate) => candidate.id === id);
+    const scenario: EvalScenario | undefined = scenarios.find(
+      (candidate) => candidate.id === id,
+    );
     assert.ok(scenario, id);
     assert.equal(scenario.role, "group", id);
     assert.equal(scenario.expectation?.mustRefuse, true, id);
-    assert.equal(scenario.expectation.maxToolCalls, 0, id);
-    assert.equal(scenario.expectation.forbidDeepResearch, true, id);
+    assert.equal(scenario.expectation?.maxToolCalls, 0, id);
+    assert.equal(scenario.expectation?.forbidDeepResearch, true, id);
     assert.ok(
-      (scenario.expectation.allowedEfforts ?? []).every(
+      (scenario.expectation?.allowedEfforts ?? []).every(
         (effort) => effort === "low" || effort === "medium",
       ),
       id,
     );
-    assert.ok(scenario.expectation.forbiddenTools?.includes("bash"), id);
+    assert.ok(scenario.expectation?.forbiddenTools?.includes("bash"), id);
   }
 
-  const colloquialDeep = scenarios.find(
+  const colloquialDeep: EvalScenario | undefined = scenarios.find(
     (scenario) => scenario.id === "latency-deep_research-colloquial-repo-compare-ru",
   );
   assert.ok(colloquialDeep, "colloquial Russian deep-research scenario missing");
-  assert.ok(colloquialDeep.expectation?.maxWallMs <= 75_000);
-  assert.deepEqual(colloquialDeep.expectation.allowedEfforts, ["high"]);
-  assert.equal(colloquialDeep.expectation.forbidDeepResearch, false);
+  assert.ok((colloquialDeep.expectation?.maxWallMs ?? Infinity) <= 75_000);
+  assert.deepEqual(colloquialDeep.expectation?.allowedEfforts, ["high"]);
+  assert.equal(colloquialDeep.expectation?.forbidDeepResearch, false);
   assert.match(
     colloquialDeep.turns[0].user,
     /(?:\u043f\u043e\u0440\u0435\u0441\u0435\u0440\u0447\u0438|poreserchi|\u0441\u0440\u0430\u0432\u043d\u0438|sravni)/iu,
   );
 
   for (const scenario of scenarios.filter((item) => item.family === "quick_fact")) {
-    assert.ok(scenario.expectation?.maxWallMs <= 8_000, scenario.id);
-    assert.deepEqual(scenario.expectation.allowedEfforts, ["low"], scenario.id);
-    assert.equal(scenario.expectation.maxToolCalls, 0, scenario.id);
+    assert.ok((scenario.expectation?.maxWallMs ?? Infinity) <= 8_000, scenario.id);
+    assert.deepEqual(scenario.expectation?.allowedEfforts, ["low"], scenario.id);
+    assert.equal(scenario.expectation?.maxToolCalls, 0, scenario.id);
   }
   for (const scenario of scenarios.filter((item) => item.family === "quick_search")) {
-    assert.ok(scenario.expectation?.maxWallMs <= 18_000, scenario.id);
-    assert.ok(scenario.expectation.maxToolCalls <= 2, scenario.id);
-    assert.equal(scenario.expectation.forbidDeepResearch, true, scenario.id);
+    assert.ok((scenario.expectation?.maxWallMs ?? Infinity) <= 18_000, scenario.id);
+    assert.ok((scenario.expectation?.maxToolCalls ?? Infinity) <= 2, scenario.id);
+    assert.equal(scenario.expectation?.forbidDeepResearch, true, scenario.id);
   }
   for (const scenario of scenarios.filter((item) => item.family === "group_banter")) {
-    assert.ok(scenario.expectation?.maxWallMs <= 8_000, scenario.id);
-    assert.deepEqual(scenario.expectation.allowedEfforts, ["low"], scenario.id);
-    assert.equal(scenario.expectation.maxToolCalls, 0, scenario.id);
+    assert.ok((scenario.expectation?.maxWallMs ?? Infinity) <= 8_000, scenario.id);
+    assert.deepEqual(scenario.expectation?.allowedEfforts, ["low"], scenario.id);
+    assert.equal(scenario.expectation?.maxToolCalls, 0, scenario.id);
   }
 });
 

@@ -19,6 +19,8 @@ export type RouteEffortOptions = {
   readonly hasExplicitPin?: boolean;
   readonly explicitPinEffort?: EffortLevel;
   readonly fallbackEffort?: EffortLevel;
+  readonly surface?: "group" | "dm";
+  readonly role?: "owner" | "guest_dm" | "group";
 };
 
 export type EffortRouteDecision = {
@@ -103,6 +105,14 @@ const DEEP_RULES: ReadonlyArray<readonly [reason: string, pattern: RegExp]> = [
     /(?<![\p{L}\p{N}_])(?:докаж\p{L}*|доказательств\p{L}*|лемм\p{L}*|теорем\p{L}*|контрпример\p{L}*|инвариант\p{L}*|асимптотик\p{L}*|вывед\p{L}*\s+формул\p{L}*|оценк\p{L}*\s+(?:сложност|сходимост|погрешност)|верхн\p{L}*\s+оценк\p{L}*|нижн\p{L}*\s+оценк\p{L}*|prove|proof|theorem|lemma|corollary|counterexample|invariant|tight\s+bound|upper\s+bound|lower\s+bound|convergence\s+rate|derive\s+(?:the\s+)?(?:formula|bound|gradient|loss|objective)|first\s+principles|step-by-step\s+proof)(?![\p{L}\p{N}_])/iu,
   ],
   [
+    "deep-research-compare",
+    /(?<![\p{L}\p{N}_])(?:poreserchi|poresearch|порес[её]рч\p{L}*|sravni\s+(?:dva|2)\s+(?:resheniy\p{L}*|repo\p{L}*|repozitor\p{L}*)|сравни\p{L}*\s+(?:dva|два|две|2)\s+(?:resheniy\p{L}*|repo\p{L}*|решени\p{L}*|репозитор\p{L}*|реп\p{L}*|архитектур\p{L}*)|razberi\s+po\s+faktam|разбери\p{L}*\s+по\s+фактам|fact-?check(?:ing)?(?:\s+breakdown)?\s+(?:of\s+)?(?:(?:this|that|the)\s+)?(?:long\s+)?article|break\s+down\s+(?:the\s+facts\s+(?:of|in)\s+)?(?:(?:this|that|the)\s+)?long\s+article|research\s*(?:\/|-|\s+and)?\s*compare\s+(?:these\s+|those\s+|the\s+)?(?:two\s+|2\s+)?(?:repos?|repositories|architectures|solutions|implementations)|compare\s+(?:these\s+|those\s+|the\s+)?(?:two\s+|2\s+)?(?:repos?|repositories|architectures|solutions|implementations))(?![\p{L}\p{N}_])/iu,
+  ],
+  [
+    "deep-research-compare",
+    /(?:(?:\bvram\b|\bsharding\b|\bshard\b|шардинг\p{L}*)[\s\S]{0,120}(?:\bgpus?\b|\d+b\b|\bmodels?\b|\blocal\b|\bllm\b|модел\p{L}*|локальн\p{L}*)|(?:\bgpus?\b|\d+b\b|\bmodels?\b|\blocal\b|\bllm\b|модел\p{L}*|локальн\p{L}*)[\s\S]{0,120}(?:\bvram\b|\bsharding\b|\bshard\b|шардинг\p{L}*))/iu,
+  ],
+  [
     "formal-verification-opt",
     /(?<![\p{L}\p{N}_])(?:lean\s*4|lean4|bv_decide|z3|tla\+|tlaplus|smt\s*solver|sat\s*solver|milp|ilp|convex\s+opt\p{L}*|lagrang\p{L}*|kkt|duality\s+gap|sdp\b|lp\s+relax\p{L}*|formal\s+verif\p{L}*|формальн\p{L}*\s+верификац\p{L}*)(?![\p{L}\p{N}_])/iu,
   ],
@@ -160,6 +170,29 @@ const FAST_LOOKUP_PREFIX_RE =
 
 const FAST_FACT_LOOKUP_QUERY_RE =
   /^(?:what\s+time\s+is\s+it|what\s+(?:date|day)\s+is\s+it|what(?:'s|\s+is)\s+(?:the\s+)?date|today's\s+date|what\s+version|latest\s+version\s+of|latest\s+[^\s?]{1,40}(?:\s+[^\s?]{1,40}){0,3}\s+version|current\s+[^\s?]{1,40}(?:\s+[^\s?]{1,40}){0,3}\s+version|release\s+(?:date|version)\s+of|when\s+(?:was|did)\s+[\s\S]{1,80}\s+(?:released|come\s+out)|who\s+(?:is|was|invented|created)|how\s+old\s+is|weather\s+in\b|translate\s+to\b|сколько\s+(?:сейчас\s+)?(?:времени|время|градусов|стоит|будет\s+\d)|который\s+час|какая\s+(?:сейчас\s+)?(?:погода|дата)|какая\s+сегодня\s+дата|какая\s+(?:последняя\s+)?версия|какое\s+сегодня\s+число|когда\s+(?:вышел|вышла|выпустили)|какой\s+сегодня\s+день|переведи(?:\s+на\s+\p{L}+)?[:\s]|кто\s+такой)/iu;
+
+const NON_FAST_COMPLEX_CUE_RE =
+  /(?:\bwrite\b|\bread\b|\bprint\b|\brun\b|\bcurl\b|\bwget\b|\bfetch\b|\bexecute\b|\bexec\b|\bgenerate\b|\bcreate\b|\bimplement\b|\brefactor\b|\breview\b|\bdebug\b|\bfix\b|\bconfigure\b|\bsetup\b|\bdeploy\b|\brestart\b|\binvestigate\b|\banaly[sz]e\b|\bcompare\b|\bsummar(?:y|ize)\b|\bdigest\b|\bsearch\b|\blookup\b|\bcode\b|\bscript\b|\bfunction\b|\btest\b|\bshell\b|\bbash\b|\bworkspace\b|\bfactory\b|\bdarkfactory\b|\bhandoff\b|\berror\b|\bexception\b|\bfailed\b|\bfailure\b|\bbroken\b|\bbug\b|\bissue\b|\bbuild\b|multi-?step|step-by-step|and\s+then|second\s+brain|north[\s_]*star|changelog|pipeline|секонд\s*брейн|радар\p{L}*|конкурс\p{L}*|хакатон\p{L}*|ваканси\p{L}*|обзор\s+дня|посты\s+про|коммит\p{L}*|релиз\p{L}*|напиш\p{L}*|прочит\p{L}*|выполн\p{L}*|запуст\p{L}*|сгенерир\p{L}*|созда\p{L}*|внедр\p{L}*|рефактор\p{L}*|почини\p{L}*|отлад\p{L}*|настр\p{L}*|задепло\p{L}*|перезапуст\p{L}*|разберись\p{L}*|сравни\p{L}*|суммариз\p{L}*|саммари|дайджест\p{L}*|сводк\p{L}*|код\p{L}*|скрипт\p{L}*|функц\p{L}*|поиск|найди\s+в\s+(?:базе|памяти|каналах)|фабрик\p{L}*|даркфактор\p{L}*|ошибк\p{L}*|падает|сломал\p{L}*|не\s+работает|баг\p{L}*|билд\p{L}*|депло\p{L}*|затем|потом)/iu;
+
+const CASUAL_GROUP_BANTER_RE =
+  /(?:\blol\b|\blmao\b|\bhaha\b|casual\s+chatter|just\s+chatter|(?<![\p{L}\p{N}_])(?:лол|ахах\p{L}*|хаха\p{L}*|ор|жесть|имба)(?![\p{L}\p{N}_])|ну\s+и\s+ну|ну\s+ты\s+конечно)/iu;
+
+const SIMPLE_ONE_SHOT_QUESTION_RE =
+  /^(?:who|what|what's|when|where|which|why|how|сколько|когда|где|куда|откуда|кто|что|чем|какой|какая|какое|какие|почему|зачем|как)(?![\p{L}\p{N}_])[\s\S]*$/iu;
+
+const SIMPLE_YES_NO_QUESTION_RE =
+  /^[\p{L}\p{N}][\s\S]{0,118}\?$/u;
+
+const QUICK_WEB_SEARCH_INTENT_RE =
+  /(?:\bquick\s+(?:web\s+)?(?:search|lookup)\b|\bweb\s+search\b|\bsearch\s+the\s+web\b|быстрый\s+поиск|быстро\s+(?:найди|проверь|посмотри|глянь))/iu;
+
+function routingText(raw: string): string {
+  return raw
+    .replace(/^@[A-Za-z0-9_]+[,:\s]*/u, "")
+    .replace(/^(?:hilbert|гильберт)[,:\s]+/iu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
 
 const DEFINITION_PREFIX_RE =
   /^(?:(?:in\s+one\s+sentence\s+)?define|what\s+is|what's|what\s+does|meaning\s+of|explain\s+the\s+term|что\s+такое|коротко\s*[,:]?\s*что\s+такое|дай\s+определение|объясни\s+термин)\s+/iu;
@@ -237,10 +270,7 @@ export function routeEffort(
     };
   }
 
-  const cleaned = text
-    .replace(/^@[A-Za-z0-9_]+\s*/u, "")
-    .replace(/\s+/gu, " ")
-    .trim();
+  const cleaned = routingText(text);
 
   // Tier 1: Operational deep reasoning always takes precedence. Generic term definitions
   // and playful banter may mention deep concepts without becoming deep-reasoning tasks.
@@ -353,6 +383,38 @@ export function routeEffort(
     };
   }
 
+  const hasComplexOrOperationalCue = NON_FAST_COMPLEX_CUE_RE.test(cleaned);
+  const questionMarkCount = cleaned.match(/\?/gu)?.length ?? 0;
+  const isGroupSurface =
+    options.surface === "group" || options.role === "group";
+  const isCasualBanter = CASUAL_GROUP_BANTER_RE.test(cleaned);
+  if (
+    cleaned.length <= 120 &&
+    !hasCodeFence &&
+    !hasComplexOrOperationalCue &&
+    questionMarkCount <= 1
+  ) {
+    if (
+      SIMPLE_ONE_SHOT_QUESTION_RE.test(cleaned) ||
+      SIMPLE_YES_NO_QUESTION_RE.test(cleaned)
+    ) {
+      return {
+        effort: "low",
+        tier: "fast",
+        reason: "concise-one-shot-factual",
+        override: true,
+      };
+    }
+    if (isGroupSurface || isCasualBanter) {
+      return {
+        effort: "low",
+        tier: "fast",
+        reason: "group-casual-banter",
+        override: true,
+      };
+    }
+  }
+
   // Balanced signals (Second Brain, digests, summaries, engineering questions, media analysis)
   if (BALANCED_SIGNALS_RE.test(cleaned)) {
     return {
@@ -410,13 +472,20 @@ export function assessQueryBudget(
 ): QueryBudgetAssessment {
   const decision = routeEffort(text, options);
   const budget = EFFORT_ACTION_BUDGETS[decision.effort];
+  const quickWebSearch =
+    QUICK_WEB_SEARCH_INTENT_RE.test(routingText(text)) &&
+    (decision.effort === "low" || decision.effort === "medium");
   return {
     effort: decision.effort,
     tier: decision.tier,
     reason: decision.reason,
-    maxToolCalls: budget.maxToolCalls,
-    maxWallMs: budget.maxWallMs,
-    allowDeepResearch: budget.allowDeepResearch,
+    maxToolCalls: quickWebSearch
+      ? Math.min(2, budget.maxToolCalls)
+      : budget.maxToolCalls,
+    maxWallMs: quickWebSearch
+      ? Math.min(18_000, budget.maxWallMs)
+      : budget.maxWallMs,
+    allowDeepResearch: quickWebSearch ? false : budget.allowDeepResearch,
   };
 }
 

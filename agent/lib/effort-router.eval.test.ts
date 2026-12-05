@@ -293,6 +293,7 @@ test("quick lookups, simple facts, short definitions, dates, versions, and bante
   const cases: ReadonlyArray<readonly [query: string, expected: EffortLevel]> = [
     ["quick web search: latest Node.js LTS version", "low"],
     ["quick search: what is Lean 4?", "low"],
+    ["quick search: latest Lean 4 version", "low"],
     ["check this link https://example.com/release-notes", "low"],
     ["what is the latest TypeScript version?", "low"],
     ["what date is it today?", "low"],
@@ -334,11 +335,14 @@ test("Tier 1 deep reasoning stays high while short definitions of deep concepts 
     "Perform a security audit of this fail-closed boundary and check prompt injection bypasses",
     "Compare these 3 papers on verifier calibration and synthesize the evidence",
     "Compare these three papers on verifier calibration, synthesize the evidence, and explain the methodological trade-offs.",
+    "Compare these three research papers on verifier calibration and synthesize the evidence",
     "Compare these two papers on verifier calibration and synthesize the evidence",
     "Compare several papers on verifier calibration and synthesize the evidence",
     "Compare multiple papers on verifier calibration and synthesize the evidence",
     "quick search: compare these 3 papers on verifier calibration",
     "What is the KKT duality gap for $$\\min_x f(x)$$?",
+    "What is the KKT duality gap for this convex problem?",
+    "what is the numerical stability of softmax in bf16?",
     "Quick check: find the race condition or deadlock in this distributed lock",
   ];
   for (const query of deepQueries) {
@@ -350,6 +354,7 @@ test("Tier 1 deep reasoning stays high while short definitions of deep concepts 
   const definitionQueries = [
     "what is Lean 4?",
     "what is a security audit?",
+    "what is convergence rate?",
     "define theorem in one sentence",
   ];
   for (const query of definitionQueries) {

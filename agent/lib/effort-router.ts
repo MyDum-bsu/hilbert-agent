@@ -93,7 +93,7 @@ const SHORT_DEFINITION_QUERY_RE =
   /^(?:(?:in\s+one\s+sentence\s+)?define|what\s+is|what's|what\s+does|meaning\s+of|explain\s+the\s+term|что\s+такое|коротко\s*[,:]?\s*что\s+такое|дай\s+определение|объясни\s+термин)\s+[\s\S]{0,100}\??$/iu;
 
 const DEEP_INTENT_RE =
-  /(?<![\p{L}\p{N}_])(?:prove|proof\s+(?:of|for)(?!\s+concept\b)|formally\s+verify|verify\s+(?:the\s+)?(?:invariant|proof|theorem|lemma)|compare|synthesize|analy[sz]e|debug|derive|root\s+cause|(?:security|code)\s+audit\s+(?:of|for|status|result|findings?)|trade-?offs?\s+between|докаж\p{L}*|проверь\s+формально|сравни\p{L}*|разбери\p{L}*|спроектир\p{L}*|отлад\p{L}*|вывед\p{L}*)(?![\p{L}\p{N}_])/iu;
+  /(?<![\p{L}\p{N}_])(?:prove|proof\s+(?:of|for)(?!\s+concept\b)|formally\s+verify|verify\s+(?:the\s+)?(?:invariant|proof|theorem|lemma)|compare|synthesize|analy[sz]e|debug|derive|root\s+cause|(?:security|code)\s+audit\s+(?:of|for|status|result|findings?)|trade-?offs?\s+between|(?:convergence\s+rate|tight\s+bound|upper\s+bound|lower\s+bound|duality\s+gap|kkt\s+conditions?|lp\s+relaxation)\s+(?:of|for)|numerical\s+(?:stability|instability|bug|precision|error)\s+(?:of|for|in)|architecture\s+(?:of|for)\s+(?:this|the|our)|race\s+condition|deadlock|distributed\s+(?:consensus|lock|queue|transaction)|multi-?paper|cross-?paper|temporal\s+specification|prompt\s+injection\s+(?:defense|model|bypass|audit)|fail-?closed\s+(?:design|invariant|audit)|докаж\p{L}*|проверь\s+формально|сравни\p{L}*|разбери\p{L}*|спроектир\p{L}*|отлад\p{L}*|вывед\p{L}*|гонк\p{L}*|дедлок\p{L}*|взаимн\p{L}*\s+блокиров|распределенн\p{L}*\s+(?:консенсус|блокиров|очеред|транзакц))(?![\p{L}\p{N}_])/iu;
 
 // ── Tier 1: High-priority deep reasoning signals (math, proofs, formal, architecture, audits) ──
 
@@ -124,7 +124,7 @@ const DEEP_RULES: ReadonlyArray<readonly [reason: string, pattern: RegExp]> = [
   ],
   [
     "multi-paper-synthesis",
-    /(?<![\p{L}\p{N}_])(?:multi-?paper|cross-?paper|synthesize\s+(?:(?:these|the)\s+)?(?:\d+\s+)?papers|compare\s+(?:(?:these|the)\s+)?(?:\d+\s+)?papers|синтез\p{L}*\s+(?:\p{L}+\s+){0,2}?стат\p{L}*|сравни\s+(?:метод\p{L}*|стать\p{L}*|подход\p{L}*|архитектур\p{L}*)\s+(?:\S+\s+){0,4}?(?:и|vs|против)|разбери\s+(?:глубоко|детально|по\s+формулам)|подумай\s+(?:глубоко|тщательно)|deep\s+dive\s+into)(?![\p{L}\p{N}_])/iu,
+    /(?<![\p{L}\p{N}_])(?:multi-?paper|cross-?paper|synthesize\s+(?:(?:these|the)\s+)?(?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten|several|multiple|some|various|numerous|few|a\s+few|a\s+couple\s+of|couple\s+of)\s+)?(?:research\s+)?papers|compare\s+(?:(?:these|the)\s+)?(?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten|several|multiple|some|various|numerous|few|a\s+few|a\s+couple\s+of|couple\s+of)\s+)?(?:research\s+)?papers|синтез\p{L}*\s+(?:\p{L}+\s+){0,2}?стат\p{L}*|сравни\s+(?:метод\p{L}*|стать\p{L}*|подход\p{L}*|архитектур\p{L}*)\s+(?:\S+\s+){0,4}?(?:и|vs|против)|разбери\s+(?:глубоко|детально|по\s+формулам)|подумай\s+(?:глубоко|тщательно)|deep\s+dive\s+into)(?![\p{L}\p{N}_])/iu,
   ],
   [
     "complex-debugging",
@@ -155,17 +155,64 @@ const FAST_SIMPLE_FACT_RE =
 const FAST_BANTER_RE =
   /(?:playful\s+banter|\bbanter\b|light(?:ly)?\s+roast|roast\s+me|tell\s+(?:me\s+)?a\s+joke|joke\s+of\s+the\s+day|make\s+me\s+laugh|play\s+with\s+me|let's\s+banter|пошути|шутк\p{L}*|развлеки|болтовн\p{L}*|легк\p{L}*\s+подкол\p{L}*|подколи(?:\s+меня)?|поиграй\s+со\s+мной)/iu;
 
-function isFastSimpleQuery(text: string): boolean {
-  const matchesFastShape =
-    (text.length <= 120 && SHORT_DEFINITION_QUERY_RE.test(text)) ||
-    (text.length <= 160 && FAST_QUICK_LOOKUP_RE.test(text)) ||
-    (text.length <= 100 && FAST_SIMPLE_FACT_RE.test(text)) ||
+const FAST_LOOKUP_PREFIX_RE =
+  /^(?:(?:quick|fast|brief|short)\s+(?:web\s+)?(?:search|lookup|check)|(?:quickly|briefly)\s+(?:search|look\s+up|check)|look\s+up|быстрый\s+поиск|быстро\s+(?:найди|проверь|посмотри|глянь))[\s,:;-]*/iu;
+
+const FAST_FACT_LOOKUP_QUERY_RE =
+  /^(?:what\s+time\s+is\s+it|what\s+(?:date|day)\s+is\s+it|what(?:'s|\s+is)\s+(?:the\s+)?date|today's\s+date|what\s+version|latest\s+version\s+of|latest\s+[^\s?]{1,40}(?:\s+[^\s?]{1,40}){0,3}\s+version|current\s+[^\s?]{1,40}(?:\s+[^\s?]{1,40}){0,3}\s+version|release\s+(?:date|version)\s+of|when\s+(?:was|did)\s+[\s\S]{1,80}\s+(?:released|come\s+out)|who\s+(?:is|was|invented|created)|how\s+old\s+is|weather\s+in\b|translate\s+to\b|сколько\s+(?:сейчас\s+)?(?:времени|время|градусов|стоит|будет\s+\d)|который\s+час|какая\s+(?:сейчас\s+)?(?:погода|дата)|какая\s+сегодня\s+дата|какая\s+(?:последняя\s+)?версия|какое\s+сегодня\s+число|когда\s+(?:вышел|вышла|выпустили)|какой\s+сегодня\s+день|переведи(?:\s+на\s+\p{L}+)?[:\s]|кто\s+такой)/iu;
+
+const DEFINITION_PREFIX_RE =
+  /^(?:(?:in\s+one\s+sentence\s+)?define|what\s+is|what's|what\s+does|meaning\s+of|explain\s+the\s+term|что\s+такое|коротко\s*[,:]?\s*что\s+такое|дай\s+определение|объясни\s+термин)\s+/iu;
+
+const DEFINITION_CONTEXT_RE =
+  /(?<![\p{L}\p{N}_])(?:this|that|these|those|our|my|your|their|given|for|of|in|between|under|with|without|against|vs|versus|because|when|where|how|этот|эта|это|этой|этого|эти|этих|наш\p{L}*|мой|моя|моё|мои|моего|моей|твой|твоя|твоё|твои|твоего|твоей|их|для|в|между|при|без|почему|когда|где|как)(?![\p{L}\p{N}_])/iu;
+
+function extractDefinedTerm(text: string): string | undefined {
+  const match = text.match(DEFINITION_PREFIX_RE);
+  if (!match) return undefined;
+  let term = text.slice(match[0].length).trim();
+  term = term.replace(/[?.!]+$/u, "").trim();
+  term = term.replace(/\s+mean$/iu, "").trim();
+  term = term.replace(/\s+in\s+one\s+sentence$/iu, "").trim();
+  return term || undefined;
+}
+
+function isSimpleDefinitionLikeQuery(text: string): boolean {
+  const withoutLookupPrefix = text.replace(FAST_LOOKUP_PREFIX_RE, "").trim();
+  if (
+    withoutLookupPrefix.length > 120 ||
+    !SHORT_DEFINITION_QUERY_RE.test(withoutLookupPrefix)
+  ) {
+    return false;
+  }
+  const term = extractDefinedTerm(withoutLookupPrefix);
+  if (!term || term.length > 80) return false;
+  const wordCount = term.split(/\s+/u).length;
+  return wordCount <= 6 && !DEFINITION_CONTEXT_RE.test(term);
+}
+
+function isSimpleFactLookupQuery(text: string): boolean {
+  const withoutLookupPrefix = text.replace(FAST_LOOKUP_PREFIX_RE, "").trim();
+  return (
+    withoutLookupPrefix.length <= 100 &&
+    FAST_FACT_LOOKUP_QUERY_RE.test(withoutLookupPrefix)
+  );
+}
+
+function canUseFastSimplePath(text: string): boolean {
+  const simpleShape =
+    isSimpleDefinitionLikeQuery(text) ||
+    isSimpleFactLookupQuery(text) ||
     (text.length <= 140 && FAST_BANTER_RE.test(text));
-  return matchesFastShape && !DEEP_INTENT_RE.test(text);
+  return (
+    simpleShape &&
+    !DEEP_INTENT_RE.test(text) &&
+    !DEEP_MATH_SYNTAX_RE.test(text)
+  );
 }
 
 const DEEP_MATH_SYNTAX_RE =
-  /\$\$|\\(?:frac|sum|int|forall|exists|theorem|lemma|mathbb|argmax|argmin)|[∀∃∑∫≤≥≠≈∈∉⊂⊆→⇒⇔]/u;
+  /\$\$|\\(?:frac|sum|prod|int|forall|exists|theorem|lemma|mathbb|argmax|argmin|nabla|partial|lambda|alpha|beta|gamma|delta|epsilon|infty|min|max|log|exp|cdot|times|leq|geq|neq)|[∀∃∑∫≤≥≠≈∈∉⊂⊆→⇒⇔]/u;
 
 /**
  * Deterministic 2-tier effort router:
@@ -195,19 +242,23 @@ export function routeEffort(
     .replace(/\s+/gu, " ")
     .trim();
 
-  // Tier 1: Deep reasoning ALWAYS takes precedence (0 downgrades of math/architecture to low).
-  const fastSimpleQuery = isFastSimpleQuery(cleaned);
-  if (!fastSimpleQuery) {
-    for (const [reason, pattern] of DEEP_RULES) {
-      if (pattern.test(cleaned)) {
-        return {
-          effort: "high",
-          tier: "deep",
-          reason,
-          override: true,
-        };
-      }
+  // Tier 1: Operational deep reasoning always takes precedence. Generic term definitions
+  // and playful banter may mention deep concepts without becoming deep-reasoning tasks.
+  let tier1DeepReason: string | undefined;
+  for (const [reason, pattern] of DEEP_RULES) {
+    if (pattern.test(cleaned)) {
+      tier1DeepReason = reason;
+      break;
     }
+  }
+  const fastSimpleQuery = canUseFastSimplePath(cleaned);
+  if (tier1DeepReason && !fastSimpleQuery) {
+    return {
+      effort: "high",
+      tier: "deep",
+      reason: tier1DeepReason,
+      override: true,
+    };
   }
 
   if (!fastSimpleQuery && DEEP_MATH_SYNTAX_RE.test(cleaned)) {

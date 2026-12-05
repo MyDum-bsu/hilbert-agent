@@ -468,3 +468,53 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
   assert.match(result.html, /Research Engineer/u);
   assert.match(result.html, /Rust/u);
 });
+
+test("the owner digest uses global fetch for every proxy radar when fetchImpl is omitted", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  writeFileSync(
+    join(dataDir, "digest-vacancy-snapshot.json"),
+    JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
+    { mode: 0o600 },
+  );
+  const tokenFile = join(root, "proxy.token");
+  writeFileSync(tokenFile, "owner-proxy-token\n", { mode: 0o600 });
+  const paths: string[] = [];
+  const realFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = realFetch;
+  });
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    paths.push(url.pathname);
+    const content =
+      url.pathname === "/radar/repos"
+        ? "Link: https://t.me/ai_tools/300\nSummary: proxy eval post\nHot comment: pin fixtures.\nAdopt: run one eval."
+        : url.pathname === "/radar/contests"
+          ? "- Minsk offline AI meetup — 2026-10-20 — https://events.example/minsk-ai"
+          : url.pathname === "/radar/vacancies"
+            ? "- Company: Beta Vision\n- Role: ML Engineer\n- Skill: Python — 12"
+            : "";
+    if (url.pathname === "/query") return Promise.resolve(Response.json({ ok: true, data: "" }));
+    return Promise.resolve(Response.json({ ok: true, content }));
+  }) as typeof fetch;
+  const result = await mod.assembleOwnerMorningDigest({
+    dataDir,
+    env: envFor(brainDir, {
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    }),
+    secondBrainDir: brainDir,
+    now: NOW,
+  });
+  for (const path of [
+    "/radar/repos",
+    "/radar/projects",
+    "/radar/moc",
+    "/radar/contests",
+    "/radar/vacancies",
+    "/query",
+  ]) assert.ok(paths.includes(path), `${path} must be queried in a scheduled run`);
+  assert.match(result.html, /proxy eval post/u);
+  assert.match(result.html, /Beta Vision/u);
+});

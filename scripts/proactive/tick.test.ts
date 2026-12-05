@@ -1652,3 +1652,29 @@ test("an owner-digest target/config failure is fail-closed, logged and never rea
     "the fail-closed cause is observable in the journal without a delivery",
   );
 });
+
+test("owner automation HTML is converted to Markdown before sendTelegramHtml renders valid Telegram HTML", async () => {
+  const tickModule = (await import("./tick.ts")) as unknown as Record<string, unknown>;
+  const convert = tickModule.proactiveDeliveryText;
+  assert.equal(typeof convert, "function", "the production delivery seam must expose its wire conversion");
+  const html = [
+    "<b>1. Watchlist deltas</b>",
+    '<blockquote expandable>• <a href="https://github.com/owner/repo/issues/1">owner/repo#1</a> closed</blockquote>',
+  ].join("\n");
+  const wire = (convert as (part: string, source: string) => string)(html, "owner_digest");
+  assert.doesNotMatch(wire, /<b>|<a href|<blockquote expandable>/u, "sendTelegramHtml expects Markdown, not pre-rendered HTML");
+  const { toTelegramHtmlChunks } = await import("#lib/telegram-format.ts");
+  const rendered = toTelegramHtmlChunks(wire).join("\n");
+  assert.match(rendered, /<b>1\. Watchlist deltas<\/b>/u);
+  assert.match(rendered, /<a href="https:\/\/github\.com\/owner\/repo\/issues\/1">owner\/repo#1<\/a>/u);
+  assert.match(rendered, /<blockquote expandable>/u);
+  assert.doesNotMatch(rendered, /&lt;b&gt;|&lt;a href|&lt;blockquote/u);
+  const watchlistWire = (convert as (part: string, source: string) => string)(
+    '<a href="https://github.com/owner/repo/issues/1">owner/repo#1</a> closed',
+    "watchlist",
+  );
+  assert.match(
+    toTelegramHtmlChunks(watchlistWire).join("\n"),
+    /<a href="https:\/\/github\.com\/owner\/repo\/issues\/1">owner\/repo#1<\/a>/u,
+  );
+});

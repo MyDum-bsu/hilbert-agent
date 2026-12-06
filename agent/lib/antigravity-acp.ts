@@ -43,6 +43,13 @@ import { ownerFactoryGroupId } from "./telegram-allowlist.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
 import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
+import {
+  OWNER_DM_PRIVILEGED_TOOL_NAMES,
+  startPrivilegedToolRelay,
+  type PrivilegedToolCall,
+} from "./privileged-tool-relay.ts";
+
+const OWNER_DM_PRIVILEGED_TOOL_SET: ReadonlySet<string> = new Set(OWNER_DM_PRIVILEGED_TOOL_NAMES);
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ANTIGRAVITY_PROVIDER_ID = "iva-antigravity";
@@ -144,6 +151,14 @@ export type AntigravityAcpModelOptions = {
     readonly servers: readonly AcpMcpServer[];
     readonly readOnly: readonly string[];
     readonly ownerFactoryCall?: OwnerFactoryCall;
+    readonly superbotMediaRelay?: {
+      readonly allowedTools: ReadonlySet<string>;
+      readonly callTool: PrivilegedToolCall;
+    };
+    readonly ivaToolRelay?: {
+      readonly allowedTools: ReadonlySet<string>;
+      readonly callTool: PrivilegedToolCall;
+    };
   }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
@@ -1817,6 +1832,10 @@ async function resolveMcpServers(
   }));
 }
 
+function hasAnyRelayEnv(server: AcpMcpServer): boolean {
+  return server.env.some(({ name }) => /^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_/u.test(name));
+}
+
 // Only consult the installation-built MCP spec, never inherited env or prompt data.
 function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
   const pins = new Map(server.env.map(({ name, value }) => [name, value]));
@@ -1825,8 +1844,7 @@ function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
   if (
     pins.size !== server.env.length || pins.get("IVA_SCOPE_ROLE") !== "owner" ||
     pins.get("IVA_SCOPE_ID") !== "owner" || pins.get("IVA_SCOPE_VAULT") !== vault ||
-    !/^[1-9]\d*$/u.test(user) ||
-    pins.has("IVA_FACTORY_RELAY_URL") || pins.has("IVA_FACTORY_RELAY_TOKEN")
+    !/^[1-9]\d*$/u.test(user) || hasAnyRelayEnv(server)
   ) return false;
   if (chat === user) return true;
   const factoryGroup = ownerFactoryGroupId({
@@ -1834,6 +1852,34 @@ function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
   });
   return pins.get("IVA_OWNER_FACTORY_GROUP") === "1" &&
     factoryGroup !== null && chat === factoryGroup;
+}
+
+function hasScopedRelayPins(server: AcpMcpServer, role: TelegramRole, vault: string): boolean {
+  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
+  const chat = pins.get("IVA_CHAT_ID") ?? "";
+  return (
+    pins.size === server.env.length &&
+    pins.get("IVA_SCOPE_ROLE") === role &&
+    pins.get("IVA_SCOPE_VAULT") === vault &&
+    chat.length > 0 &&
+    !hasAnyRelayEnv(server)
+  );
+}
+
+export function hasOwnerDmRelayPins(server: AcpMcpServer, vault: string): boolean {
+  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
+  const user = pins.get("IVA_USER_ID") ?? "";
+  const chat = pins.get("IVA_CHAT_ID") ?? "";
+  return (
+    pins.size === server.env.length &&
+    pins.get("IVA_SCOPE_ROLE") === "owner" &&
+    pins.get("IVA_SCOPE_ID") === "owner" &&
+    pins.get("IVA_SCOPE_VAULT") === vault &&
+    pins.get("IVA_OWNER_FACTORY_GROUP") !== "1" &&
+    /^[1-9]\d*$/u.test(user) &&
+    chat === user &&
+    !hasAnyRelayEnv(server)
+  );
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -1878,6 +1924,11 @@ async function runAcpTurn(params: {
 
   let proc: AcpProcess | undefined;
   let relay: Awaited<ReturnType<typeof startFactoryHandoffRelay>> | undefined;
+  let mediaRelay: Awaited<ReturnType<typeof startPrivilegedToolRelay>> | undefined;
+  let ivaRelay: Awaited<ReturnType<typeof startPrivilegedToolRelay>> | undefined;
+  const closeRelays = async () => {
+    await Promise.allSettled([relay?.close(), mediaRelay?.close(), ivaRelay?.close()]);
+  };
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -1985,7 +2036,7 @@ async function runAcpTurn(params: {
     proc = startProcess();
 
     const triggerAbort = (): void => {
-      void relay?.close();
+      void closeRelays();
       const current = proc;
       if (current === undefined) return;
       if (acpSessionId !== undefined) {
@@ -2028,15 +2079,65 @@ async function runAcpTurn(params: {
         ? store.get(normalizedSessionId)
         : undefined;
 
-    if (locked && modelOptions.scope?.role === "owner" && builtins?.ownerFactoryCall) {
-      const targets = mcpServers.filter(s => s.name === "superbot-tools");
-      if (targets.length === 1 && hasOwnerFactoryPins(targets[0], cwd)) {
-        relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall);
-        if (signal.aborted) throw abortReasonOf(signal);
-        targets[0].env.push(
-          { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
-          { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
-        );
+    if (locked && modelOptions.scope) {
+      const superbotTargets = mcpServers.filter(s => s.name === "superbot-tools");
+      if (superbotTargets.length === 1) {
+        const superbotTarget = superbotTargets[0];
+        const canFactory =
+          modelOptions.scope.role === "owner" &&
+          builtins?.ownerFactoryCall !== undefined &&
+          hasOwnerFactoryPins(superbotTarget, cwd);
+        const canMedia =
+          builtins?.superbotMediaRelay !== undefined &&
+          hasScopedRelayPins(superbotTarget, modelOptions.scope.role, cwd);
+        if (canFactory) {
+          relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall!);
+          if (signal.aborted) throw abortReasonOf(signal);
+        }
+        if (canMedia) {
+          const canOwnerDmTools =
+            modelOptions.scope.role === "owner" &&
+            modelOptions.scope.id === "owner" &&
+            hasOwnerDmRelayPins(superbotTarget, cwd);
+          const effectiveAllowedTools = canOwnerDmTools
+            ? builtins.superbotMediaRelay!.allowedTools
+            : new Set(
+                [...builtins.superbotMediaRelay!.allowedTools].filter(
+                  (tool) => !OWNER_DM_PRIVILEGED_TOOL_SET.has(tool),
+                ),
+              );
+          mediaRelay = await startPrivilegedToolRelay(
+            effectiveAllowedTools,
+            builtins.superbotMediaRelay!.callTool,
+          );
+          if (signal.aborted) throw abortReasonOf(signal);
+        }
+        if (relay) {
+          superbotTarget.env.push(
+            { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
+            { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
+          );
+        }
+        if (mediaRelay) {
+          superbotTarget.env.push(
+            { name: "IVA_MEDIA_RELAY_URL", value: mediaRelay.url },
+            { name: "IVA_MEDIA_RELAY_TOKEN", value: mediaRelay.token },
+          );
+        }
+      }
+      if (modelOptions.scope.role === "owner" && builtins?.ivaToolRelay) {
+        const ivaTargets = mcpServers.filter(s => s.name === "iva-tools");
+        if (ivaTargets.length === 1 && hasScopedRelayPins(ivaTargets[0], "owner", cwd)) {
+          ivaRelay = await startPrivilegedToolRelay(
+            builtins.ivaToolRelay.allowedTools,
+            builtins.ivaToolRelay.callTool,
+          );
+          if (signal.aborted) throw abortReasonOf(signal);
+          ivaTargets[0].env.push(
+            { name: "IVA_TOOL_RELAY_URL", value: ivaRelay.url },
+            { name: "IVA_TOOL_RELAY_TOKEN", value: ivaRelay.token },
+          );
+        }
       }
     }
 
@@ -2246,7 +2347,7 @@ async function runAcpTurn(params: {
       : undefined;
     const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
 
-    if (relay) await relay.close();
+    await closeRelays();
     if (!isDurable && !proc.isExited) {
       await proc
         .request(
@@ -2303,10 +2404,11 @@ async function runAcpTurn(params: {
     controller.close();
   } catch (error) {
     // RPC errors and stderr from the child can quote the entire MCP spec.
-    if (relay && error instanceof AntigravityAcpError) {
-      throw new AntigravityAcpError("Antigravity ACP owner turn failed", {
-        code: error.code, authRequired: error.authRequired, retryable: error.isRetryable,
-      });
+    if ((relay || mediaRelay || ivaRelay) && error instanceof AntigravityAcpError) {
+      throw new AntigravityAcpError(
+        relay ? "Antigravity ACP owner turn failed" : "Antigravity ACP relayed turn failed",
+        { code: error.code, authRequired: error.authRequired, retryable: error.isRetryable },
+      );
     }
     throw error;
   } finally {
@@ -2317,7 +2419,7 @@ async function runAcpTurn(params: {
       signal.removeEventListener("abort", onAbort);
     }
     try {
-      if (relay) await relay.close();
+      await closeRelays();
       await proc?.close();
     } finally {
       releaseLock?.();

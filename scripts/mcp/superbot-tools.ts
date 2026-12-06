@@ -40,6 +40,11 @@ import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
 import { OWNER_FACTORY_TOOL_NAMES } from "#lib/factory-handoff-relay.ts";
 import {
+  DEEP_RESEARCH_TOOL_NAMES,
+  OWNER_DM_PRIVILEGED_TOOL_NAMES,
+  OWNER_WATCH_DIGEST_TOOL_NAMES,
+} from "#lib/privileged-tool-relay.ts";
+import {
   allowedTelegramUsers,
   isOwnerUserId,
   ownerFactoryGroupId,
@@ -147,10 +152,20 @@ export function loadEnvFileInto(
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
     // Files supply installation settings, never missing turn identity or routing pins.
-    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
+    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|(?:FACTORY|MEDIA|TOOL)_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
-    if ((key === "FACTORY_HANDOFF_URL" || key === "FACTORY_HANDOFF_TOKEN_FILE") && targetEnv.IVA_SCOPE_ROLE !== "owner") continue;
+    if (
+      (key === "FACTORY_HANDOFF_URL" ||
+        key === "FACTORY_HANDOFF_TOKEN_FILE" ||
+        key === "GITHUB_TOKEN" ||
+        key === "GITHUB_TOKEN_FILE" ||
+        key === "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE" ||
+        key === "SECOND_BRAIN_DIR" ||
+        key === "OWNER_DIGEST_ENABLED") &&
+      targetEnv.IVA_SCOPE_ROLE !== "owner"
+    )
+      continue;
     targetEnv[key] = value;
     loaded += 1;
   }
@@ -1295,9 +1310,17 @@ function secondBrainSnippet(text: string, cleanField: "data" | "content", clean 
 
 type ProxyDeps = Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>;
 
-async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?: Record<string, unknown>): Promise<McpToolResult> {
+async function publicBrainRequest(
+  deps: ProxyDeps,
+  topic: string | null,
+  query?: Record<string, unknown>,
+  options: { readonly allowOwnerProxy?: boolean } = {},
+): Promise<McpToolResult> {
   const { env, fetchImpl } = deps;
-  if (!isScopedRole(env)) return errResult("Second Brain requires an authorized scope");
+  const ownerProxyAllowed =
+    options.allowOwnerProxy === true && topic === null && env.IVA_SCOPE_ROLE === "owner";
+  if (!isScopedRole(env) && !ownerProxyAllowed)
+    return errResult("Second Brain requires an authorized scope");
   const failure = () => errResult("Second Brain proxy unavailable");
   try {
     // Only installation configuration selects the origin and credential. Never follow redirects.
@@ -1393,11 +1416,24 @@ async function handleQuerySecondBrain(
     return publicBrainRequest(deps, null, { query, limit, mode, kind: "post" });
   }
 
+  const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
+  if (
+    !localBin &&
+    (deps.env.SECOND_BRAIN_PROXY_URL ?? "").trim() &&
+    (deps.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim()
+  ) {
+    return publicBrainRequest(
+      deps,
+      null,
+      { query, limit, mode, kind: "post" },
+      { allowOwnerProxy: true },
+    );
+  }
+
   const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
   if (source) cliArgs.push("--source", source);
   if (kind) cliArgs.push("--kind", kind);
 
-  const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
   let stdout: string;
   if (localBin) {
     const out = await deps.execFileImpl(localBin, cliArgs, {
@@ -1931,6 +1967,86 @@ function usesFactoryRelay(env: NodeJS.ProcessEnv): boolean {
   return env.IVA_FACTORY_RELAY_URL !== undefined || env.IVA_FACTORY_RELAY_TOKEN !== undefined;
 }
 
+const SUPERBOT_MEDIA_RELAY_TOOLS = new Set([
+  "generate_image",
+  "send_voice_reply",
+  "send_gif",
+  "react_emoji",
+  "web_search",
+  "query_second_brain",
+]);
+
+const DEEP_RESEARCH_TOOLS: ReadonlySet<string> = new Set(DEEP_RESEARCH_TOOL_NAMES);
+const OWNER_DM_PRIVILEGED_TOOLS: ReadonlySet<string> = new Set(OWNER_DM_PRIVILEGED_TOOL_NAMES);
+
+function usesMediaRelay(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_MEDIA_RELAY_URL !== undefined || env.IVA_MEDIA_RELAY_TOKEN !== undefined;
+}
+
+/**
+ * Strict owner DM identity check for Landlock-relayed HILBERT-23/24 tools.
+ * Rejects guests, groups, owner factory groups, missing scopes, and spoofed user IDs.
+ */
+function isOwnerDmRelayEnv(env: NodeJS.ProcessEnv): boolean {
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" ||
+    env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT ||
+    env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    !chat ||
+    !user ||
+    !/^[1-9]\d*$/u.test(user) ||
+    chat !== user ||
+    env.IVA_OWNER_FACTORY_GROUP === "1"
+  ) {
+    return false;
+  }
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin && (!/^[1-9]\d*$/u.test(ownerPin) || user !== ownerPin)) return false;
+  if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim() && !allowedTelegramUsers(env).has(user)) {
+    return false;
+  }
+  return true;
+}
+
+async function relayMediaCall(
+  name: string,
+  args: unknown,
+  { env, fetchImpl }: ProxyDeps,
+): Promise<McpToolResult> {
+  const url = env.IVA_MEDIA_RELAY_URL ?? "";
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/call$/u.exec(url)?.[1];
+  const token = env.IVA_MEDIA_RELAY_TOKEN ?? "";
+  const unavailable = () => errResult("Privileged tool relay unavailable");
+  if (!port || Number(port) > 65535 || !/^[0-9a-f]{64}$/u.test(token)) return unavailable();
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }),
+      redirect: "error",
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok || response.redirected || !response.body) {
+      await response.body?.cancel();
+      return unavailable();
+    }
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (bytes > 128 * 1024) return unavailable();
+      chunks.push(chunk);
+    }
+    const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return isToolResult(result) ? result : unavailable();
+  } catch {
+    return unavailable(); // No diagnostics from transport, no local fallback.
+  }
+}
+
 function factoryOwnerChat(env: NodeJS.ProcessEnv): string | undefined {
   const chat = env.IVA_CHAT_ID?.trim();
   const user = env.IVA_USER_ID?.trim();
@@ -2042,7 +2158,7 @@ async function handleFactory(name: string, rawArgs: unknown, deps: ProxyDeps, st
   return okResult({ token: record.token, preview: { target_topic, kind, title, summary } });
 }
 
-const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => {
+const secondBrainTools = (owner: boolean, includeRadar = true): readonly McpToolDefinition[] => {
   const queryTool: McpToolDefinition = {
     name: "query_second_brain",
     description: owner
@@ -2064,7 +2180,7 @@ const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => {
       required: ["query"],
     },
   };
-  if (!owner) return [queryTool];
+  if (!owner || !includeRadar) return [queryTool];
   return [
     queryTool,
     {
@@ -2098,13 +2214,7 @@ const NONOWNER_SUPERBOT_TOOLS = new Set([
 // data dir; digest assembly is local-only unless the caller explicitly asks for a
 // watchlist check. All payloads are DATA_ONLY/non-executable.
 
-const OWNER_WATCH_TOOLS = new Set([
-  "watchlist_add",
-  "watchlist_remove",
-  "watchlist_list",
-  "watchlist_check_now",
-  "build_owner_digest",
-]);
+const OWNER_WATCH_TOOLS: ReadonlySet<string> = new Set(OWNER_WATCH_DIGEST_TOOL_NAMES);
 
 const ownerWatchTools: readonly McpToolDefinition[] = [
   {
@@ -2391,11 +2501,19 @@ export function createSuperbotDispatcher(
   return {
     listTools(): readonly McpToolDefinition[] {
       const owner = env.IVA_SCOPE_ROLE === "owner";
-      const tools = hasBaseToolAuthority(env) ? [...BASE_TOOLS] : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
+      const relayed = usesMediaRelay(env);
+      const ownerDmRelayed = relayed && isOwnerDmRelayEnv(env);
+      const baseTools = hasBaseToolAuthority(env)
+        ? [...BASE_TOOLS]
+        : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
+      const tools =
+        relayed && !ownerDmRelayed
+          ? baseTools.filter((tool) => !DEEP_RESEARCH_TOOLS.has(tool.name))
+          : baseTools;
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
-        tools.push(...secondBrainTools(owner));
+        tools.push(...secondBrainTools(owner, !relayed));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
-      if (owner) tools.push(...ownerWatchTools);
+      if (owner && (!relayed || ownerDmRelayed)) tools.push(...ownerWatchTools);
       return tools;
     },
 
@@ -2408,6 +2526,19 @@ export function createSuperbotDispatcher(
       }
       if (isDefinedNonOwnerRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
         return errResult("owner_only_tool");
+      }
+      if (usesMediaRelay(env) && OWNER_DM_PRIVILEGED_TOOLS.has(name)) {
+        if (!isOwnerDmRelayEnv(env)) {
+          return errResult("owner_only_tool");
+        }
+        return await relayMediaCall(name, args, { env, fetchImpl });
+      }
+      if (
+        usesMediaRelay(env) &&
+        SUPERBOT_MEDIA_RELAY_TOOLS.has(name) &&
+        (name !== "query_second_brain" || env.IVA_SCOPE_ROLE === "owner")
+      ) {
+        return await relayMediaCall(name, args, { env, fetchImpl });
       }
       try {
         switch (name) {

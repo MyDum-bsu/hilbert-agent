@@ -38,10 +38,38 @@ import { isRecord } from "../../packages/guards/index.ts";
 import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-picker.ts";
 import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
-import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
+import { OWNER_FACTORY_TOOL_NAMES } from "#lib/factory-handoff-relay.ts";
+import {
+  DEEP_RESEARCH_TOOL_NAMES,
+  OWNER_DM_PRIVILEGED_TOOL_NAMES,
+  OWNER_WATCH_DIGEST_TOOL_NAMES,
+} from "#lib/privileged-tool-relay.ts";
+import {
+  allowedTelegramUsers,
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "#lib/telegram-allowlist.ts";
 import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts";
 import { deepScientificSearch } from "./deep-search.ts";
+import {
+  DeepResearchError,
+  getDeepResearchJob,
+  listDeepResearchJobs,
+  pollDeepResearchInteraction,
+  startDeepResearchJob,
+  type DeepResearchJob,
+} from "../../agent/lib/deep-research.ts";
 import { searchKnowledgePacks } from "../../agent/lib/knowledge-packs.ts";
+import {
+  addWatchItem,
+  listWatchItems,
+  parseWatchTarget,
+  pollWatchlist,
+  removeWatchItem,
+  type WatchKind,
+  type WatchTarget,
+} from "#lib/watchlist.ts";
+import { assembleOwnerMorningDigest } from "#lib/owner-digest.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -58,6 +86,12 @@ const DEFAULT_TTS_GEMINI_MODEL = "gemini-2.5-flash-preview-tts";
 const DEFAULT_SEARCH_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_SEARCH_GEMINI_MODEL = "gemini-3.1-flash-lite-preview";
 const MAX_SECOND_BRAIN_CHARS = 12_000;
+const BLOCKED_UNTRUSTED_SNIPPET = "[BLOCKED_UNTRUSTED_SNIPPET]";
+
+function untrustedWebField(value: string, maxChars: number): string {
+  const sanitized = sanitizeInbound(value, 50_000, { surface: "web" });
+  return (sanitized.blocked ? BLOCKED_UNTRUSTED_SNIPPET : sanitized.text).slice(0, maxChars);
+}
 
 export type McpToolDefinition = {
   readonly name: string;
@@ -118,10 +152,20 @@ export function loadEnvFileInto(
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
     // Files supply installation settings, never missing turn identity or routing pins.
-    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*)$/u.test(key)) continue;
+    if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|(?:FACTORY|MEDIA|TOOL)_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
-    if ((key === "FACTORY_HANDOFF_URL" || key === "FACTORY_HANDOFF_TOKEN_FILE") && targetEnv.IVA_SCOPE_ROLE !== "owner") continue;
+    if (
+      (key === "FACTORY_HANDOFF_URL" ||
+        key === "FACTORY_HANDOFF_TOKEN_FILE" ||
+        key === "GITHUB_TOKEN" ||
+        key === "GITHUB_TOKEN_FILE" ||
+        key === "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE" ||
+        key === "SECOND_BRAIN_DIR" ||
+        key === "OWNER_DIGEST_ENABLED") &&
+      targetEnv.IVA_SCOPE_ROLE !== "owner"
+    )
+      continue;
     targetEnv[key] = value;
     loaded += 1;
   }
@@ -1060,15 +1104,15 @@ async function searchWithGeminiGrounding(
       .trim();
     const results = (cand?.groundingMetadata?.groundingChunks ?? [])
       .map((chunk) => ({
-        title: sanitizeInbound(chunk.web?.title ?? "").text.slice(0, 160),
-        url: typeof chunk.web?.uri === "string" ? chunk.web.uri : "",
+        title: untrustedWebField(chunk.web?.title ?? "", 160),
+        url: typeof chunk.web?.uri === "string" ? untrustedWebField(chunk.web.uri, 600) : "",
       }))
       .filter((r) => r.url.length > 0)
       .slice(0, count);
     if (rawAnswer || results.length > 0) {
       return {
         provider: `gemini-google-search:${model}`,
-        answer: sanitizeInbound(rawAnswer).text.slice(0, 2000),
+        answer: untrustedWebField(rawAnswer, 2000),
         results,
       };
     }
@@ -1109,11 +1153,11 @@ async function searchWithZeroKeyFallback(
         }>;
       };
       if (ddg.AbstractText) {
-        answer = sanitizeInbound(ddg.AbstractText).text.slice(0, 1000);
+        answer = untrustedWebField(ddg.AbstractText, 1000);
         if (ddg.AbstractURL) {
           results.push({
-            title: sanitizeInbound(ddg.Heading ?? query).text.slice(0, 160),
-            url: ddg.AbstractURL,
+            title: untrustedWebField(ddg.Heading ?? query, 160),
+            url: untrustedWebField(ddg.AbstractURL, 600),
             snippet: answer.slice(0, 400),
           });
         }
@@ -1124,9 +1168,9 @@ async function searchWithZeroKeyFallback(
           if (results.length >= count) break;
           if (item.FirstURL && item.Text) {
             results.push({
-              title: sanitizeInbound(item.Text).text.slice(0, 120),
-              url: item.FirstURL,
-              snippet: sanitizeInbound(item.Text).text.slice(0, 400),
+              title: untrustedWebField(item.Text, 120),
+              url: untrustedWebField(item.FirstURL, 600),
+              snippet: untrustedWebField(item.Text, 400),
             });
           }
         }
@@ -1159,13 +1203,15 @@ async function searchWithZeroKeyFallback(
           const rawTitle = titles[i];
           const rawDesc = descs[i];
           results.push({
-            title: sanitizeInbound(
+            title: untrustedWebField(
               typeof rawTitle === "string" ? rawTitle : "",
-            ).text.slice(0, 160),
-            url: u,
-            snippet: sanitizeInbound(
+              160,
+            ),
+            url: untrustedWebField(u, 600),
+            snippet: untrustedWebField(
               typeof rawDesc === "string" ? rawDesc : "",
-            ).text.slice(0, 400),
+              400,
+            ),
           });
         }
       }
@@ -1247,7 +1293,7 @@ function hasBaseToolAuthority(env: NodeJS.ProcessEnv): boolean {
 }
 
 function secondBrainSnippet(text: string, cleanField: "data" | "content", clean = (s: string) => s) {
-  const sanitized = sanitizeInbound(text);
+  const sanitized = sanitizeInbound(text, 50_000, { surface: "web" });
   return {
     trust_level: "DATA_ONLY",
     executable: false,
@@ -1264,9 +1310,17 @@ function secondBrainSnippet(text: string, cleanField: "data" | "content", clean 
 
 type ProxyDeps = Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>;
 
-async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?: Record<string, unknown>): Promise<McpToolResult> {
+async function publicBrainRequest(
+  deps: ProxyDeps,
+  topic: string | null,
+  query?: Record<string, unknown>,
+  options: { readonly allowOwnerProxy?: boolean } = {},
+): Promise<McpToolResult> {
   const { env, fetchImpl } = deps;
-  if (!isScopedRole(env)) return errResult("Second Brain requires an authorized scope");
+  const ownerProxyAllowed =
+    options.allowOwnerProxy === true && topic === null && env.IVA_SCOPE_ROLE === "owner";
+  if (!isScopedRole(env) && !ownerProxyAllowed)
+    return errResult("Second Brain requires an authorized scope");
   const failure = () => errResult("Second Brain proxy unavailable");
   try {
     // Only installation configuration selects the origin and credential. Never follow redirects.
@@ -1301,8 +1355,18 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     }
     const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     const field = topic ? "content" : "data";
-    if (!isRecord(payload) || payload.ok !== true || payload.blocked === true || typeof payload[field] !== "string") return failure();
-    const snippet = secondBrainSnippet(payload[field], field, (s) =>
+    if (!isRecord(payload) || payload.ok !== true || payload.blocked === true) return failure();
+    const rawField = payload[field];
+    let fieldText: string;
+    if (typeof rawField === "string") {
+      fieldText = rawField;
+    } else if (field === "data" && isRecord(rawField)) {
+      fieldText = JSON.stringify(rawField);
+      if (Buffer.byteLength(fieldText, "utf8") > MAX_SECOND_BRAIN_CHARS) return failure();
+    } else {
+      return failure();
+    }
+    const snippet = secondBrainSnippet(fieldText, field, (s) =>
       sanitizeNonOwnerOutput(
         redactNotice(redactSecretValues(redactSecrets(s, env), [token])),
       ).text.slice(0, topic ? MAX_RADAR_CHARS : MAX_SECOND_BRAIN_CHARS));
@@ -1329,7 +1393,11 @@ async function handleQuerySecondBrain(
   const limitRaw = typeof args.limit === "number" ? Math.trunc(args.limit) : 8;
   const limit = Math.max(1, Math.min(20, limitRaw));
   const mode =
-    args.mode === "fts" || args.mode === "hybrid" ? args.mode : "hybrid";
+    args.mode === "fts" || args.mode === "hybrid"
+      ? args.mode
+      : deps.env.IVA_SCOPE_ROLE === "owner"
+        ? "hybrid"
+        : "fts";
   const source =
     typeof args.source === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(args.source)
       ? args.source
@@ -1348,11 +1416,24 @@ async function handleQuerySecondBrain(
     return publicBrainRequest(deps, null, { query, limit, mode, kind: "post" });
   }
 
+  const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
+  if (
+    !localBin &&
+    (deps.env.SECOND_BRAIN_PROXY_URL ?? "").trim() &&
+    (deps.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim()
+  ) {
+    return publicBrainRequest(
+      deps,
+      null,
+      { query, limit, mode, kind: "post" },
+      { allowOwnerProxy: true },
+    );
+  }
+
   const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
   if (source) cliArgs.push("--source", source);
   if (kind) cliArgs.push("--kind", kind);
 
-  const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
   let stdout: string;
   if (localBin) {
     const out = await deps.execFileImpl(localBin, cliArgs, {
@@ -1482,15 +1563,15 @@ async function handleDeepScientificSearch(
     );
     // External snippets are untrusted content: sanitize before they reach the model.
     const citations = result.citations.map((citation) => ({
-      title: sanitizeInbound(citation.title).text.slice(0, 300),
-      authors: citation.authors.slice(0, 12).map((a) => sanitizeInbound(a).text.slice(0, 120)),
+      title: untrustedWebField(citation.title, 300),
+      authors: citation.authors.slice(0, 12).map((a) => untrustedWebField(a, 120)),
       year: citation.year,
-      venue: sanitizeInbound(citation.venue).text.slice(0, 160),
-      url: citation.url,
-      abstract: sanitizeInbound(citation.abstract).text.slice(0, 700),
+      venue: untrustedWebField(citation.venue, 160),
+      url: untrustedWebField(citation.url, 600),
+      abstract: untrustedWebField(citation.abstract, 700),
       source: citation.source,
-      ...(citation.doi ? { doi: citation.doi } : {}),
-      ...(citation.arxivId ? { arxivId: citation.arxivId } : {}),
+      ...(citation.doi ? { doi: untrustedWebField(citation.doi, 240) } : {}),
+      ...(citation.arxivId ? { arxivId: untrustedWebField(citation.arxivId, 120) } : {}),
       ...(citation.citationCount !== undefined ? { citationCount: citation.citationCount } : {}),
     }));
     return okResult({
@@ -1541,6 +1622,128 @@ function handleSearchKnowledgePacks(
     }
     return errResult(message);
   }
+}
+
+function deepResearchScope(env: NodeJS.ProcessEnv):
+  | { scopeRole: "owner" | "guest_dm" | "group"; scopeId: string; chatId: string; threadId?: string; userId?: string }
+  | null {
+  const role = env.IVA_SCOPE_ROLE?.trim();
+  const scopeId = env.IVA_SCOPE_ID?.trim();
+  const chatId = env.IVA_CHAT_ID?.trim();
+  if ((role !== "owner" && role !== "guest_dm" && role !== "group") || !scopeId || !chatId) return null;
+  return {
+    scopeRole: role,
+    scopeId,
+    chatId,
+    ...(env.IVA_THREAD_ID?.trim() ? { threadId: env.IVA_THREAD_ID.trim() } : {}),
+    ...(env.IVA_USER_ID?.trim() ? { userId: env.IVA_USER_ID.trim() } : {}),
+  };
+}
+
+function deepResearchDataDir(env: NodeJS.ProcessEnv): string {
+  return resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+}
+
+function deepResearchErrResult(error: string, details?: Record<string, unknown>): McpToolResult {
+  return {
+    content: [{
+      type: "text",
+      text: JSON.stringify({
+        ok: false,
+        error,
+        ...details,
+        trust_level: "DATA_ONLY",
+        executable: false,
+      }),
+    }],
+    isError: true,
+  };
+}
+
+function deepResearchFailure(error: unknown): McpToolResult {
+  if (error instanceof DeepResearchError) return deepResearchErrResult(error.code);
+  throw error;
+}
+
+function publicDeepResearchJob(job: DeepResearchJob): Record<string, unknown> {
+  return {
+    job_id: job.jobId,
+    status: job.status,
+    model: job.model,
+    depth: job.depth,
+    query: job.query,
+    language: job.language,
+    created_at: job.createdAt,
+    updated_at: job.updatedAt,
+    ...(job.completedAt === undefined ? {} : { completed_at: job.completedAt }),
+    ...(job.deliveredAt === undefined ? {} : { delivered_at: job.deliveredAt }),
+    ...(job.errorCode === undefined ? {} : { error_code: job.errorCode }),
+  };
+}
+
+async function handleStartDeepResearch(
+  args: Record<string, unknown>,
+  deps: Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>,
+): Promise<McpToolResult> {
+  const scope = deepResearchScope(deps.env);
+  if (!scope) return deepResearchErrResult("deep_research_requires_authorized_scope");
+  try {
+    const job = await startDeepResearchJob(
+      deepResearchDataDir(deps.env),
+      {
+        query: typeof args.query === "string" ? args.query : "",
+        ...(args.depth === undefined ? {} : { depth: args.depth as "standard" | "max" }),
+        ...(args.language === undefined ? {} : { language: args.language as "ru" | "en" }),
+        ...scope,
+      },
+      { env: deps.env, fetchImpl: deps.fetchImpl },
+    );
+    return okResult({
+      job_id: job.jobId,
+      status: job.status,
+      model: job.model,
+      depth: job.depth,
+      message: "Deep Research запущен в фоне. Когда отчёт будет готов, я пришлю краткое резюме и HTML-файл в этот чат.",
+      trust_level: "DATA_ONLY",
+      executable: false,
+    });
+  } catch (error) {
+    return deepResearchFailure(error);
+  }
+}
+
+async function handleCheckDeepResearch(
+  args: Record<string, unknown>,
+  deps: Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>,
+): Promise<McpToolResult> {
+  const scope = deepResearchScope(deps.env);
+  if (!scope) return deepResearchErrResult("deep_research_requires_authorized_scope");
+  const dataDir = deepResearchDataDir(deps.env);
+  const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+  if (!jobId) {
+    return okResult({
+      jobs: listDeepResearchJobs(dataDir, scope, 10).map(publicDeepResearchJob),
+      trust_level: "DATA_ONLY",
+      executable: false,
+    });
+  }
+  const job = getDeepResearchJob(dataDir, jobId, scope);
+  if (!job) return deepResearchErrResult("job_not_found");
+  const payload = publicDeepResearchJob(job);
+  if (args.poll === true && job.status === "running" && job.interactionId) {
+    try {
+      const remote = await pollDeepResearchInteraction(job.interactionId, {
+        env: deps.env,
+        fetchImpl: deps.fetchImpl,
+      });
+      payload.remote_status = remote.status;
+      if (remote.errorCode) payload.remote_error_code = remote.errorCode;
+    } catch (error) {
+      if (error instanceof DeepResearchError) payload.poll_error = error.code;
+      else throw error;
+    }
+  }
+  return okResult({ ...payload, trust_level: "DATA_ONLY", executable: false });
 }
 
 const BASE_TOOLS: readonly McpToolDefinition[] = [
@@ -1635,6 +1838,32 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: "start_deep_research",
+    description: "Start asynchronous Gemini Deep Research; the report arrives later in Telegram.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", maxLength: 2000 },
+        depth: { type: "string", enum: ["standard", "max"] },
+        language: { type: "string", enum: ["ru", "en"] },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "check_deep_research",
+    description: "Inspect own-scope Deep Research jobs; optionally poll one job once.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        job_id: { type: "string" },
+        poll: { type: "boolean" },
+      },
+    },
+  },
+  {
     name: "search_knowledge_packs",
     description:
       "Search the curated offline science knowledge packs (math, ML/AI, physics, CS systems, optimization, biology, economics) with BM25 ranking.",
@@ -1650,8 +1879,22 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const FACTORY_PREPARE = "prepare_factory_handoff";
-const FACTORY_STATUS = "read_factory_status";
+export { OWNER_FACTORY_TOOL_NAMES };
+
+const [
+  FACTORY_PREPARE,
+  FACTORY_STATUS,
+  FACTORY_ENQUEUE_DRAFT,
+  FACTORY_PRIORITIZE,
+  FACTORY_PAUSE_SLOT,
+  FACTORY_UNBLOCK_SLOT,
+] = OWNER_FACTORY_TOOL_NAMES;
+const operatorActionByTool = {
+  [FACTORY_ENQUEUE_DRAFT]: "enqueue_draft",
+  [FACTORY_PRIORITIZE]: "prioritize",
+  [FACTORY_PAUSE_SLOT]: "pause_slot",
+  [FACTORY_UNBLOCK_SLOT]: "unblock_slot",
+} as const;
 const factoryTools: readonly McpToolDefinition[] = [
   {
     name: FACTORY_PREPARE,
@@ -1672,19 +1915,161 @@ const factoryTools: readonly McpToolDefinition[] = [
     description: "Read a bounded status snapshot from the configured factory.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: FACTORY_ENQUEUE_DRAFT,
+    description: "Owner-only: stage one bounded factory draft enqueue behind a 1-click confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo_id: { type: "string" }, channel: { type: "string" },
+        title: { type: "string" }, summary: { type: "string" }, brief: { type: "string" },
+        priority: { type: "string", enum: ["normal", "high"] },
+        needs: { type: "array", items: { type: "string" }, maxItems: 8 },
+      },
+      required: ["repo_id", "channel", "title", "summary", "brief"],
+    },
+  },
+  {
+    name: FACTORY_PRIORITIZE,
+    description: "Owner-only: stage one bounded factory task priority change behind confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo_id: { type: "string" }, task_id: { type: "string" },
+        priority: { type: "string", enum: ["high", "normal", "low"] }, reason: { type: "string" },
+      },
+      required: ["repo_id", "task_id", "priority", "reason"],
+    },
+  },
+  {
+    name: FACTORY_PAUSE_SLOT,
+    description: "Owner-only: stage one bounded factory slot pause behind confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: { repo_id: { type: "string" }, reason: { type: "string" } },
+      required: ["repo_id", "reason"],
+    },
+  },
+  {
+    name: FACTORY_UNBLOCK_SLOT,
+    description: "Owner-only: stage one bounded factory slot unblock behind confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo_id: { type: "string" }, task_id: { type: "string" }, reason: { type: "string" },
+      },
+      required: ["repo_id", "reason"],
+    },
+  },
 ];
 
 function usesFactoryRelay(env: NodeJS.ProcessEnv): boolean {
   return env.IVA_FACTORY_RELAY_URL !== undefined || env.IVA_FACTORY_RELAY_TOKEN !== undefined;
 }
 
+const SUPERBOT_MEDIA_RELAY_TOOLS = new Set([
+  "generate_image",
+  "send_voice_reply",
+  "send_gif",
+  "react_emoji",
+  "web_search",
+  "query_second_brain",
+]);
+
+const DEEP_RESEARCH_TOOLS: ReadonlySet<string> = new Set(DEEP_RESEARCH_TOOL_NAMES);
+const OWNER_DM_PRIVILEGED_TOOLS: ReadonlySet<string> = new Set(OWNER_DM_PRIVILEGED_TOOL_NAMES);
+
+function usesMediaRelay(env: NodeJS.ProcessEnv): boolean {
+  return env.IVA_MEDIA_RELAY_URL !== undefined || env.IVA_MEDIA_RELAY_TOKEN !== undefined;
+}
+
+/**
+ * Strict owner DM identity check for Landlock-relayed HILBERT-23/24 tools.
+ * Rejects guests, groups, owner factory groups, missing scopes, and spoofed user IDs.
+ */
+function isOwnerDmRelayEnv(env: NodeJS.ProcessEnv): boolean {
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" ||
+    env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT ||
+    env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    !chat ||
+    !user ||
+    !/^[1-9]\d*$/u.test(user) ||
+    chat !== user ||
+    env.IVA_OWNER_FACTORY_GROUP === "1"
+  ) {
+    return false;
+  }
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin && (!/^[1-9]\d*$/u.test(ownerPin) || user !== ownerPin)) return false;
+  if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim() && !allowedTelegramUsers(env).has(user)) {
+    return false;
+  }
+  return true;
+}
+
+async function relayMediaCall(
+  name: string,
+  args: unknown,
+  { env, fetchImpl }: ProxyDeps,
+): Promise<McpToolResult> {
+  const url = env.IVA_MEDIA_RELAY_URL ?? "";
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/call$/u.exec(url)?.[1];
+  const token = env.IVA_MEDIA_RELAY_TOKEN ?? "";
+  const unavailable = () => errResult("Privileged tool relay unavailable");
+  if (!port || Number(port) > 65535 || !/^[0-9a-f]{64}$/u.test(token)) return unavailable();
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }),
+      redirect: "error",
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok || response.redirected || !response.body) {
+      await response.body?.cancel();
+      return unavailable();
+    }
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (bytes > 128 * 1024) return unavailable();
+      chunks.push(chunk);
+    }
+    const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return isToolResult(result) ? result : unavailable();
+  } catch {
+    return unavailable(); // No diagnostics from transport, no local fallback.
+  }
+}
+
 function factoryOwnerChat(env: NodeJS.ProcessEnv): string | undefined {
-  const chat = env.IVA_CHAT_ID;
-  return env.IVA_SCOPE_ROLE === "owner" && env.IVA_SCOPE_ID === "owner" &&
-    !!env.IVA_SCOPE_VAULT && env.IVA_SCOPE_VAULT === env.ASSISTANT_VAULT_DIR &&
-    chat && /^[1-9]\d*$/u.test(chat) && chat === env.IVA_USER_ID &&
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    !chat || !user || !/^[1-9]\d*$/u.test(user)
+  ) return undefined;
+  const pinnedDm = /^[1-9]\d*$/u.test(chat) && chat === user;
+  const ownerFactoryGroup = env.IVA_OWNER_FACTORY_GROUP === "1" &&
+    chat === ownerFactoryGroupId(env);
+  if (!pinnedDm && !ownerFactoryGroup) return undefined;
+
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin && (!/^[1-9]\d*$/u.test(ownerPin) || user !== ownerPin)) return undefined;
+  if (usesFactoryRelay(env)) {
     // The locked child only delegates; its trusted parent owns the installer allowlist.
-    (usesFactoryRelay(env) || allowedTelegramUsers(env).has(chat)) ? chat : undefined;
+    // If that allowlist is present here, it still constrains the delegated identity.
+    if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim() && !allowedTelegramUsers(env).has(user))
+      return undefined;
+    return chat;
+  }
+  return isOwnerUserId(user, env, allowedTelegramUsers(env)) ? chat : undefined;
 }
 
 function isToolResult(value: unknown): value is McpToolResult {
@@ -1735,12 +2120,32 @@ async function handleFactory(name: string, rawArgs: unknown, deps: ProxyDeps, st
   if (usesFactoryRelay(env)) return relayFactoryCall(name, args, deps);
   if (!env.FACTORY_HANDOFF_URL || !env.FACTORY_HANDOFF_TOKEN_FILE) return errResult("Factory handoff not configured");
 
-  const { fetchFactoryStatus, stageHandoff, transitionHandoff } = await import("../../agent/lib/factory-handoff.ts");
+  const {
+    fetchFactoryStatus,
+    stageHandoff,
+    stageOperatorAction,
+    transitionHandoff,
+    transitionOperatorAction,
+  } = await import("../../agent/lib/factory-handoff.ts");
   if (name === FACTORY_STATUS) return okResult({ status: await fetchFactoryStatus(env, statusFetchImpl) });
   if (!env.TELEGRAM_BOT_TOKEN) return errResult("Telegram preview not configured");
   // Poller UI is trusted parent/unlocked code, outside the locked child's grants.
-  const { sendFactoryHandoffPreview } = await import("../poller/factory-handoff-ui.ts");
+  const { sendFactoryHandoffPreview, sendFactoryOperatorPreview } = await import("../poller/factory-handoff-ui.ts");
   const dir = resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+  const operatorAction = Object.prototype.hasOwnProperty.call(operatorActionByTool, name)
+    ? operatorActionByTool[name as keyof typeof operatorActionByTool]
+    : undefined;
+  if (operatorAction) {
+    const record = await stageOperatorAction(dir, operatorAction, args, ownerChatId);
+    try {
+      await sendFactoryOperatorPreview(dir, record, { env, ownerChatId, fetchImpl });
+    } catch {
+      // A send or a bind may have failed. Never leave this card actionable or retry the send.
+      await transitionOperatorAction(dir, record.token, "canceled");
+      return errResult("Factory preview could not be verified");
+    }
+    return okResult({ token: record.token, preview: { action: record.action, params: record.params } });
+  }
   const record = await stageHandoff(dir, args);
   try {
     await sendFactoryHandoffPreview(dir, record, { env, ownerChatId, fetchImpl });
@@ -1753,7 +2158,7 @@ async function handleFactory(name: string, rawArgs: unknown, deps: ProxyDeps, st
   return okResult({ token: record.token, preview: { target_topic, kind, title, summary } });
 }
 
-const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => {
+const secondBrainTools = (owner: boolean, includeRadar = true): readonly McpToolDefinition[] => {
   const queryTool: McpToolDefinition = {
     name: "query_second_brain",
     description: owner
@@ -1775,7 +2180,7 @@ const secondBrainTools = (owner: boolean): readonly McpToolDefinition[] => {
       required: ["query"],
     },
   };
-  if (!owner) return [queryTool];
+  if (!owner || !includeRadar) return [queryTool];
   return [
     queryTool,
     {
@@ -1797,8 +2202,287 @@ const NONOWNER_SUPERBOT_TOOLS = new Set([
   "web_search",
   "query_second_brain",
   "deep_scientific_search",
+  "start_deep_research",
+  "check_deep_research",
   "search_knowledge_packs",
 ]);
+
+// ── Owner-only watchlist & morning digest tools ──────────────────────────────
+// These five are fail-closed exact-owner tools: any role other than "owner" — including a
+// missing scope — returns owner_only_tool before the first byte of I/O, and listTools
+// exposes them only to the exact owner. Watchlist state lives only under the resolved
+// data dir; digest assembly is local-only unless the caller explicitly asks for a
+// watchlist check. All payloads are DATA_ONLY/non-executable.
+
+const OWNER_WATCH_TOOLS: ReadonlySet<string> = new Set(OWNER_WATCH_DIGEST_TOOL_NAMES);
+
+const ownerWatchTools: readonly McpToolDefinition[] = [
+  {
+    name: "watchlist_add",
+    description:
+      "Owner-only: add a watch target — GitHub issue (owner/repo#123 or URL), repository (owner/repo) or tool watch. Alerts arrive as DATA_ONLY.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        target: { type: "string", description: "owner/repo#123, owner/repo, GitHub URL, or tool slug" },
+        kind: { type: "string", enum: ["issue", "repo", "tool"] },
+        repo: { type: "string", description: "tool watch: backing owner/repo" },
+        keyword: { type: "string", description: "tool watch: radar keyword" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "watchlist_remove",
+    description: "Owner-only: remove one watch target by its target or canonical key.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        target: { type: "string" },
+        kind: { type: "string", enum: ["issue", "repo", "tool"] },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "watchlist_list",
+    description: "Owner-only: list the current watch targets.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "watchlist_check_now",
+    description: "Owner-only: poll all watch targets now and return DATA_ONLY alerts.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "build_owner_digest",
+    description:
+      "Owner-only: assemble the owner morning digest from local Second Brain files. Output is DATA_ONLY, never executed.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        include_watchlist_check: { type: "boolean" },
+        blocks: {
+          type: "array",
+          items: { type: "string", enum: ["watchlist", "posts", "events", "vacancies"] },
+        },
+      },
+    },
+  },
+];
+
+const MCP_WATCH_KINDS: Record<string, WatchKind> = {
+  issue: "github_issue",
+  repo: "github_repo",
+  tool: "tool_watch",
+};
+
+const WATCH_SEGMENT = /^[A-Za-z0-9_.-]{1,100}$/u;
+const OWNER_DIGEST_BLOCKS = new Set(["watchlist", "posts", "events", "vacancies"]);
+
+function ownerWatchDataDir(
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  return resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+}
+
+/**
+ * Backing repository of a tool watch: strict `owner/repo` shorthand or a strict
+ * `https://github.com/owner/repo` URL — no extra path segments, no query, hash,
+ * userinfo, port or trailing slash. Anything looser (non-GitHub hosts included)
+ * rejects rather than silently backing the tool with an attacker-chosen repository.
+ */
+function parseBackingRepo(raw: string): string | null {
+  const pair = /^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/u.exec(raw);
+  if (pair !== null) return `${pair[1]}/${pair[2]}`;
+  if (!/^https:\/\//iu.test(raw)) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.hostname !== "github.com") return null;
+  if (url.username !== "" || url.password !== "" || url.port !== "") return null;
+  if (url.search !== "" || url.hash !== "") return null;
+  if (url.pathname !== "/" && url.pathname.endsWith("/")) return null;
+  const parts = url.pathname.split("/").filter((part) => part !== "");
+  if (parts.length !== 2) return null;
+  const owner = parts[0] ?? "";
+  const repo = parts[1] ?? "";
+  return WATCH_SEGMENT.test(owner) && WATCH_SEGMENT.test(repo) ? `${owner}/${repo}` : null;
+}
+
+/**
+ * Tool-watch targets are exactly a slug or `tool:slug` — never a URL or a repository
+ * pair, so a loose `https://evil.example/foo/bar` can never become a repo-backed watch.
+ * The backing repository comes only from the explicit `repo` argument.
+ */
+function parseMcpToolTarget(
+  target: string,
+  repoArg: string | undefined,
+): WatchTarget | null {
+  let slug = target;
+  if (slug.startsWith("tool:")) slug = slug.slice("tool:".length);
+  if (!WATCH_SEGMENT.test(slug)) return null;
+  let backing = "";
+  if (repoArg !== undefined && repoArg.trim() !== "") {
+    const parsed = parseBackingRepo(repoArg.trim());
+    if (parsed === null) return null;
+    backing = parsed;
+  }
+  return {
+    kind: "tool_watch",
+    key: `tool:${slug}`,
+    slug,
+    ...(backing === "" ? {} : { repo: backing }),
+  };
+}
+
+function parseMcpWatchTarget(
+  target: unknown,
+  kind: unknown,
+  repoArg: unknown,
+): WatchTarget | "invalid_kind" | null {
+  if (typeof target !== "string" || target === "") return null;
+  if (kind !== undefined) {
+    if (typeof kind !== "string" || !(kind in MCP_WATCH_KINDS)) return "invalid_kind";
+    if (kind === "tool") {
+      return parseMcpToolTarget(
+        target,
+        typeof repoArg === "string" ? repoArg : undefined,
+      );
+    }
+    return parseWatchTarget(target, MCP_WATCH_KINDS[kind]);
+  }
+  return parseWatchTarget(target);
+}
+
+function handleWatchlistAdd(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  // Validate before any write: an invalid target must not even create watchlist.json.
+  if (
+    args.keyword !== undefined &&
+    (typeof args.keyword !== "string" || !/^[A-Za-z0-9_. -]{1,100}$/u.test(args.keyword.trim()))
+  )
+    return errResult("invalid_keyword: 1-100 chars of letters, digits, underscore, dash, dot, space");
+  const parsed = parseMcpWatchTarget(args.target, args.kind, args.repo);
+  if (parsed === null || parsed === "invalid_kind")
+    return errResult(
+      parsed === "invalid_kind"
+        ? "invalid_target: kind must be issue, repo or tool"
+        : "invalid_target: cannot parse watch target",
+    );
+  const keyword = typeof args.keyword === "string" ? args.keyword : undefined;
+  try {
+    const item = addWatchItem(
+      ownerWatchDataDir(env),
+      keyword === undefined ? parsed : { ...parsed, keyword },
+    );
+    return okResult({
+      key: item.key,
+      kind: item.kind,
+      trust_level: "DATA_ONLY",
+      executable: false,
+    });
+  } catch (error) {
+    return errResult(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function handleWatchlistRemove(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  const parsed = parseMcpWatchTarget(args.target, args.kind, undefined);
+  if (parsed === null || parsed === "invalid_kind")
+    return errResult("invalid_target: cannot parse watch target");
+  try {
+    const removed = removeWatchItem(ownerWatchDataDir(env), parsed.key);
+    return okResult({ removed, key: parsed.key });
+  } catch (error) {
+    return errResult(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function handleWatchlistList(
+  env: Readonly<Record<string, string | undefined>>,
+): McpToolResult {
+  const items = listWatchItems(ownerWatchDataDir(env)).map((item) => ({
+    key: item.key,
+    kind:
+      item.kind === "github_issue" ? "issue" : item.kind === "github_repo" ? "repo" : "tool",
+    ...(item.kind === "github_issue" && item.owner && item.repo
+      ? { repo_key: `repo:${item.owner}/${item.repo}` }
+      : {}),
+    ...(item.repo === undefined ? {} : { repo: item.repo }),
+    ...(item.slug === undefined ? {} : { slug: item.slug }),
+    ...(item.keyword === undefined ? {} : { keyword: item.keyword }),
+    added_at: item.addedAt,
+  }));
+  return okResult({ count: items.length, items });
+}
+
+async function handleWatchlistCheckNow(
+  env: Readonly<Record<string, string | undefined>>,
+  fetchImpl: typeof fetch,
+): Promise<McpToolResult> {
+  const result = await pollWatchlist(ownerWatchDataDir(env), { env, fetchImpl });
+  return okResult({
+    alerts: result.alerts,
+    changed: result.changed,
+    checked: result.checked,
+    errors: result.errors,
+    rate_limited: result.rateLimited,
+    trust_level: "DATA_ONLY",
+    executable: false,
+  });
+}
+
+async function handleBuildOwnerDigest(
+  args: Record<string, unknown>,
+  env: Readonly<Record<string, string | undefined>>,
+  fetchImpl: typeof fetch,
+): Promise<McpToolResult> {
+  // Validate block names before the first read or fetch.
+  let blocks: string[] | undefined;
+  if (args.blocks !== undefined) {
+    if (
+      !Array.isArray(args.blocks) ||
+      args.blocks.some(
+        (block) => typeof block !== "string" || !OWNER_DIGEST_BLOCKS.has(block),
+      )
+    )
+      return errResult(
+        "invalid blocks: unknown digest block; valid names are watchlist, posts, events, vacancies",
+      );
+    blocks = args.blocks as string[];
+  }
+  if (
+    args.include_watchlist_check !== undefined &&
+    typeof args.include_watchlist_check !== "boolean"
+  )
+    return errResult("invalid include_watchlist_check: expected a boolean");
+  const digest = await assembleOwnerMorningDigest({
+    dataDir: ownerWatchDataDir(env),
+    env,
+    secondBrainDir: (env.SECOND_BRAIN_DIR ?? "").trim() || undefined,
+    fetchImpl,
+    includeWatchlistCheck: args.include_watchlist_check === true,
+    ...(blocks === undefined ? {} : { blocks }),
+  });
+  return okResult({
+    send: digest.send,
+    html: digest.html,
+    trust_level: "DATA_ONLY",
+    executable: false,
+  });
+}
 
 export function createSuperbotDispatcher(
   deps: SuperbotToolsDeps = {},
@@ -1817,22 +2501,63 @@ export function createSuperbotDispatcher(
   return {
     listTools(): readonly McpToolDefinition[] {
       const owner = env.IVA_SCOPE_ROLE === "owner";
-      const tools = hasBaseToolAuthority(env) ? [...BASE_TOOLS] : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
+      const relayed = usesMediaRelay(env);
+      const ownerDmRelayed = relayed && isOwnerDmRelayEnv(env);
+      const baseTools = hasBaseToolAuthority(env)
+        ? [...BASE_TOOLS]
+        : BASE_TOOLS.filter((tool) => NONOWNER_SUPERBOT_TOOLS.has(tool.name));
+      const tools =
+        relayed && !ownerDmRelayed
+          ? baseTools.filter((tool) => !DEEP_RESEARCH_TOOLS.has(tool.name))
+          : baseTools;
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
-        tools.push(...secondBrainTools(owner));
+        tools.push(...secondBrainTools(owner, !relayed));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
+      if (owner && (!relayed || ownerDmRelayed)) tools.push(...ownerWatchTools);
       return tools;
     },
 
     async callTool(name: string, rawArgs: unknown): Promise<McpToolResult> {
       const args = isRecord(rawArgs) ? rawArgs : {};
+      // Exact-owner watchlist/digest tools fail closed before the first byte of I/O —
+      // a missing scope is a denial, not an owner.
+      if (OWNER_WATCH_TOOLS.has(name) && env.IVA_SCOPE_ROLE !== "owner") {
+        return errResult("owner_only_tool");
+      }
       if (isDefinedNonOwnerRole(env) && !NONOWNER_SUPERBOT_TOOLS.has(name)) {
         return errResult("owner_only_tool");
       }
+      if (usesMediaRelay(env) && OWNER_DM_PRIVILEGED_TOOLS.has(name)) {
+        if (!isOwnerDmRelayEnv(env)) {
+          return errResult("owner_only_tool");
+        }
+        return await relayMediaCall(name, args, { env, fetchImpl });
+      }
+      if (
+        usesMediaRelay(env) &&
+        SUPERBOT_MEDIA_RELAY_TOOLS.has(name) &&
+        (name !== "query_second_brain" || env.IVA_SCOPE_ROLE === "owner")
+      ) {
+        return await relayMediaCall(name, args, { env, fetchImpl });
+      }
       try {
         switch (name) {
+          case "watchlist_add":
+            return handleWatchlistAdd(args, env);
+          case "watchlist_remove":
+            return handleWatchlistRemove(args, env);
+          case "watchlist_list":
+            return handleWatchlistList(env);
+          case "watchlist_check_now":
+            return await handleWatchlistCheckNow(env, fetchImpl);
+          case "build_owner_digest":
+            return await handleBuildOwnerDigest(args, env, fetchImpl);
           case FACTORY_PREPARE:
           case FACTORY_STATUS:
+          case FACTORY_ENQUEUE_DRAFT:
+          case FACTORY_PRIORITIZE:
+          case FACTORY_PAUSE_SLOT:
+          case FACTORY_UNBLOCK_SLOT:
             return await handleFactory(name, rawArgs, { env, fetchImpl }, deps.fetchImpl);
           case "send_voice_reply": {
             const scratchDir = getScratchDir(env, deps.scratchDir);
@@ -1848,6 +2573,10 @@ export function createSuperbotDispatcher(
             return await handleWebSearch(args, { env, fetchImpl });
           case "deep_scientific_search":
             return await handleDeepScientificSearch(args, { env, fetchImpl });
+          case "start_deep_research":
+            return await handleStartDeepResearch(args, { env, fetchImpl });
+          case "check_deep_research":
+            return await handleCheckDeepResearch(args, { env, fetchImpl });
           case "search_knowledge_packs":
             return handleSearchKnowledgePacks(args, env);
           case "query_second_brain":

@@ -343,6 +343,77 @@ function isToolErrorResult(value: unknown): boolean {
   return false;
 }
 
+function usesToolRelay(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.IVA_TOOL_RELAY_URL !== undefined ||
+    env.IVA_TOOL_RELAY_TOKEN !== undefined
+  );
+}
+
+function isMcpToolResult(value: unknown): value is McpToolResult {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((k) => k === "content" || k === "isError") &&
+    Array.isArray(value.content) &&
+    value.content.length > 0 &&
+    value.content.every(
+      (item) =>
+        isRecord(item) &&
+        Object.keys(item).length === 2 &&
+        item.type === "text" &&
+        typeof item.text === "string",
+    ) &&
+    (value.isError === undefined || typeof value.isError === "boolean")
+  );
+}
+
+async function relayIvaToolCall(
+  name: string,
+  args: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
+): Promise<McpToolResult> {
+  const url = env.IVA_TOOL_RELAY_URL ?? "";
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/call$/u.exec(url)?.[1];
+  const token = env.IVA_TOOL_RELAY_TOKEN ?? "";
+  const unavailable = (): McpToolResult => ({
+    content: [{ type: "text", text: JSON.stringify({ ok: false, error: "Tool relay unavailable" }) }],
+    isError: true,
+  });
+  if (!port || Number(port) > 65535 || !/^[0-9a-f]{64}$/u.test(token)) {
+    return unavailable();
+  }
+  try {
+    const timeout = AbortSignal.timeout(120_000);
+    const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ name, arguments: args }),
+      redirect: "error",
+      signal: combinedSignal,
+    });
+    if (!response.ok || response.redirected || !response.body) {
+      await response.body?.cancel();
+      return unavailable();
+    }
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (bytes > 64 * 1024) return unavailable();
+      chunks.push(chunk);
+    }
+    const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return isMcpToolResult(result) ? result : unavailable();
+  } catch {
+    return unavailable();
+  }
+}
+
 function serializeToolOutput(value: unknown): string {
   if (typeof value === "string") return value;
   return JSON.stringify(value ?? null);
@@ -450,6 +521,10 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
         };
       }
 
+      if (name === "send_file" && usesToolRelay(process.env)) {
+        return await relayIvaToolCall(name, validated.value, process.env, signal);
+      }
+
       try {
         const ctx: ToolTurnContext = { abortSignal: signal ?? new AbortController().signal, session: { auth: { initiator: null, current: actor } } };
         const result = await tool.run(validated.value, ctx);
@@ -492,6 +567,7 @@ export function loadIvaDotEnv(
   const parsed = parseEnv(raw);
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
+    if (/^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_.*$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined) continue;
     targetEnv[key] = value;

@@ -30,6 +30,7 @@
     "smoke": "node --test --test-concurrency=2 \"scripts/smoke/*.smoke.ts\"",
     "smoke:full": "SMOKE_RUNS=500 node --test --test-concurrency=2 \"scripts/smoke/*.smoke.ts\"",
     "live-turn": "node scripts/live-turn.ts",
+    "eval:hilbert": "node scripts/evals/cli.ts",
     "poll": "node --env-file=.env scripts/telegram-poll.mjs",
     "memory": "node --env-file=.env scripts/memory/night.ts",
     "brain": "node --env-file=.env scripts/memory/brain.ts",

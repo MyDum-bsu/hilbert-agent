@@ -5,6 +5,10 @@ import {
 import { isAutoEffortRouterEnabled } from "./lib/effort-router.ts";
 import { usesHelperModel } from "./lib/eve-auth.ts";
 import { instructionScope } from "./lib/telegram-scope.ts";
+import {
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "./lib/telegram-allowlist.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
 import { defineAgent, defineDynamic } from "eve";
@@ -37,7 +41,16 @@ function extractTurnChatContext(
   const scope = instructionScope(ctx ?? undefined, resolveVaultToolRoot());
   if (!scope || typeof attrs?.user_id !== "string" || typeof attrs.chat_id !== "string")
     throw new Error("Invalid authenticated Telegram scope for this turn");
-  if (scope.role === "owner" && attrs.chat_id !== attrs.user_id)
+  const ownerFactoryGroup = attrs.iva_owner_factory_group === "true";
+  if (
+    scope.role === "owner" &&
+    attrs.chat_id !== attrs.user_id &&
+    !(
+      ownerFactoryGroup &&
+      attrs.chat_id === ownerFactoryGroupId() &&
+      isOwnerUserId(attrs.user_id)
+    )
+  )
     throw new Error("Authenticated owner chat must match the Telegram user ID");
   const chatId =
     typeof attrs.chat_id === "string" && attrs.chat_id.trim()
@@ -55,6 +68,7 @@ function extractTurnChatContext(
   return {
     scope,
     userId: attrs.user_id,
+    ...(ownerFactoryGroup ? { ownerFactoryGroup } : {}),
     reminderRequested: scope.role === "guest_dm" && attrs.iva_reminder_requested === "true",
     ...(chatId ? { chatId } : {}),
     ...(threadId ? { threadId } : {}),

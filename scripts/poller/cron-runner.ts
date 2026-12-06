@@ -534,6 +534,34 @@ async function runCronNow(
 
 // ── production collectors (no shell anywhere; fixed binaries, validated args) ──
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function digestItemsFromHits(
+  hits: readonly unknown[],
+  limit: number,
+  cleanText: (text: string) => string = (text) => text,
+): CronDigestItem[] {
+  return hits.slice(0, limit).flatMap((hit, index) => {
+    if (!isRecord(hit)) return [];
+    const record = hit;
+    const id = typeof record.id === "string" ? cleanText(record.id).slice(0, 240) : "";
+    const url = typeof record.url === "string" ? cleanText(record.url).slice(0, 600) : "";
+    const title = typeof record.title === "string" ? cleanText(record.title).slice(0, 200) : "";
+    const excerpt = typeof record.snippet === "string" ? cleanText(record.snippet).slice(0, 400) : "";
+    return [{
+      id: id ||
+        (url
+          ? `url:${url}`
+          : `hit:${createHash("sha256").update(title || String(index)).digest("hex").slice(0, 16)}`),
+      title: title || "post",
+      excerpt,
+      ...(url ? { url } : {}),
+    }];
+  });
+}
+
 function parseBrainSearchItems(stdout: string, limit: number): CronDigestItem[] {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
@@ -541,18 +569,7 @@ function parseBrainSearchItems(stdout: string, limit: number): CronDigestItem[] 
     const parsed = JSON.parse(trimmed) as {
       hits?: Array<{ title?: unknown; url?: unknown; snippet?: unknown; id?: unknown }>;
     };
-    if (Array.isArray(parsed.hits)) {
-      return parsed.hits.slice(0, limit).map((hit, index) => ({
-        id: typeof hit.id === "string"
-          ? hit.id
-          : typeof hit.url === "string"
-            ? `url:${hit.url}`
-            : `hit:${createHash("sha256").update(typeof hit.title === "string" ? hit.title : String(index)).digest("hex").slice(0, 16)}`,
-        title: typeof hit.title === "string" ? hit.title.slice(0, 200) : "post",
-        excerpt: typeof hit.snippet === "string" ? hit.snippet.slice(0, 400) : "",
-        ...(typeof hit.url === "string" ? { url: hit.url } : {}),
-      }));
-    }
+    if (Array.isArray(parsed.hits)) return digestItemsFromHits(parsed.hits, limit);
   } catch {
     /* fall through to line parsing */
   }
@@ -659,8 +676,19 @@ async function publicProxyBrainSearch(
       ok?: unknown;
       blocked?: unknown;
       data?: unknown;
+      hits?: unknown;
     };
-    if (payload.ok !== true || payload.blocked === true || typeof payload.data !== "string") return [];
+    if (payload.ok !== true || payload.blocked === true) return [];
+    const dataHits = isRecord(payload.data) ? payload.data.hits : undefined;
+    const structuredHits = dataHits ?? payload.hits;
+    if (Array.isArray(structuredHits)) {
+      return digestItemsFromHits(
+        structuredHits,
+        limit,
+        (text) => cleanGuestBrainText(text, token, env),
+      );
+    }
+    if (typeof payload.data !== "string") return [];
     return parseBrainSearchItems(cleanGuestBrainText(payload.data, token, env), limit);
   } catch {
     // Transport/parser errors can contain upstream text or credential material; fail closed.

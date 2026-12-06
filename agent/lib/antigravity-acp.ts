@@ -39,9 +39,17 @@ import { dataDir as defaultDataDir, resolveDataDir } from "./data-dir.ts";
 import { resolveScopeVaultDir } from "./access-registry.ts";
 import { resolveVaultToolRoot } from "./vault-file-search.ts";
 import type { TelegramRole } from "./telegram-scope.ts";
+import { ownerFactoryGroupId } from "./telegram-allowlist.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
 import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
+import {
+  OWNER_DM_PRIVILEGED_TOOL_NAMES,
+  startPrivilegedToolRelay,
+  type PrivilegedToolCall,
+} from "./privileged-tool-relay.ts";
+
+const OWNER_DM_PRIVILEGED_TOOL_SET: ReadonlySet<string> = new Set(OWNER_DM_PRIVILEGED_TOOL_NAMES);
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ANTIGRAVITY_PROVIDER_ID = "iva-antigravity";
@@ -125,6 +133,14 @@ export type AntigravityAcpModelOptions = {
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
   readonly thinkingEffort?: AcpThinkingEffort;
+  /** Best-effort per-turn routing telemetry emitted before the stream closes. */
+  readonly onTurnModelResolved?: (info: {
+    readonly routedModel: string;
+    readonly requestedModel: string;
+    readonly primaryModel: string;
+    readonly effort?: AcpThinkingEffort;
+    readonly fallbackUsed: boolean;
+  }) => void;
   /** Hard bound after routing, explicit pins, and provider capability negotiation. */
   readonly maxEffort?: AcpThinkingEffort;
   /** Use a canonical scoped cwd and a credential-free child environment. */
@@ -135,6 +151,14 @@ export type AntigravityAcpModelOptions = {
     readonly servers: readonly AcpMcpServer[];
     readonly readOnly: readonly string[];
     readonly ownerFactoryCall?: OwnerFactoryCall;
+    readonly superbotMediaRelay?: {
+      readonly allowedTools: ReadonlySet<string>;
+      readonly callTool: PrivilegedToolCall;
+    };
+    readonly ivaToolRelay?: {
+      readonly allowedTools: ReadonlySet<string>;
+      readonly callTool: PrivilegedToolCall;
+    };
   }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
@@ -407,6 +431,33 @@ function resolveThinkingEffort(
     return callReasoning as AcpThinkingEffort;
   }
   return undefined;
+}
+
+type AcpModelRouting = {
+  readonly requestedModel: string;
+  readonly primaryModel: string;
+  readonly fallbackModel: string;
+};
+
+function trimmedModelId(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function resolveAcpModelRouting(
+  model: string,
+  providerOptions?: LanguageModelV4CallOptions["providerOptions"],
+): AcpModelRouting {
+  const agOptions = isRecord(providerOptions?.antigravity)
+    ? providerOptions.antigravity
+    : undefined;
+  const baseModel = model.trim();
+  return {
+    requestedModel: trimmedModelId(agOptions?.model) ?? baseModel,
+    primaryModel: trimmedModelId(agOptions?.primaryModel) ?? baseModel,
+    fallbackModel: trimmedModelId(agOptions?.fallbackModel) ?? baseModel,
+  };
 }
 
 function buildAcpArgs(
@@ -1050,11 +1101,36 @@ function authHelpMessage(rawMessage: string): string {
   );
 }
 
+const TRUSTED_SANDBOX_MCP_SERVERS: ReadonlySet<string> = new Set([
+  "iva-tools",
+  "superbot-tools",
+]);
+const ACP_MCP_TOOL_NAME_RE = /^mcp_([a-z0-9-]+)_([a-zA-Z0-9_-]+)$/u;
+
+function isAllowedSandboxMcpPermissionRequest(
+  params: unknown,
+  allowedMcpServers: ReadonlySet<string>,
+): boolean {
+  if (allowedMcpServers.size === 0 || !isRecord(params)) return false;
+  const toolCall = params.toolCall;
+  if (!isRecord(toolCall)) return false;
+  // Built-in shell/file/fetch tools use kinds such as "execute", "edit", "read",
+  // or "fetch". Official ACP MCP calls carry kind === "other" and structured name
+  // `mcp_<server>_<tool>`. Never infer trust from free-form `title` or `args`.
+  if (asString(toolCall.kind) !== "other") return false;
+  const name = asString(toolCall.name);
+  if (name === undefined) return false;
+  const match = ACP_MCP_TOOL_NAME_RE.exec(name);
+  if (match === null) return false;
+  return allowedMcpServers.has(match[1]);
+}
+
 const activeProcesses = new Set<AcpProcess>();
 
 class AcpProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly permissions: AcpPermissionProfile;
+  private readonly allowedSandboxMcpServers: ReadonlySet<string>;
   private readonly exitGraceMs: number;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly stdoutDecoder = new StringDecoder("utf8");
@@ -1075,9 +1151,11 @@ class AcpProcess {
     readonly cwd: string;
     readonly env: Readonly<Record<string, string>>;
     readonly permissions: AcpPermissionProfile;
+    readonly allowedSandboxMcpServers?: ReadonlySet<string>;
     readonly exitGraceMs: number;
   }) {
     this.permissions = params.permissions;
+    this.allowedSandboxMcpServers = params.allowedSandboxMcpServers ?? new Set();
     this.exitGraceMs = params.exitGraceMs;
     const detached = process.platform !== "win32";
     this.child = spawn(params.command, [...params.args], {
@@ -1128,6 +1206,10 @@ class AcpProcess {
 
   get isExited(): boolean {
     return this.exited;
+  }
+
+  get isWritable(): boolean {
+    return !this.exited && !this.closed && this.child.stdin.writable;
   }
 
   setNotificationHandler(
@@ -1267,6 +1349,21 @@ class AcpProcess {
         return kind === "allow_always" || kind === "allow_once";
       });
       const optionId = asString(allow?.optionId);
+      if (optionId !== undefined) {
+        return { outcome: "selected", optionId };
+      }
+    }
+
+    if (
+      this.permissions === "sandbox" &&
+      isAllowedSandboxMcpPermissionRequest(params, this.allowedSandboxMcpServers)
+    ) {
+      // Strictly least-privilege: approve per-call via allow_once only, never
+      // allow_always, and only for trusted builtin MCP servers attached to this turn.
+      const allowOnce = options.find(
+        (opt) => (asString(opt.kind) ?? "") === "allow_once",
+      );
+      const optionId = asString(allowOnce?.optionId);
       if (optionId !== undefined) {
         return { outcome: "selected", optionId };
       }
@@ -1645,6 +1742,7 @@ class AcpStreamEmitter {
   private readonly controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>;
   private activeKind: "text" | "reasoning" | null = null;
   private activeId: string | null = null;
+  private emittedText = false;
 
   constructor(
     controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>,
@@ -1654,6 +1752,7 @@ class AcpStreamEmitter {
 
   pushText(delta: string): void {
     if (delta.length === 0) return;
+    this.emittedText = true;
     if (this.activeKind === "reasoning") this.closeActive();
     if (this.activeKind !== "text") {
       const id = `txt-${randomUUID()}`;
@@ -1682,6 +1781,10 @@ class AcpStreamEmitter {
       id: this.activeId!,
       delta,
     });
+  }
+
+  get hasEmittedText(): boolean {
+    return this.activeKind === "text" || this.emittedText;
   }
 
   closeActive(): void {
@@ -1729,14 +1832,54 @@ async function resolveMcpServers(
   }));
 }
 
+function hasAnyRelayEnv(server: AcpMcpServer): boolean {
+  return server.env.some(({ name }) => /^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_/u.test(name));
+}
+
 // Only consult the installation-built MCP spec, never inherited env or prompt data.
-function hasOwnerDmPins(server: AcpMcpServer, vault: string): boolean {
+function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
   const pins = new Map(server.env.map(({ name, value }) => [name, value]));
   const user = pins.get("IVA_USER_ID") ?? "";
-  return pins.size === server.env.length && pins.get("IVA_SCOPE_ROLE") === "owner" &&
-    pins.get("IVA_SCOPE_ID") === "owner" && pins.get("IVA_SCOPE_VAULT") === vault &&
-    /^[1-9]\d*$/u.test(user) && pins.get("IVA_CHAT_ID") === user &&
-    !pins.has("IVA_FACTORY_RELAY_URL") && !pins.has("IVA_FACTORY_RELAY_TOKEN");
+  const chat = pins.get("IVA_CHAT_ID") ?? "";
+  if (
+    pins.size !== server.env.length || pins.get("IVA_SCOPE_ROLE") !== "owner" ||
+    pins.get("IVA_SCOPE_ID") !== "owner" || pins.get("IVA_SCOPE_VAULT") !== vault ||
+    !/^[1-9]\d*$/u.test(user) || hasAnyRelayEnv(server)
+  ) return false;
+  if (chat === user) return true;
+  const factoryGroup = ownerFactoryGroupId({
+    OWNER_FACTORY_GROUP_ID: pins.get("OWNER_FACTORY_GROUP_ID"),
+  });
+  return pins.get("IVA_OWNER_FACTORY_GROUP") === "1" &&
+    factoryGroup !== null && chat === factoryGroup;
+}
+
+function hasScopedRelayPins(server: AcpMcpServer, role: TelegramRole, vault: string): boolean {
+  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
+  const chat = pins.get("IVA_CHAT_ID") ?? "";
+  return (
+    pins.size === server.env.length &&
+    pins.get("IVA_SCOPE_ROLE") === role &&
+    pins.get("IVA_SCOPE_VAULT") === vault &&
+    chat.length > 0 &&
+    !hasAnyRelayEnv(server)
+  );
+}
+
+export function hasOwnerDmRelayPins(server: AcpMcpServer, vault: string): boolean {
+  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
+  const user = pins.get("IVA_USER_ID") ?? "";
+  const chat = pins.get("IVA_CHAT_ID") ?? "";
+  return (
+    pins.size === server.env.length &&
+    pins.get("IVA_SCOPE_ROLE") === "owner" &&
+    pins.get("IVA_SCOPE_ID") === "owner" &&
+    pins.get("IVA_SCOPE_VAULT") === vault &&
+    pins.get("IVA_OWNER_FACTORY_GROUP") !== "1" &&
+    /^[1-9]\d*$/u.test(user) &&
+    chat === user &&
+    !hasAnyRelayEnv(server)
+  );
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -1781,6 +1924,11 @@ async function runAcpTurn(params: {
 
   let proc: AcpProcess | undefined;
   let relay: Awaited<ReturnType<typeof startFactoryHandoffRelay>> | undefined;
+  let mediaRelay: Awaited<ReturnType<typeof startPrivilegedToolRelay>> | undefined;
+  let ivaRelay: Awaited<ReturnType<typeof startPrivilegedToolRelay>> | undefined;
+  const closeRelays = async () => {
+    await Promise.allSettled([relay?.close(), mediaRelay?.close(), ivaRelay?.close()]);
+  };
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -1813,6 +1961,16 @@ async function runAcpTurn(params: {
       callOptions.reasoning,
       callOptions.providerOptions,
     );
+    const modelRouting = resolveAcpModelRouting(
+      model,
+      callOptions.providerOptions,
+    );
+    const requestedModel = modelRouting.requestedModel;
+    const primaryModel = modelRouting.primaryModel;
+    const fallbackModel = modelRouting.fallbackModel;
+    let activeModel = requestedModel;
+    let actualModelUsed = requestedModel;
+    let fallbackUsed = false;
 
     const args = buildAcpArgs(
       modelOptions.baseArgs ?? [],
@@ -1822,21 +1980,22 @@ async function runAcpTurn(params: {
       modelOptions.disableDefaultCustomizations ?? false,
     );
 
+    const allowedSandboxMcpServers = new Set(
+      mcpServers
+        .map((server) => server.name)
+        .filter((name) => TRUSTED_SANDBOX_MCP_SERVERS.has(name)),
+    );
+
     const launch = locked
       ? lockedLaunch(modelOptions, inheritedEnv, args, builtins?.readOnly ?? [])
       : unlockedLaunch(modelOptions, inheritedEnv, args);
     const { cwd } = launch;
-    proc = new AcpProcess({
-      ...launch,
-      permissions,
-      exitGraceMs,
-    });
 
     const emitter = new AcpStreamEmitter(controller);
     let streamingActive = false;
     let streamedUsage: AcpUsage | undefined;
 
-    proc.setNotificationHandler((method, notificationParams) => {
+    const notificationHandler = (method: string, notificationParams: unknown): void => {
       if (!streamingActive) return;
       if (
         method !== "session/update" ||
@@ -1862,13 +2021,26 @@ async function runAcpTurn(params: {
         const parsed = parseAcpUsage(update.usage ?? update);
         if (parsed !== undefined) streamedUsage = parsed;
       }
-    });
+    };
+
+    const startProcess = (): AcpProcess => {
+      const started = new AcpProcess({
+        ...launch,
+        permissions,
+        allowedSandboxMcpServers,
+        exitGraceMs,
+      });
+      started.setNotificationHandler(notificationHandler);
+      return started;
+    };
+    proc = startProcess();
 
     const triggerAbort = (): void => {
-      void relay?.close();
-      if (proc === undefined) return;
+      void closeRelays();
+      const current = proc;
+      if (current === undefined) return;
       if (acpSessionId !== undefined) {
-        proc.notify("session/cancel", { sessionId: acpSessionId });
+        current.notify("session/cancel", { sessionId: acpSessionId });
         if (cancelGraceTimer === undefined) {
           cancelGraceTimer = setTimeout(() => {
             void proc?.close();
@@ -1876,7 +2048,7 @@ async function runAcpTurn(params: {
           cancelGraceTimer.unref();
         }
       } else {
-        void proc.close();
+        void current.close();
       }
     };
 
@@ -1887,16 +2059,19 @@ async function runAcpTurn(params: {
       throw abortReasonOf(signal);
     }
 
-    await proc.request(
-      "initialize",
-      {
-        protocolVersion: ACP_PROTOCOL_VERSION,
-        clientCapabilities: {},
-        clientInfo: { name: "iva", version: "1.0.0" },
-      },
-      controlTimeoutMs,
-    );
-    if (signal.aborted) throw abortReasonOf(signal);
+    const initializeProcess = async (target: AcpProcess): Promise<void> => {
+      await target.request(
+        "initialize",
+        {
+          protocolVersion: ACP_PROTOCOL_VERSION,
+          clientCapabilities: {},
+          clientInfo: { name: "iva", version: "1.0.0" },
+        },
+        controlTimeoutMs,
+      );
+      if (signal.aborted) throw abortReasonOf(signal);
+    };
+    await initializeProcess(proc);
 
     const store = isDurable ? resolveSessionStore(modelOptions) : undefined;
     const savedSession =
@@ -1904,19 +2079,69 @@ async function runAcpTurn(params: {
         ? store.get(normalizedSessionId)
         : undefined;
 
-    if (locked && modelOptions.scope?.role === "owner" && builtins?.ownerFactoryCall) {
-      const targets = mcpServers.filter(s => s.name === "superbot-tools");
-      if (targets.length === 1 && hasOwnerDmPins(targets[0], cwd)) {
-        relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall);
-        if (signal.aborted) throw abortReasonOf(signal);
-        targets[0].env.push(
-          { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
-          { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
-        );
+    if (locked && modelOptions.scope) {
+      const superbotTargets = mcpServers.filter(s => s.name === "superbot-tools");
+      if (superbotTargets.length === 1) {
+        const superbotTarget = superbotTargets[0];
+        const canFactory =
+          modelOptions.scope.role === "owner" &&
+          builtins?.ownerFactoryCall !== undefined &&
+          hasOwnerFactoryPins(superbotTarget, cwd);
+        const canMedia =
+          builtins?.superbotMediaRelay !== undefined &&
+          hasScopedRelayPins(superbotTarget, modelOptions.scope.role, cwd);
+        if (canFactory) {
+          relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall!);
+          if (signal.aborted) throw abortReasonOf(signal);
+        }
+        if (canMedia) {
+          const canOwnerDmTools =
+            modelOptions.scope.role === "owner" &&
+            modelOptions.scope.id === "owner" &&
+            hasOwnerDmRelayPins(superbotTarget, cwd);
+          const effectiveAllowedTools = canOwnerDmTools
+            ? builtins.superbotMediaRelay!.allowedTools
+            : new Set(
+                [...builtins.superbotMediaRelay!.allowedTools].filter(
+                  (tool) => !OWNER_DM_PRIVILEGED_TOOL_SET.has(tool),
+                ),
+              );
+          mediaRelay = await startPrivilegedToolRelay(
+            effectiveAllowedTools,
+            builtins.superbotMediaRelay!.callTool,
+          );
+          if (signal.aborted) throw abortReasonOf(signal);
+        }
+        if (relay) {
+          superbotTarget.env.push(
+            { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
+            { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
+          );
+        }
+        if (mediaRelay) {
+          superbotTarget.env.push(
+            { name: "IVA_MEDIA_RELAY_URL", value: mediaRelay.url },
+            { name: "IVA_MEDIA_RELAY_TOKEN", value: mediaRelay.token },
+          );
+        }
+      }
+      if (modelOptions.scope.role === "owner" && builtins?.ivaToolRelay) {
+        const ivaTargets = mcpServers.filter(s => s.name === "iva-tools");
+        if (ivaTargets.length === 1 && hasScopedRelayPins(ivaTargets[0], "owner", cwd)) {
+          ivaRelay = await startPrivilegedToolRelay(
+            builtins.ivaToolRelay.allowedTools,
+            builtins.ivaToolRelay.callTool,
+          );
+          if (signal.aborted) throw abortReasonOf(signal);
+          ivaTargets[0].env.push(
+            { name: "IVA_TOOL_RELAY_URL", value: ivaRelay.url },
+            { name: "IVA_TOOL_RELAY_TOKEN", value: ivaRelay.token },
+          );
+        }
       }
     }
 
-    const createNewSession = async (): Promise<string> => {
+    const createNewSession = async (target: AcpProcess): Promise<string> => {
       const newParams: JsonRecord = { cwd, mcpServers };
       if (extracted.systemPrompt.length > 0) {
         newParams._meta = {
@@ -1927,7 +2152,7 @@ async function runAcpTurn(params: {
           },
         };
       }
-      const rawNew = await proc!.request(
+      const rawNew = await target.request(
         "session/new",
         newParams,
         controlTimeoutMs,
@@ -1935,109 +2160,179 @@ async function runAcpTurn(params: {
       return parseSessionId(rawNew, "session/new");
     };
 
-    let didResume = false;
-    if (savedSession !== undefined) {
-      try {
-        const rawResumed = await proc.request(
-          "session/resume",
-          {
-            sessionId: savedSession.acpSessionId,
-            cwd,
-            mcpServers,
-          },
-          controlTimeoutMs,
-        );
-        acpSessionId = parseSessionId(rawResumed, "session/resume");
-        didResume = true;
-      } catch (resumeError) {
-        if (signal.aborted) throw abortReasonOf(signal);
-        if (!isRecoverableResumeError(resumeError, proc)) {
-          throw resumeError;
+    const openSession = async (
+      target: AcpProcess,
+      resumeSessionId?: string,
+    ): Promise<{ readonly sessionId: string; readonly didResume: boolean }> => {
+      if (resumeSessionId !== undefined) {
+        try {
+          const rawResumed = await target.request(
+            "session/resume",
+            {
+              sessionId: resumeSessionId,
+              cwd,
+              mcpServers,
+            },
+            controlTimeoutMs,
+          );
+          return {
+            sessionId: parseSessionId(rawResumed, "session/resume"),
+            didResume: true,
+          };
+        } catch (resumeError) {
+          if (signal.aborted) throw abortReasonOf(signal);
+          if (!isRecoverableResumeError(resumeError, target)) {
+            throw resumeError;
+          }
+          // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
         }
-        // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
-        acpSessionId = await createNewSession();
-        didResume = false;
       }
-    } else {
-      acpSessionId = await createNewSession();
-      didResume = false;
-    }
+      return { sessionId: await createNewSession(target), didResume: false };
+    };
+
+    const opened = await openSession(proc, savedSession?.acpSessionId);
+    acpSessionId = opened.sessionId;
+    let didResume = opened.didResume;
+    const originallyResumed = opened.didResume;
 
     if (signal.aborted) throw abortReasonOf(signal);
 
-    const trimmedModel = model.trim();
-    let modelConfigResult: unknown;
-    if (trimmedModel.length > 0) {
-      modelConfigResult = await proc.request(
+    let resolvedThoughtLevel: AcpThinkingEffort | undefined;
+    const applyModelConfig = async (modelId: string): Promise<unknown> => {
+      if (modelId.length === 0) return undefined;
+      return proc!.request(
         "session/set_config_option",
         {
-          sessionId: acpSessionId,
+          sessionId: acpSessionId!,
           configId: "model",
-          value: trimmedModel,
+          value: modelId,
         },
         controlTimeoutMs,
       );
-    }
-    const resolvedThoughtLevel = resolveAcpThoughtLevel(
-      thinkingEffort,
-      modelConfigResult,
-      modelOptions.maxEffort,
-    );
-    if (resolvedThoughtLevel !== undefined) {
-      try {
-        await proc.request(
-          "session/set_config_option",
-          {
-            sessionId: acpSessionId,
-            configId: "thought_level",
-            value: resolvedThoughtLevel,
-          },
-          controlTimeoutMs,
-        );
-      } catch (error) {
-        if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
+    };
+    const applyThoughtLevel = async (modelConfigResult: unknown): Promise<void> => {
+      resolvedThoughtLevel = resolveAcpThoughtLevel(
+        thinkingEffort,
+        modelConfigResult,
+        modelOptions.maxEffort,
+      ) as AcpThinkingEffort | undefined;
+      if (resolvedThoughtLevel !== undefined) {
+        try {
+          await proc!.request(
+            "session/set_config_option",
+            {
+              sessionId: acpSessionId!,
+              configId: "thought_level",
+              value: resolvedThoughtLevel,
+            },
+            controlTimeoutMs,
+          );
+        } catch (error) {
+          if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
+        }
       }
-    }
+    };
 
-    if (signal.aborted) throw abortReasonOf(signal);
-
-    if (isDurable && store !== undefined) {
+    const persistSession = (): void => {
+      if (!isDurable || store === undefined) return;
+      if (acpSessionId === undefined) {
+        throw new AntigravityAcpError("Antigravity ACP session was not opened");
+      }
       store.set(normalizedSessionId, {
         acpSessionId,
-        model: trimmedModel || "default",
+        model: actualModelUsed || "default",
         ...(resolvedThoughtLevel !== undefined
           ? { thoughtLevel: resolvedThoughtLevel }
           : {}),
       });
+    };
+
+    const restartExitedProcess = async (): Promise<void> => {
+      if (proc === undefined || proc.isWritable) return;
+      const previousSessionId = acpSessionId;
+      const previousProcess = proc;
+      await previousProcess.close();
+      proc = startProcess();
+      await initializeProcess(proc);
+      const reopened = await openSession(proc, previousSessionId);
+      acpSessionId = reopened.sessionId;
+      didResume = reopened.didResume;
+    };
+
+    const switchToPrimaryModel = async (): Promise<void> => {
+      fallbackUsed = true;
+      const targetModel = fallbackModel.length > 0 ? fallbackModel : primaryModel;
+      activeModel = targetModel;
+      actualModelUsed = targetModel;
+      streamedUsage = undefined;
+      if (signal.aborted) throw abortReasonOf(signal);
+      await restartExitedProcess();
+      if (signal.aborted) throw abortReasonOf(signal);
+      const modelConfigResult = await applyModelConfig(activeModel);
+      await applyThoughtLevel(modelConfigResult);
+      persistSession();
+    };
+
+    const canFallbackToPrimary = (error: unknown): error is AntigravityAcpError =>
+      requestedModel !== primaryModel &&
+      !fallbackUsed &&
+      error instanceof AntigravityAcpError &&
+      !signal.aborted &&
+      !error.authRequired &&
+      !emitter.hasEmittedText;
+
+    let initialModelConfigResult: unknown;
+    try {
+      initialModelConfigResult = await applyModelConfig(activeModel);
+    } catch (error) {
+      if (!canFallbackToPrimary(error)) throw error;
+      await switchToPrimaryModel();
     }
+    if (!fallbackUsed) await applyThoughtLevel(initialModelConfigResult);
 
-    const promptBlocks = buildPromptBlocks(extracted, {
-      includeHistory: !modelOptions.scoped && !didResume,
-      responseFormat: callOptions.responseFormat,
-    });
+    if (signal.aborted) throw abortReasonOf(signal);
+    persistSession();
 
-    streamingActive = true;
+    const buildCurrentPromptBlocks = () =>
+      buildPromptBlocks(extracted, {
+        includeHistory:
+          !modelOptions.scoped && (!originallyResumed || !didResume),
+        responseFormat: callOptions.responseFormat,
+      });
+    let promptBlocks = buildCurrentPromptBlocks();
+
+    const executePrompt = async (blocks: typeof promptBlocks): Promise<unknown> => {
+      streamingActive = true;
+      try {
+        return await proc!.request(
+          "session/prompt",
+          {
+            sessionId: acpSessionId!,
+            prompt: blocks,
+          },
+          promptTimeoutMs,
+          { resetOnActivity: true },
+        );
+      } finally {
+        streamingActive = false;
+        if (cancelGraceTimer !== undefined) {
+          clearTimeout(cancelGraceTimer);
+          cancelGraceTimer = undefined;
+        }
+      }
+    };
+
     let rawPromptResult: unknown;
     try {
-      rawPromptResult = await proc.request(
-        "session/prompt",
-        {
-          sessionId: acpSessionId,
-          prompt: promptBlocks,
-        },
-        promptTimeoutMs,
-        { resetOnActivity: true },
-      );
+      rawPromptResult = await executePrompt(promptBlocks);
     } catch (error) {
       if (signal.aborted) throw abortReasonOf(signal);
       proc.notify("session/cancel", { sessionId: acpSessionId });
-      throw error;
-    } finally {
-      streamingActive = false;
-      if (cancelGraceTimer !== undefined) {
-        clearTimeout(cancelGraceTimer);
-        cancelGraceTimer = undefined;
-      }
+      if (!canFallbackToPrimary(error)) throw error;
+      await switchToPrimaryModel();
+      if (signal.aborted) throw abortReasonOf(signal);
+      promptBlocks = buildCurrentPromptBlocks();
+      rawPromptResult = await executePrompt(promptBlocks);
     }
 
     if (signal.aborted) throw abortReasonOf(signal);
@@ -2052,7 +2347,7 @@ async function runAcpTurn(params: {
       : undefined;
     const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
 
-    if (relay) await relay.close();
+    await closeRelays();
     if (!isDurable && !proc.isExited) {
       await proc
         .request(
@@ -2075,7 +2370,7 @@ async function runAcpTurn(params: {
       type: "response-metadata",
       id: acpSessionId,
       timestamp: new Date(),
-      modelId: trimmedModel || "default",
+      modelId: actualModelUsed || "default",
     });
     controller.enqueue({
       type: "finish",
@@ -2087,16 +2382,33 @@ async function runAcpTurn(params: {
           stopReason: rawStopReason,
           resumed: didResume,
           permissionDenials,
+          routedModel: actualModelUsed || "default",
+          requestedModel: requestedModel || "default",
+          primaryModel: primaryModel || "default",
+          effort: resolvedThoughtLevel ?? thinkingEffort,
+          fallbackUsed,
         },
       },
     });
+    try {
+      modelOptions.onTurnModelResolved?.({
+        routedModel: actualModelUsed || "default",
+        requestedModel: requestedModel || "default",
+        primaryModel: primaryModel || "default",
+        effort: resolvedThoughtLevel ?? thinkingEffort,
+        fallbackUsed,
+      });
+    } catch {
+      // Routing telemetry is best-effort and must never break delivery.
+    }
     controller.close();
   } catch (error) {
     // RPC errors and stderr from the child can quote the entire MCP spec.
-    if (relay && error instanceof AntigravityAcpError) {
-      throw new AntigravityAcpError("Antigravity ACP owner turn failed", {
-        code: error.code, authRequired: error.authRequired, retryable: error.isRetryable,
-      });
+    if ((relay || mediaRelay || ivaRelay) && error instanceof AntigravityAcpError) {
+      throw new AntigravityAcpError(
+        relay ? "Antigravity ACP owner turn failed" : "Antigravity ACP relayed turn failed",
+        { code: error.code, authRequired: error.authRequired, retryable: error.isRetryable },
+      );
     }
     throw error;
   } finally {
@@ -2107,7 +2419,7 @@ async function runAcpTurn(params: {
       signal.removeEventListener("abort", onAbort);
     }
     try {
-      if (relay) await relay.close();
+      await closeRelays();
       await proc?.close();
     } finally {
       releaseLock?.();

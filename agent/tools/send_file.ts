@@ -1,7 +1,7 @@
 import type { Stats } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { notificationChat } from "../../packages/notification-chat/index.ts";
@@ -94,9 +94,10 @@ function inside(root: string, file: string): boolean {
 
 // Корни и как заданы, и после симлинков: несуществующий путь судим по записи, чтобы
 // отказ «не найден» не выдавал, есть ли файл снаружи.
-async function allowedRoots(): Promise<string[]> {
+async function allowedRoots(override?: readonly string[]): Promise<string[]> {
+  const dirs = override ?? [resolveVaultToolRoot(), tmpdir()];
   const roots: string[] = [];
-  for (const dir of [resolveVaultToolRoot(), tmpdir()]) {
+  for (const dir of dirs) {
     // Нет каталога — нет и файлов в нём: остаётся корень как задан.
     const real = await realpath(dir).catch(() => null);
     roots.push(dir, ...(real === null ? [] : [real]));
@@ -128,16 +129,23 @@ function refuseFile(
 async function readAllowed(
   path: string,
   maxBytes: number,
+  options: {
+    readonly allowedRootsOverride?: readonly string[];
+    readonly vaultRootOverride?: string;
+  } = {},
 ): Promise<Readable | SendFileFailure> {
   let resolved: string;
   try {
-    resolved = resolveVaultToolPath(path);
+    resolved =
+      options.vaultRootOverride !== undefined && !isAbsolute(path)
+        ? resolve(options.vaultRootOverride, path)
+        : resolveVaultToolPath(path);
   } catch (error) {
     const text = vaultDirErrorText(error);
     if (text !== null) return fail(text);
     throw error;
   }
-  const roots = await allowedRoots();
+  const roots = await allowedRoots(options.allowedRootsOverride);
   let real: string;
   try {
     real = await realpath(resolved);
@@ -270,7 +278,16 @@ export async function sendFile(
   {
     maxBytes = MAX_BYTES,
     signal,
-  }: { readonly maxBytes?: number; readonly signal?: AbortSignal } = {},
+    allowedRootsOverride,
+    vaultRootOverride,
+    tokenOverride,
+  }: {
+    readonly maxBytes?: number;
+    readonly signal?: AbortSignal;
+    readonly allowedRootsOverride?: readonly string[];
+    readonly vaultRootOverride?: string;
+    readonly tokenOverride?: string;
+  } = {},
 ): Promise<SendFileAnswer> {
   const { path, caption, as } = input;
 
@@ -279,9 +296,15 @@ export async function sendFile(
     return fail(
       "нет чата: ход не из Telegram, а TELEGRAM_DIGEST_CHAT_ID и TELEGRAM_ALLOWED_USER_IDS пусты",
     );
-  const token = process.env.TELEGRAM_BOT_TOKEN ?? "";
+  const token =
+    tokenOverride !== undefined
+      ? tokenOverride
+      : (process.env.TELEGRAM_BOT_TOKEN ?? "");
   if (!token) return fail("не задан TELEGRAM_BOT_TOKEN");
-  const file = await readAllowed(path, maxBytes);
+  const file = await readAllowed(path, maxBytes, {
+    allowedRootsOverride,
+    vaultRootOverride,
+  });
   if ("ok" in file) return file;
   const name = await secretInFile(file.data, signal);
   if (name !== null)

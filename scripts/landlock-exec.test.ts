@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -17,11 +19,16 @@ const wrapper = fileURLToPath(new URL("./landlock-exec.py", import.meta.url));
 const python = "python3";
 const isolated = ["-I", "-S", "-B"];
 
-function run(command: string, args: string[], cwd: string) {
+type RunOptions = {
+  readonly input?: string;
+};
+
+function run(command: string, args: string[], cwd: string, options: RunOptions = {}) {
   const child = spawnSync(command, args, {
     cwd,
     env: { PATH: "/usr/local/bin:/usr/bin:/bin", LC_ALL: "C" },
     encoding: "utf8",
+    input: options.input,
     timeout: 10_000,
   });
   if (child.error) throw child.error;
@@ -54,6 +61,19 @@ assert libc.syscall(CREATE, None, 0, 1) == -1 and c.get_errno() == errno.ENOSYS
 os.execvp(sys.argv[1], sys.argv[1:])
 `;
 
+// Carry the interposer in memory rather than executing a test artifact from a
+// potentially noexec temporary filesystem. The wrapper close_range still drops
+// this FD before replacing itself with the command under test.
+const memfdPreload = `
+import os, sys
+payload = open(sys.argv[1], 'rb').read()
+fd = os.memfd_create('landlock-test-preload', 0)
+os.write(fd, payload)
+os.set_inheritable(fd, True)
+os.environ['LD_PRELOAD'] = f'/proc/self/fd/{fd}'
+os.execvp(sys.argv[2], sys.argv[2:])
+`;
+
 await test("unsupported Landlock exits 126 without executing the command", () => {
   const rw = tempDir("landlock-unsupported-");
   const marker = join(rw, "executed");
@@ -82,6 +102,187 @@ await test("unsupported Landlock exits 126 without executing the command", () =>
     `ENOSYS must prevent exec (marker created: ${existsSync(marker)}): ${child.stderr}`,
   );
   assert.equal(existsSync(marker), false);
+});
+
+await test("Landlock ABI below 6 exits 126 without executing the command", () => {
+  const rw = tempDir("landlock-abi5-");
+  const source = join(rw, "force-abi5.c");
+  const interposer = join(rw, "force-abi5.so");
+  writeFileSync(source, `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdarg.h>
+
+typedef long (*syscall_fn)(long, ...);
+
+long syscall(long number, ...) {
+  static syscall_fn real_syscall;
+  va_list ap;
+  va_start(ap, number);
+  long a1 = va_arg(ap, long);
+  long a2 = va_arg(ap, long);
+  long a3 = va_arg(ap, long);
+  long a4 = va_arg(ap, long);
+  long a5 = va_arg(ap, long);
+  long a6 = va_arg(ap, long);
+  va_end(ap);
+  if (!real_syscall) real_syscall = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
+  if (number == 444 && a3 == 1) return 5;
+  return real_syscall(number, a1, a2, a3, a4, a5, a6);
+}
+`);
+  const build = run("/usr/bin/cc", [
+    "-shared", "-fPIC", "-O2", "-o", interposer, source, "-ldl",
+  ], rw);
+  assert.equal(build.status, 0, build.stderr);
+
+  const marker = join(rw, "executed");
+  const child = run(
+    python,
+    [
+      ...isolated,
+      "-c",
+      memfdPreload,
+      interposer,
+      python,
+      ...isolated,
+      wrapper,
+      "--rw",
+      rw,
+      "--",
+      "/usr/bin/env",
+      "-i",
+      "PATH=/usr/bin:/usr/local/bin",
+      "/usr/bin/dash",
+      "-c",
+      'echo ran > "$1"',
+      "sh",
+      marker,
+    ],
+    rw,
+  );
+  assert.equal(
+    child.status,
+    126,
+    `ABI 5 must prevent exec (marker created: ${existsSync(marker)}): ${child.stderr}`,
+  );
+  assert.match(child.stderr, /Landlock ABI >= 6|ABI 6|required/iu);
+  assert.equal(existsSync(marker), false);
+});
+
+function copySuperbotFixture(root: string): void {
+  const repo = fileURLToPath(new URL("../", import.meta.url));
+  for (const dir of [
+    "scripts",
+    "agent/skills/security-defense",
+    "node_modules/@iva",
+    "knowledge-packs",
+    "data",
+    "vault",
+  ]) mkdirSync(join(root, dir), { recursive: true });
+  cpSync(join(repo, "package.json"), join(root, "package.json"));
+  for (const relative of ["scripts/lib", "scripts/mcp", "agent/lib", "packages"]) {
+    cpSync(join(repo, relative), join(root, relative), { recursive: true });
+  }
+  cpSync(
+    join(repo, "agent/skills/security-defense/outbound-sensitive-keys.json"),
+    join(root, "agent/skills/security-defense/outbound-sensitive-keys.json"),
+  );
+  cpSync(
+    join(repo, "knowledge-packs/index.sqlite"),
+    join(root, "knowledge-packs/index.sqlite"),
+  );
+  for (const name of ["context-window", "data-dir", "opencode-protocol", "timezone", "vault-dir"]) {
+    symlinkSync(`../../packages/${name}`, join(root, "node_modules/@iva", name));
+  }
+}
+
+// The production release root is the root-owned /opt/hilbert-bot, so this test
+// mirrors that layout in a disposable root and derives the two contract-driven
+// additions from the provider wiring before exercising the real MCP process.
+function superbotReadOnlyGrants(root: string): string[] {
+  const provider = readFileSync(fileURLToPath(new URL("../agent/provider.ts", import.meta.url)), "utf8");
+  const relative = [
+    "package.json",
+    "scripts/lib/ts-esm-hooks.ts",
+    "agent/lib",
+    "packages",
+    "agent/skills/security-defense/outbound-sensitive-keys.json",
+    "scripts/mcp/superbot-tools.ts",
+    "scripts/mcp/image-allowance.ts",
+  ];
+  if (provider.includes('"scripts/mcp/deep-search.ts"')) relative.push("scripts/mcp/deep-search.ts");
+  const knowledgeIndex = join(root, "knowledge-packs/index.sqlite");
+  const providerGrantsKnowledge = /existsSync\s*\([\s\S]{0,160}knowledge-packs[\s\S]{0,80}index\.sqlite[\s\S]{0,40}\)/u.test(provider);
+  if (providerGrantsKnowledge && existsSync(knowledgeIndex)) relative.push("knowledge-packs/index.sqlite");
+  return relative.map((path) => join(root, path));
+}
+
+type McpResponse = {
+  readonly id?: number;
+  readonly result?: {
+    readonly serverInfo?: { readonly name?: string };
+    readonly tools?: readonly { readonly name: string }[];
+    readonly content?: readonly { readonly type: string; readonly text: string }[];
+  };
+};
+
+await test("superbot-tools MCP initialize and tools/list succeed under Landlock", () => {
+  const root = join(tempDir("landlock-superbot-"), "release");
+  mkdirSync(root, { recursive: true });
+  copySuperbotFixture(root);
+  const vault = join(root, "vault");
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "search_knowledge_packs", arguments: { query: "entropy", limit: 1 } },
+    },
+  ];
+  const child = run(
+    python,
+    [
+      ...isolated,
+      wrapper,
+      "--rw",
+      vault,
+      ...superbotReadOnlyGrants(root).flatMap((path) => ["--ro", path]),
+      "--",
+      "/usr/bin/env",
+      "-i",
+      "PATH=/usr/bin:/usr/local/bin",
+      "LC_ALL=C",
+      `HOME=${vault}`,
+      `TMPDIR=${vault}`,
+      `IVA_ROOT=${root}`,
+      `ASSISTANT_DATA_DIR=${join(root, "data")}`,
+      `ASSISTANT_VAULT_DIR=${vault}`,
+      "/usr/bin/node",
+      join(root, "scripts/mcp/superbot-tools.ts"),
+    ],
+    vault,
+    { input: `${requests.map((request) => JSON.stringify(request)).join("\n")}\n` },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  assert.doesNotMatch(child.stderr, /EACCES/iu);
+  const responses = child.stdout.trim().split("\n").map((line) => JSON.parse(line) as McpResponse);
+  const initialize = responses.find((response) => response.id === 1);
+  assert.equal(initialize?.result?.serverInfo?.name, "superbot-tools");
+  const list = responses.find((response) => response.id === 2);
+  for (const tool of ["deep_scientific_search", "search_knowledge_packs"]) {
+    assert.ok(
+      list?.result?.tools?.some((entry) => entry.name === tool),
+      `missing MCP tool ${tool}`,
+    );
+  }
+  const call = responses.find((response) => response.id === 3);
+  const payloadText = call?.result?.content?.[0]?.text ?? "";
+  const payload = JSON.parse(payloadText) as { readonly ok?: boolean; readonly results?: unknown[] };
+  assert.equal(payload.ok, true, payloadText);
+  assert.ok(Array.isArray(payload.results) && payload.results.length > 0, payloadText);
 });
 
 await test("native Landlock enforces scope permissions or refuses exec on ENOSYS", (t) => {

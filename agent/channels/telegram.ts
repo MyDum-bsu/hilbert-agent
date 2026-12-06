@@ -4,6 +4,7 @@ import {
   discardHelperOutcomes,
 } from "../lib/helper-outcome.ts";
 import { randomInt, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import {
   telegramChannel,
   type TelegramChannelState,
@@ -25,6 +26,7 @@ import {
   sendThroughOutbox,
   type NoticeSend,
   type OutboxAck,
+  type OutboxDocument,
   type OutboxTransport,
   type StatusReply,
   type StatusTransport,
@@ -203,6 +205,9 @@ export function outboxTransport(
                 retryPlain: false,
               };
   const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (token)
+    transport.sendDocument = (document) =>
+      sendHtmlDocument(token, tg, document, silent);
   if (TELEGRAM_WIDGETS === "auto" && token)
     transport.sendWidget = (html, caption) =>
       sendWidget(token, tg, html, caption, silent);
@@ -269,6 +274,60 @@ const withStatusTransport = (channel: {
   telegram: channel.telegram,
   statusTransport: statusTransport(channel.telegram),
 });
+
+// Generated HTML reports use the plain Bot API document endpoint. The Outbox owns
+// the temporary file; this transport only reads it during the upload attempt.
+async function sendHtmlDocument(
+  token: string,
+  tg: Pick<TelegramHandle, "chatId" | "messageThreadId">,
+  document: OutboxDocument,
+  silent: boolean,
+): Promise<OutboxAck> {
+  try {
+    const data = await readFile(document.path);
+    const form = new FormData();
+    form.append("chat_id", String(tg.chatId));
+    if (tg.messageThreadId !== undefined)
+      form.append("message_thread_id", String(tg.messageThreadId));
+    if (silent) form.append("disable_notification", "true");
+    form.append(
+      "document",
+      new File([data], document.name, { type: document.contentType }),
+    );
+    const response = await fetch(
+      `https://api.telegram.org/bot${token}/sendDocument`,
+      {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(30_000),
+      },
+    );
+    const body = (await response.json().catch(() => null)) as {
+      ok?: unknown;
+      description?: unknown;
+    } | null;
+    if (response.ok && body?.ok === true) return { ok: true };
+    const reason =
+      typeof body?.description === "string" ? `: ${body.description}` : "";
+    console.error(
+      "[telegram] html report document rejected, falling back to folds:",
+      response.status,
+      reason,
+    );
+    return {
+      ok: false,
+      error: `sendDocument ${response.status}${reason}`,
+      retryPlain: false,
+    };
+  } catch (error) {
+    const text = (error instanceof Error ? error.message : String(error)).replaceAll(
+      token,
+      "***",
+    );
+    console.error("[telegram] html report document upload failed:", text);
+    return { ok: false, error: `sendDocument: ${text}`, retryPlain: false };
+  }
+}
 
 // sendWidget (Bot API 10.4) идёт своим вызовом, как send_file. Отказ — подпись текстом
 // (шов Outbox).
@@ -645,6 +704,12 @@ const telegram = telegramChannel({
           sendThroughOutbox(
             message,
             outboxTransport(channel.telegram, TELEGRAM_RICH_REPLIES, silent),
+            {
+              editorial: {
+                chatType:
+                  channel.state.chatType === "private" ? "private" : "group",
+              },
+            },
           ),
       );
       if (!result.ok) return;

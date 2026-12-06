@@ -24,8 +24,10 @@ import {
 } from "../lib/telegram-collect.ts";
 import {
   allowedTelegramUsers,
+  isOwnerFactoryGroupCandidate,
   isOwnerOnlyTelegramCommand,
   isTelegramAccessAllowed,
+  ownerFactoryGroupId,
 } from "#lib/telegram-allowlist.ts";
 import {
   isGroupPassiveLogEnabled,
@@ -37,6 +39,7 @@ import { groupMentionUsername } from "./transport.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
+import { ownerFactoryGroupAddressed } from "./access-control.ts";
 
 export const TELEGRAM_INBOX_FILE = join(DATA_DIR, "telegram-inbox.json");
 
@@ -161,6 +164,21 @@ function admissionPolicy(
   const message = update.message;
   const sender = message?.from;
   if (sender?.id === undefined) return { action: "unownable" };
+
+  const factoryCandidate = isOwnerFactoryGroupCandidate({
+    chatType: message?.chat?.type,
+    chatId: message?.chat?.id,
+    userId: sender.id,
+    isBot: sender.is_bot,
+    allowedUsers: allowedUserIds,
+  }) && String(message?.chat?.id) === ownerFactoryGroupId();
+  if (factoryCandidate && ownerFactoryGroupAddressed(message!, botUsername)) {
+    // Ingress has already checked the live member count for this update. Durable
+    // ownership is not authority: the inbound pipeline verifies the same gate again
+    // before stamping owner context, so a queued candidate still fails closed there.
+    const key = inboxKeyFor(update);
+    return key === null ? { action: "unownable" } : { action: "own", key };
+  }
 
   const access = isTelegramAccessAllowed({
     userId: sender.id,

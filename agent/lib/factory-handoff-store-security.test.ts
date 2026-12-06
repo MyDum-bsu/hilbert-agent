@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmod,
   lstat,
@@ -23,6 +24,20 @@ const draft = {
   body: "Body",
 };
 const token = `hf_${"ab".repeat(16)}`;
+const payloadSha256 = createHash("sha256")
+  .update(
+    JSON.stringify({
+      target_topic: draft.target_topic,
+      kind: draft.kind,
+      title: draft.title,
+      summary: draft.summary,
+      body: draft.body,
+      owner_confirmed: true,
+      idempotency_key: token,
+    }),
+    "utf8",
+  )
+  .digest("hex");
 const preview = { chatId: "42", messageId: 1 };
 const unavailable = { message: "Handoff store unavailable" };
 
@@ -36,6 +51,7 @@ async function fixture(t: TestContext) {
     preview,
     state: "pending",
     expiresAt: Date.now() + 60_000,
+    payloadSha256,
   };
   const snapshot = JSON.stringify([row]);
   const confirm = () => transitionHandoff(dir, token, "confirmed", preview);

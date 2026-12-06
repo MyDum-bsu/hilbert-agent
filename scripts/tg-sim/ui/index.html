@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hilbert tg-sim</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar left-panel" aria-label="Simulation rooms">
+        <div class="brand-row">
+          <div class="brand-mark">H</div>
+          <div>
+            <h1>Hilbert tg-sim</h1>
+            <p>isolated Telegram lab</p>
+          </div>
+        </div>
+        <div class="mode-row">
+          <span id="mode-badge" class="mode-badge">MOCK</span>
+          <span id="target-status" class="target-status">starting</span>
+        </div>
+
+        <section class="panel-section">
+          <h2>Rooms</h2>
+          <nav id="room-list" class="room-list" aria-label="Rooms"></nav>
+        </section>
+
+        <section class="panel-section controls-card">
+          <h2>Sender</h2>
+          <label class="field-label" for="actor-select">Actor</label>
+          <select id="actor-select"></select>
+          <label class="field-label" for="topic-input"
+            >Topic or thread id</label
+          >
+          <input
+            id="topic-input"
+            type="number"
+            min="0"
+            inputmode="numeric"
+            placeholder="optional"
+          />
+        </section>
+
+        <section class="panel-section">
+          <h2>Presets</h2>
+          <div id="preset-list" class="preset-list"></div>
+        </section>
+      </aside>
+
+      <main class="chat-panel" aria-label="Telegram chat simulation">
+        <header class="chat-header">
+          <div>
+            <h2 id="chat-title">Owner DM + Darkfactory</h2>
+            <p id="chat-subtitle">loading sandbox state</p>
+          </div>
+          <div class="header-actions">
+            <button id="reset-button" class="ghost-button" type="button">
+              Reset room
+            </button>
+            <a id="export-link" class="ghost-button link-button" href="#"
+              >Export eval</a
+            >
+          </div>
+        </header>
+
+        <div id="error-banner" class="error-banner" hidden></div>
+        <div id="chat-stream" class="chat-stream" aria-live="polite"></div>
+        <div id="typing-indicator" class="typing-indicator" hidden>
+          <span></span><span></span><span></span>
+          <strong>Hilbert is typing</strong>
+        </div>
+
+        <form id="composer" class="composer">
+          <textarea
+            id="composer-text"
+            rows="2"
+            maxlength="4000"
+            placeholder="Message the sandbox"
+            required
+          ></textarea>
+          <button type="submit">Send</button>
+        </form>
+      </main>
+
+      <aside class="sidebar xray-panel" aria-label="X-Ray telemetry">
+        <header class="xray-header">
+          <div>
+            <h2>X-Ray</h2>
+            <p>per-turn routing and trust telemetry</p>
+          </div>
+          <a id="xray-export-link" class="small-export" href="#"
+            >Export to Evals</a
+          >
+        </header>
+        <div id="xray-list" class="xray-list"></div>
+      </aside>
+    </div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

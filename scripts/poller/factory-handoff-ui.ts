@@ -1,10 +1,20 @@
 import {
   bindHandoffPreview,
+  bindOperatorActionPreview,
   deliverConfirmedHandoff,
+  deliverConfirmedOperatorAction,
+  redactFactoryHandoffText,
   transitionHandoff,
+  transitionOperatorAction,
   type Handoff,
+  type OperatorActionRecord,
 } from "#lib/factory-handoff.ts";
-import { allowedTelegramUsers } from "#lib/telegram-allowlist.ts";
+import {
+  allowedTelegramUsers,
+  isGroupChatType,
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "#lib/telegram-allowlist.ts";
 import { redactTelegramBody } from "../lib/notice.ts";
 
 // Keep each model-authored field on its own labeled line. In particular,
@@ -12,6 +22,26 @@ import { redactTelegramBody } from "../lib/notice.ts";
 function field(value: string, max: number): string {
   const chars = Array.from(value.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim());
   return chars.length > max ? chars.slice(0, max).join("") + "…" : chars.join("");
+}
+
+// Called in the trusted prepare process (also by the locked turn's parent).
+// Do not import poller config here: its bot token belongs to a different process.
+function verifiedFactoryPreviewAccess(env: NodeJS.ProcessEnv, ownerChatId: string) {
+  const pinnedDm = /^[1-9]\d*$/u.test(ownerChatId) && env.IVA_USER_ID === ownerChatId;
+  const ownerFactoryGroup = env.IVA_OWNER_FACTORY_GROUP === "1" &&
+    ownerChatId === ownerFactoryGroupId(env);
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    env.IVA_CHAT_ID !== ownerChatId || (!pinnedDm && !ownerFactoryGroup) ||
+    !isOwnerUserId(env.IVA_USER_ID, env, allowedTelegramUsers(env))
+  )
+    throw new Error("Pinned owner chat required");
+  const botToken = env.TELEGRAM_BOT_TOKEN ?? "";
+  const bot = /^([1-9]\d*):[\w-]+$/u.exec(botToken);
+  if (!bot || (env.IVA_BOT_ID !== undefined && env.IVA_BOT_ID !== bot[1]))
+    throw new Error("Invalid Telegram bot configuration");
+  return { botToken, ownerFactoryGroup };
 }
 
 // Called in the trusted prepare process (also by the locked turn's parent).
@@ -25,17 +55,7 @@ export async function sendFactoryHandoffPreview(
     fetchImpl?: typeof fetch;
   },
 ): Promise<void> {
-  if (
-    env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
-    !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
-    !/^[1-9]\d*$/u.test(ownerChatId) || env.IVA_CHAT_ID !== ownerChatId ||
-    env.IVA_USER_ID !== ownerChatId || !allowedTelegramUsers(env).has(ownerChatId)
-  )
-    throw new Error("Pinned owner DM required");
-  const botToken = env.TELEGRAM_BOT_TOKEN ?? "";
-  const bot = /^([1-9]\d*):[\w-]+$/u.exec(botToken);
-  if (!bot || (env.IVA_BOT_ID !== undefined && env.IVA_BOT_ID !== bot[1]))
-    throw new Error("Invalid Telegram bot configuration");
+  const { botToken, ownerFactoryGroup } = verifiedFactoryPreviewAccess(env, ownerChatId);
   const { draft, token } = record;
   if (record.state !== "pending" || record.expiresAt <= Date.now() || !/^hf_[0-9a-f]{32}$/u.test(token))
     throw new Error("Handoff unavailable");
@@ -48,6 +68,8 @@ export async function sendFactoryHandoffPreview(
       `Kind: ${draft.kind}`,
       `Title: ${field(draft.title, 180)}`,
       `Summary: ${field(draft.summary, 420)}`,
+      `Body: ${field(redactFactoryHandoffText(draft.body), 80)}`,
+      `SHA-256: ${record.payloadSha256}`,
     ].join("\n"),
     link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: [[
@@ -65,14 +87,15 @@ export async function sendFactoryHandoffPreview(
       ok?: boolean; result?: { message_id?: number; chat?: { id?: number; type?: string } };
     };
     const { message_id: id, chat } = result.result ?? {};
+    const receiptChatType = ownerFactoryGroup ? isGroupChatType(chat?.type) : chat?.type === "private";
     if (
       result.ok !== true || id === undefined || !Number.isSafeInteger(id) || id <= 0 ||
-      chat?.type !== "private" || !Number.isSafeInteger(chat.id) || String(chat.id) !== ownerChatId
+      !receiptChatType || !Number.isSafeInteger(chat?.id) || String(chat?.id) !== ownerChatId
     ) throw new Error("Invalid preview receipt");
     await bindHandoffPreview(dataDir, token, ownerChatId, id);
   } catch {
     // Never reflect Telegram errors/URLs. An unbound card is not authority.
-    throw new Error("Could not verify handoff preview delivery and binding; check the owner DM.");
+    throw new Error("Could not verify handoff preview delivery and binding; check the owner chat.");
   }
 }
 
@@ -94,5 +117,100 @@ export async function decideFactoryHandoff(
     return `Sent to #${field(record.draft.target_topic, 128)}`;
   } catch {
     return "Delivery uncertain. Check the factory before preparing another handoff.";
+  }
+}
+
+function operatorTarget(record: OperatorActionRecord<"pending">): string {
+  const params = record.params;
+  if (record.action === "enqueue_draft" && "channel" in params)
+    return `${params.repo_id}/${params.channel}`;
+  if ("task_id" in params && params.task_id) return `${params.repo_id}/${params.task_id}`;
+  return params.repo_id;
+}
+
+function operatorSummary(record: OperatorActionRecord<"pending">): readonly [string, string] {
+  const params = record.params;
+  if (record.action === "enqueue_draft" && "summary" in params)
+    return ["Summary", params.summary];
+  if ("reason" in params) return ["Reason", params.reason];
+  return ["Summary", ""];
+}
+
+// Rendered only in the already verified owner DM or verified owner factory group.
+export async function sendFactoryOperatorPreview(
+  dataDir: string,
+  record: OperatorActionRecord<"pending">,
+  { env, ownerChatId, fetchImpl = fetch }: {
+    env: NodeJS.ProcessEnv;
+    ownerChatId: string;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<void> {
+  const { botToken, ownerFactoryGroup } = verifiedFactoryPreviewAccess(env, ownerChatId);
+  const { token } = record;
+  if (
+    record.state !== "pending" || record.expiresAt <= Date.now() ||
+    !/^fa_[0-9a-f]{32}$/u.test(token) || record.ownerChatId !== ownerChatId
+  )
+    throw new Error("Operator action unavailable");
+  const [summaryLabel, summary] = operatorSummary(record);
+  const body = await redactTelegramBody({
+    chat_id: ownerChatId,
+    text: [
+      "Factory operator action",
+      `Action: ${field(record.action, 64)}`,
+      `Target: ${field(redactFactoryHandoffText(operatorTarget(record)), 180)}`,
+      `${summaryLabel}: ${field(redactFactoryHandoffText(summary), 420)}`,
+      `SHA-256: ${record.payloadSha256.slice(0, 16)}`,
+      "TTL: 15m",
+    ].join("\n"),
+    link_preview_options: { is_disabled: true },
+    reply_markup: { inline_keyboard: [[
+      { text: "✅ Выполнить", callback_data: `fa:confirm:${token}` },
+      { text: "❌ Отмена", callback_data: `fa:cancel:${token}` },
+    ]] },
+  });
+  try {
+    const response = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok || response.redirected) throw new Error();
+    const result = await response.json() as {
+      ok?: boolean; result?: { message_id?: number; chat?: { id?: number; type?: string } };
+    };
+    const { message_id: id, chat } = result.result ?? {};
+    const receiptChatType = ownerFactoryGroup ? isGroupChatType(chat?.type) : chat?.type === "private";
+    if (
+      result.ok !== true || id === undefined || !Number.isSafeInteger(id) || id <= 0 ||
+      !receiptChatType || !Number.isSafeInteger(chat?.id) || String(chat?.id) !== ownerChatId
+    ) throw new Error("Invalid preview receipt");
+    await bindOperatorActionPreview(dataDir, token, ownerChatId, id);
+  } catch {
+    throw new Error("Could not verify operator action preview delivery and binding; check the owner chat.");
+  }
+}
+
+// Called only after poller admission of a human owner tapping the exact bound card.
+export async function decideFactoryOperatorAction(
+  dataDir: string,
+  data: string,
+  preview: { chatId: string; messageId: number },
+  env = process.env,
+  fetchImpl?: typeof fetch,
+): Promise<string | undefined> {
+  const match = /^fa:(confirm|cancel):(fa_[0-9a-f]{32})$/u.exec(data);
+  if (!match) return;
+  const [, decision, token] = match;
+  if (decision === "cancel") {
+    await transitionOperatorAction(dataDir, token, "canceled", preview);
+    return "Canceled";
+  }
+  const record = await transitionOperatorAction(dataDir, token, "confirmed", preview);
+  try {
+    await deliverConfirmedOperatorAction(record, env, fetchImpl);
+    return `Executed ${field(record.action, 64)}`;
+  } catch {
+    return "Delivery uncertain. Check the factory before preparing another operator action.";
   }
 }

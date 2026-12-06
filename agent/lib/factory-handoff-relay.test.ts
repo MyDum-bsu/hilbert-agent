@@ -102,3 +102,36 @@ void test("relay and direct stage accept a 64 KiB prepare envelope but not one b
   assert.equal((await post()).status, 413);
   await assert.rejects(stageHandoff(dir, draft), /Invalid handoff draft/u);
 });
+
+void test("relay admits exactly the shared owner factory tool allowlist", async (t) => {
+  const { OWNER_FACTORY_TOOL_NAMES, startFactoryHandoffRelay } = await import("./factory-handoff-relay.ts");
+  assert.ok(Array.isArray(OWNER_FACTORY_TOOL_NAMES), "shared owner factory allowlist is missing");
+  assert.deepEqual([...OWNER_FACTORY_TOOL_NAMES], [
+    "prepare_factory_handoff",
+    "read_factory_status",
+    "factory_enqueue_draft",
+    "factory_prioritize",
+    "factory_pause_slot",
+    "factory_unblock_slot",
+  ]);
+  const calls: string[] = [];
+  const relay = await startFactoryHandoffRelay((name) => {
+    calls.push(name);
+    return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+  });
+  t.after(() => relay.close());
+  const post = (name: string) => fetch(relay.url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${relay.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ name, arguments: {} }),
+    redirect: "error",
+  });
+  for (const name of [...OWNER_FACTORY_TOOL_NAMES] as string[]) assert.equal((await post(name)).status, 200, name);
+  assert.deepEqual(calls, [...OWNER_FACTORY_TOOL_NAMES]);
+  for (const name of ["factory_delete_slot", "factory_enqueue_draft_ssh", "read_factory_status_extra", "constructor"]) {
+    const response = await post(name);
+    assert.equal(response.status, 400, name);
+    await response.body?.cancel();
+  }
+  assert.deepEqual(calls, [...OWNER_FACTORY_TOOL_NAMES], "a lookalike tool reached the parent dispatcher");
+});

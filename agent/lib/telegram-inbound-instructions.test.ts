@@ -38,7 +38,11 @@ async function instruction(name: string, role: Parameters<typeof context>[0]) {
 
 await test("private instruction files remain available to an owner", async () => {
   assert.match((await instruction("20-core", "owner")).markdown, /private owner core marker/u);
-  assert.match((await instruction("25-persona", "owner")).markdown, /private owner persona marker/u);
+  const persona = (await instruction("25-persona", "owner")).markdown;
+  assert.match(persona, /private owner persona marker/u);
+  assert.match(persona, /## Telegram editorial style/u);
+  assert.match(persona, /Executive takeaway first/u);
+  assert.match(persona, /<details><summary>Short title<\/summary>/u);
 });
 
 for (const role of ["guest_dm", "group"] as const) {
@@ -63,6 +67,8 @@ for (const role of ["guest_dm", "group"] as const) {
     assert.match(result.markdown, /proven|established/u);
     assert.match(result.markdown, /hypothes|inference/u);
     assert.doesNotMatch(result.markdown, /\bIva\b|background helper/iu);
+    assert.match(result.markdown, /## Telegram editorial style/u);
+    assert.match(result.markdown, /Executive takeaway first/u);
   });
 
   for (const name of ["30-owner-rules", "40-open-failures", "41-helper-outcomes"]) {

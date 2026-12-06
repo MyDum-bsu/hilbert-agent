@@ -2012,28 +2012,27 @@ await test(`метка пересылки не подделывается и н�
         if (!isOrigin) {
           // Пересылки нет — метки тоже нет, штатный поток не переопределяется.
           assert.equal(result.context, undefined);
-          return;
-        }
-
-        // Метка ровно одна, занимает ровно одну строку и не режет текст.
-        assert.ok(result.context);
-        assert.equal(result.context.length, 1);
-        assert.match(
-          result.context[0],
-          new RegExp(`^\\[forwarded[^\\n]*\\]\\n${body}$`, "u"),
-        );
-
-        const record = origin as Record<string, unknown>;
-        const user = record.sender_user as Record<string, unknown> | undefined;
-        const username = cleanId(user?.username);
-        if (record.type === "user" && username) {
-          assert.ok(
-            result.context[0].startsWith(`[forwarded from @${username}]`),
+        } else {
+          // Метка ровно одна, занимает ровно одну строку и не режет текст.
+          assert.ok(result.context);
+          assert.equal(result.context.length, 1);
+          assert.match(
+            result.context[0],
+            new RegExp(`^\\[forwarded[^\\n]*\\]\\n${body}$`, "u"),
           );
-        }
-        const hidden = cleanId(record.sender_user_name);
-        if (record.type === "hidden_user" && hidden) {
-          assert.ok(result.context[0].includes(hidden));
+
+          const record = origin as Record<string, unknown>;
+          const user = record.sender_user as Record<string, unknown> | undefined;
+          const username = cleanId(user?.username);
+          if (record.type === "user" && username) {
+            assert.ok(
+              result.context[0].startsWith(`[forwarded from @${username}]`),
+            );
+          }
+          const hidden = cleanId(record.sender_user_name);
+          if (record.type === "hidden_user" && hidden) {
+            assert.ok(result.context[0].includes(hidden));
+          }
         }
       },
     ),

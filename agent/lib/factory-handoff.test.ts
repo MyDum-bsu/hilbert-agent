@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import fs, {
@@ -110,6 +110,7 @@ void test("factory handoff store and loopback client", async (t) => {
           draft: input,
           state: "pending",
           expiresAt: Date.now() + 15 * 60_000,
+          payloadSha256: pending.payloadSha256,
         });
         assert.equal((await stat(file)).mode & 0o7777, 0o600);
         await bindCard(dir, pending.token);
@@ -148,6 +149,82 @@ void test("factory handoff store and loopback client", async (t) => {
       }
     },
   );
+
+  await t.test("staging redacts secret-shaped content in every draft field and binds the exact payload SHA-256", async (t) => {
+    const dir = await tempDir(t);
+    const secret = ["s", "k-", "factorysecret", "1234567890", "abcdef"].join("");
+    const input = {
+      ...draft,
+      title: `title with ${secret}`,
+      summary: `summary with ${secret}`,
+      body: `body with ${secret}`,
+      source_refs: [`ref with ${secret}`],
+    };
+    const pending = await api.stageHandoff(dir, input);
+    const serialized = JSON.stringify(pending.draft);
+    assert.ok(!serialized.includes(secret));
+    assert.ok(serialized.includes("[REDACTED_SECRET]"));
+    const canonicalPayload = JSON.stringify({
+      target_topic: pending.draft.target_topic,
+      kind: pending.draft.kind,
+      title: pending.draft.title,
+      summary: pending.draft.summary,
+      body: pending.draft.body,
+      source_refs: pending.draft.source_refs,
+      owner_confirmed: true,
+      idempotency_key: pending.token,
+    });
+    assert.equal(
+      (pending as { readonly payloadSha256?: string }).payloadSha256,
+      createHash("sha256").update(canonicalPayload, "utf8").digest("hex"),
+    );
+  });
+
+  await t.test("a lock whose recorded holder PID is dead is reclaimed without using its age", async (t) => {
+    const dir = await tempDir(t);
+    const child = spawn(process.execPath, ["-e", "process.exitCode = 0"], {
+      stdio: "ignore",
+    });
+    await once(child, "close");
+    assert.ok(child.pid !== undefined && child.pid > 0);
+    const lock = join(dir, "pending-handoffs.json.lock");
+    await writeFile(lock, JSON.stringify({ pid: child.pid }), { mode: 0o600 });
+    await utimes(lock, new Date(0), new Date(0));
+    const pending = await api.stageHandoff(dir, draft);
+    assert.equal(pending.state, "pending");
+    assert.ok(!existsSync(lock));
+  });
+
+  await t.test("a live holder PID is never reclaimed, however old the lock is", async (t) => {
+    const dir = await tempDir(t);
+    const lock = join(dir, "pending-handoffs.json.lock");
+    await writeFile(lock, JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+    await utimes(lock, new Date(0), new Date(0));
+    await assert.rejects(() => api.stageHandoff(dir, draft), /busy/);
+    assert.ok(existsSync(lock));
+  });
+
+  await t.test("a payload SHA-256 mismatch blocks both confirmation and delivery", async (t) => {
+    const dir = await tempDir(t);
+    const pending = await api.stageHandoff(dir, draft);
+    await bindCard(dir, pending.token);
+    const file = join(dir, "pending-handoffs.json");
+    const rows = JSON.parse(await readFile(file, "utf8")) as Array<Record<string, unknown>>;
+    (rows[0].draft as Record<string, unknown>).body = "tampered body";
+    await writeFile(file, JSON.stringify(rows));
+    await assert.rejects(() =>
+      api.transitionHandoff(dir, pending.token, "confirmed", preview),
+    );
+    const network = t.mock.fn(() => Promise.resolve(Response.json({ ok: true })));
+    const forged = {
+      ...pending,
+      state: "confirmed",
+      preview,
+      draft: { ...pending.draft, body: "delivery was tampered" },
+    } as Handoff<"confirmed">;
+    await assert.rejects(() => api.deliverConfirmedHandoff(forged, {}, network));
+    assert.equal(network.mock.callCount(), 0);
+  });
 
   await t.test(
     "first use creates the missing data directory and a private snapshot",
@@ -519,5 +596,205 @@ void test("factory handoff store and loopback client", async (t) => {
       assert.equal(signal.aborted, true);
       await assert.rejects(result);
     }
+  });
+});
+
+
+void test("factory operator actions are signed, single-use, red-stopped and loopback-only", async (t) => {
+  const api = await import("./factory-handoff.ts");
+  assert.equal(typeof api.stageOperatorAction, "function", "operator staging API is missing");
+  assert.equal(typeof api.assertAllowedOperatorAction, "function", "operator red-stop validator is missing");
+  assert.equal(api.OPERATOR_ACTION_TTL_MS, 15 * 60_000);
+
+  const ownerChatId = preview.chatId;
+  const enqueue = {
+    repo_id: "factory-repo",
+    channel: "ops/factory",
+    title: "Queue a bounded draft",
+    summary: "Ask the factory to prepare one draft.",
+    brief: "Use the normal drafting lane.",
+    priority: "high",
+    needs: ["task-1", "task:2"],
+  } as const;
+  const canonicalPayload = (action: string, params: unknown, token: string) => JSON.stringify({
+    action,
+    params,
+    owner_confirmed: true,
+    idempotency_key: token,
+  });
+  const payloadHash = (action: string, params: unknown, token: string) =>
+    createHash("sha256").update(canonicalPayload(action, params, token), "utf8").digest("hex");
+
+  await t.test("staging validates, redacts, signs and persists a private pending action without delivery", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const dir = await tempDir(t);
+    const secret = ["s", "k-", "operatorsecret", "1234567890", "abcdef"].join("");
+    const input = { ...enqueue, title: `${enqueue.title} ${secret}`, brief: `${enqueue.brief}\n${secret}` };
+    const staged = await api.stageOperatorAction(dir, "enqueue_draft", input, ownerChatId);
+    assert.match(staged.token, /^fa_[0-9a-f]{32}$/u);
+    assert.equal(staged.action, "enqueue_draft");
+    assert.equal(staged.ownerChatId, ownerChatId);
+    assert.equal(staged.state, "pending");
+    assert.equal(staged.expiresAt, Date.now() + 15 * 60_000);
+    assert.ok(!JSON.stringify(staged.params).includes(secret));
+    assert.ok(JSON.stringify(staged.params).includes("[REDACTED_SECRET]"));
+    assert.equal(staged.payloadSha256, payloadHash("enqueue_draft", staged.params, staged.token));
+    const key = await readFile(join(dir, "factory-action-hmac.key"));
+    assert.equal(key.length, 32);
+    assert.equal((await stat(join(dir, "factory-action-hmac.key"))).mode & 0o7777, 0o600);
+    const expectedSignature = createHmac("sha256", key)
+      .update(`${staged.token}:${staged.expiresAt}:${staged.payloadSha256}:${ownerChatId}`, "utf8")
+      .digest("hex");
+    assert.equal(staged.signature, expectedSignature);
+    assert.equal((await stat(join(dir, "pending-factory-actions.json"))).mode & 0o7777, 0o600);
+    const stored = JSON.parse(await readFile(join(dir, "pending-factory-actions.json"), "utf8")) as unknown[];
+    assert.equal(stored.length, 1);
+    assert.ok(!JSON.stringify(stored).includes(secret));
+  });
+
+  await t.test("schema boundaries and every hard red-stop fail closed before staging", async (t) => {
+    const dir = await tempDir(t);
+    for (const bad of [
+      { ...enqueue, repo_id: "Bad" },
+      { ...enqueue, channel: "ops/../factory" },
+      { ...enqueue, channel: "ops/factory/" },
+      { ...enqueue, title: " " },
+      { ...enqueue, needs: Array.from({ length: 9 }, (_, i) => `task-${i}`) },
+      { ...enqueue, extra: true },
+    ]) {
+      await assert.rejects(api.stageOperatorAction(dir, "enqueue_draft", bad, ownerChatId));
+    }
+    assert.equal((await readFile(join(dir, "pending-factory-actions.json"), "utf8").catch(() => "missing")), "missing");
+
+    const forbidden = [
+      "git push", "force-push", "push --force", "push -f",
+      "rm -rf", "rm -fr", "git reset --hard", "git clean -fd", "git branch -D",
+      "drop table", "delete from", "truncate table", "shred ",
+      "allowTestDeletion", "skip_review", "disable_l1", "disable_l2", "disable_review",
+      "override_gate", "relax_scope_fence", "policy.json", "darkfactory-dispatcher",
+      "systemctl restart", "systemctl stop",
+      ".env", "token_file", "credentials.toml", "authorized_keys",
+      "FACTORY_HANDOFF_TOKEN_FILE", ".env.example", "git\npush", "systemctl   stop", "push -f.",
+    ];
+    for (const text of forbidden) {
+      const params = { repo_id: "factory-repo", reason: `ordinary words ${text} ordinary words` };
+      assert.throws(
+        () => api.assertAllowedOperatorAction("pause_slot", params),
+        { message: "operator_action_forbidden" },
+        text,
+      );
+      await assert.rejects(
+        api.stageOperatorAction(dir, "pause_slot", params, ownerChatId),
+        { message: "operator_action_forbidden" },
+        text,
+      );
+    }
+    assert.throws(() => api.assertAllowedOperatorAction("delete_factory", enqueue), { message: "operator_action_forbidden" });
+  });
+
+  await t.test("preview binding, confirmation, expiry and replay are atomic and single-use", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const dir = await tempDir(t);
+    const staged = await api.stageOperatorAction(dir, "prioritize", {
+      repo_id: "factory-repo", task_id: "task-42", priority: "high", reason: "Owner asked for the urgent lane.",
+    }, ownerChatId);
+    await assert.rejects(api.bindOperatorActionPreview(dir, staged.token, "9999", preview.messageId));
+    await api.bindOperatorActionPreview(dir, staged.token, ownerChatId, preview.messageId);
+    await assert.rejects(api.bindOperatorActionPreview(dir, staged.token, ownerChatId, preview.messageId + 1));
+    await assert.rejects(api.transitionOperatorAction(dir, staged.token, "confirmed", { ...preview, messageId: preview.messageId + 1 }));
+    const confirmed = await api.transitionOperatorAction(dir, staged.token, "confirmed", preview);
+    assert.equal(confirmed.state, "confirmed");
+    for (const next of ["confirmed", "canceled"] as const) {
+      await assert.rejects(api.transitionOperatorAction(dir, staged.token, next, preview));
+    }
+
+    const canceledStage = await api.stageOperatorAction(dir, "pause_slot", {
+      repo_id: "factory-repo", reason: "Pause while the owner reviews the queue.",
+    }, ownerChatId);
+    await api.bindOperatorActionPreview(dir, canceledStage.token, ownerChatId, preview.messageId);
+    assert.equal((await api.transitionOperatorAction(dir, canceledStage.token, "canceled", preview)).state, "canceled");
+
+    const expiring = await api.stageOperatorAction(dir, "unblock_slot", {
+      repo_id: "factory-repo", task_id: "task-42", reason: "The blocker is cleared.",
+    }, ownerChatId);
+    await api.bindOperatorActionPreview(dir, expiring.token, ownerChatId, preview.messageId);
+    t.mock.timers.setTime(expiring.expiresAt);
+    await assert.rejects(api.transitionOperatorAction(dir, expiring.token, "confirmed", preview));
+    assert.match(await readFile(join(dir, "pending-factory-actions.json"), "utf8"), /"expired"/u);
+  });
+
+  await t.test("tampering with params, payload hash, preview or signature cannot be confirmed", async (t) => {
+    const dir = await tempDir(t);
+    const staged = await api.stageOperatorAction(dir, "pause_slot", {
+      repo_id: "factory-repo", reason: "Pause for review.",
+    }, ownerChatId);
+    await api.bindOperatorActionPreview(dir, staged.token, ownerChatId, preview.messageId);
+    const file = join(dir, "pending-factory-actions.json");
+    const original = await readFile(file, "utf8");
+    for (const mutate of [
+      (row: Record<string, unknown>) => { (row.params as Record<string, unknown>).reason = "git push"; },
+      (row: Record<string, unknown>) => { row.payloadSha256 = "0".repeat(64); },
+      (row: Record<string, unknown>) => { row.signature = "0".repeat(64); },
+      (row: Record<string, unknown>) => { (row.preview as Record<string, unknown>).messageId = preview.messageId + 1; },
+    ]) {
+      const rows = JSON.parse(original) as Array<Record<string, unknown>>;
+      mutate(rows[0]);
+      await writeFile(file, JSON.stringify(rows), { mode: 0o600 });
+      await assert.rejects(api.transitionOperatorAction(dir, staged.token, "confirmed", preview));
+    }
+    await writeFile(file, original, { mode: 0o600 });
+    assert.equal((await api.transitionOperatorAction(dir, staged.token, "confirmed", preview)).state, "confirmed");
+  });
+
+  await t.test("confirmed delivery posts exactly the signed operator payload to literal loopback", async (t) => {
+    const dir = await tempDir(t);
+    const tokenFile = join(dir, "factory-token");
+    const bearer = "operator-test-bearer";
+    await writeFile(tokenFile, `${bearer}\n`, { mode: 0o600 });
+    const staged = await api.stageOperatorAction(dir, "enqueue_draft", enqueue, ownerChatId);
+    await api.bindOperatorActionPreview(dir, staged.token, ownerChatId, preview.messageId);
+    const confirmed = await api.transitionOperatorAction(dir, staged.token, "confirmed", preview);
+    const env = { FACTORY_HANDOFF_URL: "http://127.0.0.1:18741", FACTORY_HANDOFF_TOKEN_FILE: tokenFile };
+    const requests: Request[] = [];
+    const network: typeof fetch = (input, init) => {
+      requests.push(new Request(input, init));
+      return Promise.resolve(Response.json({ ok: true }));
+    };
+    await api.deliverConfirmedOperatorAction(confirmed, env, network);
+    assert.equal(requests.length, 1);
+    const request = requests[0];
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, "http://127.0.0.1:18741/api/factory-operator-action");
+    assert.equal(request.redirect, "error");
+    assert.equal(request.headers.get("authorization"), `Bearer ${bearer}`);
+    assert.deepEqual(await request.json(), {
+      action: "enqueue_draft",
+      params: enqueue,
+      owner_confirmed: true,
+      idempotency_key: staged.token,
+      payload_sha256: staged.payloadSha256,
+    });
+
+    for (const badUrl of ["https://127.0.0.1:18741", "http://localhost:18741", "http://10.0.0.8:18741"]) {
+      await assert.rejects(api.deliverConfirmedOperatorAction(confirmed, { ...env, FACTORY_HANDOFF_URL: badUrl }, network));
+    }
+    assert.equal(requests.length, 1, "non-loopback origins must not produce a request");
+
+    const unavailable: typeof fetch = () => Promise.resolve(new Response("missing", { status: 404 }));
+    await assert.rejects(
+      api.deliverConfirmedOperatorAction(confirmed, env, unavailable),
+      { message: "Factory operator endpoint unavailable" },
+    );
+
+    const forbiddenParams = { ...enqueue, brief: "please rm -rf the checkout" };
+    const forged = {
+      ...confirmed,
+      params: forbiddenParams,
+      payloadSha256: payloadHash("enqueue_draft", forbiddenParams, staged.token),
+    } as unknown as typeof confirmed;
+    const forbiddenNetwork = (() => {
+      assert.fail("forbidden operator action reached transport");
+    }) as typeof fetch;
+    await assert.rejects(api.deliverConfirmedOperatorAction(forged, env, forbiddenNetwork), { message: "operator_action_forbidden" });
   });
 });

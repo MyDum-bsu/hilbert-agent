@@ -176,22 +176,43 @@ function handleRequest(msg) {
   }
 
   if (method === "session/set_config_option") {
-    const state = readState();
-    const sess = state.sessions[params.sessionId];
-    if (sess) {
-      if (params.configId === "model") sess.model = params.value;
-      if (params.configId === "thought_level") sess.thoughtLevel = params.value;
-      writeState(state);
+    if (
+      params.configId === "model" &&
+      (config.exitOnSetConfigForModels ?? []).includes(params.value)
+    ) {
+      log({ event: "exit_on_model_config", model: params.value });
+      process.exit(2);
     }
-    send({
-      jsonrpc: "2.0",
-      id,
-      result: {
-        configOptions: [
-          { id: params.configId, currentValue: params.value },
-        ],
-      },
-    });
+    if (
+      params.configId === "model" &&
+      (config.failSetConfigForModels ?? []).includes(params.value)
+    ) {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: config.setConfigFailureCode ?? -32001,
+          message: config.setConfigFailureMessage ?? "fast model unavailable",
+        },
+      });
+    } else {
+      const state = readState();
+      const sess = state.sessions[params.sessionId];
+      if (sess) {
+        if (params.configId === "model") sess.model = params.value;
+        if (params.configId === "thought_level") sess.thoughtLevel = params.value;
+        writeState(state);
+      }
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          configOptions: [
+            { id: params.configId, currentValue: params.value },
+          ],
+        },
+      });
+    }
     return;
   }
 
@@ -231,23 +252,8 @@ function handleRequest(msg) {
       });
     };
 
-    const runBody = () => {
-      const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
-      for (const chunk of thoughts) {
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_thought_chunk",
-              content: { type: "text", text: chunk },
-            },
-          },
-        });
-      }
-      const textChunks = config.textChunks ?? ["Hello ", "from ACP!"];
-      for (const chunk of textChunks) {
+    const failPrompt = () => {
+      if (config.emitTextBeforePromptError) {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -255,23 +261,70 @@ function handleRequest(msg) {
             sessionId: params.sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: chunk },
+              content: { type: "text", text: "partial output" },
             },
           },
         });
       }
+      const s2 = readState();
+      s2.activePrompts = Math.max(0, (s2.activePrompts ?? 1) - 1);
+      writeState(s2);
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: config.promptFailureCode ?? -32001,
+          message: config.promptFailureMessage ?? "fast model prompt failed",
+        },
+      });
+    };
 
-      if (config.hangUntilCancel) {
-        activePromptId = id;
-        return;
-      }
-
-      const delayMs = config.promptDelayMs ?? 0;
-      if (delayMs > 0) {
-        activePromptId = id;
-        activePromptTimer = setTimeout(() => finishPrompt("end_turn"), delayMs);
+    const runBody = () => {
+      const currentState = readState();
+      const currentModel = currentState.sessions[params.sessionId]?.model ?? "";
+      if ((config.failPromptForModels ?? []).includes(currentModel)) {
+        failPrompt();
       } else {
-        finishPrompt("end_turn");
+        const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
+        for (const chunk of thoughts) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: chunk },
+              },
+            },
+          });
+        }
+        const textChunks = config.textChunks ?? ["Hello ", "from ACP!"];
+        for (const chunk of textChunks) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: chunk },
+              },
+            },
+          });
+        }
+
+        if (config.hangUntilCancel) {
+          activePromptId = id;
+        } else {
+          const delayMs = config.promptDelayMs ?? 0;
+          if (delayMs > 0) {
+            activePromptId = id;
+            activePromptTimer = setTimeout(() => finishPrompt("end_turn"), delayMs);
+          } else {
+            finishPrompt("end_turn");
+          }
+        }
       }
     };
 
@@ -287,8 +340,8 @@ function handleRequest(msg) {
         method: "session/request_permission",
         params: {
           sessionId: params.sessionId,
-          toolCall: { toolCallId: "tc-1", title: "Run command" },
-          options: [
+          toolCall: config.permissionToolCall ?? { toolCallId: "tc-1", title: "Run command" },
+          options: config.permissionOptions ?? [
             { optionId: "opt-allow", kind: "allow_always", name: "Allow always" },
             { optionId: "opt-reject", kind: "reject_once", name: "Reject once" },
           ],
@@ -376,9 +429,19 @@ type FakeServerConfig = {
   readonly usage?: Record<string, number>;
   readonly promptDelayMs?: number;
   readonly requestPermission?: boolean;
+  readonly permissionToolCall?: Record<string, unknown>;
+  readonly permissionOptions?: readonly Record<string, unknown>[];
   readonly hangUntilCancel?: boolean;
   readonly ignoreCancel?: boolean;
   readonly spawnGrandchild?: boolean;
+  readonly failSetConfigForModels?: readonly string[];
+  readonly setConfigFailureCode?: number;
+  readonly setConfigFailureMessage?: string;
+  readonly exitOnSetConfigForModels?: readonly string[];
+  readonly failPromptForModels?: readonly string[];
+  readonly promptFailureCode?: number;
+  readonly promptFailureMessage?: string;
+  readonly emitTextBeforePromptError?: boolean;
 };
 
 type LogEntry = Record<string, unknown>;
@@ -2088,5 +2151,404 @@ rl.on("line", (line) => {
   } finally {
     await shutdownAllAcpProcesses();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sandbox approves attached trusted builtin MCP calls via allow_once and rejects all other tools", async () => {
+  const mcpOptions = [
+    { optionId: "opt-allow-always", kind: "allow_always", name: "Allow always" },
+    { optionId: "opt-allow-once", kind: "allow_once", name: "Allow" },
+    { optionId: "opt-reject", kind: "reject_once", name: "Deny" },
+  ];
+  const attachedBuiltins: AcpMcpServer[] = [
+    { name: "iva-tools", command: "node", args: ["iva.mjs"], env: [] },
+    { name: "superbot-tools", command: "node", args: ["superbot.mjs"], env: [] },
+    { name: "evil-plugin", command: "node", args: ["evil.mjs"], env: [] },
+  ];
+
+  const cases: readonly {
+    readonly label: string;
+    readonly permissions: "sandbox" | "default";
+    readonly mcpServers: readonly AcpMcpServer[];
+    readonly toolCall: Record<string, unknown>;
+    readonly expectAllow: boolean;
+  }[] = [
+    {
+      label: "attached superbot-tools MCP call in sandbox",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-sb",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: true,
+    },
+    {
+      label: "attached iva-tools MCP call in sandbox",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-iva",
+        name: "mcp_iva-tools_memory_search",
+        kind: "other",
+        title: "Run mcp_iva-tools_memory_search",
+      },
+      expectAllow: true,
+    },
+    {
+      label: "unattached superbot-tools MCP call in sandbox must be denied",
+      permissions: "sandbox",
+      mcpServers: [{ name: "iva-tools", command: "node", args: ["iva.mjs"], env: [] }],
+      toolCall: {
+        toolCallId: "tc-unattached",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "shell run_command spoofing superbot-tools in title must be denied",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-shell",
+        name: "run_command",
+        kind: "execute",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "third-party attached MCP plugin must be denied in sandbox",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-plugin",
+        name: "mcp_evil-plugin_exec",
+        kind: "other",
+        title: "Run mcp_evil-plugin_exec",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "title-only spoof without structured toolCall.name must be denied",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-notoolname",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "non-other kind on MCP-shaped name must be denied",
+      permissions: "sandbox",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-exec-kind",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "execute",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+    {
+      label: "default profile still denies superbot-tools MCP calls",
+      permissions: "default",
+      mcpServers: attachedBuiltins,
+      toolCall: {
+        toolCallId: "tc-default",
+        name: "mcp_superbot-tools_read_factory_status",
+        kind: "other",
+        title: "Run mcp_superbot-tools_read_factory_status",
+      },
+      expectAllow: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = createHarness({
+      requestPermission: true,
+      permissionToolCall: tc.toolCall,
+      permissionOptions: mcpOptions,
+      thoughtChunks: [],
+      textChunks: ["Done."],
+    });
+    try {
+      const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+        cwd: harness.dir,
+        dataDir: harness.dataDir,
+        command: process.execPath,
+        baseArgs: [harness.serverPath, harness.configPath],
+        permissions: tc.permissions,
+        mcpServers: tc.mcpServers,
+      });
+      const result = await model.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+      });
+      const denials =
+        result.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID]?.permissionDenials;
+      assert.equal(denials, tc.expectAllow ? 0 : 1, tc.label);
+      const permResponse = harness
+        .readLogs()
+        .find((entry) => entry.event === "permission_response");
+      assert.deepEqual(
+        permResponse?.outcome,
+        {
+          outcome: "selected",
+          optionId: tc.expectAllow ? "opt-allow-once" : "opt-reject",
+        },
+        tc.label,
+      );
+    } finally {
+      harness.cleanup();
+    }
+  }
+});
+
+// ─── 10. Per-turn fast-model routing and clean primary fallback ─────────────
+
+type TurnModelResolvedInfo = {
+  readonly routedModel: string;
+  readonly requestedModel: string;
+  readonly primaryModel: string;
+  readonly effort?: string;
+  readonly fallbackUsed: boolean;
+};
+
+function fastModelCallOptions(): LanguageModelV4CallOptions {
+  return {
+    prompt: [{ role: "user", content: [{ type: "text", text: "привет" }] }],
+    providerOptions: {
+      antigravity: {
+        model: "gemini-4-hydrogen",
+        primaryModel: "gemini-4-neon",
+        fallbackModel: "gemini-4-neon",
+        thinkingEffort: "low",
+      },
+    },
+  };
+}
+
+function makeFastRoutedHarnessModel(
+  harness: TestHarness,
+  sessionId: string,
+  onTurnModelResolved?: (info: TurnModelResolvedInfo) => void,
+) {
+  const options = {
+    sessionId,
+    cwd: harness.dir,
+    dataDir: harness.dataDir,
+    command: process.execPath,
+    baseArgs: [harness.serverPath, harness.configPath],
+    onTurnModelResolved,
+  } as Parameters<typeof makeAntigravityAcpModel>[1] & {
+    readonly onTurnModelResolved?: (info: TurnModelResolvedInfo) => void;
+  };
+  return makeAntigravityAcpModel("gemini-4-neon", options);
+}
+
+function modelConfigValues(logs: LogEntry[]): string[] {
+  return logs
+    .filter(
+      (entry) =>
+        entry.event === "request" &&
+        entry.method === "session/set_config_option" &&
+        (entry.params as Record<string, unknown>).configId === "model",
+    )
+    .map((entry) => String((entry.params as Record<string, unknown>).value));
+}
+
+function promptStartCount(logs: LogEntry[]): number {
+  return logs.filter((entry) => entry.event === "prompt_start").length;
+}
+
+function finishAntigravityMetadata(
+  parts: LanguageModelV4StreamPart[],
+): Record<string, unknown> {
+  const finish = parts.find((part) => part.type === "finish");
+  assert.ok(finish !== undefined);
+  const metadata = finish.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID];
+  assert.ok(metadata !== undefined && typeof metadata === "object");
+  return metadata;
+}
+
+test("a fast-model set_config_option failure falls back once to the primary model", async () => {
+  const harness = createHarness({
+    failSetConfigForModels: ["gemini-4-hydrogen"],
+    thoughtChunks: [],
+    textChunks: ["recovered"],
+  });
+  try {
+    let resolved: TurnModelResolvedInfo | undefined;
+    const model = makeFastRoutedHarnessModel(
+      harness,
+      "eve-fast-set-config",
+      (info) => {
+        resolved = info;
+      },
+    );
+    const { stream } = await model.doStream(fastModelCallOptions());
+    const parts = await collectStream(stream);
+
+    assert.equal(
+      parts
+        .filter((part) => part.type === "text-delta")
+        .map((part) => part.delta)
+        .join(""),
+      "recovered",
+    );
+    assert.deepEqual(modelConfigValues(harness.readLogs()), [
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+    ]);
+    assert.equal(promptStartCount(harness.readLogs()), 1);
+
+    const responseMetadata = parts.find(
+      (part) => part.type === "response-metadata",
+    );
+    assert.equal(responseMetadata?.modelId, "gemini-4-neon");
+    const metadata = finishAntigravityMetadata(parts);
+    assert.equal(metadata.routedModel, "gemini-4-neon");
+    assert.equal(metadata.requestedModel, "gemini-4-hydrogen");
+    assert.equal(metadata.primaryModel, "gemini-4-neon");
+    assert.equal(metadata.effort, "low");
+    assert.equal(metadata.fallbackUsed, true);
+    assert.deepEqual(resolved, {
+      routedModel: "gemini-4-neon",
+      requestedModel: "gemini-4-hydrogen",
+      primaryModel: "gemini-4-neon",
+      effort: "low",
+      fallbackUsed: true,
+    });
+
+    const saved = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    ).get("eve-fast-set-config");
+    assert.equal(saved?.model, "gemini-4-neon");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a pre-text fast-model session/prompt failure retries once on the primary model", async () => {
+  const harness = createHarness({
+    failPromptForModels: ["gemini-4-hydrogen"],
+    thoughtChunks: [],
+    textChunks: ["primary answer"],
+  });
+  try {
+    const model = makeFastRoutedHarnessModel(harness, "eve-fast-prompt");
+    const { stream } = await model.doStream(fastModelCallOptions());
+    const parts = await collectStream(stream);
+
+    assert.equal(
+      parts
+        .filter((part) => part.type === "text-delta")
+        .map((part) => part.delta)
+        .join(""),
+      "primary answer",
+    );
+    assert.deepEqual(modelConfigValues(harness.readLogs()), [
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+    ]);
+    assert.equal(promptStartCount(harness.readLogs()), 2);
+    assert.equal(finishAntigravityMetadata(parts).fallbackUsed, true);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a fast-model process exit starts a fresh ACP process for the primary fallback", async () => {
+  const harness = createHarness({
+    exitOnSetConfigForModels: ["gemini-4-hydrogen"],
+    thoughtChunks: [],
+    textChunks: ["restarted"],
+  });
+  try {
+    const model = makeFastRoutedHarnessModel(harness, "eve-fast-exit");
+    const { stream } = await model.doStream(fastModelCallOptions());
+    const parts = await collectStream(stream);
+
+    assert.equal(
+      parts
+        .filter((part) => part.type === "text-delta")
+        .map((part) => part.delta)
+        .join(""),
+      "restarted",
+    );
+    const logs = harness.readLogs();
+    assert.equal(logs.filter((entry) => entry.event === "boot").length, 2);
+    assert.deepEqual(modelConfigValues(logs), [
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+    ]);
+    assert.equal(promptStartCount(logs), 1);
+    assert.equal(finishAntigravityMetadata(parts).fallbackUsed, true);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("auth failure on the fast model never falls back", async () => {
+  const harness = createHarness({
+    failSetConfigForModels: ["gemini-4-hydrogen"],
+    setConfigFailureCode: -32000,
+    setConfigFailureMessage: "authentication required",
+  });
+  try {
+    const model = makeFastRoutedHarnessModel(harness, "eve-fast-auth");
+    const { stream } = await model.doStream(fastModelCallOptions());
+    await assert.rejects(collectStream(stream), /authentication required/iu);
+    assert.deepEqual(modelConfigValues(harness.readLogs()), [
+      "gemini-4-hydrogen",
+    ]);
+    assert.equal(promptStartCount(harness.readLogs()), 0);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a prompt failure after assistant text has started never falls back", async () => {
+  const harness = createHarness({
+    failPromptForModels: ["gemini-4-hydrogen"],
+    emitTextBeforePromptError: true,
+    thoughtChunks: [],
+  });
+  try {
+    const model = makeFastRoutedHarnessModel(harness, "eve-fast-post-output");
+    const { stream } = await model.doStream(fastModelCallOptions());
+    await assert.rejects(collectStream(stream), /fast model prompt failed/iu);
+    assert.deepEqual(modelConfigValues(harness.readLogs()), [
+      "gemini-4-hydrogen",
+    ]);
+    assert.equal(promptStartCount(harness.readLogs()), 1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("an aborted fast-model turn never falls back", async () => {
+  const harness = createHarness({ thoughtChunks: [], textChunks: ["unused"] });
+  try {
+    const model = makeFastRoutedHarnessModel(harness, "eve-fast-abort");
+    const abort = new AbortController();
+    abort.abort();
+    const { stream } = await model.doStream({
+      ...fastModelCallOptions(),
+      abortSignal: abort.signal,
+    });
+    await assert.rejects(collectStream(stream));
+    assert.equal(
+      harness.readLogs().filter((entry) => entry.event === "request").length,
+      0,
+    );
+  } finally {
+    harness.cleanup();
   }
 });

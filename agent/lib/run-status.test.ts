@@ -587,3 +587,33 @@ test("legacy status UI fields survive a heartbeat and retire with the turn pair"
   for (const field of fields)
     assert.equal(Object.hasOwn(status.getChatStatus(key) ?? {}, field), false);
 });
+
+test("routed model telemetry fields are valid turn fields and clear on idle", () => {
+  const key = "routed-telemetry:";
+  status.setChatStatus(key, {
+    status: "running",
+    sessionId: "session-routed",
+    turnId: "turn-routed",
+  });
+  const routingPatch = {
+    routedModel: "gemini-4-neon",
+    routedEffort: "low",
+    routedFallback: true,
+  } as unknown as Parameters<typeof status.setChatStatus>[1];
+  status.setChatStatus(key, routingPatch);
+
+  const running = status.getChatStatus(key) as Record<string, unknown> | null;
+  assert.equal(running?.routedModel, "gemini-4-neon");
+  assert.equal(running?.routedEffort, "low");
+  assert.equal(running?.routedFallback, true);
+
+  status.setChatStatus(key, {
+    status: "idle",
+    ...status.TURN_FIELDS_CLEARED,
+  });
+  const idle = status.getChatStatus(key) as Record<string, unknown> | null;
+  assert.equal(idle?.status, "idle");
+  assert.equal(idle?.routedModel, undefined);
+  assert.equal(idle?.routedEffort, undefined);
+  assert.equal(idle?.routedFallback, undefined);
+});

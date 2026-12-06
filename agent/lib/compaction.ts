@@ -21,3 +21,38 @@ export function compactionThreshold(windowTokens: number): number {
 export function compactionThresholdPercent(windowTokens: number): number {
   return compactionThreshold(windowTokens) / windowTokens;
 }
+
+// Observational working memory has a much smaller budget than the model window:
+// it is a per-scope tail, while Eve's whole-window compaction threshold remains unchanged.
+export const DEFAULT_OBSERVATIONAL_RECENT_TURNS = 7;
+export const DEFAULT_OBSERVATIONAL_MAX_TURNS = 12;
+export const DEFAULT_OBSERVATIONAL_MAX_TOKENS = 4_096;
+
+export type ObservationalCompactionBudget = {
+  readonly maxTurns: number;
+  readonly recentTurns: number;
+  readonly maxTokens: number;
+};
+
+/** Deterministic per-scope observational compaction budget shared by prompt integration and evals. */
+export function observationalCompactionBudget(
+  overrides: Partial<ObservationalCompactionBudget> = {},
+): ObservationalCompactionBudget {
+  const maxTurns = overrides.maxTurns ?? DEFAULT_OBSERVATIONAL_MAX_TURNS;
+  const recentTurns =
+    overrides.recentTurns ?? DEFAULT_OBSERVATIONAL_RECENT_TURNS;
+  const maxTokens = overrides.maxTokens ?? DEFAULT_OBSERVATIONAL_MAX_TOKENS;
+  for (const [name, value] of Object.entries({
+    maxTurns,
+    recentTurns,
+    maxTokens,
+  })) {
+    if (!Number.isSafeInteger(value) || value < 1)
+      throw new Error(`${name} must be a positive integer`);
+  }
+  if (maxTurns <= recentTurns)
+    throw new Error(
+      "maxTurns must exceed recentTurns so compaction has an older range",
+    );
+  return { maxTurns, recentTurns, maxTokens };
+}

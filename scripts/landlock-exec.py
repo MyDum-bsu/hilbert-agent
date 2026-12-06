@@ -107,18 +107,14 @@ def main(argv):
     # Even FDs above a subsequently lowered RLIMIT_NOFILE must not survive.
     checked(libc.syscall(CLOSE_RANGE, 3, c.c_uint(0xffffffff), 0))
     abi = checked(libc.syscall(CREATE, None, 0, 1))  # CREATE_RULESET_VERSION
-    if abi < 1:
-        raise ValueError("Landlock unavailable")
-    fs = (1 << 13) - 1
-    if abi >= 2:
-        fs |= 1 << 13  # REFER
-    if abi >= 3:
-        fs |= 1 << 14  # TRUNCATE
-    if abi >= 5:
-        fs |= 1 << 15  # IOCTL_DEV; no further FS bits through ABI 8
+    if abi < 6:
+        raise ValueError("Landlock ABI >= 6 required")
+    # ABI 6 guarantees REFER, TRUNCATE and IOCTL_DEV (bits 13-15) in addition
+    # to the original filesystem rights. No further FS bits exist through ABI 8.
+    fs = (1 << 16) - 1
     # ABI 6: isolate abstract UNIX sockets and signals. Leave TCP unchanged.
-    attr = (c.c_uint64 * 3)(fs, 0, 3 if abi >= 6 else 0)
-    rules = checked(libc.syscall(CREATE, c.byref(attr), 24 if abi >= 6 else 8, 0))
+    attr = (c.c_uint64 * 3)(fs, 0, 3)
+    rules = checked(libc.syscall(CREATE, c.byref(attr), 24, 0))
 
     def add(fd, access):
         checked(libc.syscall(ADD_RULE, rules, 1, c.byref(PathRule(access, fd)), 0))

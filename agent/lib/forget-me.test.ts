@@ -20,6 +20,8 @@ import {
   type TelegramInboundMessage,
 } from "./telegram-inbound.ts";
 import { resetDefaultUserRateLimiter } from "./user-rate-limit.ts";
+import { resolveScopeVaultDir } from "./access-registry.ts";
+import { authorizedDelivery, deliveryStamp } from "./scoped-prompt.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../", import.meta.url)));
 
@@ -279,4 +281,98 @@ test("runTelegramInbound refuses /forget_me without erasing data when the sender
   assert.match(sent[0], /Слишком много запросов|Too many requests/iu);
   assert.equal(existsSync(join(vault, "people", "alex_dev.md")), true);
   assert.equal(existsSync(join(vault, "users", "501")), true);
+});
+
+
+test("eraseUserMemory removes every observation log generation in the scope vault", (t) => {
+  const { vault } = makeTestVault(t);
+  for (const name of [
+    "observations.jsonl",
+    "observations.jsonl.1",
+    "observations.jsonl.2",
+  ]) {
+    writeFileSync(join(vault, name), "{\"memory\":true}\n", { mode: 0o600 });
+  }
+  const res = eraseUserMemory({
+    userId: "501",
+    isOwner: false,
+    confirmed: false,
+    vaultDir: vault,
+  });
+  assert.equal(res.status, "erased");
+  for (const name of [
+    "observations.jsonl",
+    "observations.jsonl.1",
+    "observations.jsonl.2",
+  ]) {
+    assert.equal(existsSync(join(vault, name)), false, `${name} survived`);
+  }
+});
+
+test("/forget_me clears the scoped in-memory turn cache for the same scope vault", async (t) => {
+  const { vault, data } = makeTestVault(t);
+  resetDefaultUserRateLimiter();
+  t.after(() => resetDefaultUserRateLimiter());
+  withEnv(t, {
+    ASSISTANT_VAULT_DIR: vault,
+    ASSISTANT_DATA_DIR: data,
+    TELEGRAM_ALLOWED_USER_IDS: "10",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-100777",
+    AGENT_LANGUAGE: "en",
+  });
+  const scopeId = "group--100777";
+  const scopeVault = resolveScopeVaultDir(vault, scopeId);
+  mkdirSync(scopeVault, { recursive: true, mode: 0o700 });
+
+  const userText = (text: string) => ({
+    role: "user" as const,
+    content: [{ type: "text" as const, text }],
+  });
+  const first = "first scoped memory marker";
+  const second = "second scoped memory marker";
+  authorizedDelivery([userText(first)], deliveryStamp([first], scopeId));
+  const seeded = authorizedDelivery(
+    [
+      userText(first),
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "scoped reply" }],
+      },
+      userText(second),
+    ],
+    deliveryStamp([second], scopeId),
+  );
+  assert.ok(JSON.stringify(seeded).includes(first), "test setup did not seed scoped memory");
+
+  const text = "/forget_me";
+  const forgetMessage: TelegramInboundMessage = {
+    attachments: [],
+    caption: "",
+    chat: { id: "-100777", type: "supergroup", title: "Scoped group" },
+    from: { id: "501", isBot: false, username: "alex_dev" },
+    messageId: "78",
+    raw: {
+      message_id: 78,
+      chat: { id: -100777, type: "supergroup", title: "Scoped group" },
+      from: { id: 501, is_bot: false, username: "alex_dev" },
+      text,
+    },
+    text,
+  };
+  const result = await runTelegramInbound(forgetMessage, makeHarness().effects);
+  assert.equal(result, null);
+
+  const third = "third scoped memory marker";
+  const after = authorizedDelivery(
+    [
+      userText(second),
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "later reply" }],
+      },
+      userText(third),
+    ],
+    deliveryStamp([third], scopeId),
+  );
+  assert.ok(!JSON.stringify(after).includes(first), "forgotten scoped memory was rendered again");
 });

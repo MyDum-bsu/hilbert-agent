@@ -18,6 +18,7 @@ import {
   markTelegramTurnAlive,
   publishTelegramEarlyStatus,
   publishTelegramTurnStarted,
+  recordTelegramRoutedModel,
   takeOverTelegramChat,
   type TurnHeartbeat,
 } from "./telegram-turn-start.ts";
@@ -922,4 +923,106 @@ void test("a started reminder clears the previous Stop fact", async () => {
     true,
   );
   assert.equal(store.get().wasCancelled, undefined);
+});
+
+void test("routed model telemetry is atomically recorded and included in latency JSON", () => {
+  const store = statusStore({
+    status: "running",
+    sessionId: "session-routed",
+    ingressAt: 1_000,
+    turnAt: 1_100,
+  });
+  const record = recordTelegramRoutedModel;
+
+  assert.equal(
+    record({
+      chatKey: "1:",
+      sessionId: "wrong-session",
+      routedModel: "gemini-4-hydrogen",
+      effort: "low",
+      fallbackUsed: false,
+      getStatusImpl: store.get,
+      setStatusIfImpl: store.cas,
+    }),
+    false,
+  );
+  assert.equal(store.get().routedModel, undefined);
+
+  assert.equal(
+    record({
+      chatKey: "1:",
+      sessionId: "session-routed",
+      routedModel: "gemini-4-neon",
+      effort: "low",
+      fallbackUsed: true,
+      getStatusImpl: store.get,
+      setStatusIfImpl: store.cas,
+    }),
+    true,
+  );
+  assert.equal(store.get().routedModel, "gemini-4-neon");
+  assert.equal(store.get().routedEffort, "low");
+  assert.equal(store.get().routedFallback, true);
+
+  assert.equal(
+    markTelegramFirstOutput({
+      chatKey: "1:",
+      sessionId: "session-routed",
+      now: () => 1_500,
+      getStatusImpl: store.get,
+      setStatusIfImpl: store.cas,
+    }),
+    true,
+  );
+  const lines: string[] = [];
+  assert.equal(
+    emitTelegramTurnLatency({
+      chatKey: "1:",
+      sessionId: "session-routed",
+      deliveryAt: 1_700,
+      delivered: true,
+      getStatusImpl: store.get,
+      setStatusIfImpl: store.cas,
+      logImpl: (line: string) => lines.push(line),
+    }),
+    true,
+  );
+  assert.equal(lines.length, 1);
+  assert.deepEqual(JSON.parse(lines[0]), {
+    event: "telegram_turn_latency",
+    ingressToTurnMs: 100,
+    ingressToFirstOutputMs: 500,
+    ingressToDeliveryMs: 700,
+    routedModel: "gemini-4-neon",
+    effort: "low",
+    fallbackUsed: true,
+  });
+});
+
+void test("latency JSON omits optional routing fields when none were recorded", () => {
+  const store = statusStore({
+    status: "running",
+    sessionId: "session-plain",
+    ingressAt: 2_000,
+    turnAt: 2_100,
+    firstOutputAt: 2_300,
+  });
+  const lines: string[] = [];
+  assert.equal(
+    emitTelegramTurnLatency({
+      chatKey: "1:",
+      sessionId: "session-plain",
+      deliveryAt: 2_400,
+      delivered: true,
+      getStatusImpl: store.get,
+      setStatusIfImpl: store.cas,
+      logImpl: (line: string) => lines.push(line),
+    }),
+    true,
+  );
+  const parsed = JSON.parse(lines[0]) as Record<string, unknown>;
+  assert.equal(parsed.ingressToDeliveryMs, 400);
+  assert.equal(Object.hasOwn(parsed, "routedModel"), false);
+  assert.equal(Object.hasOwn(parsed, "effort"), false);
+  assert.equal(Object.hasOwn(parsed, "fallbackUsed"), false);
 });

@@ -2554,3 +2554,62 @@ void test("resolveAntigravityMcpServers forwards non-secret deep research config
   const serialized = JSON.stringify(specs);
   assert.ok(!serialized.includes("deep_research_secret_never_forwarded"));
 });
+
+void test("resolveAntigravityMcpServers forwards factory locators only for the authenticated owner factory turn", async () => {
+  const baseEnv = {
+    ASSISTANT_DATA_DIR: "data",
+    ASSISTANT_VAULT_DIR: "vault",
+    TELEGRAM_ALLOWED_USER_IDS: "701",
+    FACTORY_HANDOFF_URL: "http://127.0.0.1:18741",
+    FACTORY_HANDOFF_TOKEN_FILE: "/run/credentials/factory.token",
+    OWNER_FACTORY_GROUP_ID: "-100900",
+    ENABLE_SECOND_BRAIN: "0",
+  };
+  const envMap = async (context: Parameters<typeof resolveAntigravityMcpServers>[1]) => {
+    const specs = await resolveAntigravityMcpServers(baseEnv, context);
+    const superbot = specs.find((spec) => spec.name === "superbot-tools");
+    assert.ok(superbot);
+    return Object.fromEntries(superbot.env.map((entry) => [entry.name, entry.value]));
+  };
+  const ownerDm = await envMap({
+    scope: { role: "owner", id: "owner", vault: "vault" },
+    userId: "701",
+    chatId: "701",
+  });
+  assert.equal(ownerDm.FACTORY_HANDOFF_URL, baseEnv.FACTORY_HANDOFF_URL);
+  assert.equal(ownerDm.FACTORY_HANDOFF_TOKEN_FILE, baseEnv.FACTORY_HANDOFF_TOKEN_FILE);
+
+  const ownerGroup = await envMap({
+    scope: { role: "owner", id: "owner", vault: "vault" },
+    userId: "701",
+    chatId: "-100900",
+    ownerFactoryGroup: true,
+  });
+  assert.equal(ownerGroup.FACTORY_HANDOFF_URL, baseEnv.FACTORY_HANDOFF_URL);
+  assert.equal(ownerGroup.IVA_OWNER_FACTORY_GROUP, "1");
+  assert.equal(ownerGroup.OWNER_FACTORY_GROUP_ID, "-100900");
+
+  for (const context of [
+    {
+      scope: { role: "guest_dm", id: "dm-42", vault: "vault/scopes/dm-42" },
+      userId: "42",
+      chatId: "42",
+    },
+    {
+      scope: { role: "owner", id: "owner", vault: "vault" },
+      userId: "701",
+      chatId: "42",
+    },
+    {
+      scope: { role: "owner", id: "owner", vault: "vault" },
+      userId: "42",
+      chatId: "-100900",
+      ownerFactoryGroup: true,
+    },
+  ] as const) {
+    const env = await envMap(context);
+    assert.equal(env.FACTORY_HANDOFF_URL, undefined);
+    assert.equal(env.FACTORY_HANDOFF_TOKEN_FILE, undefined);
+    assert.equal(env.IVA_OWNER_FACTORY_GROUP, undefined);
+  }
+});

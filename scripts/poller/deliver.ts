@@ -93,7 +93,9 @@ async function deliver(
     // A queue entry (or a retry) is not a grant. Check again at the last
     // boundary before sending to Eve, and release revoked work silently.
     const authorized = update.callback_query
-      ? !update.message && !update.callback_query.data?.startsWith("hf:") && replayableCallback(update.callback_query)
+      ? !update.message && !update.callback_query.data?.startsWith("hf:") &&
+        !update.callback_query.data?.startsWith("fa:") &&
+        replayableCallback(update.callback_query)
       : shouldQueueBusyUpdate(update, {
           botUsername: await groupMentionUsername(update.message, currentGroups()),
           allowedGuestIds: currentGuests(),

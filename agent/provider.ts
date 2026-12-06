@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
-import type { OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
+import { OWNER_FACTORY_TOOL_NAMES, type OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
 import {
@@ -1322,7 +1322,7 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
   loadEnvFileInto(join(HILBERT_RELEASE, ".env"), parentEnv);
   const dispatcher = createSuperbotDispatcher({ env: parentEnv });
   const ownerFactoryCall: OwnerFactoryCall = async (name, args) => {
-    if (name !== "prepare_factory_handoff" && name !== "read_factory_status")
+    if (!(OWNER_FACTORY_TOOL_NAMES as readonly string[]).includes(name))
       throw new Error("Not an owner factory tool");
     return dispatcher.callTool(name, args);
   };

@@ -4,6 +4,16 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 
 export type OwnerFactoryCall = (name: string, args: unknown) => Promise<unknown>;
 
+export const OWNER_FACTORY_TOOL_NAMES = Object.freeze([
+  "prepare_factory_handoff",
+  "read_factory_status",
+  "factory_enqueue_draft",
+  "factory_prioritize",
+  "factory_pause_slot",
+  "factory_unblock_slot",
+] as const);
+const OWNER_FACTORY_TOOL_NAME_SET: ReadonlySet<string> = new Set(OWNER_FACTORY_TOOL_NAMES);
+
 export const MAX_HANDOFF_ENVELOPE_BYTES = 64 * 1024;
 const DEADLINE_MS = 15_000;
 
@@ -43,7 +53,7 @@ export async function startFactoryHandoffRelay(callTool: OwnerFactoryCall) {
       return reject(400);
     }
     if (!isRecord(body) || Object.keys(body).length !== 2 || !isRecord(body.arguments) ||
-        (body.name !== "prepare_factory_handoff" && body.name !== "read_factory_status")) return reject(400);
+        typeof body.name !== "string" || !OWNER_FACTORY_TOOL_NAME_SET.has(body.name)) return reject(400);
     if (closing || req.socket.destroyed) return reject(503);
     if (dispatching) return reject(409);
 

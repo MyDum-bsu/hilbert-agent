@@ -674,6 +674,7 @@ void test("factory operator actions are signed, single-use, red-stopped and loop
       "override_gate", "relax_scope_fence", "policy.json", "darkfactory-dispatcher",
       "systemctl restart", "systemctl stop",
       ".env", "token_file", "credentials.toml", "authorized_keys",
+      "FACTORY_HANDOFF_TOKEN_FILE", ".env.example", "git\npush", "systemctl   stop", "push -f.",
     ];
     for (const text of forbidden) {
       const params = { repo_id: "factory-repo", reason: `ordinary words ${text} ordinary words` };
@@ -790,7 +791,7 @@ void test("factory operator actions are signed, single-use, red-stopped and loop
       ...confirmed,
       params: forbiddenParams,
       payloadSha256: payloadHash("enqueue_draft", forbiddenParams, staged.token),
-    } as typeof confirmed;
+    } as unknown as typeof confirmed;
     const forbiddenNetwork = (() => {
       assert.fail("forbidden operator action reached transport");
     }) as typeof fetch;

@@ -1,13 +1,14 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, unlink, writeFile } from "node:fs/promises";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import { link, mkdir, open, unlink, writeFile } from "node:fs/promises";
+import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
 import { join } from "node:path";
 import { z } from "zod";
 import { MAX_HANDOFF_ENVELOPE_BYTES } from "./factory-handoff-relay.ts";
 import { writeFileAtomic } from "./fs-atomic.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { scanOutbound } from "./security-gate.ts";
+export { OWNER_FACTORY_TOOL_NAMES } from "./factory-handoff-relay.ts";
 
 const TTL = 15 * 60_000;
 const MAX_RECORDS = 256;
@@ -184,7 +185,11 @@ function lockHolderIsDead(pid: number): boolean {
   }
 }
 
-async function acquireStoreLock(lock: string): Promise<void> {
+async function acquireStoreLock(
+  lock: string,
+  failure: () => never = storeFailure,
+  busyMessage = "Handoff store busy",
+): Promise<void> {
   const metadata = `${JSON.stringify({
     pid: process.pid,
     createdAt: new Date().toISOString(),
@@ -194,7 +199,7 @@ async function acquireStoreLock(lock: string): Promise<void> {
       await writeFile(lock, metadata, { flag: "wx", mode: 0o600 });
       return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") storeFailure();
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") failure();
     }
     const holder = await readLockHolder(lock);
     if (holder !== undefined && lockHolderIsDead(holder.pid)) {
@@ -203,14 +208,14 @@ async function acquireStoreLock(lock: string): Promise<void> {
         try {
           await unlink(lock);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") storeFailure();
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure();
         }
         continue;
       }
     }
-    throw new Error("Handoff store busy");
+    throw new Error(busyMessage);
   }
-  throw new Error("Handoff store busy");
+  throw new Error(busyMessage);
 }
 
 // The decision, its preview check, expiry, and publication share one lock.
@@ -449,4 +454,508 @@ export async function deliverConfirmedHandoff(
 
 export function fetchFactoryStatus(env = process.env, fetchImpl?: typeof fetch) {
   return request(env, fetchImpl);
+}
+
+// ── Bounded owner factory operator actions ──────────────────────────────────
+
+export const OPERATOR_ACTION_TTL_MS = 15 * 60_000;
+const MAX_OPERATOR_RECORDS = 128;
+// The largest schema-valid row is well under 64 KiB even when every UTF-16
+// unit is JSON-escaped. Keep a hard byte ceiling for load-time fail-closed behavior.
+const MAX_OPERATOR_STORE_BYTES = MAX_OPERATOR_RECORDS * 64 * 1024;
+const OPERATOR_STORE_UNAVAILABLE = "Operator action store unavailable";
+const OPERATOR_ENDPOINT_UNAVAILABLE = "Factory operator endpoint unavailable";
+
+const operatorText = (max: number) => z.string().max(max).regex(/\S/u);
+const repoIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u);
+const taskIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/u);
+const channelSchema = z.string()
+  .regex(/^[a-z0-9][a-z0-9_/-]{0,63}$/u)
+  .refine((value) => !value.includes("..") && !value.endsWith("/"));
+const enqueueDraftParamsSchema = z.strictObject({
+  repo_id: repoIdSchema,
+  channel: channelSchema,
+  title: operatorText(200),
+  summary: operatorText(800),
+  brief: operatorText(8000),
+  priority: z.enum(["normal", "high"]).optional(),
+  needs: z.array(taskIdSchema).max(8).optional(),
+});
+const prioritizeParamsSchema = z.strictObject({
+  repo_id: repoIdSchema,
+  task_id: taskIdSchema,
+  priority: z.enum(["high", "normal", "low"]),
+  reason: operatorText(400),
+});
+const pauseSlotParamsSchema = z.strictObject({
+  repo_id: repoIdSchema,
+  reason: operatorText(400),
+});
+const unblockSlotParamsSchema = z.strictObject({
+  repo_id: repoIdSchema,
+  task_id: taskIdSchema.optional(),
+  reason: operatorText(400),
+});
+const operatorActionSchemas = {
+  enqueue_draft: enqueueDraftParamsSchema,
+  prioritize: prioritizeParamsSchema,
+  pause_slot: pauseSlotParamsSchema,
+  unblock_slot: unblockSlotParamsSchema,
+} as const;
+export type OperatorAction = keyof typeof operatorActionSchemas;
+export type OperatorActionParams =
+  | z.infer<typeof enqueueDraftParamsSchema>
+  | z.infer<typeof prioritizeParamsSchema>
+  | z.infer<typeof pauseSlotParamsSchema>
+  | z.infer<typeof unblockSlotParamsSchema>;
+type OperatorActionState = "pending" | "confirmed" | "canceled" | "expired";
+export type OperatorActionRecord<S extends OperatorActionState = OperatorActionState> = {
+  token: string;
+  action: OperatorAction;
+  params: OperatorActionParams;
+  expiresAt: number;
+  state: S;
+  ownerChatId: string;
+  payloadSha256: string;
+  signature: string;
+  preview?: Preview;
+};
+
+const operatorRecordCore = {
+  token: z.string().regex(/^fa_[0-9a-f]{32}$/u),
+  expiresAt: z.int().positive(),
+  state: z.enum(["pending", "confirmed", "canceled", "expired"]),
+  ownerChatId: text(128),
+  payloadSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  signature: z.string().regex(/^[0-9a-f]{64}$/u),
+  preview: previewSchema.optional(),
+};
+const operatorRecordSchema = z.union([
+  z.strictObject({ ...operatorRecordCore, action: z.literal("enqueue_draft"), params: enqueueDraftParamsSchema }),
+  z.strictObject({ ...operatorRecordCore, action: z.literal("prioritize"), params: prioritizeParamsSchema }),
+  z.strictObject({ ...operatorRecordCore, action: z.literal("pause_slot"), params: pauseSlotParamsSchema }),
+  z.strictObject({ ...operatorRecordCore, action: z.literal("unblock_slot"), params: unblockSlotParamsSchema }),
+]);
+const operatorStoreSchema = z.array(operatorRecordSchema).max(MAX_OPERATOR_RECORDS);
+type StoredOperatorAction = z.infer<typeof operatorRecordSchema>;
+
+const forbiddenOperatorPatterns = [
+  /\bgit\s+push\b/u,
+  /\bforce-push\b/u,
+  /\bpush\s+--force\b/u,
+  /\bpush\s+-f\b/u,
+  /\brm\s+-rf\b/u,
+  /\brm\s+-fr\b/u,
+  /\bgit\s+reset\s+--hard\b/u,
+  /\bgit\s+clean\s+-fd\b/u,
+  /\bgit\s+branch\s+-d\b/u,
+  /\bdrop\s+table\b/u,
+  /\bdelete\s+from\b/u,
+  /\btruncate\s+table\b/u,
+  /\bshred\s+/u,
+  /allowtestdeletion/u,
+  /skip_review/u,
+  /disable_l1/u,
+  /disable_l2/u,
+  /disable_review/u,
+  /override_gate/u,
+  /relax_scope_fence/u,
+  /policy\.json/u,
+  /darkfactory-dispatcher/u,
+  /\bsystemctl\s+restart\b/u,
+  /\bsystemctl\s+stop\b/u,
+  /\.env/u,
+  /token_file/u,
+  /credentials\.toml/u,
+  /authorized_keys/u,
+];
+
+function normalizedRedStopText(value: string): string {
+  return value.toLowerCase().replace(/[\p{Cc}\p{Cf}\s]+/gu, " ");
+}
+
+function containsForbiddenOperatorText(value: unknown): boolean {
+  if (typeof value === "string") {
+    const normalized = normalizedRedStopText(value);
+    return forbiddenOperatorPatterns.some((pattern) => pattern.test(normalized));
+  }
+  if (Array.isArray(value)) return value.some(containsForbiddenOperatorText);
+  if (value !== null && typeof value === "object") {
+    return Object.values(value).some(containsForbiddenOperatorText);
+  }
+  return false;
+}
+
+function schemaForOperatorAction(action: unknown) {
+  if (
+    typeof action !== "string" ||
+    !Object.prototype.hasOwnProperty.call(operatorActionSchemas, action)
+  )
+    throw new Error("operator_action_forbidden");
+  return operatorActionSchemas[action as OperatorAction];
+}
+
+export function assertAllowedOperatorAction(action: unknown, params: unknown): void {
+  const schema = schemaForOperatorAction(action);
+  if (containsForbiddenOperatorText(params)) throw new Error("operator_action_forbidden");
+  const parsed = schema.safeParse(params);
+  if (!parsed.success) throw new Error("Invalid operator action params");
+  if (containsForbiddenOperatorText(parsed.data)) throw new Error("operator_action_forbidden");
+}
+
+function redactOperatorParams(action: OperatorAction, input: unknown): OperatorActionParams {
+  const schema = operatorActionSchemas[action];
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) throw new Error("Invalid operator action params");
+  const redact = (value: unknown): unknown => {
+    if (typeof value === "string") return redactFactoryHandoffText(value);
+    if (Array.isArray(value)) return value.map(redact);
+    return value;
+  };
+  const redacted = schema.safeParse(
+    Object.fromEntries(Object.entries(parsed.data).map(([key, value]) => [key, redact(value)])),
+  );
+  if (!redacted.success) throw new Error("Invalid operator action params");
+  return redacted.data;
+}
+
+function canonicalOperatorPayload(
+  action: OperatorAction,
+  params: OperatorActionParams,
+  token: string,
+): string {
+  return JSON.stringify({
+    action,
+    params,
+    owner_confirmed: true,
+    idempotency_key: token,
+  });
+}
+
+function operatorPayloadSha256(
+  action: OperatorAction,
+  params: OperatorActionParams,
+  token: string,
+): string {
+  return createHash("sha256")
+    .update(canonicalOperatorPayload(action, params, token), "utf8")
+    .digest("hex");
+}
+
+function operatorStoreFailure(): never {
+  throw new Error(OPERATOR_STORE_UNAVAILABLE);
+}
+
+async function loadOperatorActions(file: string): Promise<StoredOperatorAction[]> {
+  let handle;
+  try {
+    handle = await open(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  try {
+    const st = await handle.stat();
+    if (
+      !st.isFile() ||
+      (st.mode & 0o7777) !== 0o600 ||
+      st.size < 1 ||
+      st.size > MAX_OPERATOR_STORE_BYTES
+    )
+      operatorStoreFailure();
+    const bytes = Buffer.alloc(st.size + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size !== st.size) operatorStoreFailure();
+    const contents = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(bytes.subarray(0, size));
+    return operatorStoreSchema.parse(JSON.parse(contents));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readOperatorHmacKey(file: string): Promise<Buffer> {
+  let handle;
+  try {
+    handle = await open(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch {
+    operatorStoreFailure();
+  }
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || (st.mode & 0o7777) !== 0o600 || st.size !== 32)
+      operatorStoreFailure();
+    const bytes = Buffer.alloc(32);
+    const { bytesRead } = await handle.read(bytes, 0, 32, 0);
+    if (bytesRead !== 32) operatorStoreFailure();
+    return bytes;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function ensureOperatorHmacKey(dir: string): Promise<Buffer> {
+  const file = join(dir, "factory-action-hmac.key");
+  try {
+    return await readOperatorHmacKey(file);
+  } catch (error) {
+    if (!(error instanceof Error && error.message === OPERATOR_STORE_UNAVAILABLE)) throw error;
+  }
+  const key = randomBytes(32);
+  const temp = `${file}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  let handle;
+  try {
+    handle = await open(
+      temp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch {
+    operatorStoreFailure();
+  }
+  try {
+    const { bytesWritten } = await handle.write(key);
+    if (bytesWritten !== 32) operatorStoreFailure();
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    try {
+      await link(temp, file);
+      return key;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return readOperatorHmacKey(file);
+      operatorStoreFailure();
+    }
+  } finally {
+    if (handle) await handle.close().catch(() => undefined);
+    await unlink(temp).catch(() => undefined);
+  }
+  operatorStoreFailure();
+}
+
+function operatorSignature(
+  key: Buffer,
+  row: Pick<StoredOperatorAction, "token" | "expiresAt" | "payloadSha256" | "ownerChatId">,
+): string {
+  return createHmac("sha256", key)
+    .update(`${row.token}:${row.expiresAt}:${row.payloadSha256}:${row.ownerChatId}`, "utf8")
+    .digest("hex");
+}
+
+function hexEqual(left: string, right: string): boolean {
+  if (!/^[0-9a-f]{64}$/u.test(left) || !/^[0-9a-f]{64}$/u.test(right)) return false;
+  return timingSafeEqual(Buffer.from(left, "hex"), Buffer.from(right, "hex"));
+}
+
+function authenticOperatorRow(row: StoredOperatorAction, key: Buffer): boolean {
+  return row.payloadSha256 === operatorPayloadSha256(row.action, row.params, row.token) &&
+    hexEqual(row.signature, operatorSignature(key, row));
+}
+
+async function updateOperatorAction<S extends OperatorActionState>(
+  dir: string,
+  token: string,
+  change: (
+    row: StoredOperatorAction | undefined,
+    now: number,
+    key: Buffer,
+  ) => StoredOperatorAction | undefined,
+): Promise<OperatorActionRecord<S>> {
+  const file = join(dir, "pending-factory-actions.json");
+  const lock = `${file}.lock`;
+  await mkdir(dir, { recursive: true, mode: 0o700 }).catch(operatorStoreFailure);
+  await acquireStoreLock(lock, operatorStoreFailure, "Operator action store busy");
+  try {
+    const key = await ensureOperatorHmacKey(dir).catch(operatorStoreFailure);
+    const stored = await loadOperatorActions(file).catch(operatorStoreFailure);
+    const now = Date.now();
+    const rows = stored.filter((row) => row.expiresAt + OPERATOR_ACTION_TTL_MS > now);
+    let dirty = rows.length !== stored.length;
+    for (const row of rows) {
+      if (row.state === "pending" && row.expiresAt <= now) {
+        row.state = "expired";
+        dirty = true;
+      }
+    }
+    const index = rows.findIndex((row) => row.token === token);
+    const updated = change(rows[index], now, key);
+    if (updated) {
+      if (index >= 0) rows[index] = updated;
+      else if (rows.length < MAX_OPERATOR_RECORDS) rows.push(updated);
+      else throw new Error("Operator action store full");
+    }
+    if (updated || dirty)
+      await writeFileAtomic(file, JSON.stringify(rows), { mode: 0o600 }).catch(
+        operatorStoreFailure,
+      );
+    if (!updated) throw new Error("Operator action unavailable or preview mismatch");
+    return updated as OperatorActionRecord<S>;
+  } finally {
+    await unlink(lock).catch(operatorStoreFailure);
+  }
+}
+
+export async function stageOperatorAction(
+  dir: string,
+  action: unknown,
+  rawParams: unknown,
+  ownerChatId: unknown,
+): Promise<OperatorActionRecord<"pending">> {
+  assertAllowedOperatorAction(action, rawParams);
+  const actionName = action as OperatorAction;
+  const owner = text(128).safeParse(ownerChatId);
+  if (!owner.success) throw new Error("Invalid operator action owner");
+  const params = redactOperatorParams(actionName, rawParams);
+  const token = `fa_${randomBytes(16).toString("hex")}`;
+  return updateOperatorAction(dir, token, (row, now, key) => {
+    if (row) return undefined;
+    const expiresAt = now + OPERATOR_ACTION_TTL_MS;
+    const payloadSha256 = operatorPayloadSha256(actionName, params, token);
+    const unsigned = { token, expiresAt, payloadSha256, ownerChatId: owner.data };
+    return {
+      ...unsigned,
+      action: actionName,
+      params,
+      state: "pending",
+      signature: operatorSignature(key, unsigned),
+    } as StoredOperatorAction;
+  });
+}
+
+export async function bindOperatorActionPreview(
+  dir: string,
+  token: string,
+  chatId: string,
+  messageId: number,
+): Promise<OperatorActionRecord<"pending">> {
+  const preview = parsePreview({ chatId, messageId });
+  return updateOperatorAction(dir, token, (row, now, key) =>
+    row?.state === "pending" && row.expiresAt > now &&
+      authenticOperatorRow(row, key) &&
+      row.ownerChatId === chatId && !row.preview
+      ? { ...row, state: "pending", preview }
+      : undefined,
+  );
+}
+
+export async function transitionOperatorAction<S extends "confirmed" | "canceled">(
+  dir: string,
+  token: string,
+  nextState: S,
+  expectedPreview?: Preview,
+): Promise<OperatorActionRecord<S>> {
+  if (nextState !== "confirmed" && nextState !== "canceled")
+    throw new Error("Invalid operator action decision");
+  const expected = expectedPreview === undefined ? undefined : parsePreview(expectedPreview);
+  return updateOperatorAction(dir, token, (row, now, key) => {
+    if (
+      row?.state !== "pending" || row.expiresAt <= now ||
+      !authenticOperatorRow(row, key)
+    ) return undefined;
+    if (nextState === "confirmed" && (!expected || !row.preview)) return undefined;
+    if (
+      expected &&
+      (row.preview?.chatId !== expected.chatId ||
+        row.preview.messageId !== expected.messageId)
+    ) return undefined;
+    return { ...row, state: nextState };
+  });
+}
+
+function parseConfirmedOperatorAction(record: unknown): StoredOperatorAction {
+  const parsed = operatorRecordSchema.safeParse(record);
+  if (
+    !parsed.success ||
+    parsed.data.state !== "confirmed" ||
+    !parsed.data.preview ||
+    parsed.data.payloadSha256 !==
+      operatorPayloadSha256(parsed.data.action, parsed.data.params, parsed.data.token)
+  )
+    throw new Error("Confirmed operator action required");
+  assertAllowedOperatorAction(parsed.data.action, parsed.data.params);
+  return parsed.data;
+}
+
+function operatorWirePayload(row: StoredOperatorAction): string {
+  return JSON.stringify({
+    action: row.action,
+    params: row.params,
+    owner_confirmed: true,
+    idempotency_key: row.token,
+    payload_sha256: row.payloadSha256,
+  });
+}
+
+export async function deliverConfirmedOperatorAction(
+  record: OperatorActionRecord<"confirmed">,
+  env = process.env,
+  fetchImpl?: typeof fetch,
+): Promise<{ ok: true }> {
+  const row = parseConfirmedOperatorAction(record);
+  const origin = env.FACTORY_HANDOFF_URL;
+  const tokenPath = env.FACTORY_HANDOFF_TOKEN_FILE;
+  if (!origin || !tokenPath) throw new Error("Factory handoff not configured");
+  const match = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([0-9]+)$/u.exec(origin);
+  if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535)
+    throw new Error("Invalid factory handoff origin");
+  let endpointUnavailable = false;
+  try {
+    const bearer = await readBearer(tokenPath);
+    const url = `${origin}/api/factory-operator-action`;
+    const body = operatorWirePayload(row);
+    const headers = {
+      authorization: `Bearer ${bearer}`,
+      "content-type": "application/json",
+    };
+    if (fetchImpl) {
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers,
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      try {
+        if (response.status === 404) endpointUnavailable = true;
+        if (endpointUnavailable) throw new Error("Request rejected");
+        if (!response.ok || response.redirected) throw new Error("Request rejected");
+        return { ok: true };
+      } finally {
+        await response.body?.cancel();
+      }
+    }
+    const options: RequestOptions & { redirect: "error" } = {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(5000),
+      agent: false,
+      redirect: "error",
+    };
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      httpRequest(url, options, resolve).on("error", reject).end(body);
+    });
+    try {
+      const code = response.statusCode ?? 0;
+      if (code === 404) endpointUnavailable = true;
+      if (endpointUnavailable) throw new Error("Request rejected");
+      if (code < 200 || code >= 300) throw new Error("Request rejected");
+      return { ok: true };
+    } finally {
+      response.destroy();
+    }
+  } catch {
+    if (endpointUnavailable) throw new Error(OPERATOR_ENDPOINT_UNAVAILABLE);
+    throw new Error("Factory operator action request failed");
+  }
 }

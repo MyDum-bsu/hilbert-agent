@@ -183,15 +183,16 @@ void test("locked owner tools delegate only their call envelope and return the p
     requests.push(new Request(input, init));
     return Promise.resolve(Response.json(relay));
   });
-  assert.deepEqual(d.listTools().filter(x => /factory|handoff/.test(x.name)).map(x => x.name).sort(), [prepare, status]);
-  for (const [name, args] of [[status, {}], [prepare, draft]] as const) {
+  assert.deepEqual(d.listTools().filter(x => /factory|handoff/.test(x.name)).map(x => x.name).sort(), [...allFactoryNames].sort());
+  const delegatedCalls = [[status, {}], [prepare, draft], ...operatorCalls] as const;
+  for (const [name, args] of delegatedCalls) {
     assert.deepEqual(await d.callTool(name, args), relay);
     const req = requests.at(-1)!;
     assert.deepEqual([req.method, req.url, req.redirect], ["POST", relayUrl, "error"]);
     assert.equal(req.headers.get("authorization"), `Bearer ${nonce}`);
     assert.deepEqual(await req.json(), { name, arguments: args });
   }
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, delegatedCalls.length);
   assert.deepEqual(f.requests, []);
   assert.deepEqual(readdirSync(f.dir).sort(), [".env", "factory.token"]);
 });
@@ -344,7 +345,7 @@ void test("a verified owner factory-group turn forwards only the stamped group a
     });
   };
   const dispatcher = f.dispatch(env, fetcher);
-  assert.deepEqual(dispatcher.listTools().filter(x => /factory|handoff/.test(x.name)).map(x => x.name).sort(), [prepare, status]);
+  assert.deepEqual(dispatcher.listTools().filter(x => /factory|handoff/.test(x.name)).map(x => x.name).sort(), [...allFactoryNames].sort());
   const result = await dispatcher.callTool(prepare, draft);
   assert.ok(!result.isError, result.content[0].text);
   assert.equal(sent.length, 1, "prepare must stop at a SHA-256 confirmation card");

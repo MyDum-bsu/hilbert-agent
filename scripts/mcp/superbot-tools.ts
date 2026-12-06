@@ -38,6 +38,7 @@ import { isRecord } from "../../packages/guards/index.ts";
 import { selectBestGifVisually, type GifCandidate } from "../../agent/lib/gif-picker.ts";
 import { redactNotice } from "#lib/outbox.ts";
 import { sanitizeInbound } from "#lib/security-gate.ts";
+import { OWNER_FACTORY_TOOL_NAMES } from "#lib/factory-handoff-relay.ts";
 import {
   allowedTelegramUsers,
   isOwnerUserId,
@@ -1842,8 +1843,22 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const FACTORY_PREPARE = "prepare_factory_handoff";
-const FACTORY_STATUS = "read_factory_status";
+export { OWNER_FACTORY_TOOL_NAMES };
+
+const [
+  FACTORY_PREPARE,
+  FACTORY_STATUS,
+  FACTORY_ENQUEUE_DRAFT,
+  FACTORY_PRIORITIZE,
+  FACTORY_PAUSE_SLOT,
+  FACTORY_UNBLOCK_SLOT,
+] = OWNER_FACTORY_TOOL_NAMES;
+const operatorActionByTool = {
+  [FACTORY_ENQUEUE_DRAFT]: "enqueue_draft",
+  [FACTORY_PRIORITIZE]: "prioritize",
+  [FACTORY_PAUSE_SLOT]: "pause_slot",
+  [FACTORY_UNBLOCK_SLOT]: "unblock_slot",
+} as const;
 const factoryTools: readonly McpToolDefinition[] = [
   {
     name: FACTORY_PREPARE,
@@ -1863,6 +1878,52 @@ const factoryTools: readonly McpToolDefinition[] = [
     name: FACTORY_STATUS,
     description: "Read a bounded status snapshot from the configured factory.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: FACTORY_ENQUEUE_DRAFT,
+    description: "Owner-only: stage one bounded factory draft enqueue behind a 1-click confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo_id: { type: "string" }, channel: { type: "string" },
+        title: { type: "string" }, summary: { type: "string" }, brief: { type: "string" },
+        priority: { type: "string", enum: ["normal", "high"] },
+        needs: { type: "array", items: { type: "string" }, maxItems: 8 },
+      },
+      required: ["repo_id", "channel", "title", "summary", "brief"],
+    },
+  },
+  {
+    name: FACTORY_PRIORITIZE,
+    description: "Owner-only: stage one bounded factory task priority change behind confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo_id: { type: "string" }, task_id: { type: "string" },
+        priority: { type: "string", enum: ["high", "normal", "low"] }, reason: { type: "string" },
+      },
+      required: ["repo_id", "task_id", "priority", "reason"],
+    },
+  },
+  {
+    name: FACTORY_PAUSE_SLOT,
+    description: "Owner-only: stage one bounded factory slot pause behind confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: { repo_id: { type: "string" }, reason: { type: "string" } },
+      required: ["repo_id", "reason"],
+    },
+  },
+  {
+    name: FACTORY_UNBLOCK_SLOT,
+    description: "Owner-only: stage one bounded factory slot unblock behind confirmation.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        repo_id: { type: "string" }, task_id: { type: "string" }, reason: { type: "string" },
+      },
+      required: ["repo_id", "reason"],
+    },
   },
 ];
 
@@ -1943,12 +2004,32 @@ async function handleFactory(name: string, rawArgs: unknown, deps: ProxyDeps, st
   if (usesFactoryRelay(env)) return relayFactoryCall(name, args, deps);
   if (!env.FACTORY_HANDOFF_URL || !env.FACTORY_HANDOFF_TOKEN_FILE) return errResult("Factory handoff not configured");
 
-  const { fetchFactoryStatus, stageHandoff, transitionHandoff } = await import("../../agent/lib/factory-handoff.ts");
+  const {
+    fetchFactoryStatus,
+    stageHandoff,
+    stageOperatorAction,
+    transitionHandoff,
+    transitionOperatorAction,
+  } = await import("../../agent/lib/factory-handoff.ts");
   if (name === FACTORY_STATUS) return okResult({ status: await fetchFactoryStatus(env, statusFetchImpl) });
   if (!env.TELEGRAM_BOT_TOKEN) return errResult("Telegram preview not configured");
   // Poller UI is trusted parent/unlocked code, outside the locked child's grants.
-  const { sendFactoryHandoffPreview } = await import("../poller/factory-handoff-ui.ts");
+  const { sendFactoryHandoffPreview, sendFactoryOperatorPreview } = await import("../poller/factory-handoff-ui.ts");
   const dir = resolveDataDir(env.IVA_ROOT || DEFAULT_IVA_ROOT, env.ASSISTANT_DATA_DIR);
+  const operatorAction = Object.prototype.hasOwnProperty.call(operatorActionByTool, name)
+    ? operatorActionByTool[name as keyof typeof operatorActionByTool]
+    : undefined;
+  if (operatorAction) {
+    const record = await stageOperatorAction(dir, operatorAction, args, ownerChatId);
+    try {
+      await sendFactoryOperatorPreview(dir, record, { env, ownerChatId, fetchImpl });
+    } catch {
+      // A send or a bind may have failed. Never leave this card actionable or retry the send.
+      await transitionOperatorAction(dir, record.token, "canceled");
+      return errResult("Factory preview could not be verified");
+    }
+    return okResult({ token: record.token, preview: { action: record.action, params: record.params } });
+  }
   const record = await stageHandoff(dir, args);
   try {
     await sendFactoryHandoffPreview(dir, record, { env, ownerChatId, fetchImpl });
@@ -2342,6 +2423,10 @@ export function createSuperbotDispatcher(
             return await handleBuildOwnerDigest(args, env, fetchImpl);
           case FACTORY_PREPARE:
           case FACTORY_STATUS:
+          case FACTORY_ENQUEUE_DRAFT:
+          case FACTORY_PRIORITIZE:
+          case FACTORY_PAUSE_SLOT:
+          case FACTORY_UNBLOCK_SLOT:
             return await handleFactory(name, rawArgs, { env, fetchImpl }, deps.fetchImpl);
           case "send_voice_reply": {
             const scratchDir = getScratchDir(env, deps.scratchDir);

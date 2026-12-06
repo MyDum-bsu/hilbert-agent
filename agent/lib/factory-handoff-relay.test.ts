@@ -126,7 +126,7 @@ void test("relay admits exactly the shared owner factory tool allowlist", async 
     body: JSON.stringify({ name, arguments: {} }),
     redirect: "error",
   });
-  for (const name of OWNER_FACTORY_TOOL_NAMES) assert.equal((await post(name)).status, 200, name);
+  for (const name of [...OWNER_FACTORY_TOOL_NAMES] as string[]) assert.equal((await post(name)).status, 200, name);
   assert.deepEqual(calls, [...OWNER_FACTORY_TOOL_NAMES]);
   for (const name of ["factory_delete_slot", "factory_enqueue_draft_ssh", "read_factory_status_extra", "constructor"]) {
     const response = await post(name);

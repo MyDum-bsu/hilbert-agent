@@ -45,7 +45,7 @@ import {
   ROOT,
 } from "./config.ts";
 import { groupMentionUsername, resolveBotUsername, tg } from "./transport.ts";
-import { decideFactoryHandoff } from "./factory-handoff-ui.ts";
+import { decideFactoryHandoff, decideFactoryOperatorAction } from "./factory-handoff-ui.ts";
 
 type Kind = "guests" | "groups";
 type Row = { label: string; status: AccessStatus };
@@ -377,6 +377,41 @@ export async function accessIngress(
       // An edit failure must not schedule another send. The tap can still report the outcome.
       await tg("answerCallbackQuery", {
         callback_query_id: cb.id, text: text ?? "Handoff unavailable.",
+      }).catch(() => {});
+      return "consumed";
+    }
+    if (cb.data?.startsWith("fa:")) {
+      const messageId = cb.message?.message_id;
+      if (cb.inline_message_id !== undefined ||
+          messageId === undefined || !Number.isSafeInteger(messageId) || messageId <= 0)
+        return "consumed";
+      let preview: { chatId: string; messageId: number } | null = null;
+      if (owner && cb.from?.is_bot === false) {
+        preview = { chatId: uid, messageId };
+      } else if (cb.message?.chat) {
+        const chatId = String(cb.message.chat.id);
+        const factoryTap = cb.from?.is_bot === false &&
+          isOwnerUserId(uid, process.env, owners) &&
+          await verifyOwnerFactoryGroupMembership({
+            chatType: cb.message.chat.type,
+            chatId,
+            userId: uid,
+            isBot: cb.from.is_bot,
+            owners,
+          });
+        if (factoryTap) preview = { chatId, messageId };
+      }
+      if (!preview) return "consumed";
+      const text = await decideFactoryOperatorAction(DATA_DIR, cb.data, preview)
+        .catch(() => undefined); // stale, expired, wrong card, or store unavailable
+      if (text) {
+        await tg("editMessageText", {
+          chat_id: preview.chatId, message_id: messageId, text,
+          link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: [] },
+        }).catch(() => {});
+      }
+      await tg("answerCallbackQuery", {
+        callback_query_id: cb.id, text: text ?? "Operator action unavailable.",
       }).catch(() => {});
       return "consumed";
     }

@@ -387,11 +387,11 @@ void test("all four owner operator tools stage only bounded 1-click cards", asyn
     const staged = await w.prepare(tool, args);
     assert.ok(!tokens.has(staged.token));
     tokens.add(staged.token);
-    const card = w.tg.filter(c => c.method === "sendMessage").at(-1)?.body;
-    assert.ok(card?.text?.includes(`Action: ${action}`), `${tool} missing its action label`);
-    assert.ok(card.text.includes(args.repo_id));
-    if ("reason" in args) assert.ok(card.text.includes("Reason:"));
-    else assert.ok(card.text.includes("Summary:"));
+    const cardText = w.tg.filter(c => c.method === "sendMessage").at(-1)?.body.text ?? "";
+    assert.ok(cardText.includes(`Action: ${action}`), `${tool} missing its action label`);
+    assert.ok(cardText.includes(args.repo_id));
+    if ("reason" in args) assert.ok(cardText.includes("Reason:"));
+    else assert.ok(cardText.includes("Summary:"));
   }
   assert.deepEqual(w.posts, []);
 });

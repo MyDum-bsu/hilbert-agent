@@ -3,14 +3,20 @@ import {
   type OpenCodeProtocol,
 } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import {
   OWNER_DM_RELAY_TOOL_NAMES,
   OWNER_FACTORY_TOOL_NAMES,
   type OwnerFactoryCall,
 } from "./lib/factory-handoff-relay.ts";
+import {
+  assertSafeScopedProxyTokenFile,
+  isValidOwnerProxyTokenFile,
+  OWNER_PROXY_TOKEN,
+  PUBLIC_PROXY_TOKEN,
+} from "./lib/owner-token-guard.ts";
 import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
 import type { TelegramRole } from "./lib/telegram-scope.ts";
 import {
@@ -1097,204 +1103,6 @@ const SUPERBOT_FORWARDED_NONSECRET_ENV = [
 ] as const;
 
 const HILBERT_RELEASE = "/opt/hilbert-bot";
-const PUBLIC_PROXY_TOKEN = "/run/credentials/hilbert.service/public.token";
-const OWNER_PROXY_TOKEN = "/run/credentials/hilbert.service/owner.token";
-const KNOWN_OWNER_PROXY_TOKENS = [
-  OWNER_PROXY_TOKEN,
-  "/etc/hilbert/owner.token",
-  "/etc/hilbert-proxy/owner.token",
-] as const;
-const OWNER_PROXY_TOKEN_HEX = /^[0-9a-f]{64}$/u;
-const PROXY_TOKEN_MAX_BYTES = 4_096;
-
-function isEnoent(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "ENOENT"
-  );
-}
-
-function ownerProxyTokenCandidates(
-  env: Readonly<Record<string, string | undefined>>,
-): string[] {
-  const paths = new Set<string>(KNOWN_OWNER_PROXY_TOKENS);
-  for (const raw of [
-    env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
-    env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
-  ]) {
-    const trimmed = raw?.trim();
-    if (trimmed) paths.add(trimmed);
-  }
-  const credDir = env.CREDENTIALS_DIRECTORY?.trim();
-  if (credDir) paths.add(join(credDir, "owner.token"));
-  return [...paths];
-}
-
-function matchesOwnerTokenTarget(
-  resolvedPath: string,
-  candidateStat: Stats | null,
-  ownerPaths: readonly string[],
-): boolean {
-  if (basename(resolvedPath) === "owner.token") return true;
-  let candidateToken: string | null | undefined;
-  const readCandidateToken = (): string | null => {
-    if (candidateToken !== undefined) return candidateToken;
-    if (candidateStat === null || !candidateStat.isFile() || candidateStat.size > PROXY_TOKEN_MAX_BYTES) {
-      candidateToken = null;
-      return null;
-    }
-    try {
-      const text = readFileSync(resolvedPath, "utf8").replace(/\r?\n$/u, "");
-      candidateToken = text.length > 0 ? text : null;
-    } catch {
-      candidateToken = null;
-    }
-    return candidateToken;
-  };
-  for (const ownerPath of ownerPaths) {
-    if (resolvedPath === resolve(ownerPath)) return true;
-    try {
-      if (resolvedPath === realpathSync(ownerPath)) return true;
-    } catch {
-      // Unreachable or absent owner paths cannot match via realpath.
-    }
-    if (candidateStat !== null) {
-      try {
-        const ownerStat = statSync(ownerPath);
-        if (candidateStat.dev === ownerStat.dev && candidateStat.ino === ownerStat.ino) {
-          return true;
-        }
-        if (ownerStat.isFile() && ownerStat.size <= PROXY_TOKEN_MAX_BYTES) {
-          const cand = readCandidateToken();
-          if (cand !== null) {
-            const ownerText = readFileSync(ownerPath, "utf8").replace(/\r?\n$/u, "");
-            if (ownerText.length > 0 && ownerText === cand) return true;
-          }
-        }
-      } catch {
-        // Unreachable or absent owner paths cannot share a verifiable inode or token value.
-      }
-    }
-  }
-  return false;
-}
-
-function assertSafeScopedProxyTokenFile(
-  candidatePath: string,
-  env: Readonly<Record<string, string | undefined>>,
-  options: { readonly requireResolvable: boolean },
-): void {
-  const trimmed = candidatePath.trim();
-  if (!trimmed) throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE is empty");
-  const ownerPaths = ownerProxyTokenCandidates(env);
-  const normalized = resolve(trimmed);
-  if (matchesOwnerTokenTarget(normalized, null, ownerPaths)) {
-    throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE must not alias owner.token");
-  }
-
-  let existsOnDisk = false;
-  try {
-    lstatSync(trimmed);
-    existsOnDisk = true;
-  } catch (error) {
-    if (!isEnoent(error)) {
-      throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE could not be canonically resolved", {
-        cause: error,
-      });
-    }
-  }
-
-  if (!existsOnDisk) {
-    const parent = dirname(trimmed);
-    let parentExists = false;
-    try {
-      lstatSync(parent);
-      parentExists = true;
-    } catch (error) {
-      if (!isEnoent(error)) {
-        throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE parent could not be canonically resolved", {
-          cause: error,
-        });
-      }
-    }
-    if (parentExists) {
-      let realParent: string;
-      try {
-        realParent = realpathSync(parent);
-      } catch (error) {
-        throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE parent symlink resolution failed", {
-          cause: error,
-        });
-      }
-      if (matchesOwnerTokenTarget(join(realParent, basename(trimmed)), null, ownerPaths)) {
-        throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE must not alias owner.token");
-      }
-    }
-    if (options.requireResolvable) {
-      throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE could not be canonically resolved");
-    }
-    return;
-  }
-
-  let realCandidate: string;
-  let candidateStat: Stats;
-  try {
-    realCandidate = realpathSync(trimmed);
-    candidateStat = statSync(trimmed);
-  } catch (error) {
-    throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE symlink resolution failed", {
-      cause: error,
-    });
-  }
-  if (matchesOwnerTokenTarget(realCandidate, candidateStat, ownerPaths)) {
-    throw new Error("SECOND_BRAIN_PROXY_TOKEN_FILE must not alias owner.token");
-  }
-}
-
-function isValidOwnerProxyTokenFile(
-  ownerTokenPath: string,
-  publicTokenPath: string | undefined,
-): boolean {
-  const trimmed = ownerTokenPath.trim();
-  if (!trimmed) return false;
-  let realOwner: string;
-  let ownerStat: Stats;
-  let ownerToken: string;
-  try {
-    realOwner = realpathSync(trimmed);
-    ownerStat = statSync(trimmed);
-    if (!ownerStat.isFile() || ownerStat.size > PROXY_TOKEN_MAX_BYTES) return false;
-    ownerToken = readFileSync(trimmed, "utf8").replace(/\r?\n$/u, "");
-  } catch {
-    return false;
-  }
-  if (!OWNER_PROXY_TOKEN_HEX.test(ownerToken)) return false;
-
-  const publicTrimmed = publicTokenPath?.trim();
-  if (publicTrimmed) {
-    if (resolve(trimmed) === resolve(publicTrimmed)) return false;
-    try {
-      if (realOwner === realpathSync(publicTrimmed)) return false;
-    } catch {
-      // Ignore unreachable public path for realpath check.
-    }
-    try {
-      const publicStat = statSync(publicTrimmed);
-      if (ownerStat.dev === publicStat.dev && ownerStat.ino === publicStat.ino) {
-        return false;
-      }
-      if (publicStat.isFile() && publicStat.size <= PROXY_TOKEN_MAX_BYTES) {
-        const publicToken = readFileSync(publicTrimmed, "utf8").replace(/\r?\n$/u, "");
-        if (publicToken === ownerToken) return false;
-      }
-    } catch {
-      // Ignore missing or unreadable public file when validating an isolated owner token.
-    }
-  }
-  return true;
-}
 
 export type ParentOwnerRelayEnvOptions = {
   readonly superbotEnv: readonly { readonly name: string; readonly value: string }[];
@@ -1319,6 +1127,7 @@ export function buildParentOwnerRelayEnv(
   );
   delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
   delete parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete parentEnv.CREDENTIALS_DIRECTORY;
   delete parentEnv.IVA_FACTORY_RELAY_URL;
   delete parentEnv.IVA_FACTORY_RELAY_TOKEN;
 
@@ -1347,6 +1156,7 @@ export function buildParentOwnerRelayEnv(
   loadEnvFileInto?.(envFilePath ?? join(HILBERT_RELEASE, ".env"), parentEnv);
 
   delete parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete parentEnv.CREDENTIALS_DIRECTORY;
   delete parentEnv.IVA_FACTORY_RELAY_URL;
   delete parentEnv.IVA_FACTORY_RELAY_TOKEN;
   const effectiveOwner =
@@ -1581,6 +1391,7 @@ export async function resolveAntigravityMcpServers(
         }
         delete mergedEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
         delete mergedEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+        delete mergedEnv.CREDENTIALS_DIRECTORY;
         specs.push({
           name: `plugin-${entry.name}-${serverName}`,
           command,

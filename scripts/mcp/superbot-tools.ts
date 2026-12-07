@@ -65,6 +65,12 @@ import {
   type WatchTarget,
 } from "#lib/watchlist.ts";
 import { assembleOwnerMorningDigest } from "#lib/owner-digest.ts";
+import {
+  extractOwnerPathsFromRecord,
+  FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
+  isSafePublicProxyTokenFile,
+  scrubChildCredentialEnv,
+} from "#lib/owner-token-guard.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -132,21 +138,14 @@ export function isSecondBrainEnabled(
   return (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
 }
 
-const OWNER_RADAR_TOKEN_ENV_KEYS = new Set([
-  "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
-  "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE",
-]);
-
-function scrubOwnerRadarEnv(targetEnv: NodeJS.ProcessEnv): void {
-  delete targetEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-  delete targetEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-}
-
-export function loadEnvFileInto(
+function loadEnvFileIntoWithOwnerPaths(
   filePath: string,
-  targetEnv: NodeJS.ProcessEnv = process.env,
+  targetEnv: NodeJS.ProcessEnv,
+  ownerPaths: Set<string>,
 ): number {
-  scrubOwnerRadarEnv(targetEnv);
+  for (const path of scrubChildCredentialEnv(targetEnv, [...ownerPaths])) {
+    ownerPaths.add(path);
+  }
   if (!filePath) return 0;
   let raw: string;
   try {
@@ -155,33 +154,52 @@ export function loadEnvFileInto(
     return 0;
   }
   const parsed = parseEnv(raw);
+  for (const path of extractOwnerPathsFromRecord(parsed)) {
+    ownerPaths.add(path);
+  }
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
     // Files supply installation settings, never missing turn identity, routing pins, or owner radar credentials.
-    if (OWNER_RADAR_TOKEN_ENV_KEYS.has(key)) continue;
+    if (FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS.has(key)) continue;
     if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
     if ((key === "FACTORY_HANDOFF_URL" || key === "FACTORY_HANDOFF_TOKEN_FILE") && targetEnv.IVA_SCOPE_ROLE !== "owner") continue;
+    if (
+      key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
+      !isSafePublicProxyTokenFile(value, targetEnv, {
+        requireResolvable: false,
+        extraOwnerPaths: [...ownerPaths],
+      })
+    ) {
+      continue;
+    }
     targetEnv[key] = value;
     loaded += 1;
   }
   return loaded;
 }
 
+export function loadEnvFileInto(
+  filePath: string,
+  targetEnv: NodeJS.ProcessEnv = process.env,
+): number {
+  return loadEnvFileIntoWithOwnerPaths(filePath, targetEnv, new Set<string>());
+}
+
 export function loadSuperbotEnv(
   ivaRoot: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): void {
-  scrubOwnerRadarEnv(targetEnv);
+  const ownerPaths = new Set<string>(scrubChildCredentialEnv(targetEnv));
   const primaryEnv =
     targetEnv.IVA_ENV_FILE?.trim() || join(ivaRoot, ".env");
-  loadEnvFileInto(primaryEnv, targetEnv);
+  loadEnvFileIntoWithOwnerPaths(primaryEnv, targetEnv, ownerPaths);
   const geminiEnvFile = targetEnv.GEMINI_API_ENV_FILE?.trim();
   if (geminiEnvFile) {
-    loadEnvFileInto(geminiEnvFile, targetEnv);
+    loadEnvFileIntoWithOwnerPaths(geminiEnvFile, targetEnv, ownerPaths);
   }
-  scrubOwnerRadarEnv(targetEnv);
+  scrubChildCredentialEnv(targetEnv, [...ownerPaths]);
   if (!factoryOwnerChat(targetEnv)) {
     delete targetEnv.FACTORY_HANDOFF_URL;
     delete targetEnv.FACTORY_HANDOFF_TOKEN_FILE;
@@ -1320,7 +1338,9 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "[::1]" &&
         !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)) return failure();
     url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
-    const token = readFileSync(env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "", "utf8").trim();
+    const tokenFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+    if (!isSafePublicProxyTokenFile(tokenFile, env, { requireResolvable: true })) return failure();
+    const token = readFileSync(tokenFile, "utf8").trim();
     if (!token || /\s/u.test(token)) return failure();
     const response = await fetchImpl(url, {
       method: topic ? "GET" : "POST",

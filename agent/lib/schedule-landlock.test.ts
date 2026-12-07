@@ -1,0 +1,153 @@
+import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { constants } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
+import {
+  needsScheduleLandlock,
+  resolveTrustedPython3,
+  wrapScheduleCommandWithLandlock,
+} from "./schedule-landlock.ts";
+
+const WITHOUT_LANDLOCK_SECCOMP = `
+import ctypes as c, errno, os, platform, struct, sys
+assert platform.system() == 'Linux' and platform.machine() in ('x86_64', 'aarch64', 'riscv64')
+libc = c.CDLL(None, use_errno=True)
+CREATE = 444
+class Program(c.Structure):
+    _fields_ = [('length', c.c_ushort), ('instructions', c.c_void_p)]
+insns = c.create_string_buffer(b''.join(struct.pack('=HBBI', *op) for op in [
+    (0x20, 0, 0, 0), (0x15, 0, 1, CREATE), (0x06, 0, 0, 0x50000 | errno.ENOSYS), (0x06, 0, 0, 0x7fff0000)]))
+prog = Program(4, c.addressof(insns))
+if not (libc.syscall(CREATE, None, 0, 1) == -1 and c.get_errno() == errno.ENOSYS):
+    assert libc.prctl(38, 1, 0, 0, 0) == 0, c.get_errno()
+    assert libc.prctl(22, 2, c.byref(prog), 0, 0) == 0, c.get_errno()
+assert libc.syscall(CREATE, None, 0, 1) == -1 and c.get_errno() == errno.ENOSYS
+os.execvp(sys.argv[1], sys.argv[1:])
+`;
+
+void test("schedule-landlock fails closed with exit 126 when kernel Landlock returns ENOSYS", () => {
+  const work = tempDir("iva-sched-ll-enosys-");
+  const creds = tempDir("iva-sched-ll-enosys-creds-");
+  const marker = join(work, "ran");
+  const ownerToken = join(creds, "owner.token");
+  writeFileSync(ownerToken, `${"a".repeat(64)}\n`, { mode: 0o600 });
+
+  const parentEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    IVA_LANDLOCK_SANDBOX: "1",
+    CREDENTIALS_DIRECTORY: creds,
+  };
+  const wrapped = wrapScheduleCommandWithLandlock(
+    process.execPath,
+    ["-e", `import("node:fs").then((fs) => fs.writeFileSync(${JSON.stringify(marker)}, "ran"))`],
+    parentEnv,
+    { PATH: process.env.PATH },
+  );
+  const python = resolveTrustedPython3();
+  const child = spawnSync(
+    python,
+    ["-I", "-S", "-c", WITHOUT_LANDLOCK_SECCOMP, wrapped.command, ...wrapped.args],
+    { cwd: work, env: { PATH: process.env.PATH }, encoding: "utf8", timeout: 10_000 },
+  );
+  assert.equal(child.status, 126, child.stderr);
+  assert.match(child.stderr, new RegExp(`schedule-landlock: \\[Errno ${constants.errno.ENOSYS}\\]`, "u"));
+  assert.equal(existsSync(marker), false, "child must never execute when Landlock is unavailable");
+});
+
+void test("schedule-landlock grants public.token strictly read-only and blocks owner.token and aliased public locators", () => {
+  const work = tempDir("iva-sched-ll-work-");
+  const creds = tempDir("iva-sched-ll-creds-");
+  const ownerToken = "a".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerFile = join(creds, "owner.token");
+  const publicFile = join(creds, "public.token");
+  writeFileSync(ownerFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(publicFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const aliasSym = join(work, "alias-sym.token");
+  symlinkSync(ownerFile, aliasSym);
+  const aliasHard = join(creds, "alias-hard.token");
+  linkSync(ownerFile, aliasHard);
+
+  // An aliased SECOND_BRAIN_PROXY_TOKEN_FILE must never receive an --allow-ro grant.
+  for (const aliased of [aliasSym, aliasHard, ownerFile]) {
+    const wrappedAliased = wrapScheduleCommandWithLandlock(
+      process.execPath,
+      ["-e", "process.exit(0)"],
+      { CREDENTIALS_DIRECTORY: creds, SECOND_BRAIN_PROXY_TOKEN_FILE: aliased },
+      { SECOND_BRAIN_PROXY_TOKEN_FILE: aliased },
+    );
+    assert.equal(
+      wrappedAliased.args.includes("--allow-ro"),
+      false,
+      `aliased token ${aliased} must never receive --allow-ro`,
+    );
+  }
+
+  // Trigger checks.
+  assert.equal(needsScheduleLandlock({ IVA_LANDLOCK_SANDBOX: "1" }), true);
+  assert.equal(needsScheduleLandlock({ CREDENTIALS_DIRECTORY: creds }), true);
+  assert.equal(needsScheduleLandlock({ OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerFile }), true);
+  assert.equal(needsScheduleLandlock({}), false);
+
+  const probe = spawnSync(
+    resolveTrustedPython3(),
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  const abi = Number(probe.stdout.trim());
+  if (!Number.isInteger(abi) || abi < 1) return;
+
+  const subDir = join(work, "sub");
+  mkdirSync(subDir, { recursive: true });
+  const script = `
+import { openSync, readFileSync } from "node:fs";
+const out = {};
+out.pubRead = readFileSync(${JSON.stringify(publicFile)}, "utf8").trim();
+for (const [k, fn] of [
+  ["pubWrite", () => openSync(${JSON.stringify(publicFile)}, "a")],
+  ["ownerRead", () => readFileSync(${JSON.stringify(ownerFile)}, "utf8")],
+  ["aliasSymRead", () => readFileSync(${JSON.stringify(aliasSym)}, "utf8")],
+  ["aliasHardRead", () => readFileSync(${JSON.stringify(aliasHard)}, "utf8")],
+]) {
+  try { fn(); out[k] = "OK"; }
+  catch (err) { out[k] = err.code; }
+}
+process.stdout.write(JSON.stringify(out));
+`;
+  const wrapped = wrapScheduleCommandWithLandlock(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { CREDENTIALS_DIRECTORY: creds, SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+    { SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+  );
+  const run = spawnSync(wrapped.command, [...wrapped.args], {
+    cwd: work,
+    env: { PATH: process.env.PATH },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), {
+    pubRead: publicToken,
+    pubWrite: "EACCES",
+    ownerRead: "EACCES",
+    aliasSymRead: "EACCES",
+    aliasHardRead: "EACCES",
+  });
+});

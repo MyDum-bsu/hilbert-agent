@@ -14,6 +14,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
+import { isSafePublicProxyTokenFile } from "./owner-token-guard.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { allowedTelegramUsers, isOwnerUserId } from "./telegram-allowlist.ts";
@@ -549,18 +550,34 @@ function resolveOwnerRadarProxy(
 
 /**
  * Strict `/query` proxy resolution: prefers `SECOND_BRAIN_PROXY_TOKEN_FILE` (`public.token`),
- * falling back to `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` only when no valid public token exists.
+ * rejecting any alias of `owner.token` before reading, and falling back to
+ * `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` only when no `SECOND_BRAIN_PROXY_TOKEN_FILE` is set.
  */
 function resolveOwnerQueryProxy(
   env: Readonly<Record<string, string | undefined>>,
 ): { readonly url: URL; readonly token: string } | null {
   const url = resolveProxyOrigin(env);
   if (url === null) return null;
-  const token =
-    readProxyTokenFile(env.SECOND_BRAIN_PROXY_TOKEN_FILE) ??
-    readProxyTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
-  if (token === null) return null;
-  return { url, token };
+  const publicPath = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (publicPath !== "") {
+    if (
+      !isSafePublicProxyTokenFile(
+        publicPath,
+        {
+          CREDENTIALS_DIRECTORY: env.CREDENTIALS_DIRECTORY,
+          SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
+        },
+        { requireResolvable: true },
+      )
+    ) {
+      return null;
+    }
+    const publicToken = readProxyTokenFile(publicPath);
+    if (publicToken !== null) return { url, token: publicToken };
+  }
+  const ownerToken = readProxyTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
+  if (ownerToken === null) return null;
+  return { url, token: ownerToken };
 }
 
 function proxyUrl(base: URL, path: string): URL {

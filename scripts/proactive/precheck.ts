@@ -391,6 +391,7 @@ function stripOwnerRadarLocators(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = { ...env };
   delete clean.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
   delete clean.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete clean.CREDENTIALS_DIRECTORY;
   return clean;
 }
 
@@ -596,21 +597,17 @@ const SHOW =
 
 // Narrow match for an unavailable user systemd/D-Bus session inside a hardened non-root service.
 // Never blanket-skip numeric exit codes under IVA_LANDLOCK_SANDBOX=1, generic "Permission denied",
-// or operational errors that merely mention XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS.
+// operational errors that merely mention XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS, or
+// post-exec systemctl stderr messages containing EACCES/ENOENT without a real spawnError.
 const USER_SYSTEMD_UNAVAILABLE_STDERR =
   /failed to connect to (?:user scope )?bus|no medium found|system has not been booted with systemd|\$?(?:xdg_runtime_dir|dbus_session_bus_address)(?:\s+and\s+\$?(?:xdg_runtime_dir|dbus_session_bus_address))?\s+(?:is\s+)?(?:not\s+(?:set|defined)|unset)\b|failed to determine\s+\$?xdg_runtime_dir\b/iu;
-const SYSTEMCTL_SPAWN_ERROR_STDERR =
-  /\bspawn\b[^\n]*\bsystemctl\b[^\n]*\b(?:ENOENT|EACCES)\b|\b(?:ENOENT|EACCES)\b[^\n]*\bsystemctl\b/iu;
 
 function isUserSystemdUnavailable(result: SystemctlResult): boolean {
   if (result.code === 0 || result.code === "timeout") return false;
   if (result.spawnError === "ENOENT" || result.spawnError === "EACCES") return true;
   const stderr = result.stderr ?? "";
   if (stderr === "") return false;
-  return (
-    USER_SYSTEMD_UNAVAILABLE_STDERR.test(stderr) ||
-    SYSTEMCTL_SPAWN_ERROR_STDERR.test(stderr)
-  );
+  return USER_SYSTEMD_UNAVAILABLE_STDERR.test(stderr);
 }
 
 /**

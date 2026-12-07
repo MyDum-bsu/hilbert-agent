@@ -15,8 +15,9 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { resolveDataDir } from "./data-dir.ts";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseEnv } from "node:util";
 import { jobTail, recordFact, recordWake } from "./job-facts.ts";
 import { jobReservation, jobState, OWNER_STARTED_AT } from "./job-state.ts";
 import {
@@ -24,6 +25,16 @@ import {
   releaseFileLock,
   writeFileAtomicSync,
 } from "./fs-atomic.ts";
+import {
+  extractOwnerPathsFromRecord,
+  FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
+  isSafePublicProxyTokenFile,
+  scrubChildCredentialEnv,
+} from "./owner-token-guard.ts";
+import {
+  needsScheduleLandlock,
+  wrapScheduleCommandWithLandlock,
+} from "./schedule-landlock.ts";
 
 // A repeat within this window is almost certainly a double-fire (a Nitro schedule tick
 // racing a catch-up run, or a manual retrigger) rather than a genuine second cron slot —
@@ -205,11 +216,72 @@ function factError(outcome: SpawnOutcome, ok: boolean): string | null {
   return null;
 }
 
-function stripOwnerRadarEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = { ...env };
-  delete clean.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-  delete clean.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-  return clean;
+const FORBIDDEN_DOTENV_KEYS: ReadonlySet<string> = new Set([
+  ...FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  JOB_STOP_AT_ENV,
+  MEMORY_LOCK_HELD_ENV,
+]);
+
+function dotEnvExists(rootDir: string): boolean {
+  try {
+    lstatSync(join(rootDir, ".env"));
+    return true;
+  } catch (error) {
+    return errorCode(error) !== "ENOENT";
+  }
+}
+
+/**
+ * Prepares the child environment and determines whether Node may receive `--env-file-if-exists=.env`.
+ * Always scrubs owner-token locators, `CREDENTIALS_DIRECTORY`, and any aliased `SECOND_BRAIN_PROXY_TOKEN_FILE`.
+ * When `root/.env` exists, safe keys are merged in the parent and `--env-file-if-exists=.env` is omitted
+ * so Node can never reload deleted owner-token locators from disk before the child script starts.
+ */
+function prepareSafeChildEnv(
+  parentEnv: NodeJS.ProcessEnv,
+  root: string | undefined,
+): {
+  readonly env: NodeJS.ProcessEnv;
+  readonly passEnvFileFlag: boolean;
+  readonly ownerPaths: readonly string[];
+} {
+  const effectiveRoot = root ?? process.cwd();
+  const clean: NodeJS.ProcessEnv = { ...parentEnv };
+  const ownerPaths = new Set<string>(scrubChildCredentialEnv(clean));
+  if (!dotEnvExists(effectiveRoot)) {
+    return { env: clean, passEnvFileFlag: true, ownerPaths: [...ownerPaths] };
+  }
+  try {
+    const raw = readFileSync(join(effectiveRoot, ".env"), "utf8");
+    const parsed = parseEnv(raw);
+    for (const path of extractOwnerPathsFromRecord(parsed)) {
+      ownerPaths.add(path);
+    }
+    const extraOwnerPaths = [...ownerPaths];
+    for (const [key, value] of Object.entries(parsed)) {
+      if (FORBIDDEN_DOTENV_KEYS.has(key)) continue;
+      if (typeof value !== "string") continue;
+      if (clean[key] !== undefined) continue;
+      if (
+        key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
+        !isSafePublicProxyTokenFile(value, parentEnv, {
+          requireResolvable: false,
+          extraOwnerPaths,
+        })
+      ) {
+        continue;
+      }
+      clean[key] = value;
+    }
+  } catch {
+    // Even if .env is unreadable, omit --env-file-if-exists=.env so Node cannot reload forbidden keys.
+  }
+  scrubChildCredentialEnv(clean, [...ownerPaths]);
+  return { env: clean, passEnvFileFlag: false, ownerPaths: [...ownerPaths] };
 }
 
 // Fire-and-forget: раннер не ждёт хода агента (он идёт, сколько нужно работе) и не падает, если
@@ -226,26 +298,6 @@ function spawnWake(
   factsFile: string,
   log: (...args: unknown[]) => void,
 ): void {
-  const child = spawn(
-    nodeBin,
-    [
-      // Тот же терпимый флаг, что у самого запуска (шапка файла): родитель уже несёт
-      // ключи .env в своём окружении, и дерево без файла не должно убивать пробуждение.
-      "--env-file-if-exists=.env",
-      join(root, "scripts/jobs/wake.ts"),
-      name,
-      String(startedAt),
-    ],
-    {
-      cwd: root,
-      env: {
-        ...stripOwnerRadarEnv(env),
-        ASSISTANT_DATA_DIR: resolveDataDir(root, env.ASSISTANT_DATA_DIR),
-      },
-      detached: true,
-      stdio: "ignore",
-    },
-  );
   const failed = (reason: string): void => {
     log(`schedule-runner: ${name} wake failed — ${reason}`);
     void recordWake(
@@ -260,6 +312,46 @@ function spawnWake(
       );
     });
   };
+
+  const prepared = prepareSafeChildEnv(env, root);
+  const wakeEnv: NodeJS.ProcessEnv = {
+    ...prepared.env,
+    ASSISTANT_DATA_DIR: resolveDataDir(root, prepared.env.ASSISTANT_DATA_DIR),
+  };
+  const baseArgs = [
+    // Тот же терпимый флаг, что у самого запуска (шапка файла): родитель уже несёт
+    // ключи .env в своём окружении, и дерево без файла не должно убивать пробуждение.
+    ...(prepared.passEnvFileFlag ? ["--env-file-if-exists=.env"] : []),
+    join(root, "scripts/jobs/wake.ts"),
+    name,
+    String(startedAt),
+  ];
+
+  let cmd = nodeBin;
+  let args: readonly string[] = baseArgs;
+  try {
+    if (needsScheduleLandlock(env)) {
+      const wrapped = wrapScheduleCommandWithLandlock(
+        cmd,
+        args,
+        env,
+        wakeEnv,
+        prepared.ownerPaths,
+      );
+      cmd = wrapped.command;
+      args = wrapped.args;
+    }
+  } catch (error) {
+    failed(errorMessage(error));
+    return;
+  }
+
+  const child = spawn(cmd, args, {
+    cwd: root,
+    env: wakeEnv,
+    detached: true,
+    stdio: "ignore",
+  });
   child.on("error", (error) => failed(errorMessage(error)));
   child.on("exit", (code, signal) => {
     if (code === 0) return;
@@ -276,18 +368,18 @@ function spawnWake(
 // запуска есть срок, и признак замка, если ребёнок идёт под flock. Снимок окружения
 // сервиса ни то, ни другое не перекрывает.
 function childEnv(
-  env: NodeJS.ProcessEnv,
+  preparedEnv: NodeJS.ProcessEnv,
   root: string | undefined,
   stopAt: number | null,
   lockHeld: boolean,
 ): NodeJS.ProcessEnv {
-  const rest = stripOwnerRadarEnv(env);
+  const rest: NodeJS.ProcessEnv = { ...preparedEnv };
   delete rest[MEMORY_LOCK_HELD_ENV];
   return {
     ...rest,
     ASSISTANT_DATA_DIR: resolveDataDir(
       root ?? process.cwd(),
-      env.ASSISTANT_DATA_DIR,
+      preparedEnv.ASSISTANT_DATA_DIR,
     ),
     ...(stopAt === null ? {} : { [JOB_STOP_AT_ENV]: String(stopAt) }),
     ...(lockHeld ? { [MEMORY_LOCK_HELD_ENV]: "1" } : {}),
@@ -464,18 +556,39 @@ function spawnChild(
   startedAt: number,
 ): Promise<SpawnOutcome> {
   const { argv, root, nodeBin, lockPath, timeoutMs, killGraceMs, env } = o;
+  const prepared = prepareSafeChildEnv(env, root);
+  const effectiveEnv = childEnv(
+    prepared.env,
+    root,
+    timeoutMs === null ? null : startedAt + timeoutMs - killGraceMs,
+    Boolean(lockPath),
+  );
   const lock = lockPath
     ? lockCommand({ file: lockPath, waitSeconds: LOCK_WAIT_SECONDS })
     : null;
   const node = nodeBin ?? process.execPath;
-  const cmd = lock?.command ?? node;
-  const args = lock
-    ? [...lock.args, node, "--env-file-if-exists=.env", ...argv]
-    : ["--env-file-if-exists=.env", ...argv];
+  const nodeArgs = prepared.passEnvFileFlag
+    ? ["--env-file-if-exists=.env", ...argv]
+    : [...argv];
+  let cmd = lock?.command ?? node;
+  let args: readonly string[] = lock
+    ? [...lock.args, node, ...nodeArgs]
+    : nodeArgs;
 
   return new Promise<SpawnOutcome>((resolve) => {
     let child: ChildProcess;
     try {
+      if (needsScheduleLandlock(env)) {
+        const wrapped = wrapScheduleCommandWithLandlock(
+          cmd,
+          args,
+          env,
+          effectiveEnv,
+          prepared.ownerPaths,
+        );
+        cmd = wrapped.command;
+        args = wrapped.args;
+      }
       // detached: true makes the child the leader of its OWN process group (POSIX
       // setpgid) instead of sharing ours. That matters specifically for the flock-
       // wrapped case: flock fork()s node as its child, and that fork inherits the
@@ -485,12 +598,7 @@ function spawnChild(
       // group (killImpl(-pid, ...) below) reaches flock AND the node it forked.
       child = o.spawnImpl(cmd, args, {
         cwd: root,
-        env: childEnv(
-          env,
-          root,
-          timeoutMs === null ? null : startedAt + timeoutMs - killGraceMs,
-          Boolean(lockPath),
-        ),
+        env: effectiveEnv,
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });

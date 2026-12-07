@@ -653,6 +653,50 @@ test("when OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE is unset, missing, invalid, or al
   }
 });
 
+test("resolveOwnerQueryProxy refuses SECOND_BRAIN_PROXY_TOKEN_FILE aliasing owner.token via symlink, hardlink, copy, or raw path", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  const credsDir = join(root, "creds");
+  mkdirSync(credsDir, { recursive: true });
+  const ownerToken = "a".repeat(64);
+  const ownerTokenFile = join(credsDir, "owner.token");
+  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+
+  const symToOwner = join(root, "public-sym.token");
+  symlinkSync(ownerTokenFile, symToOwner);
+  const hardToOwner = join(credsDir, "public-hard.token");
+  linkSync(ownerTokenFile, hardToOwner);
+  const copyOfOwner = join(credsDir, "public-copy.token");
+  writeFileSync(copyOfOwner, `${ownerToken}\n`, { mode: 0o600 });
+
+  for (const [label, badPublicFile] of [
+    ["symlink to owner.token", symToOwner],
+    ["hardlink to sibling owner.token", hardToOwner],
+    ["copy of sibling owner.token", copyOfOwner],
+    ["raw owner.token", ownerTokenFile],
+  ] as const) {
+    const calls: Array<{ readonly path: string; readonly auth: string | null }> = [];
+    const result = await mod.assembleOwnerMorningDigest({
+      dataDir,
+      env: envFor(brainDir, {
+        SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+        SECOND_BRAIN_PROXY_TOKEN_FILE: badPublicFile,
+      }),
+      secondBrainDir: brainDir,
+      now: NOW,
+      fetchImpl: (input, init) => {
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+        );
+        calls.push({ path: url.pathname, auth: new Headers(init?.headers).get("authorization") });
+        return Promise.resolve(Response.json({ ok: true, data: "must not be queried" }));
+      },
+    });
+    assert.deepEqual(calls, [], `${label}: /query must never authenticate using an aliased owner.token`);
+    assert.equal(result.send, false);
+  }
+});
+
 test("event query links remain valid Telegram HTML through the Markdown wire conversion", async (t) => {
   const mod = await loadOwnerDigest();
   const { dataDir, brainDir } = scratch(t);

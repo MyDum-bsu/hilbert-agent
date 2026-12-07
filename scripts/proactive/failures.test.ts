@@ -630,6 +630,16 @@ test("IVA_LANDLOCK_SANDBOX=1 and generic Permission denied never mask genuine sy
       "Failed to parse DBUS_SESSION_BUS_ADDRESS: Permission denied\n",
     ],
     ["unknown verb operational error", 2, "Unknown operation 'list-timers'.\n"],
+    [
+      "EACCES reading systemctl configuration without spawnError",
+      1,
+      "Failed to list timers: EACCES reading systemctl configuration\n",
+    ],
+    [
+      "ENOENT reading systemctl unit without spawnError",
+      1,
+      "Failed to list timers: ENOENT reading systemctl unit\n",
+    ],
     ["timeout even with bus text in stderr", "timeout", "Failed to connect to bus"],
   ];
 
@@ -679,10 +689,12 @@ test("precheck systemctl child environment strips owner radar credential locator
   }
   const child = buildEnv({
     PATH: "/usr/bin",
+    CREDENTIALS_DIRECTORY: "/run/credentials/hilbert.service",
     OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/run/credentials/hilbert.service/owner.token",
     SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/etc/hilbert-proxy/owner.token",
   });
   assert.equal(child.TZ, "UTC");
+  assert.equal(child.CREDENTIALS_DIRECTORY, undefined);
   assert.equal(child.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
   assert.equal(child.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
 });

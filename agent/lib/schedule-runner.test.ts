@@ -6,7 +6,7 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -1113,4 +1113,234 @@ void test("schedule-runner scrubs owner radar token env vars before spawning sch
     proxyOwner: null,
     publicToken: "/run/credentials/hilbert.service/public.token",
   });
+});
+
+void test("schedule-runner blocks mounted owner.token with kernel Landlock for scheduled, flock, and wake children while preserving public.token", async () => {
+  const root = scaffold();
+  const credDir = tempDir("iva-schedule-creds-");
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(join(root, "scripts", "jobs"), { recursive: true });
+
+  const ownerToken = "a".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerTokenPath = join(credDir, "owner.token");
+  const publicTokenPath = join(credDir, "public.token");
+  await writeFile(ownerTokenPath, `${ownerToken}\n`, { mode: 0o600 });
+  await writeFile(publicTokenPath, `${publicToken}\n`, { mode: 0o600 });
+
+  // Independently probe kernel Landlock availability (matches scripts/landlock-exec.test.ts).
+  const abiProbe = spawnSync(
+    "python3",
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c, platform; assert platform.system()=='Linux'; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(abiProbe.status, 0, abiProbe.stderr);
+  const kernelAbi = Number(abiProbe.stdout.trim());
+  const landlockAvailable = Number.isInteger(kernelAbi) && kernelAbi >= 1;
+
+  const probeScript = (outPath: string, linkPath: string): string =>
+    [
+      "import { readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';",
+      `const ownerPath = ${JSON.stringify(ownerTokenPath)};`,
+      `const publicPath = ${JSON.stringify(publicTokenPath)};`,
+      `const credDirPath = ${JSON.stringify(credDir)};`,
+      `const linkPath = ${JSON.stringify(linkPath)};`,
+      "const attempt = (fn: () => string) => {",
+      "  try { return { ok: true, value: fn() }; }",
+      "  catch (err) { return { ok: false, code: (err as NodeJS.ErrnoException).code ?? String(err) }; }",
+      "};",
+      "const ownerDirect = attempt(() => readFileSync(ownerPath, 'utf8').trim());",
+      "const ownerSymlink = attempt(() => { symlinkSync(ownerPath, linkPath); return readFileSync(linkPath, 'utf8').trim(); });",
+      "const credList = attempt(() => readdirSync(credDirPath).join(','));",
+      "const publicRead = attempt(() => readFileSync(publicPath, 'utf8').trim());",
+      `writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({`,
+      "  hasCredDirEnv: 'CREDENTIALS_DIRECTORY' in process.env,",
+      "  hasOwnerEnv: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+      "  hasProxyOwnerEnv: 'SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE' in process.env,",
+      "  ownerDirect,",
+      "  ownerSymlink,",
+      "  credList,",
+      "  publicRead,",
+      "}));",
+    ].join("\n");
+
+  const jobProbeOut = join(dataDir, "job-probe.json");
+  const wakeProbeOut = join(dataDir, "wake-probe.json");
+  const flockProbeOut = join(dataDir, "flock-probe.json");
+  await writeFile(join(root, "probe-creds.ts"), probeScript(jobProbeOut, join(dataDir, "job-link.token")));
+  await writeFile(join(root, "probe-flock.ts"), probeScript(flockProbeOut, join(dataDir, "flock-link.token")));
+  await writeFile(
+    join(root, "scripts", "jobs", "wake.ts"),
+    probeScript(wakeProbeOut, join(dataDir, "wake-link.token")),
+  );
+
+  const serviceEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    IVA_LANDLOCK_SANDBOX: "1",
+    CREDENTIALS_DIRECTORY: credDir,
+    SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenPath,
+  };
+  const factsPath = join(dataDir, "jobs.json");
+
+  const result = await runScheduledJob({
+    name: "landlock-owner-token-isolation",
+    argv: ["probe-creds.ts"],
+    root,
+    nodeBin: process.execPath,
+    factsPath,
+    wake: true,
+    env: serviceEnv,
+    log: () => {},
+  });
+
+  type ProbeOutcome = {
+    readonly ok: boolean;
+    readonly value?: string;
+    readonly code?: string;
+  };
+  type ProbeSnapshot = {
+    readonly hasCredDirEnv: boolean;
+    readonly hasOwnerEnv: boolean;
+    readonly hasProxyOwnerEnv: boolean;
+    readonly ownerDirect: ProbeOutcome;
+    readonly ownerSymlink: ProbeOutcome;
+    readonly credList: ProbeOutcome;
+    readonly publicRead: ProbeOutcome;
+  };
+
+  if (!landlockAvailable) {
+    assert.equal(result.ok, false, "without kernel Landlock support, sandboxed child must fail closed");
+    assert.equal(result.code, 126);
+    assert.equal(existsSync(jobProbeOut), false, "refused child must not execute or read owner.token");
+    return;
+  }
+
+  assert.equal(result.ok, true, `scheduled job should run cleanly under Landlock: ${JSON.stringify(result)}`);
+  const assertIsolated = (snap: ProbeSnapshot, label: string): void => {
+    assert.equal(snap.hasCredDirEnv, false, `${label}: CREDENTIALS_DIRECTORY must be stripped`);
+    assert.equal(snap.hasOwnerEnv, false, `${label}: OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE must be stripped`);
+    assert.equal(snap.hasProxyOwnerEnv, false, `${label}: SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE must be stripped`);
+    assert.deepEqual(snap.publicRead, { ok: true, value: publicToken }, `${label}: public.token must stay readable`);
+    assert.deepEqual(snap.ownerDirect, { ok: false, code: "EACCES" }, `${label}: owner.token direct read must fail with kernel EACCES`);
+    assert.deepEqual(snap.ownerSymlink, { ok: false, code: "EACCES" }, `${label}: symlink to owner.token must fail with kernel EACCES`);
+    assert.deepEqual(snap.credList, { ok: false, code: "EACCES" }, `${label}: listing CREDENTIALS_DIRECTORY must fail with kernel EACCES`);
+  };
+
+  assertIsolated(JSON.parse(await readFile(jobProbeOut, "utf8")) as ProbeSnapshot, "scheduled child");
+
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(wakeProbeOut) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(existsSync(wakeProbeOut), true, "wake child should have completed under Landlock");
+  assertIsolated(JSON.parse(await readFile(wakeProbeOut, "utf8")) as ProbeSnapshot, "wake child");
+
+  if (existsSync("/usr/bin/flock")) {
+    const flockResult = await runScheduledJob({
+      name: "landlock-owner-token-flock",
+      argv: ["probe-flock.ts"],
+      root,
+      nodeBin: process.execPath,
+      lockPath: join(dataDir, ".memory.lock"),
+      wake: false,
+      env: serviceEnv,
+      log: () => {},
+    });
+    assert.equal(flockResult.ok, true, "flock-wrapped scheduled job must run cleanly under Landlock");
+    assertIsolated(JSON.parse(await readFile(flockProbeOut, "utf8")) as ProbeSnapshot, "flock child");
+  }
+});
+
+void test("schedule-runner prevents .env reload of forbidden owner-token locators, CREDENTIALS_DIRECTORY, and aliased public token in both scheduled and wake children", async () => {
+  const root = scaffold();
+  const credDir = tempDir("iva-dotenv-creds-");
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(join(root, "scripts", "jobs"), { recursive: true });
+
+  const ownerTokenPath = join(credDir, "owner.token");
+  await writeFile(ownerTokenPath, `${"a".repeat(64)}\n`, { mode: 0o600 });
+  const aliasedPublicLink = join(root, "aliased-public.token");
+  symlinkSync(ownerTokenPath, aliasedPublicLink);
+
+  await writeFile(
+    join(root, ".env"),
+    [
+      "SAFE_FROM_DOTENV=loaded-cleanly",
+      "PARENT_WINS=from-dotenv",
+      "EMPTY_PARENT_WINS=from-dotenv",
+      `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}`,
+      `SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=${ownerTokenPath}`,
+      `CREDENTIALS_DIRECTORY=${credDir}`,
+      `SECOND_BRAIN_PROXY_TOKEN_FILE=${aliasedPublicLink}`,
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  const envDumpScript = (outPath: string): string =>
+    [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({`,
+      "  safe: process.env.SAFE_FROM_DOTENV ?? null,",
+      "  parentWins: process.env.PARENT_WINS ?? null,",
+      "  emptyParentWins: process.env.EMPTY_PARENT_WINS ?? null,",
+      "  hasOwner: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+      "  hasProxyOwner: 'SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE' in process.env,",
+      "  hasCredDir: 'CREDENTIALS_DIRECTORY' in process.env,",
+      "  hasPublicToken: 'SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+      "}));",
+    ].join("\n");
+
+  const jobOut = join(dataDir, "dotenv-job.json");
+  const wakeOut = join(dataDir, "dotenv-wake.json");
+  await writeFile(join(root, "dump-env.ts"), envDumpScript(jobOut));
+  await writeFile(join(root, "scripts", "jobs", "wake.ts"), envDumpScript(wakeOut));
+
+  const factsPath = join(dataDir, "jobs.json");
+  const cleanParentEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PARENT_WINS: "from-parent",
+    EMPTY_PARENT_WINS: "",
+  };
+  delete cleanParentEnv.IVA_LANDLOCK_SANDBOX;
+  delete cleanParentEnv.CREDENTIALS_DIRECTORY;
+  delete cleanParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete cleanParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete cleanParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE;
+
+  const result = await runScheduledJob({
+    name: "dotenv-no-reload",
+    argv: ["dump-env.ts"],
+    root,
+    nodeBin: process.execPath,
+    factsPath,
+    wake: true,
+    env: cleanParentEnv,
+    log: () => {},
+  });
+  assert.equal(result.ok, true);
+
+  const expected = {
+    safe: "loaded-cleanly",
+    parentWins: "from-parent",
+    emptyParentWins: "",
+    hasOwner: false,
+    hasProxyOwner: false,
+    hasCredDir: false,
+    hasPublicToken: false,
+  };
+  assert.deepEqual(JSON.parse(await readFile(jobOut, "utf8")), expected);
+
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(wakeOut) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(existsSync(wakeOut), true, "wake child should have written its dotenv snapshot");
+  assert.deepEqual(JSON.parse(await readFile(wakeOut, "utf8")), expected);
 });

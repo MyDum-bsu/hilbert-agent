@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns test registrations. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -516,6 +516,47 @@ test("loadIvaDotEnv never loads or retains owner radar token locators from .env,
   assert.equal(loadIvaDotEnv(root, missingEnv), 0);
   assert.equal(missingEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
   assert.equal(missingEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+
+  // Case 4: rejects CREDENTIALS_DIRECTORY and SECOND_BRAIN_PROXY_TOKEN_FILE aliasing owner.token.
+  const credsDir = join(root, "creds");
+  mkdirSync(credsDir, { recursive: true });
+  const ownerTokenFile = join(credsDir, "owner.token");
+  const publicTokenFile = join(credsDir, "public.token");
+  writeFileSync(ownerTokenFile, `${"a".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(publicTokenFile, `${"b".repeat(64)}\n`, { mode: 0o600 });
+  const symlinkAlias = join(root, "public-sym.token");
+  symlinkSync(ownerTokenFile, symlinkAlias);
+  const hardlinkAlias = join(credsDir, "public-hard.token");
+  linkSync(ownerTokenFile, hardlinkAlias);
+
+  for (const aliased of [symlinkAlias, hardlinkAlias, ownerTokenFile]) {
+    const aliasEnvFile = join(root, "alias.env");
+    writeFileSync(
+      aliasEnvFile,
+      [
+        "SEARCH_PROVIDER=brave",
+        `CREDENTIALS_DIRECTORY=${credsDir}`,
+        `SECOND_BRAIN_PROXY_TOKEN_FILE=${aliased}`,
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const aliasTarget: NodeJS.ProcessEnv = {
+      IVA_ENV_FILE: aliasEnvFile,
+      CREDENTIALS_DIRECTORY: credsDir,
+    };
+    const aliasLoaded = loadIvaDotEnv(root, aliasTarget);
+    assert.equal(aliasLoaded, 1);
+    assert.equal(aliasTarget.SEARCH_PROVIDER, "brave");
+    assert.equal(aliasTarget.CREDENTIALS_DIRECTORY, undefined);
+    assert.equal(aliasTarget.SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  }
+
+  // Distinct valid public.token is still accepted.
+  const validPublicEnvFile = join(root, "valid-public.env");
+  writeFileSync(validPublicEnvFile, `SECOND_BRAIN_PROXY_TOKEN_FILE=${publicTokenFile}\n`, "utf8");
+  const validTarget: NodeJS.ProcessEnv = { IVA_ENV_FILE: validPublicEnvFile };
+  assert.equal(loadIvaDotEnv(root, validTarget), 1);
+  assert.equal(validTarget.SECOND_BRAIN_PROXY_TOKEN_FILE, publicTokenFile);
 });
 
 test("buildAcpMcpServerSpecs includes iva-tools with zero tokens, includes trusted stdio plugins, and skips antigravity/untrusted/disabled", async (t) => {

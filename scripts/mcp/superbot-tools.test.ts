@@ -5,11 +5,13 @@ import {
   chmodSync,
   constants,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -1156,6 +1158,175 @@ test("loadSuperbotEnv and loadEnvFileInto never load or retain owner radar token
   assert.equal(loadEnvFileInto(join(dir, "does-not-exist.env"), missingTarget), 0);
   assert.equal(missingTarget.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
   assert.equal(missingTarget.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+});
+
+test("unlocked owner child rejects aliased SECOND_BRAIN_PROXY_TOKEN_FILE from IVA_ENV_FILE/.env/GEMINI_API_ENV_FILE before retaining or using it in local build_owner_digest", async (t) => {
+  const dir = makeScratchDir(t, "superbot-alias-public-token-");
+  const credsDir = join(dir, "creds");
+  const dataDir = join(dir, "data");
+  const emptyBrainDir = join(dir, "empty-brain");
+  mkdirSync(credsDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(emptyBrainDir, { recursive: true });
+
+  const ownerToken = "a".repeat(64);
+  const customOwnerToken = "c".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerTokenFile = join(credsDir, "owner.token");
+  const customOwnerFile = join(credsDir, "custom-secret-bearer");
+  const publicTokenFile = join(credsDir, "public.token");
+  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(customOwnerFile, `${customOwnerToken}\n`, { mode: 0o600 });
+  writeFileSync(publicTokenFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const symlinkToOwner = join(dir, "public-sym-owner.token");
+  symlinkSync(ownerTokenFile, symlinkToOwner);
+
+  const hopLink = join(dir, "hop.token");
+  symlinkSync(ownerTokenFile, hopLink);
+  const chainedLink = join(dir, "public-chained.token");
+  symlinkSync(hopLink, chainedLink);
+
+  const dirLink = join(dir, "creds-link");
+  symlinkSync(credsDir, dirLink);
+  const viaSymlinkedDir = join(dirLink, "owner.token");
+
+  const hardlinkToOwner = join(credsDir, "public-hardlink.token");
+  linkSync(ownerTokenFile, hardlinkToOwner);
+
+  const copyOfOwner = join(credsDir, "public-copy.token");
+  writeFileSync(copyOfOwner, `${ownerToken}\n`, { mode: 0o600 });
+
+  const symlinkToCustom = join(dir, "public-sym-custom.token");
+  symlinkSync(customOwnerFile, symlinkToCustom);
+
+  const danglingLink = join(dir, "public-dangling.token");
+  symlinkSync(join(dir, "missing", "owner.token"), danglingLink);
+
+  const aliasCases: readonly [string, string, readonly string[]][] = [
+    ["symlink to readable owner.token", symlinkToOwner, []],
+    ["chained symlink to owner.token", chainedLink, []],
+    ["symlinked directory to owner.token", viaSymlinkedDir, []],
+    ["raw owner.token path", ownerTokenFile, []],
+    ["hardlink to sibling owner.token", hardlinkToOwner, []],
+    ["byte-identical copy of sibling owner.token", copyOfOwner, []],
+    [
+      "symlink to custom owner token declared in same env file",
+      symlinkToCustom,
+      [`OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${customOwnerFile}`],
+    ],
+    ["dangling symlink", danglingLink, []],
+  ];
+
+  for (const [label, candidatePath, extraLines] of aliasCases) {
+    const ivaEnvFile = join(dir, `iva-${label.replace(/[^a-z0-9]+/giu, "-")}.env`);
+    writeFileSync(
+      ivaEnvFile,
+      [
+        "TELEGRAM_BOT_TOKEN=from-iva-env",
+        "ENABLE_SECOND_BRAIN=1",
+        "SECOND_BRAIN_PROXY_URL=http://127.0.0.1:8739",
+        `CREDENTIALS_DIRECTORY=${credsDir}`,
+        `SECOND_BRAIN_PROXY_TOKEN_FILE=${candidatePath}`,
+        ...extraLines,
+      ].join("\n") + "\n",
+    );
+
+    const targetEnv: NodeJS.ProcessEnv = {
+      IVA_SCOPE_ROLE: "owner",
+      IVA_SCOPE_ID: "owner",
+      IVA_USER_ID: "701",
+      IVA_CHAT_ID: "701",
+      OWNER_USER_ID: "701",
+      TELEGRAM_ALLOWED_USER_IDS: "701",
+      ASSISTANT_DATA_DIR: dataDir,
+      SECOND_BRAIN_DIR: emptyBrainDir,
+      IVA_ENV_FILE: ivaEnvFile,
+    };
+    const guarded = new Proxy(targetEnv, {
+      set(target, prop, value) {
+        if (
+          prop === "SECOND_BRAIN_PROXY_TOKEN_FILE" ||
+          prop === "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE" ||
+          prop === "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE" ||
+          prop === "CREDENTIALS_DIRECTORY"
+        ) {
+          assert.fail(`${label}: child loader must never write ${String(prop)}`);
+        }
+        return Reflect.set(target, prop, value);
+      },
+    });
+
+    loadSuperbotEnv(dir, guarded);
+    assert.equal(targetEnv.TELEGRAM_BOT_TOKEN, "from-iva-env");
+    assert.equal(
+      targetEnv.SECOND_BRAIN_PROXY_TOKEN_FILE,
+      undefined,
+      `${label}: aliased SECOND_BRAIN_PROXY_TOKEN_FILE must not be retained`,
+    );
+    assert.equal(
+      targetEnv.CREDENTIALS_DIRECTORY,
+      undefined,
+      `${label}: CREDENTIALS_DIRECTORY must not be loaded into child env`,
+    );
+
+    // Local build_owner_digest after loadSuperbotEnv must never send owner bearer to /query or /radar/*.
+    const sentAuths: Array<string | null> = [];
+    const dispatcher = createSuperbotDispatcher({
+      env: targetEnv,
+      fetchImpl: (_input, init) => {
+        sentAuths.push(new Headers(init?.headers).get("authorization"));
+        return Promise.resolve(Response.json({ ok: true, data: "" }));
+      },
+    });
+    await dispatcher.callTool("build_owner_digest", { blocks: ["posts"] });
+    assert.deepEqual(
+      sentAuths,
+      [],
+      `${label}: local build_owner_digest must never send a proxy request using an aliased owner token`,
+    );
+  }
+
+  // Even without loadSuperbotEnv, direct dispatcher calls must refuse an aliased SECOND_BRAIN_PROXY_TOKEN_FILE.
+  const directAuths: Array<string | null> = [];
+  const directFetch: typeof fetch = (_input, init) => {
+    directAuths.push(new Headers(init?.headers).get("authorization"));
+    return Promise.resolve(Response.json({ ok: true, data: "should not read" }));
+  };
+  const directOwner = createSuperbotDispatcher({
+    env: {
+      ...ownerFactoryEnv(dataDir, emptyBrainDir),
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: symlinkToOwner,
+    },
+    fetchImpl: directFetch,
+  });
+  await directOwner.callTool("build_owner_digest", { blocks: ["posts"] });
+  assert.deepEqual(directAuths, [], "direct build_owner_digest must reject symlinked owner.token");
+
+  const directGuest = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "guest_dm",
+      IVA_SCOPE_ID: "dm-42",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: symlinkToOwner,
+    },
+    fetchImpl: directFetch,
+  });
+  const guestRes = await directGuest.callTool("query_second_brain", { query: "test" });
+  assert.equal(guestRes.isError, true);
+  assert.deepEqual(directAuths, [], "guest query_second_brain must reject symlinked owner.token");
+
+  // Legitimate distinct public.token in IVA_ENV_FILE is still accepted.
+  const validEnvFile = join(dir, "valid.env");
+  writeFileSync(
+    validEnvFile,
+    `SECOND_BRAIN_PROXY_TOKEN_FILE=${publicTokenFile}\nSECOND_BRAIN_PROXY_URL=http://127.0.0.1:8739\n`,
+  );
+  const validEnv: NodeJS.ProcessEnv = { IVA_SCOPE_ROLE: "owner", IVA_ENV_FILE: validEnvFile };
+  loadSuperbotEnv(dir, validEnv);
+  assert.equal(validEnv.SECOND_BRAIN_PROXY_TOKEN_FILE, publicTokenFile);
 });
 
 test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async (t) => {

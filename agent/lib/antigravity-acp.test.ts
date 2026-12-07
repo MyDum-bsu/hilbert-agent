@@ -2660,8 +2660,12 @@ print(abi if abi >= 0 else -c.get_errno())`,
   const runLiveRelayTurn = async (mode: "owner_dm" | "owner_factory_group" | "guest_dm" | "group") => {
     const root = mkdtempSync(join(tmpdir(), `iva-acp-relay-${mode}-`));
     t.after(() => rmSync(root, { recursive: true, force: true }));
-    const turnVault = join(root, "vault");
+    const ownerVault = join(root, "owner-vault");
+    const scopeId =
+      mode === "guest_dm" ? "dm-42" : mode === "group" ? "group--1001" : "owner";
+    const turnVault = scopeId === "owner" ? ownerVault : join(root, "scopes", scopeId);
     const home = join(root, "home");
+    mkdirSync(ownerVault, { recursive: true });
     mkdirSync(turnVault, { recursive: true });
     mkdirSync(home, { recursive: true });
 
@@ -2715,6 +2719,11 @@ for await (const line of rl) {
       { mode: 0o700 },
     );
 
+    const execProbe = childProcess.spawnSync(fakeAgy, [], { input: "", encoding: "utf8" });
+    if (execProbe.error && (execProbe.error as NodeJS.ErrnoException).code === "EACCES") {
+      return null;
+    }
+
     const parentCalls: string[] = [];
     const serverEnv =
       mode === "owner_dm"
@@ -2766,6 +2775,7 @@ for await (const line of rl) {
       scope: scopeObj,
       env: {
         IVA_LANDLOCK_SANDBOX: "1",
+        ASSISTANT_VAULT_DIR: ownerVault,
         PATH: `${turnVault}:/usr/bin:/bin`,
         HOME: home,
         OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/etc/hilbert/owner.token",
@@ -2799,6 +2809,7 @@ for await (const line of rl) {
   };
 
   const dmTurn = await runLiveRelayTurn("owner_dm");
+  if (dmTurn === null) return;
   assert.equal(dmTurn.observed.hasRelay, true);
   assert.equal(dmTurn.observed.hasOwnerTokenEnv, false);
   assert.equal(dmTurn.observed.digest?.status, 200);
@@ -2806,6 +2817,7 @@ for await (const line of rl) {
   assert.deepEqual(dmTurn.parentCalls, ["build_owner_digest", "read_factory_status"]);
 
   const factoryGroupTurn = await runLiveRelayTurn("owner_factory_group");
+  assert.ok(factoryGroupTurn !== null);
   assert.equal(factoryGroupTurn.observed.hasRelay, true);
   assert.equal(factoryGroupTurn.observed.hasOwnerTokenEnv, false);
   assert.equal(factoryGroupTurn.observed.digest?.status, 400);
@@ -2814,6 +2826,7 @@ for await (const line of rl) {
 
   for (const role of ["guest_dm", "group"] as const) {
     const turn = await runLiveRelayTurn(role);
+    assert.ok(turn !== null);
     assert.equal(turn.observed.hasRelay, false, `${role}: must not receive relay`);
     assert.equal(turn.observed.hasOwnerTokenEnv, false);
     assert.deepEqual(turn.parentCalls, []);

@@ -2894,6 +2894,9 @@ void test("resolveAntigravityMcpServers rejects guest/group SECOND_BRAIN_PROXY_T
   const hardlinkToCustomOwner = join(dir, "public-hardlink.token");
   linkSync(customOwnerToken, hardlinkToCustomOwner);
 
+  const copiedOwnerToken = join(dir, "public-copy.token");
+  writeFileSync(copiedOwnerToken, `${"c".repeat(64)}\n`, { mode: 0o600 });
+
   const danglingLink = join(dir, "dangling.token");
   symlinkSync(join(dir, "does-not-exist", "owner.token"), danglingLink);
 
@@ -2905,6 +2908,7 @@ void test("resolveAntigravityMcpServers rejects guest/group SECOND_BRAIN_PROXY_T
     ["chained symlink to owner.token", chainedLink],
     ["symlinked directory to owner.token", viaSymlinkedDir],
     ["hardlink sharing inode with owner token", hardlinkToCustomOwner],
+    ["regular-file copy with identical owner token content", copiedOwnerToken],
     ["dangling symlink failing realpathSync", danglingLink],
   ];
 

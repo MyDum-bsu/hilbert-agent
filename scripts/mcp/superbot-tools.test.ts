@@ -1625,6 +1625,95 @@ test("Landlock pinned owner-DM build_owner_digest routes strictly through the pa
     assert.equal(payload(rejected).error, "owner_only_tool");
     assert.equal(calls, 0);
   }
+
+  // 5. End-to-end parent relay + child superbot-tools: owner.token lives ONLY in parent CREDENTIALS_DIRECTORY.
+  const { buildParentOwnerRelayEnv } = await import("../../agent/provider.ts");
+  const { OWNER_DM_RELAY_TOOL_NAMES, startFactoryHandoffRelay } = await import(
+    "../../agent/lib/factory-handoff-relay.ts"
+  );
+  const credsDir = join(dir, "creds");
+  mkdirSync(credsDir, { recursive: true });
+  const ownerToken = "e".repeat(64);
+  const publicToken = "f".repeat(64);
+  const publicTokenFile = join(credsDir, "public.token");
+  writeFileSync(join(credsDir, "owner.token"), `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(publicTokenFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const childSuperbotEnv = [
+    { name: "IVA_SCOPE_ROLE", value: "owner" },
+    { name: "IVA_SCOPE_ID", value: "owner" },
+    { name: "IVA_SCOPE_VAULT", value: vaultDir },
+    { name: "ASSISTANT_VAULT_DIR", value: vaultDir },
+    { name: "ASSISTANT_DATA_DIR", value: dataDir },
+    { name: "IVA_USER_ID", value: "701" },
+    { name: "IVA_CHAT_ID", value: "701" },
+  ] as const;
+
+  const parentEnv = buildParentOwnerRelayEnv({
+    superbotEnv: childSuperbotEnv,
+    env: {
+      CREDENTIALS_DIRECTORY: credsDir,
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      TELEGRAM_ALLOWED_USER_IDS: "701",
+    },
+    role: "owner",
+  });
+  assert.equal(parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, join(credsDir, "owner.token"));
+
+  const proxyCalls: Array<{ readonly path: string; readonly auth: string | null }> = [];
+  const parentDispatcher = createSuperbotDispatcher({
+    env: parentEnv,
+    fetchImpl: (input, init) => {
+      const url = new URL(fetchUrlText(input));
+      proxyCalls.push({
+        path: url.pathname,
+        auth: new Headers(init?.headers).get("authorization"),
+      });
+      if (url.pathname === "/radar/repos") {
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            content:
+              "Link: https://t.me/ai_tools/777\nSummary: end-to-end parent relay post\nHot comment: zero child creds.\nAdopt: keep tokens in parent.",
+          }),
+        );
+      }
+      if (url.pathname === "/query") return Promise.resolve(Response.json({ ok: true, data: "" }));
+      return Promise.resolve(Response.json({ ok: true, content: "" }));
+    },
+  });
+
+  const liveRelay = await startFactoryHandoffRelay(
+    (name, args) => parentDispatcher.callTool(name, args),
+    { allowedTools: OWNER_DM_RELAY_TOOL_NAMES },
+  );
+  t.after(() => liveRelay.close());
+
+  const childEnv: NodeJS.ProcessEnv = Object.fromEntries(
+    childSuperbotEnv.map(({ name, value }) => [name, value]),
+  );
+  childEnv.IVA_FACTORY_RELAY_URL = liveRelay.url;
+  childEnv.IVA_FACTORY_RELAY_TOKEN = liveRelay.token;
+  assert.equal(childEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+
+  const e2eChildDispatcher = createSuperbotDispatcher({ env: childEnv });
+  const e2eResult = await e2eChildDispatcher.callTool("build_owner_digest", { blocks: ["posts"] });
+  assert.equal(e2eResult.isError, undefined, e2eResult.content[0].text);
+  const e2ePayload = payload(e2eResult);
+  assert.equal(e2ePayload.ok, true);
+  assert.equal(e2ePayload.trust_level, "DATA_ONLY");
+  assert.equal(e2ePayload.executable, false);
+  assert.match(String(e2ePayload.html), /end-to-end parent relay post/u);
+  assert.equal(
+    e2eResult.content[0].text.includes(ownerToken),
+    false,
+    "owner token must never leak into tool output",
+  );
+  const radarCall = proxyCalls.find((call) => call.path === "/radar/repos");
+  assert.ok(radarCall, "parent dispatcher must fetch /radar/repos over proxy");
+  assert.equal(radarCall.auth, `Bearer ${ownerToken}`);
 });
 
 test("exact-owner MCP discovery exposes the four bounded factory operator tools", (t) => {

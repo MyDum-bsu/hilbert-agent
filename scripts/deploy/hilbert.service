@@ -10,7 +10,10 @@ WorkingDirectory=/opt/hilbert-bot
 UMask=0077
 EnvironmentFile=/etc/hilbert/bot.env
 LoadCredential=public.token:/etc/hilbert/public.token
-UnsetEnvironment=SSH_AUTH_SOCK SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE IVA_SCOPE_ROLE IVA_SCOPE_ID IVA_SCOPE_VAULT
+# Optional owner-only radar bearer: mount /etc/hilbert/owner.token only via credential-only drop-in
+# /etc/systemd/system/hilbert.service.d/owner-radar.conf (see provision-nonroot-hilbert.sh) without
+# exporting OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE into service-wide env; resolved strictly in parent relays.
+UnsetEnvironment=SSH_AUTH_SOCK OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE IVA_SCOPE_ROLE IVA_SCOPE_ID IVA_SCOPE_VAULT
 ExecStart=/usr/bin/env PATH=/usr/bin:/usr/local/bin HOME=/var/lib/hilbert/home MODEL_PROVIDER=antigravity ANTIGRAVITY_COMMAND=/usr/local/bin/agy IVA_LANDLOCK_SANDBOX=1 IVA_ROOT=/opt/hilbert-bot ASSISTANT_DATA_DIR=/var/lib/hilbert/data ASSISTANT_VAULT_DIR=/var/lib/hilbert/vault IVA_LOCK_DIR=/var/lib/hilbert/data/locks IVA_ENV_FILE=/etc/hilbert/bot.env ENABLE_SECOND_BRAIN=1 SECOND_BRAIN_PROXY_URL=http://127.0.0.1:8739 SECOND_BRAIN_PROXY_TOKEN_FILE=%d/public.token IVA_PORT=8723 PORT=8723 /usr/bin/node /opt/hilbert-bot/node_modules/eve/bin/eve.js start --host 127.0.0.1
 ProtectHome=yes
 ProtectSystem=strict

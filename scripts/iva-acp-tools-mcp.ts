@@ -473,15 +473,23 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
   };
 }
 
+const OWNER_RADAR_TOKEN_ENV_KEYS = new Set([
+  "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+  "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE",
+]);
+
 /**
  * Load `rootDir/.env` into `targetEnv` using Node's built-in `parseEnv`.
  * Only populates keys not already present in `targetEnv` so explicit overrides
  * passed via ACP `mcpServers.env` always win, while keeping secrets out of ACP JSON-RPC.
+ * Owner radar token locators are strictly parent-only and are never loaded or retained here.
  */
 export function loadIvaDotEnv(
   rootDir: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): number {
+  delete targetEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete targetEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
   const envFile = targetEnv.IVA_ENV_FILE?.trim() || join(rootDir, ".env");
   let raw: string;
   try {
@@ -492,6 +500,7 @@ export function loadIvaDotEnv(
   const parsed = parseEnv(raw);
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
+    if (OWNER_RADAR_TOKEN_ENV_KEYS.has(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined) continue;
     targetEnv[key] = value;
@@ -742,6 +751,8 @@ export async function buildAcpMcpServerSpecs(
       }
       mergedEnv.PLUGIN_ROOT = root;
       mergedEnv.PLUGIN_DATA = data;
+      delete mergedEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+      delete mergedEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
 
       specs.push({
         name: acpName,
@@ -777,6 +788,8 @@ export async function runStdioServer(): Promise<void> {
   console.debug = (...args: unknown[]) => console.error(...args);
 
   const ivaRoot = resolve(process.env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT);
+  delete process.env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete process.env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
   // Snapshot launch authority before reading configuration; .env is not a turn credential.
   const actor = bridgeActor(process.env);
   const dispatcher = dispatcherFor(actor);

@@ -205,6 +205,13 @@ function factError(outcome: SpawnOutcome, ok: boolean): string | null {
   return null;
 }
 
+function stripOwnerRadarEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env };
+  delete clean.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete clean.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  return clean;
+}
+
 // Fire-and-forget: раннер не ждёт хода агента (он идёт, сколько нужно работе) и не падает, если
 // ребёнок не поднялся. Но и молчать о таком провале нельзя: ребёнок отвязан (detached,
 // stdio ignore), поэтому единственный его след — строка журнала и отметка в строке факта,
@@ -232,7 +239,7 @@ function spawnWake(
     {
       cwd: root,
       env: {
-        ...env,
+        ...stripOwnerRadarEnv(env),
         ASSISTANT_DATA_DIR: resolveDataDir(root, env.ASSISTANT_DATA_DIR),
       },
       detached: true,
@@ -274,7 +281,7 @@ function childEnv(
   stopAt: number | null,
   lockHeld: boolean,
 ): NodeJS.ProcessEnv {
-  const rest = { ...env };
+  const rest = stripOwnerRadarEnv(env);
   delete rest[MEMORY_LOCK_HELD_ENV];
   return {
     ...rest,

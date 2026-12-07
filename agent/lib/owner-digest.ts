@@ -11,7 +11,7 @@
 //     only strict https links are rendered clickable.
 //   - The only persistence is the vacancy snapshot inside the caller's dataDir
 //     (`digest-vacancy-snapshot.json`, mode 0600, atomic write).
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
@@ -464,15 +464,16 @@ function readBrainFile(brainDir: string, relative: string): string {
 }
 
 const PROXY_TEXT_CAP = 50_000;
+const PROXY_TOKEN_MAX_BYTES = 4_096;
+const PROXY_BEARER_TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 
 /**
- * Strict owner proxy endpoint resolution, shared by every proxy read: https or literal
- * loopback http only, no userinfo/query/hash, bearer token from the configured file
- * (owner variant preferred). Anything off-policy resolves to null — no request at all.
+ * Strict owner proxy origin resolution, shared by every proxy read: https or literal
+ * loopback http only, no userinfo/query/hash. Anything off-policy resolves to null.
  */
-function resolveOwnerProxy(
+function resolveProxyOrigin(
   env: Readonly<Record<string, string | undefined>>,
-): { readonly url: URL; readonly token: string } | null {
+): URL | null {
   try {
     const raw = (env.SECOND_BRAIN_PROXY_URL ?? "").trim();
     if (raw === "") return null;
@@ -486,18 +487,80 @@ function resolveOwnerProxy(
       !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)
     )
       return null;
-    const tokenFile = (
-      env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ??
-      env.SECOND_BRAIN_PROXY_TOKEN_FILE ??
-      ""
-    ).trim();
-    if (tokenFile === "") return null;
-    const token = readFileSync(tokenFile, "utf8").trim();
-    if (!token || /\s/u.test(token)) return null;
-    return { url, token };
+    return url;
   } catch {
     return null;
   }
+}
+
+function readProxyTokenFile(rawPath: string | undefined): string | null {
+  const tokenFile = (rawPath ?? "").trim();
+  if (tokenFile === "") return null;
+  try {
+    const st = statSync(tokenFile);
+    if (!st.isFile() || st.size > PROXY_TOKEN_MAX_BYTES) return null;
+    const token = readFileSync(tokenFile, "utf8").replace(/\r?\n$/u, "");
+    if (token === "" || !PROXY_BEARER_TOKEN.test(token)) return null;
+    return token;
+  } catch {
+    return null;
+  }
+}
+
+function sameTokenFile(leftPath: string, rightPath: string): boolean {
+  const left = leftPath.trim();
+  const right = rightPath.trim();
+  if (left === "" || right === "") return false;
+  if (resolve(left) === resolve(right)) return true;
+  try {
+    if (realpathSync(left) === realpathSync(right)) return true;
+  } catch {
+    // Fall through to stat/value comparison.
+  }
+  try {
+    const leftStat = statSync(left);
+    const rightStat = statSync(right);
+    if (leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino) return true;
+  } catch {
+    // A missing peer file cannot share an inode with an existing file.
+  }
+  return false;
+}
+
+/**
+ * Strict `/radar/*` proxy resolution: requires a valid `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE`
+ * distinct from `SECOND_BRAIN_PROXY_TOKEN_FILE`. Never sends `public.token` to `/radar/*`.
+ */
+function resolveOwnerRadarProxy(
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly url: URL; readonly token: string } | null {
+  const url = resolveProxyOrigin(env);
+  if (url === null) return null;
+  const ownerFile = (env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (ownerFile === "") return null;
+  const publicFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (publicFile !== "" && sameTokenFile(ownerFile, publicFile)) return null;
+  const ownerToken = readProxyTokenFile(ownerFile);
+  if (ownerToken === null) return null;
+  const publicToken = readProxyTokenFile(publicFile);
+  if (publicToken !== null && ownerToken === publicToken) return null;
+  return { url, token: ownerToken };
+}
+
+/**
+ * Strict `/query` proxy resolution: prefers `SECOND_BRAIN_PROXY_TOKEN_FILE` (`public.token`),
+ * falling back to `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` only when no valid public token exists.
+ */
+function resolveOwnerQueryProxy(
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly url: URL; readonly token: string } | null {
+  const url = resolveProxyOrigin(env);
+  if (url === null) return null;
+  const token =
+    readProxyTokenFile(env.SECOND_BRAIN_PROXY_TOKEN_FILE) ??
+    readProxyTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
+  if (token === null) return null;
+  return { url, token };
 }
 
 function proxyUrl(base: URL, path: string): URL {
@@ -583,7 +646,7 @@ async function fetchOwnerProxyRadar(
   path: string,
 ): Promise<string> {
   try {
-    const proxy = resolveOwnerProxy(env);
+    const proxy = resolveOwnerRadarProxy(env);
     if (proxy === null) return "";
     const response = await fetchImpl(proxyUrl(proxy.url, path), {
       method: "GET",
@@ -621,7 +684,7 @@ async function fetchOwnerProxyQuery(
   query: string,
 ): Promise<string> {
   try {
-    const proxy = resolveOwnerProxy(env);
+    const proxy = resolveOwnerQueryProxy(env);
     if (proxy === null) return "";
     const response = await fetchImpl(proxyUrl(proxy.url, "/query"), {
       method: "POST",

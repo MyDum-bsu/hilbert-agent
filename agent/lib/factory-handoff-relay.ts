@@ -12,7 +12,16 @@ export const OWNER_FACTORY_TOOL_NAMES = Object.freeze([
   "factory_pause_slot",
   "factory_unblock_slot",
 ] as const);
+export const OWNER_DM_RELAY_TOOL_NAMES = Object.freeze([
+  ...OWNER_FACTORY_TOOL_NAMES,
+  "build_owner_digest",
+] as const);
 const OWNER_FACTORY_TOOL_NAME_SET: ReadonlySet<string> = new Set(OWNER_FACTORY_TOOL_NAMES);
+const KNOWN_RELAY_TOOL_NAME_SET: ReadonlySet<string> = new Set(OWNER_DM_RELAY_TOOL_NAMES);
+
+export type FactoryHandoffRelayOptions = {
+  readonly allowedTools?: Iterable<string>;
+};
 
 export const MAX_HANDOFF_ENVELOPE_BYTES = 64 * 1024;
 const DEADLINE_MS = 15_000;
@@ -22,7 +31,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** A turn-local capability, not a proxy: the caller cannot select a destination or actor. */
-export async function startFactoryHandoffRelay(callTool: OwnerFactoryCall) {
+export async function startFactoryHandoffRelay(
+  callTool: OwnerFactoryCall,
+  options?: FactoryHandoffRelayOptions,
+) {
+  const allowedToolSet: ReadonlySet<string> = (() => {
+    if (options?.allowedTools === undefined) return OWNER_FACTORY_TOOL_NAME_SET;
+    const set = new Set<string>();
+    for (const name of options.allowedTools) {
+      if (!KNOWN_RELAY_TOOL_NAME_SET.has(name)) {
+        throw new Error(`Unsupported relay tool name: ${name}`);
+      }
+      set.add(name);
+    }
+    return set;
+  })();
   const token = randomBytes(32).toString("hex");
   const expected = Buffer.from(`Bearer ${token}`);
   let closing: Promise<void> | undefined;
@@ -53,7 +76,7 @@ export async function startFactoryHandoffRelay(callTool: OwnerFactoryCall) {
       return reject(400);
     }
     if (!isRecord(body) || Object.keys(body).length !== 2 || !isRecord(body.arguments) ||
-        typeof body.name !== "string" || !OWNER_FACTORY_TOOL_NAME_SET.has(body.name)) return reject(400);
+        typeof body.name !== "string" || !allowedToolSet.has(body.name)) return reject(400);
     if (closing || req.socket.destroyed) return reject(503);
     if (dispatching) return reject(409);
 

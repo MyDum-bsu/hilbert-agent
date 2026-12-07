@@ -132,10 +132,21 @@ export function isSecondBrainEnabled(
   return (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
 }
 
+const OWNER_RADAR_TOKEN_ENV_KEYS = new Set([
+  "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+  "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE",
+]);
+
+function scrubOwnerRadarEnv(targetEnv: NodeJS.ProcessEnv): void {
+  delete targetEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete targetEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+}
+
 export function loadEnvFileInto(
   filePath: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): number {
+  scrubOwnerRadarEnv(targetEnv);
   if (!filePath) return 0;
   let raw: string;
   try {
@@ -146,7 +157,8 @@ export function loadEnvFileInto(
   const parsed = parseEnv(raw);
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
-    // Files supply installation settings, never missing turn identity or routing pins.
+    // Files supply installation settings, never missing turn identity, routing pins, or owner radar credentials.
+    if (OWNER_RADAR_TOKEN_ENV_KEYS.has(key)) continue;
     if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|FACTORY_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
@@ -161,6 +173,7 @@ export function loadSuperbotEnv(
   ivaRoot: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): void {
+  scrubOwnerRadarEnv(targetEnv);
   const primaryEnv =
     targetEnv.IVA_ENV_FILE?.trim() || join(ivaRoot, ".env");
   loadEnvFileInto(primaryEnv, targetEnv);
@@ -168,6 +181,7 @@ export function loadSuperbotEnv(
   if (geminiEnvFile) {
     loadEnvFileInto(geminiEnvFile, targetEnv);
   }
+  scrubOwnerRadarEnv(targetEnv);
   if (!factoryOwnerChat(targetEnv)) {
     delete targetEnv.FACTORY_HANDOFF_URL;
     delete targetEnv.FACTORY_HANDOFF_TOKEN_FILE;
@@ -1931,6 +1945,35 @@ function usesFactoryRelay(env: NodeJS.ProcessEnv): boolean {
   return env.IVA_FACTORY_RELAY_URL !== undefined || env.IVA_FACTORY_RELAY_TOKEN !== undefined;
 }
 
+function pinnedOwnerDmChat(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.IVA_OWNER_FACTORY_GROUP === "1") return undefined;
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    !chat || !user || !/^[1-9]\d*$/u.test(user) || chat !== user
+  ) return undefined;
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin && (!/^[1-9]\d*$/u.test(ownerPin) || user !== ownerPin)) return undefined;
+  if (usesFactoryRelay(env)) {
+    if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim() && !allowedTelegramUsers(env).has(user))
+      return undefined;
+    return chat;
+  }
+  return isOwnerUserId(user, env, allowedTelegramUsers(env)) ? chat : undefined;
+}
+
+function isOwnerDigestDisallowedChat(
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (env.IVA_OWNER_FACTORY_GROUP === "1") return true;
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (chat && (!/^[1-9]\d*$/u.test(chat) || (Boolean(user) && chat !== user))) return true;
+  return false;
+}
+
 function factoryOwnerChat(env: NodeJS.ProcessEnv): string | undefined {
   const chat = env.IVA_CHAT_ID?.trim();
   const user = env.IVA_USER_ID?.trim();
@@ -2336,9 +2379,12 @@ async function handleWatchlistCheckNow(
 
 async function handleBuildOwnerDigest(
   args: Record<string, unknown>,
-  env: Readonly<Record<string, string | undefined>>,
+  env: NodeJS.ProcessEnv,
   fetchImpl: typeof fetch,
 ): Promise<McpToolResult> {
+  if (isOwnerDigestDisallowedChat(env)) {
+    return errResult("owner_only_tool");
+  }
   // Validate block names before the first read or fetch.
   let blocks: string[] | undefined;
   if (args.blocks !== undefined) {
@@ -2358,6 +2404,16 @@ async function handleBuildOwnerDigest(
     typeof args.include_watchlist_check !== "boolean"
   )
     return errResult("invalid include_watchlist_check: expected a boolean");
+  if (usesFactoryRelay(env)) {
+    if (!pinnedOwnerDmChat(env)) return errResult("owner_only_tool");
+    const relayArgs: Record<string, unknown> = {
+      ...(args.include_watchlist_check === undefined
+        ? {}
+        : { include_watchlist_check: args.include_watchlist_check }),
+      ...(blocks === undefined ? {} : { blocks }),
+    };
+    return await relayFactoryCall("build_owner_digest", relayArgs, { env, fetchImpl });
+  }
   const digest = await assembleOwnerMorningDigest({
     dataDir: ownerWatchDataDir(env),
     env,
@@ -2395,7 +2451,16 @@ export function createSuperbotDispatcher(
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
         tools.push(...secondBrainTools(owner));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
-      if (owner) tools.push(...ownerWatchTools);
+      if (owner) {
+        const allowDigest =
+          !isOwnerDigestDisallowedChat(env) &&
+          (!usesFactoryRelay(env) || Boolean(pinnedOwnerDmChat(env)));
+        tools.push(
+          ...(allowDigest
+            ? ownerWatchTools
+            : ownerWatchTools.filter((tool) => tool.name !== "build_owner_digest")),
+        );
+      }
       return tools;
     },
 

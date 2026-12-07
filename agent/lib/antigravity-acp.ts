@@ -42,7 +42,12 @@ import type { TelegramRole } from "./telegram-scope.ts";
 import { ownerFactoryGroupId } from "./telegram-allowlist.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
-import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
+import {
+  OWNER_DM_RELAY_TOOL_NAMES,
+  OWNER_FACTORY_TOOL_NAMES,
+  startFactoryHandoffRelay,
+  type OwnerFactoryCall,
+} from "./factory-handoff-relay.ts";
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ANTIGRAVITY_PROVIDER_ID = "iva-antigravity";
@@ -144,6 +149,7 @@ export type AntigravityAcpModelOptions = {
     readonly servers: readonly AcpMcpServer[];
     readonly readOnly: readonly string[];
     readonly ownerFactoryCall?: OwnerFactoryCall;
+    readonly ownerRelayTools?: readonly string[];
   }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
@@ -1817,8 +1823,13 @@ async function resolveMcpServers(
   }));
 }
 
+type OwnerRelayKind = "owner_dm" | "owner_factory_group";
+
 // Only consult the installation-built MCP spec, never inherited env or prompt data.
-function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
+function classifyOwnerRelayPins(
+  server: AcpMcpServer,
+  vault: string,
+): OwnerRelayKind | null {
   const pins = new Map(server.env.map(({ name, value }) => [name, value]));
   const user = pins.get("IVA_USER_ID") ?? "";
   const chat = pins.get("IVA_CHAT_ID") ?? "";
@@ -1827,13 +1838,38 @@ function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
     pins.get("IVA_SCOPE_ID") !== "owner" || pins.get("IVA_SCOPE_VAULT") !== vault ||
     !/^[1-9]\d*$/u.test(user) ||
     pins.has("IVA_FACTORY_RELAY_URL") || pins.has("IVA_FACTORY_RELAY_TOKEN")
-  ) return false;
-  if (chat === user) return true;
+  ) return null;
+  if (chat === user && pins.get("IVA_OWNER_FACTORY_GROUP") !== "1") return "owner_dm";
   const factoryGroup = ownerFactoryGroupId({
     OWNER_FACTORY_GROUP_ID: pins.get("OWNER_FACTORY_GROUP_ID"),
   });
   return pins.get("IVA_OWNER_FACTORY_GROUP") === "1" &&
-    factoryGroup !== null && chat === factoryGroup;
+    factoryGroup !== null && chat === factoryGroup
+    ? "owner_factory_group"
+    : null;
+}
+
+/**
+ * Resolves the explicit per-turn tool allowlist for the Landlock parent HTTP relay.
+ * Separates pinned owner DMs (factory tools + `build_owner_digest`) from owner factory groups
+ * (factory tools only), and returns `null` for non-owner or improperly pinned turns.
+ */
+export function resolveLandlockOwnerRelayTools(
+  server: AcpMcpServer,
+  vault: string,
+  requestedTools?: readonly string[],
+): readonly string[] | null {
+  const kind = classifyOwnerRelayPins(server, vault);
+  if (kind === null) return null;
+  const ceiling: readonly string[] =
+    kind === "owner_dm" ? OWNER_DM_RELAY_TOOL_NAMES : OWNER_FACTORY_TOOL_NAMES;
+  if (requestedTools === undefined) return [...ceiling];
+  const ceilingSet = new Set(ceiling);
+  const filtered: string[] = [];
+  for (const name of requestedTools) {
+    if (ceilingSet.has(name) && !filtered.includes(name)) filtered.push(name);
+  }
+  return filtered;
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -2030,8 +2066,11 @@ async function runAcpTurn(params: {
 
     if (locked && modelOptions.scope?.role === "owner" && builtins?.ownerFactoryCall) {
       const targets = mcpServers.filter(s => s.name === "superbot-tools");
-      if (targets.length === 1 && hasOwnerFactoryPins(targets[0], cwd)) {
-        relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall);
+      const allowedTools = targets.length === 1
+        ? resolveLandlockOwnerRelayTools(targets[0], cwd, builtins.ownerRelayTools)
+        : null;
+      if (allowedTools !== null && allowedTools.length > 0) {
+        relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall, { allowedTools });
         if (signal.aborted) throw abortReasonOf(signal);
         targets[0].env.push(
           { name: "IVA_FACTORY_RELAY_URL", value: relay.url },

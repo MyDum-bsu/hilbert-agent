@@ -1218,42 +1218,41 @@ void test("schedule-runner blocks mounted owner.token with kernel Landlock for s
     assert.equal(result.ok, false, "without kernel Landlock support, sandboxed child must fail closed");
     assert.equal(result.code, 126);
     assert.equal(existsSync(jobProbeOut), false, "refused child must not execute or read owner.token");
-    return;
-  }
+  } else {
+    assert.equal(result.ok, true, `scheduled job should run cleanly under Landlock: ${JSON.stringify(result)}`);
+    const assertIsolated = (snap: ProbeSnapshot, label: string): void => {
+      assert.equal(snap.hasCredDirEnv, false, `${label}: CREDENTIALS_DIRECTORY must be stripped`);
+      assert.equal(snap.hasOwnerEnv, false, `${label}: OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE must be stripped`);
+      assert.equal(snap.hasProxyOwnerEnv, false, `${label}: SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE must be stripped`);
+      assert.deepEqual(snap.publicRead, { ok: true, value: publicToken }, `${label}: public.token must stay readable`);
+      assert.deepEqual(snap.ownerDirect, { ok: false, code: "EACCES" }, `${label}: owner.token direct read must fail with kernel EACCES`);
+      assert.deepEqual(snap.ownerSymlink, { ok: false, code: "EACCES" }, `${label}: symlink to owner.token must fail with kernel EACCES`);
+      assert.deepEqual(snap.credList, { ok: false, code: "EACCES" }, `${label}: listing CREDENTIALS_DIRECTORY must fail with kernel EACCES`);
+    };
 
-  assert.equal(result.ok, true, `scheduled job should run cleanly under Landlock: ${JSON.stringify(result)}`);
-  const assertIsolated = (snap: ProbeSnapshot, label: string): void => {
-    assert.equal(snap.hasCredDirEnv, false, `${label}: CREDENTIALS_DIRECTORY must be stripped`);
-    assert.equal(snap.hasOwnerEnv, false, `${label}: OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE must be stripped`);
-    assert.equal(snap.hasProxyOwnerEnv, false, `${label}: SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE must be stripped`);
-    assert.deepEqual(snap.publicRead, { ok: true, value: publicToken }, `${label}: public.token must stay readable`);
-    assert.deepEqual(snap.ownerDirect, { ok: false, code: "EACCES" }, `${label}: owner.token direct read must fail with kernel EACCES`);
-    assert.deepEqual(snap.ownerSymlink, { ok: false, code: "EACCES" }, `${label}: symlink to owner.token must fail with kernel EACCES`);
-    assert.deepEqual(snap.credList, { ok: false, code: "EACCES" }, `${label}: listing CREDENTIALS_DIRECTORY must fail with kernel EACCES`);
-  };
+    assertIsolated(JSON.parse(await readFile(jobProbeOut, "utf8")) as ProbeSnapshot, "scheduled child");
 
-  assertIsolated(JSON.parse(await readFile(jobProbeOut, "utf8")) as ProbeSnapshot, "scheduled child");
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(wakeProbeOut) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(existsSync(wakeProbeOut), true, "wake child should have completed under Landlock");
+    assertIsolated(JSON.parse(await readFile(wakeProbeOut, "utf8")) as ProbeSnapshot, "wake child");
 
-  const deadline = Date.now() + 5_000;
-  while (!existsSync(wakeProbeOut) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  assert.equal(existsSync(wakeProbeOut), true, "wake child should have completed under Landlock");
-  assertIsolated(JSON.parse(await readFile(wakeProbeOut, "utf8")) as ProbeSnapshot, "wake child");
-
-  if (existsSync("/usr/bin/flock")) {
-    const flockResult = await runScheduledJob({
-      name: "landlock-owner-token-flock",
-      argv: ["probe-flock.ts"],
-      root,
-      nodeBin: process.execPath,
-      lockPath: join(dataDir, ".memory.lock"),
-      wake: false,
-      env: serviceEnv,
-      log: () => {},
-    });
-    assert.equal(flockResult.ok, true, "flock-wrapped scheduled job must run cleanly under Landlock");
-    assertIsolated(JSON.parse(await readFile(flockProbeOut, "utf8")) as ProbeSnapshot, "flock child");
+    if (existsSync("/usr/bin/flock")) {
+      const flockResult = await runScheduledJob({
+        name: "landlock-owner-token-flock",
+        argv: ["probe-flock.ts"],
+        root,
+        nodeBin: process.execPath,
+        lockPath: join(dataDir, ".memory.lock"),
+        wake: false,
+        env: serviceEnv,
+        log: () => {},
+      });
+      assert.equal(flockResult.ok, true, "flock-wrapped scheduled job must run cleanly under Landlock");
+      assertIsolated(JSON.parse(await readFile(flockProbeOut, "utf8")) as ProbeSnapshot, "flock child");
+    }
   }
 });
 

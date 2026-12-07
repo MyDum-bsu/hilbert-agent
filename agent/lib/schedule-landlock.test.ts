@@ -82,7 +82,7 @@ void test("schedule-landlock grants public.token strictly read-only and blocks o
   for (const aliased of [aliasSym, aliasHard, ownerFile]) {
     const wrappedAliased = wrapScheduleCommandWithLandlock(
       process.execPath,
-      ["-e", "process.exit(0)"],
+      ["-e", "void 0"],
       { CREDENTIALS_DIRECTORY: creds, SECOND_BRAIN_PROXY_TOKEN_FILE: aliased },
       { SECOND_BRAIN_PROXY_TOKEN_FILE: aliased },
     );
@@ -111,8 +111,6 @@ void test("schedule-landlock grants public.token strictly read-only and blocks o
   );
   assert.equal(probe.status, 0, probe.stderr);
   const abi = Number(probe.stdout.trim());
-  if (!Number.isInteger(abi) || abi < 1) return;
-
   const subDir = join(work, "sub");
   mkdirSync(subDir, { recursive: true });
   const script = `
@@ -142,12 +140,17 @@ process.stdout.write(JSON.stringify(out));
     encoding: "utf8",
     timeout: 10_000,
   });
-  assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout), {
-    pubRead: publicToken,
-    pubWrite: "EACCES",
-    ownerRead: "EACCES",
-    aliasSymRead: "EACCES",
-    aliasHardRead: "EACCES",
-  });
+  if (Number.isInteger(abi) && abi >= 1) {
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), {
+      pubRead: publicToken,
+      pubWrite: "EACCES",
+      ownerRead: "EACCES",
+      aliasSymRead: "EACCES",
+      aliasHardRead: "EACCES",
+    });
+  } else {
+    assert.equal(run.status, 126, run.stderr);
+    assert.equal(run.stdout, "");
+  }
 });

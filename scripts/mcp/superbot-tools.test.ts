@@ -1270,7 +1270,7 @@ test("unlocked owner child rejects aliased SECOND_BRAIN_PROXY_TOKEN_FILE from IV
       `${label}: CREDENTIALS_DIRECTORY must not be loaded into child env`,
     );
 
-    // Local build_owner_digest after loadSuperbotEnv must never send owner bearer to /query or /radar/*.
+    // Local build_owner_digest after loadSuperbotEnv must never send owner bearer to /query or radar endpoints.
     const sentAuths: Array<string | null> = [];
     const dispatcher = createSuperbotDispatcher({
       env: targetEnv,

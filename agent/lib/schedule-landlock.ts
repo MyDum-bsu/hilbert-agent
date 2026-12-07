@@ -186,28 +186,41 @@ def main(argv):
 
     deny_set = set()
     deny_dir_reals = set()
+    deny_dir_inodes = set()
     deny_file_set = set()
+
+    def record_deny_dir_inode(real_dir):
+        try:
+            fd = os.open(real_dir, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                deny_dir_inodes.add((st.st_dev, st.st_ino))
+        finally:
+            os.close(fd)
+
+    # Canonicalize every denied directory and file path so non-canonical symlinked parents
+    # never become split_dir ancestors and every Landlock rule tracks real dentry paths.
     for path in deny_dirs:
         real = norm_abs(os.path.realpath(path))
-        deny_set.add(path)
         deny_set.add(real)
         deny_dir_reals.add(real)
-        for owner_cand in (os.path.join(path, "owner.token"), os.path.join(real, "owner.token")):
-            owner_real = norm_abs(os.path.realpath(owner_cand))
-            deny_file_set.add(owner_cand)
-            deny_file_set.add(owner_real)
-            deny_set.add(owner_cand)
-            deny_set.add(owner_real)
+        record_deny_dir_inode(real)
+        owner_cand = os.path.join(real, "owner.token")
+        owner_real = norm_abs(os.path.realpath(owner_cand))
+        deny_file_set.add(owner_real)
+        deny_set.add(owner_real)
     for path in deny_files:
         real = norm_abs(os.path.realpath(path))
-        deny_set.add(path)
         deny_set.add(real)
-        deny_file_set.add(path)
         deny_file_set.add(real)
 
     pinned_denied_fds = {}
     found_link_keys = {}
     found_link_paths = {}
+    denied_link_parent_inodes = set()
     denied_real_files = set()
 
     def record_denied_link(key, parent_stat, parent_real, name, add_to_deny_set):
@@ -215,6 +228,7 @@ def main(argv):
         link_path = "/" + name if parent_real == "/" else parent_real + "/" + name
         found_link_keys[key].add(entry_key)
         found_link_paths[key][entry_key] = link_path
+        denied_link_parent_inodes.add((parent_stat.st_dev, parent_stat.st_ino))
         if add_to_deny_set:
             deny_set.add(link_path)
 
@@ -226,57 +240,74 @@ def main(argv):
                 out[key] = nlink
         return out
 
-    def scan_tree_for_links(root_dir, target_keys, add_to_deny_set, max_entries, deadline, recursive=True):
+    def scan_tree_for_links(
+        root_dir,
+        target_keys,
+        add_to_deny_set,
+        max_entries,
+        deadline,
+        recursive=True,
+        skip_deny_dirs=True,
+        mark_denied_subdirs=False,
+    ):
         if not target_keys:
             return
         target_devs = {dev for dev, _ in target_keys}
         target_inos = {ino for _, ino in target_keys}
         try:
             root_real = "/" if root_dir == "/" else norm_abs(os.path.realpath(root_dir))
-            root_st = os.stat(root_real)
+            root_st = os.lstat(root_real)
         except OSError:
             return
         if not stat.S_ISDIR(root_st.st_mode) or root_st.st_dev not in target_devs:
             return
-        stack = [(root_real, root_st)]
+        stack = [root_real]
         visited_dirs = {(root_st.st_dev, root_st.st_ino)}
         seen = 0
         while stack and seen < max_entries and time.monotonic() < deadline:
-            cur_dir, cur_st = stack.pop()
+            cur_dir = stack.pop()
             try:
-                it = os.scandir(cur_dir)
+                cur_fd = os.open(cur_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             except OSError:
                 continue
-            with it:
-                for entry in it:
-                    seen += 1
-                    if seen > max_entries:
-                        return
-                    try:
-                        if entry.is_symlink():
+            try:
+                cur_st = os.fstat(cur_fd)
+                if mark_denied_subdirs:
+                    deny_dir_inodes.add((cur_st.st_dev, cur_st.st_ino))
+                with os.scandir(cur_fd) as it:
+                    for entry in it:
+                        seen += 1
+                        if seen > max_entries:
+                            return
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if not recursive:
+                                    continue
+                                child_path = "/" + entry.name if cur_dir == "/" else cur_dir + "/" + entry.name
+                                if skip_deny_dirs and child_path in deny_dir_reals:
+                                    continue
+                                dst = entry.stat(follow_symlinks=False)
+                                if dst.st_dev not in target_devs:
+                                    continue
+                                dkey = (dst.st_dev, dst.st_ino)
+                                if mark_denied_subdirs:
+                                    deny_dir_inodes.add(dkey)
+                                if dkey not in visited_dirs:
+                                    visited_dirs.add(dkey)
+                                    stack.append(child_path)
+                            elif entry.inode() in target_inos:
+                                fst = entry.stat(follow_symlinks=False)
+                                fkey = (fst.st_dev, fst.st_ino)
+                                if fkey in target_keys and stat.S_ISREG(fst.st_mode):
+                                    record_denied_link(fkey, cur_st, cur_dir, entry.name, add_to_deny_set)
+                                    if not missing_inodes():
+                                        return
+                        except OSError:
                             continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if not recursive:
-                                continue
-                            child_path = "/" + entry.name if cur_dir == "/" else cur_dir + "/" + entry.name
-                            if add_to_deny_set and child_path in deny_dir_reals:
-                                continue
-                            dst = entry.stat(follow_symlinks=False)
-                            if dst.st_dev not in target_devs:
-                                continue
-                            dkey = (dst.st_dev, dst.st_ino)
-                            if dkey not in visited_dirs:
-                                visited_dirs.add(dkey)
-                                stack.append((child_path, dst))
-                        elif entry.inode() in target_inos:
-                            fst = entry.stat(follow_symlinks=False)
-                            fkey = (fst.st_dev, fst.st_ino)
-                            if fkey in target_keys and stat.S_ISREG(fst.st_mode):
-                                record_denied_link(fkey, cur_st, cur_dir, entry.name, add_to_deny_set)
-                                if not missing_inodes():
-                                    return
-                    except OSError:
-                        continue
+            finally:
+                os.close(cur_fd)
 
     def compute_ancestors(paths):
         anc = set()
@@ -302,8 +333,10 @@ def main(argv):
             parent = os.path.dirname(path)
             try:
                 parent_real = "/" if parent == "/" else norm_abs(os.path.realpath(parent))
-                parent_stat = os.stat(parent_real)
+                parent_stat = os.lstat(parent_real)
             except OSError:
+                continue
+            if not stat.S_ISDIR(parent_stat.st_mode):
                 continue
             name = os.path.basename(path)
             canon_path = "/" + name if parent_real == "/" else parent_real + "/" + name
@@ -325,9 +358,10 @@ def main(argv):
         denied_inodes = set(pinned_denied_fds.keys())
 
         # When any denied owner file has hardlinks (st_nlink > 1), first account for links
-        # already inside denied directories, then perform a strictly bounded scan of local
-        # workspace / owner-adjacent directories to discover and exclude sibling hardlinks.
-        # Any hardlink that remains unaccounted before RESTRICT_SELF fails closed (exit 126).
+        # inside denied directories (also adding them to deny_set and tracking subdir inodes),
+        # then perform a strictly bounded scan of local workspace / owner-adjacent directories
+        # to discover and exclude sibling hardlinks. Any hardlink that remains unaccounted or
+        # covered by a granted directory rule before RESTRICT_SELF fails closed (exit 126).
         missing = missing_inodes()
         if missing:
             deadline = time.monotonic() + SCAN_MAX_SECONDS
@@ -335,7 +369,16 @@ def main(argv):
                 missing = missing_inodes()
                 if not missing:
                     break
-                scan_tree_for_links(ddir, missing, False, SCAN_MAX_ENTRIES, deadline, recursive=True)
+                scan_tree_for_links(
+                    ddir,
+                    missing,
+                    True,
+                    SCAN_MAX_ENTRIES,
+                    deadline,
+                    recursive=True,
+                    skip_deny_dirs=False,
+                    mark_denied_subdirs=True,
+                )
 
         missing = missing_inodes()
         if missing:
@@ -362,7 +405,15 @@ def main(argv):
                 missing = missing_inodes()
                 if not missing:
                     break
-                scan_tree_for_links(root_dir, missing, True, SCAN_MAX_ENTRIES, deadline, recursive=True)
+                scan_tree_for_links(
+                    root_dir,
+                    missing,
+                    True,
+                    SCAN_MAX_ENTRIES,
+                    deadline,
+                    recursive=True,
+                    skip_deny_dirs=True,
+                )
 
             missing = missing_inodes()
             if missing:
@@ -370,16 +421,27 @@ def main(argv):
                     missing = missing_inodes()
                     if not missing:
                         break
-                    scan_tree_for_links(anc_dir, missing, True, SCAN_MAX_ENTRIES, deadline, recursive=False)
+                    scan_tree_for_links(
+                        anc_dir,
+                        missing,
+                        True,
+                        SCAN_MAX_ENTRIES,
+                        deadline,
+                        recursive=False,
+                        skip_deny_dirs=True,
+                    )
 
         ancestors = compute_ancestors(deny_set)
 
         file_access = (EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV) & fs
         dir_access = fs & ~(MAKE_CHAR | MAKE_BLOCK)
+        granted_dirs = set()
+        granted_dir_inodes = set()
+        granted_file_inodes = set()
 
-        def grant_entry(path):
+        def grant_entry(parent_fd, entry_name, full_path):
             try:
-                fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                fd = os.open(entry_name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
             except OSError:
                 return
             try:
@@ -387,28 +449,50 @@ def main(argv):
                 mode = st.st_mode
                 if stat.S_ISLNK(mode):
                     return
+                key = (st.st_dev, st.st_ino)
                 if stat.S_ISDIR(mode):
+                    if key in deny_dir_inodes or key in denied_link_parent_inodes:
+                        return
                     add_rule(fd, dir_access)
+                    granted_dirs.add(full_path)
+                    granted_dir_inodes.add(key)
                 else:
-                    if (st.st_dev, st.st_ino) in denied_inodes:
+                    if key in denied_inodes:
                         return
                     add_rule(fd, file_access)
+                    granted_file_inodes.add(key)
             finally:
                 os.close(fd)
 
-        def split_dir(dir_path):
+        def split_dir(dir_path, parent_fd=None, entry_name=None):
             try:
-                entries = list(os.scandir(dir_path))
+                if parent_fd is None:
+                    dir_fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                else:
+                    dir_fd = os.open(entry_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
             except OSError:
                 return
-            for entry in entries:
-                full = "/" + entry.name if dir_path == "/" else dir_path + "/" + entry.name
-                if full in deny_set:
-                    continue
-                if full in ancestors:
-                    split_dir(full)
-                else:
-                    grant_entry(full)
+            try:
+                dir_st = os.fstat(dir_fd)
+                if (dir_st.st_dev, dir_st.st_ino) in deny_dir_inodes:
+                    return
+                with os.scandir(dir_fd) as it:
+                    entries = list(it)
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                    except OSError:
+                        continue
+                    full = "/" + entry.name if dir_path == "/" else dir_path + "/" + entry.name
+                    if full in deny_set:
+                        continue
+                    if full in ancestors:
+                        split_dir(full, dir_fd, entry.name)
+                    else:
+                        grant_entry(dir_fd, entry.name, full)
+            finally:
+                os.close(dir_fd)
 
         split_dir("/")
 
@@ -418,6 +502,7 @@ def main(argv):
                 os.path.basename(path) == "owner.token"
                 or os.path.basename(real) == "owner.token"
                 or real in deny_file_set
+                or real in deny_set
             ):
                 raise ValueError("allow-ro must not alias owner.token")
             try:
@@ -434,18 +519,46 @@ def main(argv):
             finally:
                 os.close(fd)
 
-        # Mandatory fail-closed gate: every live hardlink of every denied owner inode must
-        # reside inside deny_set or a denied directory; otherwise refuse to launch the child.
+        # Mandatory fail-closed gate: no denied owner inode or credential directory may be
+        # granted, and every live hardlink of every denied owner inode must remain strictly
+        # uncovered by any granted ancestor directory rule; otherwise refuse to launch.
+        if not granted_file_inodes.isdisjoint(denied_inodes):
+            raise ValueError("denied owner inode was unexpectedly granted")
+        if not granted_dir_inodes.isdisjoint(deny_dir_inodes):
+            raise ValueError("denied credential directory inode was unexpectedly granted")
+
+        def path_is_uncovered(link_path):
+            cur = os.path.dirname(link_path)
+            while True:
+                if cur in granted_dirs:
+                    return False
+                try:
+                    ast = os.lstat(cur)
+                except OSError:
+                    return False
+                if stat.S_ISLNK(ast.st_mode):
+                    return False
+                if (ast.st_dev, ast.st_ino) in granted_dir_inodes:
+                    return False
+                nxt = os.path.dirname(cur)
+                if nxt == cur:
+                    break
+                cur = nxt
+            return True
+
         for key, fd in pinned_denied_fds.items():
             fresh_st = os.fstat(fd)
             verified = 0
             for link_path in found_link_paths[key].values():
                 try:
                     lst = os.lstat(link_path)
-                    if (lst.st_dev, lst.st_ino) == key and stat.S_ISREG(lst.st_mode):
-                        verified += 1
                 except OSError:
-                    pass
+                    continue
+                if (lst.st_dev, lst.st_ino) != key or not stat.S_ISREG(lst.st_mode):
+                    continue
+                if not path_is_uncovered(link_path):
+                    raise ValueError("denied owner hardlink has a granted ancestor directory")
+                verified += 1
             if verified < fresh_st.st_nlink:
                 raise ValueError("owner credential has unaccounted hardlinks outside denied paths")
     finally:

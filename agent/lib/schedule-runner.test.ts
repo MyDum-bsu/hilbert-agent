@@ -1577,6 +1577,7 @@ void test("schedule-runner keeps wake child confined with Landlock when release 
     "remove-dotenv",
     "replace-dotenv-with-aliased-public",
     "remove-dotenv-cred-dir",
+    "remove-dotenv-and-symlink",
   ] as const) {
     const root = scaffold();
     const secretDir = tempDir("iva-dotenv-vanish-secret-");
@@ -1591,12 +1592,19 @@ void test("schedule-runner keeps wake child confined with Landlock when release 
     );
     await writeFile(ownerTokenPath, `${ownerToken}\n`, { mode: 0o600 });
 
+    const symOwnerPath = join(root, "sym-owner.token");
+    if (mode === "remove-dotenv-and-symlink") {
+      symlinkSync(ownerTokenPath, symOwnerPath);
+    }
+
     const dotEnvPath = join(root, ".env");
     await writeFile(
       dotEnvPath,
       mode === "remove-dotenv-cred-dir"
         ? `CREDENTIALS_DIRECTORY=${secretDir}\n`
-        : `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}\n`,
+        : mode === "remove-dotenv-and-symlink"
+          ? `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${symOwnerPath}\n`
+          : `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}\n`,
       "utf8",
     );
 
@@ -1605,7 +1613,9 @@ void test("schedule-runner keeps wake child confined with Landlock when release 
     const mutateDotEnvLine =
       mode === "replace-dotenv-with-aliased-public"
         ? `writeFileSync(${JSON.stringify(dotEnvPath)}, ${JSON.stringify(`SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}\nSAFE_AFTER_REPLACE=1\n`)}, "utf8");`
-        : `rmSync(${JSON.stringify(dotEnvPath)}, { force: true });`;
+        : mode === "remove-dotenv-and-symlink"
+          ? `rmSync(${JSON.stringify(dotEnvPath)}, { force: true }); rmSync(${JSON.stringify(symOwnerPath)}, { force: true });`
+          : `rmSync(${JSON.stringify(dotEnvPath)}, { force: true });`;
 
     await writeFile(
       join(root, "probe-and-mutate.ts"),

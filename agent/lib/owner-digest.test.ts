@@ -5,11 +5,13 @@
 import assert from "node:assert/strict";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -434,12 +436,15 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
     JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
     { mode: 0o600 },
   );
-  const tokenFile = join(root, "proxy.token");
-  writeFileSync(tokenFile, "owner-proxy-token\n", { mode: 0o600 });
-  const seen: string[] = [];
-  const fetchImpl = ((input: string | URL | Request) => {
+  const publicTokenFile = join(root, "public.token");
+  const ownerTokenFile = join(root, "owner.token");
+  writeFileSync(publicTokenFile, "public-proxy-token\n", { mode: 0o600 });
+  writeFileSync(ownerTokenFile, "owner-proxy-token\n", { mode: 0o600 });
+  const seen: Array<{ readonly url: string; readonly auth: string | null }> = [];
+  const fetchImpl = ((input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    seen.push(url);
+    const auth = new Headers(init?.headers).get("authorization");
+    seen.push({ url, auth });
     if (url.endsWith("/radar/vacancies")) {
       return Promise.resolve(Response.json({
         ok: true,
@@ -457,13 +462,16 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
     dataDir,
     env: envFor(brainDir, {
       SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
-      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
     }),
     secondBrainDir: brainDir,
     now: NOW,
     fetchImpl,
   });
-  assert.ok(seen.some((url) => url.endsWith("/radar/vacancies")), "the vacancies radar endpoint must be read");
+  const vacancyCall = seen.find((entry) => entry.url.endsWith("/radar/vacancies"));
+  assert.ok(vacancyCall, "the vacancies radar endpoint must be read");
+  assert.equal(vacancyCall.auth, "Bearer owner-proxy-token");
   assert.match(result.html, /Beta Vision/u);
   assert.match(result.html, /Research Engineer/u);
   assert.match(result.html, /Rust/u);
@@ -477,16 +485,19 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
     JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
     { mode: 0o600 },
   );
-  const tokenFile = join(root, "proxy.token");
-  writeFileSync(tokenFile, "owner-proxy-token\n", { mode: 0o600 });
-  const paths: string[] = [];
+  const publicTokenFile = join(root, "public.token");
+  const ownerTokenFile = join(root, "owner.token");
+  writeFileSync(publicTokenFile, "public-proxy-token\n", { mode: 0o600 });
+  writeFileSync(ownerTokenFile, "owner-proxy-token\n", { mode: 0o600 });
+  const calls: Array<{ readonly path: string; readonly auth: string | null }> = [];
   const realFetch = globalThis.fetch;
   t.after(() => {
     globalThis.fetch = realFetch;
   });
-  globalThis.fetch = ((input: string | URL | Request) => {
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    paths.push(url.pathname);
+    const auth = new Headers(init?.headers).get("authorization");
+    calls.push({ path: url.pathname, auth });
     const content =
       url.pathname === "/radar/repos"
         ? "Link: https://t.me/ai_tools/300\nSummary: proxy eval post\nHot comment: pin fixtures.\nAdopt: run one eval."
@@ -502,11 +513,13 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
     dataDir,
     env: envFor(brainDir, {
       SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
-      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
     }),
     secondBrainDir: brainDir,
     now: NOW,
   });
+  const paths = calls.map((entry) => entry.path);
   for (const path of [
     "/radar/repos",
     "/radar/projects",
@@ -515,8 +528,129 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
     "/radar/vacancies",
     "/query",
   ]) assert.ok(paths.includes(path), `${path} must be queried in a scheduled run`);
+  for (const call of calls.filter((entry) => entry.path.startsWith("/radar/")))
+    assert.equal(call.auth, "Bearer owner-proxy-token", `${call.path} must use owner token`);
+  for (const call of calls.filter((entry) => entry.path === "/query"))
+    assert.equal(call.auth, "Bearer public-proxy-token", "/query must use public token");
   assert.match(result.html, /proxy eval post/u);
   assert.match(result.html, /Beta Vision/u);
+});
+
+test("when OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE is unset, missing, invalid, or aliases public.token, /radar/* is skipped and only /query uses public.token", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  writeFileSync(
+    join(dataDir, "digest-vacancy-snapshot.json"),
+    JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
+    { mode: 0o600 },
+  );
+  const publicToken = "b".repeat(64);
+  const publicTokenFile = join(root, "public.token");
+  writeFileSync(publicTokenFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const invalidSpaceFile = join(root, "invalid-space.token");
+  writeFileSync(invalidSpaceFile, "bad token with spaces\n", { mode: 0o600 });
+  const emptyFile = join(root, "empty.token");
+  writeFileSync(emptyFile, "   \n", { mode: 0o600 });
+  const multilineFile = join(root, "multiline.token");
+  writeFileSync(multilineFile, `${"a".repeat(64)}\nextra\n`, { mode: 0o600 });
+  const sameContentFile = join(root, "same-content.token");
+  writeFileSync(sameContentFile, `${publicToken}\n`, { mode: 0o600 });
+  const symlinkAliasFile = join(root, "symlink-alias.token");
+  symlinkSync(publicTokenFile, symlinkAliasFile);
+  const hardlinkAliasFile = join(root, "hardlink-alias.token");
+  linkSync(publicTokenFile, hardlinkAliasFile);
+
+  const cases: readonly [string, string | undefined, Record<string, string>?][] = [
+    ["unset", undefined],
+    ["empty string", ""],
+    ["missing file", join(root, "does-not-exist.token")],
+    ["directory", root],
+    ["whitespace in token", invalidSpaceFile],
+    ["empty file", emptyFile],
+    ["multiline file", multilineFile],
+    ["identical token content to public.token", sameContentFile],
+    ["symlink to public.token", symlinkAliasFile],
+    ["hardlink to public.token", hardlinkAliasFile],
+    [
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE alone without OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+      undefined,
+      { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: join(root, "unused-proxy-owner.token") },
+    ],
+  ];
+
+  for (const [label, ownerTokenPath, extraEnv] of cases) {
+    const calls: Array<{ readonly path: string; readonly auth: string | null }> = [];
+    const fetchImpl = ((input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      const auth = new Headers(init?.headers).get("authorization");
+      calls.push({ path: url.pathname, auth });
+      if (url.pathname.startsWith("/radar/")) {
+        return Promise.resolve(
+          Response.json({ ok: false, error: "owner_only_endpoint" }, { status: 403 }),
+        );
+      }
+      if (url.pathname === "/query") {
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            data: {
+              hits: [
+                {
+                  url: "https://t.me/ai_tools/501",
+                  title: "Fallback query post",
+                  snippet: "Delivered cleanly over /query with public token.",
+                },
+                {
+                  url: "https://events.example/minsk-fallback",
+                  title: "Minsk offline AI meetup",
+                  date: "2026-10-29",
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+    }) as typeof fetch;
+
+    const env = envFor(brainDir, {
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      ...(extraEnv ?? {}),
+      ...(ownerTokenPath === undefined
+        ? {}
+        : { OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenPath }),
+    });
+    const result = await mod.assembleOwnerMorningDigest({
+      dataDir,
+      env,
+      secondBrainDir: brainDir,
+      now: NOW,
+      fetchImpl,
+    });
+
+    const radarCalls = calls.filter((entry) => entry.path.startsWith("/radar/"));
+    assert.deepEqual(
+      radarCalls,
+      [],
+      `${label}: must never send any request to /radar/* without a distinct valid owner token`,
+    );
+    const queryCalls = calls.filter((entry) => entry.path === "/query");
+    assert.ok(queryCalls.length >= 1, `${label}: must still fall back to /query`);
+    for (const call of queryCalls) {
+      assert.equal(
+        call.auth,
+        `Bearer ${publicToken}`,
+        `${label}: /query must authenticate with public.token`,
+      );
+    }
+    assert.equal(result.send, true, `${label}: fallback /query content must produce a digest`);
+    assert.match(result.html, /Fallback query post/u);
+    assert.match(result.html, /Minsk offline AI meetup/u);
+  }
 });
 
 test("event query links remain valid Telegram HTML through the Markdown wire conversion", async (t) => {

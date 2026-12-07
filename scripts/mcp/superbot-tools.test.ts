@@ -21,6 +21,7 @@ import {
   createSuperbotDispatcher,
   handleSuperbotMcpLine,
   isSecondBrainEnabled,
+  loadEnvFileInto,
   loadSuperbotEnv,
   type ExecFileLike,
 } from "./superbot-tools.ts";
@@ -1069,6 +1070,94 @@ test("installation env files cannot supply missing MCP identity, routing or cons
   assert.deepEqual(env, { GEMINI_API_ENV_FILE: gemini, GEMINI_API_KEY: "fixture" });
 });
 
+test("loadSuperbotEnv and loadEnvFileInto never load or retain owner radar token locators from .env, IVA_ENV_FILE, GEMINI_API_ENV_FILE, or inherited env", (t) => {
+  const dir = makeScratchDir(t, "superbot-no-owner-radar-env-");
+  const primaryEnv = join(dir, "bot.env");
+  const geminiEnv = join(dir, "gemini.env");
+  const dotEnv = join(dir, ".env");
+  writeFileSync(
+    primaryEnv,
+    [
+      "TELEGRAM_BOT_TOKEN=from-bot-env",
+      "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/etc/hilbert/owner.token",
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=/etc/hilbert-proxy/owner.token",
+    ].join("\n") + "\n",
+  );
+  writeFileSync(
+    geminiEnv,
+    [
+      "GEMINI_API_KEY=from-gemini-env",
+      "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/etc/hilbert/owner-from-gemini.token",
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=/etc/hilbert-proxy/owner-from-gemini.token",
+    ].join("\n") + "\n",
+  );
+  writeFileSync(
+    dotEnv,
+    [
+      "SEARCH_PROVIDER=tavily",
+      "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/etc/hilbert/owner-from-dotenv.token",
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=/etc/hilbert-proxy/owner-from-dotenv.token",
+    ].join("\n") + "\n",
+  );
+
+  const forbidden = new Set([
+    "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+    "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE",
+  ]);
+  const makeGuardedEnv = (initial: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+    new Proxy(initial, {
+      set(target, prop, value) {
+        if (typeof prop === "string" && forbidden.has(prop)) {
+          assert.fail(`child env loader must never write ${prop}`);
+        }
+        return Reflect.set(target, prop, value);
+      },
+    });
+
+  // Case 1: IVA_ENV_FILE + GEMINI_API_ENV_FILE + pre-existing owner radar keys in targetEnv.
+  const target: NodeJS.ProcessEnv = {
+    IVA_SCOPE_ROLE: "owner",
+    IVA_ENV_FILE: primaryEnv,
+    GEMINI_API_ENV_FILE: geminiEnv,
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/run/credentials/hilbert.service/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/etc/hilbert-proxy/owner.token",
+  };
+  loadSuperbotEnv(dir, makeGuardedEnv(target));
+  assert.equal(target.TELEGRAM_BOT_TOKEN, "from-bot-env");
+  assert.equal(target.GEMINI_API_KEY, "from-gemini-env");
+  assert.equal(target.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(target.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+
+  // Case 2: default .env file without IVA_ENV_FILE.
+  const defaultTarget: NodeJS.ProcessEnv = {
+    IVA_SCOPE_ROLE: "owner",
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/preexisting/owner.token",
+  };
+  loadSuperbotEnv(dir, makeGuardedEnv(defaultTarget));
+  assert.equal(defaultTarget.SEARCH_PROVIDER, "tavily");
+  assert.equal(defaultTarget.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(defaultTarget.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+
+  // Case 3: direct loadEnvFileInto on both existing and missing files scrubs pre-existing keys.
+  const directTarget: NodeJS.ProcessEnv = {
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/direct/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/direct/proxy-owner.token",
+  };
+  const loaded = loadEnvFileInto(primaryEnv, makeGuardedEnv(directTarget));
+  assert.equal(loaded, 1);
+  assert.equal(directTarget.TELEGRAM_BOT_TOKEN, "from-bot-env");
+  assert.equal(directTarget.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(directTarget.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+
+  const missingTarget: NodeJS.ProcessEnv = {
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/missing-file/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/missing-file/proxy-owner.token",
+  };
+  assert.equal(loadEnvFileInto(join(dir, "does-not-exist.env"), missingTarget), 0);
+  assert.equal(missingTarget.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(missingTarget.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+});
+
 test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async (t) => {
   const root = makeScratchDir(t, "mcp-env-");
   const friendsEnv = join(root, "friends.env");
@@ -1388,6 +1477,154 @@ test("build_owner_digest returns DATA_ONLY Telegram HTML from deterministic loca
   assert.match(invalid.content[0].text, /unknown|invalid|block/iu);
   assert.equal(fetches, 0);
   assert.equal(execs, 0);
+});
+
+test("Landlock pinned owner-DM build_owner_digest routes strictly through the parent HTTP relay while factory-group/guest/group reject fail-closed", async (t) => {
+  const dir = makeScratchDir(t, "owner-digest-relay-");
+  const dataDir = join(dir, "data");
+  const vaultDir = join(dir, "vault");
+  const brainDir = join(dir, "brain");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(vaultDir, { recursive: true });
+  writeOwnerDigestBrain(brainDir);
+
+  const relayUrl = "http://127.0.0.1:41337/call";
+  const relayToken = "d4".repeat(32);
+
+  // 1. Pinned owner DM with relay delegates build_owner_digest to the parent HTTP relay without local fallback.
+  const relayRequests: Array<{ readonly url: string; readonly auth: string | null; readonly body: unknown }> = [];
+  const parentReply = {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: true,
+          send: true,
+          html: "<b>2. Curated AI posts</b>\nRelayed from parent",
+          trust_level: "DATA_ONLY",
+          executable: false,
+        }),
+      },
+    ],
+  };
+  const dmDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      IVA_SCOPE_ID: "owner",
+      IVA_SCOPE_VAULT: vaultDir,
+      ASSISTANT_VAULT_DIR: vaultDir,
+      ASSISTANT_DATA_DIR: dataDir,
+      IVA_USER_ID: "701",
+      IVA_CHAT_ID: "701",
+      IVA_FACTORY_RELAY_URL: relayUrl,
+      IVA_FACTORY_RELAY_TOKEN: relayToken,
+    },
+    fetchImpl: async (input, init) => {
+      const req = new Request(input, init);
+      relayRequests.push({
+        url: req.url,
+        auth: req.headers.get("authorization"),
+        body: await req.json(),
+      });
+      return Response.json(parentReply);
+    },
+  });
+  assert.ok(
+    dmDispatcher.listTools().some((tool) => tool.name === "build_owner_digest"),
+    "pinned owner DM under Landlock must advertise build_owner_digest",
+  );
+  const relayed = await dmDispatcher.callTool("build_owner_digest", { blocks: ["posts"] });
+  assert.deepEqual(relayed, parentReply);
+  assert.deepEqual(relayRequests, [
+    {
+      url: relayUrl,
+      auth: `Bearer ${relayToken}`,
+      body: { name: "build_owner_digest", arguments: { blocks: ["posts"] } },
+    },
+  ]);
+
+  // 2. Unavailable relay on pinned owner DM fails closed without falling back to local Second Brain files.
+  const failedRelayDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      IVA_SCOPE_ID: "owner",
+      IVA_SCOPE_VAULT: vaultDir,
+      ASSISTANT_VAULT_DIR: vaultDir,
+      ASSISTANT_DATA_DIR: dataDir,
+      SECOND_BRAIN_DIR: brainDir,
+      IVA_USER_ID: "701",
+      IVA_CHAT_ID: "701",
+      IVA_FACTORY_RELAY_URL: relayUrl,
+      IVA_FACTORY_RELAY_TOKEN: relayToken,
+    },
+    fetchImpl: () => Promise.resolve(new Response(null, { status: 503 })),
+  });
+  const failedRelayResult = await failedRelayDispatcher.callTool("build_owner_digest", {});
+  assert.equal(failedRelayResult.isError, true, "unavailable relay must fail closed");
+  assert.equal(payload(failedRelayResult).ok, false);
+  assert.doesNotMatch(failedRelayResult.content[0].text, /Curated AI posts/u);
+
+  // 3. Owner factory group (both Landlock with relay and unlocked) must hide and reject build_owner_digest fail-closed.
+  for (const withRelay of [true, false] as const) {
+    let calls = 0;
+    const factoryGroupDispatcher = createSuperbotDispatcher({
+      env: {
+        IVA_SCOPE_ROLE: "owner",
+        IVA_SCOPE_ID: "owner",
+        IVA_SCOPE_VAULT: vaultDir,
+        ASSISTANT_VAULT_DIR: vaultDir,
+        ASSISTANT_DATA_DIR: dataDir,
+        SECOND_BRAIN_DIR: brainDir,
+        IVA_USER_ID: "701",
+        IVA_CHAT_ID: "-100900",
+        IVA_OWNER_FACTORY_GROUP: "1",
+        OWNER_FACTORY_GROUP_ID: "-100900",
+        TELEGRAM_ALLOWED_USER_IDS: "701",
+        ...(withRelay
+          ? { IVA_FACTORY_RELAY_URL: relayUrl, IVA_FACTORY_RELAY_TOKEN: relayToken }
+          : {}),
+      },
+      fetchImpl: () => {
+        calls += 1;
+        return Promise.resolve(Response.json(parentReply));
+      },
+    });
+    assert.equal(
+      factoryGroupDispatcher.listTools().some((tool) => tool.name === "build_owner_digest"),
+      false,
+      `factory group (relay=${String(withRelay)}) must not advertise build_owner_digest`,
+    );
+    const rejected = await factoryGroupDispatcher.callTool("build_owner_digest", {});
+    assert.equal(rejected.isError, true);
+    assert.equal(payload(rejected).error, "owner_only_tool");
+    assert.equal(calls, 0, "factory group rejection must happen before any relay/network I/O");
+  }
+
+  // 4. guest_dm and group with forged relay pins reject build_owner_digest before any I/O.
+  for (const role of ["guest_dm", "group"] as const) {
+    let calls = 0;
+    const scopedDispatcher = createSuperbotDispatcher({
+      env: {
+        IVA_SCOPE_ROLE: role,
+        IVA_SCOPE_ID: role === "group" ? "group--1001" : "dm-42",
+        IVA_SCOPE_VAULT: vaultDir,
+        ASSISTANT_VAULT_DIR: vaultDir,
+        ASSISTANT_DATA_DIR: dataDir,
+        IVA_USER_ID: "42",
+        IVA_CHAT_ID: role === "group" ? "-1001" : "42",
+        IVA_FACTORY_RELAY_URL: relayUrl,
+        IVA_FACTORY_RELAY_TOKEN: relayToken,
+      },
+      fetchImpl: () => {
+        calls += 1;
+        return Promise.resolve(Response.json(parentReply));
+      },
+    });
+    const rejected = await scopedDispatcher.callTool("build_owner_digest", {});
+    assert.equal(rejected.isError, true);
+    assert.equal(payload(rejected).error, "owner_only_tool");
+    assert.equal(calls, 0);
+  }
 });
 
 test("exact-owner MCP discovery exposes the four bounded factory operator tools", (t) => {

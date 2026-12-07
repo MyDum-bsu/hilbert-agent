@@ -1026,3 +1026,93 @@ void test("factOnSuccess after-failure: a success is written only to close a fai
   >;
   assert.ok(typeof status.proactive?.lastSuccessAt === "number");
 });
+
+void test("schedule-runner scrubs owner radar token env vars before spawning scheduled and wake children", async () => {
+  const root = scaffold();
+  const jobEnvOut = join(root, "job-env.json");
+  const wakeEnvOut = join(root, "wake-env.json");
+  await mkdir(join(root, "data"), { recursive: true });
+  await mkdir(join(root, "scripts", "jobs"), { recursive: true });
+  await writeFile(
+    join(root, "check-env.ts"),
+    [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(jobEnvOut)}, JSON.stringify({`,
+      "  owner: process.env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? null,",
+      "  proxyOwner: process.env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE ?? null,",
+      "  publicToken: process.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? null,",
+      "}));",
+      "process.exit(0);",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(root, "scripts", "jobs", "wake.ts"),
+    [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(wakeEnvOut)}, JSON.stringify({`,
+      "  owner: process.env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? null,",
+      "  proxyOwner: process.env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE ?? null,",
+      "  publicToken: process.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? null,",
+      "}));",
+      "process.exit(0);",
+    ].join("\n"),
+  );
+
+  let seenSpawnOpts: SpawnOptions | null = null;
+  const factsPath = join(root, "data", "jobs.json");
+  const result = await runScheduledJob({
+    name: "owner-env-scrub",
+    argv: ["check-env.ts"],
+    root,
+    nodeBin: process.execPath,
+    factsPath,
+    wake: true,
+    env: {
+      ...process.env,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: "/run/credentials/hilbert.service/public.token",
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/run/credentials/hilbert.service/owner.token",
+      SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/etc/hilbert-proxy/owner.token",
+    },
+    log: () => {},
+    spawnImpl: (cmd, args, opts) => {
+      seenSpawnOpts = opts;
+      return realSpawn(cmd, args, opts);
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(seenSpawnOpts!.env?.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(seenSpawnOpts!.env?.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+  assert.equal(
+    seenSpawnOpts!.env?.SECOND_BRAIN_PROXY_TOKEN_FILE,
+    "/run/credentials/hilbert.service/public.token",
+  );
+
+  const jobObserved = JSON.parse(await readFile(jobEnvOut, "utf8")) as {
+    owner: string | null;
+    proxyOwner: string | null;
+    publicToken: string | null;
+  };
+  assert.deepEqual(jobObserved, {
+    owner: null,
+    proxyOwner: null,
+    publicToken: "/run/credentials/hilbert.service/public.token",
+  });
+
+  // Wait briefly for the detached wake child to write its env snapshot.
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(wakeEnvOut) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(existsSync(wakeEnvOut), true, "wake child should have written its env snapshot");
+  const wakeObserved = JSON.parse(await readFile(wakeEnvOut, "utf8")) as {
+    owner: string | null;
+    proxyOwner: string | null;
+    publicToken: string | null;
+  };
+  assert.deepEqual(wakeObserved, {
+    owner: null,
+    proxyOwner: null,
+    publicToken: "/run/credentials/hilbert.service/public.token",
+  });
+});

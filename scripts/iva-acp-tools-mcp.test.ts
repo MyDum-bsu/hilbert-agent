@@ -340,7 +340,7 @@ test("stdio server replays full agy acp handshake and runs memory_search, write_
   }
 });
 
-test("handleMcpLine handles edge cases: falsy id=0, parse errors, invalid params, unknown tools", async () => {
+test("handleMcpLine handles edge cases: falsy id=0, parse errors, invalid params, unknown tools", async (t) => {
   const stubDispatcher: IvaToolsDispatcher = {
     listTools() {
       return Promise.resolve([
@@ -390,6 +390,23 @@ test("handleMcpLine handles edge cases: falsy id=0, parse errors, invalid params
   assert.equal(badParamsRes.error.code, -32602);
 
   // Real dispatcher returns isError: true for unknown tool and invalid schema args.
+  const ownerEnv = {
+    IVA_SCOPE_ROLE: "owner",
+    IVA_SCOPE_ID: "owner",
+    IVA_SCOPE_VAULT: "/tmp/iva-edge-vault",
+    IVA_USER_ID: "701",
+    IVA_CHAT_ID: "701",
+  } as const;
+  const savedEnv = Object.fromEntries(
+    Object.keys(ownerEnv).map((key) => [key, process.env[key]]),
+  );
+  Object.assign(process.env, ownerEnv);
+  t.after(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
   const realDispatcher = createIvaToolsDispatcher();
   const unknownTool = await realDispatcher.callTool("nonexistent_tool", {});
   assert.equal(unknownTool.isError, true);
@@ -427,6 +444,80 @@ test("loadIvaDotEnv populates unset keys from .env without overriding explicit e
   assert.equal(env.ASSISTANT_VAULT_DIR, "/explicit/override/vault");
 });
 
+test("loadIvaDotEnv never loads or retains owner radar token locators from .env, IVA_ENV_FILE, or inherited env", (t) => {
+  const root = makeTempWorkspace("iva-acp-dotenv-no-owner-radar-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  writeFileSync(
+    join(root, ".env"),
+    [
+      "TELEGRAM_BOT_TOKEN=secret-from-dotenv",
+      "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/etc/hilbert/owner.token",
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=/etc/hilbert-proxy/owner.token",
+      "SEARCH_PROVIDER=brave",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const customEnvFile = join(root, "custom.env");
+  writeFileSync(
+    customEnvFile,
+    [
+      "SEARCH_PROVIDER=tavily",
+      "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/etc/hilbert/custom-owner.token",
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=/etc/hilbert-proxy/custom-owner.token",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  const forbidden = new Set([
+    "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+    "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE",
+  ]);
+  const makeGuarded = (initial: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+    new Proxy(initial, {
+      set(target, prop, value) {
+        if (typeof prop === "string" && forbidden.has(prop)) {
+          assert.fail(`loadIvaDotEnv must never write ${prop}`);
+        }
+        return Reflect.set(target, prop, value);
+      },
+    });
+
+  // Case 1: default .env + pre-existing owner radar keys in targetEnv.
+  const env: NodeJS.ProcessEnv = {
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/run/credentials/hilbert.service/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/etc/hilbert-proxy/owner.token",
+  };
+  const loaded = loadIvaDotEnv(root, makeGuarded(env));
+  assert.equal(loaded, 2);
+  assert.equal(env.TELEGRAM_BOT_TOKEN, "secret-from-dotenv");
+  assert.equal(env.SEARCH_PROVIDER, "brave");
+  assert.equal(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+
+  // Case 2: explicit IVA_ENV_FILE + pre-existing owner radar keys.
+  const customEnv: NodeJS.ProcessEnv = {
+    IVA_ENV_FILE: customEnvFile,
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/preexisting/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/preexisting/proxy-owner.token",
+  };
+  const customLoaded = loadIvaDotEnv(root, makeGuarded(customEnv));
+  assert.equal(customLoaded, 1);
+  assert.equal(customEnv.SEARCH_PROVIDER, "tavily");
+  assert.equal(customEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(customEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+
+  // Case 3: missing .env still scrubs pre-existing owner radar keys.
+  const missingEnv: NodeJS.ProcessEnv = {
+    IVA_ENV_FILE: join(root, "does-not-exist.env"),
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/preexisting/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/preexisting/proxy-owner.token",
+  };
+  assert.equal(loadIvaDotEnv(root, missingEnv), 0);
+  assert.equal(missingEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(missingEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+});
+
 test("buildAcpMcpServerSpecs includes iva-tools with zero tokens, includes trusted stdio plugins, and skips antigravity/untrusted/disabled", async (t) => {
   const root = makeTempWorkspace("iva-acp-specs-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -440,6 +531,7 @@ test("buildAcpMcpServerSpecs includes iva-tools with zero tokens, includes trust
   writeFileSync(
     join(root, ".env"),
     [
+      "TELEGRAM_ALLOWED_USER_IDS=123456",
       "TELEGRAM_BOT_TOKEN=999999:SUPER_SECRET_BOT_TOKEN",
       "TAVILY_API_KEY=tvly-super-secret",
       "OPENAI_API_KEY=sk-super-secret",
@@ -555,7 +647,12 @@ test("buildAcpMcpServerSpecs includes iva-tools with zero tokens, includes trust
     { name: "IVA_ROOT", value: root },
     { name: "ASSISTANT_DATA_DIR", value: dataDir },
     { name: "ASSISTANT_VAULT_DIR", value: vaultDir },
+    { name: "IVA_SCOPE_ROLE", value: "owner" },
+    { name: "IVA_SCOPE_ID", value: "owner" },
+    { name: "IVA_SCOPE_VAULT", value: vaultDir },
+    { name: "IVA_USER_ID", value: "123456" },
     { name: "IVA_CHAT_ID", value: "123456" },
+    { name: "IVA_REMINDER_REQUESTED", value: "0" },
   ]);
   const serializedSpecs = JSON.stringify(specs);
   assert.equal(serializedSpecs.includes("SUPER_SECRET_BOT_TOKEN"), false);
@@ -584,6 +681,7 @@ test("buildAcpMcpServerSpecs includes iva-tools with zero tokens, includes trust
     ivaRoot: root,
     dataDir,
     vaultDir,
+    chatId: "123456",
     scriptPath: join(root, "does-not-exist.ts"),
   });
   assert.deepEqual(
@@ -605,6 +703,7 @@ test("stdio server resolves relative ASSISTANT_VAULT_DIR and ASSISTANT_DATA_DIR 
   writeFileSync(
     join(root, ".env"),
     [
+      "TELEGRAM_ALLOWED_USER_IDS=777002",
       "ASSISTANT_VAULT_DIR=vault",
       "ASSISTANT_DATA_DIR=data",
       "ASSISTANT_TIMEZONE=UTC",
@@ -638,6 +737,7 @@ test("stdio server resolves relative ASSISTANT_VAULT_DIR and ASSISTANT_DATA_DIR 
       IVA_ROOT: root,
       ASSISTANT_VAULT_DIR: "vault",
       ASSISTANT_DATA_DIR: "data",
+      IVA_CHAT_ID: "777002",
     },
     stdio: ["pipe", "pipe", "pipe"],
   });

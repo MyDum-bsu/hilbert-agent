@@ -154,3 +154,125 @@ process.stdout.write(JSON.stringify(out));
     assert.equal(run.stdout, "");
   }
 });
+
+void test("schedule-landlock blocks pre-existing owner.token hardlinks inside recursively granted sibling directories", () => {
+  const work = tempDir("iva-sched-ll-sib-work-");
+  const creds = tempDir("iva-sched-ll-sib-creds-");
+  const ownerToken = "a".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerFile = join(creds, "owner.token");
+  const publicFile = join(creds, "public.token");
+  writeFileSync(ownerFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(publicFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const nestedDir = join(work, "nested", "dir");
+  mkdirSync(nestedDir, { recursive: true });
+  const benignSiblingFile = join(nestedDir, "benign.txt");
+  writeFileSync(benignSiblingFile, "benign-ok\n", { mode: 0o600 });
+  const hardInSiblingDir = join(nestedDir, "alias-hard.token");
+  linkSync(ownerFile, hardInSiblingDir);
+
+  const probe = spawnSync(
+    resolveTrustedPython3(),
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  const abi = Number(probe.stdout.trim());
+
+  const script = `
+import { readFileSync } from "node:fs";
+const out = {};
+for (const [k, path] of [
+  ["pubRead", ${JSON.stringify(publicFile)}],
+  ["benignRead", ${JSON.stringify(benignSiblingFile)}],
+  ["ownerRead", ${JSON.stringify(ownerFile)}],
+  ["hardSiblingRead", ${JSON.stringify(hardInSiblingDir)}],
+]) {
+  try { out[k] = readFileSync(path, "utf8").trim(); }
+  catch (err) { out[k] = err.code; }
+}
+process.stdout.write(JSON.stringify(out));
+`;
+  const wrapped = wrapScheduleCommandWithLandlock(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { CREDENTIALS_DIRECTORY: creds, SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+    { SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+  );
+  const run = spawnSync(wrapped.command, [...wrapped.args], {
+    cwd: work,
+    env: { PATH: process.env.PATH },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+
+  if (Number.isInteger(abi) && abi >= 1) {
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), {
+      pubRead: publicToken,
+      benignRead: "benign-ok",
+      ownerRead: "EACCES",
+      hardSiblingRead: "EACCES",
+    });
+  } else {
+    assert.equal(run.status, 126, run.stderr);
+    assert.equal(run.stdout, "");
+  }
+});
+
+void test("schedule-landlock blocks or fails closed when owner.token has a hardlink in an unrelated sibling directory outside cwd", () => {
+  const work = tempDir("iva-sched-ll-out-work-");
+  const creds = tempDir("iva-sched-ll-out-creds-");
+  const unrelatedSibling = tempDir("iva-sched-ll-outside-");
+  const outsideNested = join(unrelatedSibling, "deep");
+  mkdirSync(outsideNested, { recursive: true });
+
+  const ownerToken = "c".repeat(64);
+  const publicToken = "d".repeat(64);
+  const ownerFile = join(creds, "owner.token");
+  const publicFile = join(creds, "public.token");
+  writeFileSync(ownerFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(publicFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const hardOutside = join(outsideNested, "escaped-alias.token");
+  linkSync(ownerFile, hardOutside);
+
+  const script = `
+import { readFileSync } from "node:fs";
+try {
+  process.stdout.write(JSON.stringify({ ok: true, value: readFileSync(${JSON.stringify(hardOutside)}, "utf8").trim() }));
+} catch (err) {
+  process.stdout.write(JSON.stringify({ ok: false, code: err.code }));
+}
+`;
+  const wrapped = wrapScheduleCommandWithLandlock(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { CREDENTIALS_DIRECTORY: creds, SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+    { SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+  );
+  const run = spawnSync(wrapped.command, [...wrapped.args], {
+    cwd: work,
+    env: { PATH: process.env.PATH },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+
+  assert.equal(
+    run.stdout.includes(ownerToken),
+    false,
+    "confined child must never read owner bearer through an outside-cwd hardlink",
+  );
+  if (run.status === 0) {
+    assert.deepEqual(JSON.parse(run.stdout), { ok: false, code: "EACCES" });
+  } else {
+    assert.equal(run.status, 126, run.stderr);
+    assert.equal(run.stdout, "");
+  }
+});

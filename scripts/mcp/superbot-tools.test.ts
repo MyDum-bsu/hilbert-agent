@@ -17,6 +17,7 @@ import {
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import {
   SUPERBOT_SERVER_NAME,
@@ -1327,6 +1328,86 @@ test("unlocked owner child rejects aliased SECOND_BRAIN_PROXY_TOKEN_FILE from IV
   const validEnv: NodeJS.ProcessEnv = { IVA_SCOPE_ROLE: "owner", IVA_ENV_FILE: validEnvFile };
   loadSuperbotEnv(dir, validEnv);
   assert.equal(validEnv.SECOND_BRAIN_PROXY_TOKEN_FILE, publicTokenFile);
+});
+
+test("query_second_brain binds proxy bearer bytes to the exact validated fd under concurrent pathname swaps", async (t) => {
+  const dir = makeScratchDir(t, "superbot-token-race-");
+  const credsDir = join(dir, "creds");
+  const workDir = join(dir, "work");
+  mkdirSync(credsDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const ownerToken = "a".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerTokenFile = join(credsDir, "owner.token");
+  const benignTokenFile = join(workDir, "benign.token");
+  const racingPublicPath = join(workDir, "public-race.token");
+  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(benignTokenFile, `${publicToken}\n`, { mode: 0o600 });
+  symlinkSync(benignTokenFile, racingPublicPath);
+
+  const stopSignal = new Int32Array(new SharedArrayBuffer(4));
+  const worker = new Worker(
+    `
+      const { workerData } = require("node:worker_threads");
+      const { renameSync, rmSync, symlinkSync } = require("node:fs");
+      const { stopSignal, racingPath, benignPath, ownerPath, tmpPath } = workerData;
+      let flip = false;
+      while (Atomics.load(stopSignal, 0) === 0) {
+        flip = !flip;
+        try { rmSync(tmpPath, { force: true }); } catch {}
+        try {
+          symlinkSync(flip ? ownerPath : benignPath, tmpPath);
+          renameSync(tmpPath, racingPath);
+        } catch {}
+      }
+    `,
+    {
+      eval: true,
+      workerData: {
+        stopSignal,
+        racingPath: racingPublicPath,
+        benignPath: benignTokenFile,
+        ownerPath: ownerTokenFile,
+        tmpPath: join(workDir, "swap.tmp"),
+      },
+    },
+  );
+  t.after(async () => {
+    Atomics.store(stopSignal, 0, 1);
+    await worker.terminate();
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const leakedAuths: string[] = [];
+  const dispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "guest_dm",
+      IVA_SCOPE_ID: "dm-42",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: racingPublicPath,
+      CREDENTIALS_DIRECTORY: credsDir,
+    },
+    fetchImpl: (_input, init) => {
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      if (auth === `Bearer ${ownerToken}`) leakedAuths.push(auth);
+      return Promise.resolve(Response.json({ ok: true, data: "ok" }));
+    },
+  });
+
+  for (let i = 0; i < 200; i += 1) {
+    await dispatcher.callTool("query_second_brain", { query: "test" });
+  }
+
+  Atomics.store(stopSignal, 0, 1);
+  await worker.terminate();
+  assert.deepEqual(
+    leakedAuths,
+    [],
+    "query_second_brain must never send owner.token bytes when public pathname swaps between check and read",
+  );
 });
 
 test("resolveAntigravityMcpServers attaches superbot-tools with turn chat context and zero leaked secrets", async (t) => {

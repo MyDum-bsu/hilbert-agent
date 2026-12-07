@@ -5,7 +5,7 @@ import {
   spawnSync,
   type SpawnOptions,
 } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -1342,4 +1342,196 @@ void test("schedule-runner prevents .env reload of forbidden owner-token locator
   }
   assert.equal(existsSync(wakeOut), true, "wake child should have written its dotenv snapshot");
   assert.deepEqual(JSON.parse(await readFile(wakeOut, "utf8")), expected);
+});
+
+void test("schedule-runner confines scheduled and wake children with Landlock when a readable owner credential is declared only in release .env", async () => {
+  const root = scaffold();
+  const secretDir = tempDir("iva-dotenv-only-secret-");
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(join(root, "scripts", "jobs"), { recursive: true });
+
+  const ownerToken = "e".repeat(64);
+  const ownerTokenPath = join(secretDir, "dotenv-owner.token");
+  await writeFile(ownerTokenPath, `${ownerToken}\n`, { mode: 0o600 });
+
+  // Owner credential is declared ONLY in release .env; inherited env has no sandbox flag or credential locators.
+  await writeFile(
+    join(root, ".env"),
+    `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}\n`,
+    "utf8",
+  );
+
+  const abiProbe = spawnSync(
+    "python3",
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c, platform; assert platform.system()=='Linux'; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(abiProbe.status, 0, abiProbe.stderr);
+  const kernelAbi = Number(abiProbe.stdout.trim());
+  const landlockAvailable = Number.isInteger(kernelAbi) && kernelAbi >= 1;
+
+  const probeScript = (outPath: string): string =>
+    [
+      "import { readFileSync, writeFileSync } from 'node:fs';",
+      `const ownerPath = ${JSON.stringify(ownerTokenPath)};`,
+      "let ownerRead: { ok: true; value: string } | { ok: false; code: string };",
+      "try { ownerRead = { ok: true, value: readFileSync(ownerPath, 'utf8').trim() }; }",
+      "catch (err) { ownerRead = { ok: false, code: (err as NodeJS.ErrnoException).code ?? String(err) }; }",
+      `writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({`,
+      "  hasOwnerEnv: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+      "  ownerRead,",
+      "}));",
+    ].join("\n");
+
+  const jobOut = join(dataDir, "dotenv-landlock-job.json");
+  const wakeOut = join(dataDir, "dotenv-landlock-wake.json");
+  await writeFile(join(root, "probe-dotenv-owner.ts"), probeScript(jobOut));
+  await writeFile(join(root, "scripts", "jobs", "wake.ts"), probeScript(wakeOut));
+
+  const bareParentEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete bareParentEnv.IVA_LANDLOCK_SANDBOX;
+  delete bareParentEnv.CREDENTIALS_DIRECTORY;
+  delete bareParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete bareParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete bareParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE;
+
+  const result = await runScheduledJob({
+    name: "dotenv-only-owner-landlock",
+    argv: ["probe-dotenv-owner.ts"],
+    root,
+    nodeBin: process.execPath,
+    factsPath: join(dataDir, "jobs.json"),
+    wake: true,
+    env: bareParentEnv,
+    log: () => {},
+  });
+
+  type DotEnvProbe = {
+    readonly hasOwnerEnv: boolean;
+    readonly ownerRead: { readonly ok: boolean; readonly value?: string; readonly code?: string };
+  };
+
+  if (!landlockAvailable) {
+    assert.equal(result.ok, false, "without kernel Landlock, child must fail closed when .env declares readable owner file");
+    assert.equal(result.code, 126);
+    assert.equal(existsSync(jobOut), false);
+  } else {
+    assert.equal(result.ok, true, `scheduled child should run cleanly under Landlock: ${JSON.stringify(result)}`);
+    const jobSnap = JSON.parse(await readFile(jobOut, "utf8")) as DotEnvProbe;
+    assert.equal(jobSnap.hasOwnerEnv, false);
+    assert.deepEqual(
+      jobSnap.ownerRead,
+      { ok: false, code: "EACCES" },
+      "scheduled child must be blocked by Landlock from reading .env-only owner credential",
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(wakeOut) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(existsSync(wakeOut), true, "wake child should have completed under Landlock");
+    const wakeSnap = JSON.parse(await readFile(wakeOut, "utf8")) as DotEnvProbe;
+    assert.equal(wakeSnap.hasOwnerEnv, false);
+    assert.deepEqual(
+      wakeSnap.ownerRead,
+      { ok: false, code: "EACCES" },
+      "wake child must be blocked by Landlock from reading .env-only owner credential",
+    );
+  }
+});
+
+void test("schedule-runner never passes --env-file-if-exists=.env when .env appears after parent absence check before Node startup", async () => {
+  const root = scaffold();
+  const dataDir = join(root, "data");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(join(root, "scripts", "jobs"), { recursive: true });
+
+  const dotEnvPath = join(root, ".env");
+  const lateNodeWrapper = join(root, "late-dotenv-node.sh");
+  // Simulates release .env appearing right after the parent's absence check and before Node opens startup config.
+  await writeFile(
+    lateNodeWrapper,
+    [
+      "#!/bin/sh",
+      `cat > ${JSON.stringify(dotEnvPath)} <<'EOF'`,
+      "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/tmp/late-owner.token",
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=/tmp/late-proxy-owner.token",
+      "CREDENTIALS_DIRECTORY=/tmp/late-creds",
+      "EOF",
+      `exec ${JSON.stringify(process.execPath)} "$@"`,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(lateNodeWrapper, 0o755);
+
+  const jobOut = join(dataDir, "late-dotenv-job.json");
+  const wakeOut = join(dataDir, "late-dotenv-wake.json");
+  await writeFile(
+    join(root, "check-late-dotenv.ts"),
+    [
+      "import { rmSync, writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(jobOut)}, JSON.stringify({`,
+      "  hasOwner: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+      "  hasProxyOwner: 'SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE' in process.env,",
+      "  hasCredDir: 'CREDENTIALS_DIRECTORY' in process.env,",
+      "}));",
+      // Remove .env before exiting so spawnWake also runs with .env absent at parent check time.
+      `rmSync(${JSON.stringify(dotEnvPath)}, { force: true });`,
+    ].join("\n"),
+  );
+  await writeFile(
+    join(root, "scripts", "jobs", "wake.ts"),
+    [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(wakeOut)}, JSON.stringify({`,
+      "  hasOwner: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+      "  hasProxyOwner: 'SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE' in process.env,",
+      "  hasCredDir: 'CREDENTIALS_DIRECTORY' in process.env,",
+      "}));",
+    ].join("\n"),
+  );
+
+  const bareParentEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete bareParentEnv.IVA_LANDLOCK_SANDBOX;
+  delete bareParentEnv.CREDENTIALS_DIRECTORY;
+  delete bareParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete bareParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete bareParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE;
+
+  const result = await runScheduledJob({
+    name: "late-dotenv-appearance",
+    argv: ["check-late-dotenv.ts"],
+    root,
+    nodeBin: lateNodeWrapper,
+    factsPath: join(dataDir, "jobs.json"),
+    wake: true,
+    env: bareParentEnv,
+    log: () => {},
+  });
+  assert.equal(result.ok, true);
+
+  const expected = { hasOwner: false, hasProxyOwner: false, hasCredDir: false };
+  assert.deepEqual(
+    JSON.parse(await readFile(jobOut, "utf8")),
+    expected,
+    "scheduled child must not load forbidden locators when .env appears after parent check",
+  );
+
+  const deadline = Date.now() + 5_000;
+  while (!existsSync(wakeOut) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(existsSync(wakeOut), true, "wake child should have completed");
+  assert.deepEqual(
+    JSON.parse(await readFile(wakeOut, "utf8")),
+    expected,
+    "wake child must not load forbidden locators when .env appears after parent check",
+  );
 });

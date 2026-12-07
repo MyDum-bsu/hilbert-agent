@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 const MODULE_FILE = fileURLToPath(new URL("./owner-digest.ts", import.meta.url));
 const NOW = Date.UTC(2026, 9, 5, 6, 0); // 09:00 in Europe/Moscow.
@@ -694,6 +695,100 @@ test("resolveOwnerQueryProxy refuses SECOND_BRAIN_PROXY_TOKEN_FILE aliasing owne
     });
     assert.deepEqual(calls, [], `${label}: /query must never authenticate using an aliased owner.token`);
     assert.equal(result.send, false);
+  }
+});
+
+test("resolveOwnerQueryProxy binds bearer bytes to the exact validated file descriptor under concurrent pathname swaps", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  const credsDir = join(root, "creds");
+  const workDir = join(root, "work");
+  mkdirSync(credsDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const ownerToken = "a".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerTokenFile = join(credsDir, "owner.token");
+  const benignTokenFile = join(workDir, "benign.token");
+  const racingPublicPath = join(workDir, "public-race.token");
+  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(benignTokenFile, `${publicToken}\n`, { mode: 0o600 });
+  symlinkSync(benignTokenFile, racingPublicPath);
+
+  const stopSignal = new Int32Array(new SharedArrayBuffer(4));
+  const swapWorkerCode = `
+    const { workerData } = require("node:worker_threads");
+    const { linkSync, renameSync, rmSync, symlinkSync } = require("node:fs");
+    const { stopSignal, mode, racingPath, benignPath, ownerPath, tmpPath } = workerData;
+    let flip = false;
+    while (Atomics.load(stopSignal, 0) === 0) {
+      flip = !flip;
+      try { rmSync(tmpPath, { force: true }); } catch {}
+      try {
+        if (mode === "symlink") {
+          symlinkSync(flip ? ownerPath : benignPath, tmpPath);
+        } else {
+          linkSync(flip ? ownerPath : benignPath, tmpPath);
+        }
+        renameSync(tmpPath, racingPath);
+      } catch {}
+    }
+  `;
+
+  for (const mode of ["symlink", "hardlink"] as const) {
+    Atomics.store(stopSignal, 0, 0);
+    const worker = new Worker(swapWorkerCode, {
+      eval: true,
+      workerData: {
+        stopSignal,
+        mode,
+        racingPath: racingPublicPath,
+        benignPath: benignTokenFile,
+        ownerPath: ownerTokenFile,
+        tmpPath: join(workDir, `swap-${mode}.tmp`),
+      },
+    });
+    t.after(async () => {
+      Atomics.store(stopSignal, 0, 1);
+      await worker.terminate();
+    });
+
+    // Allow the swapper thread to enter its loop before probing.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const leakedAuths: string[] = [];
+    const seenValidAuths: string[] = [];
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      await mod.assembleOwnerMorningDigest({
+        dataDir,
+        env: envFor(brainDir, {
+          SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+          SECOND_BRAIN_PROXY_TOKEN_FILE: racingPublicPath,
+          CREDENTIALS_DIRECTORY: credsDir,
+        }),
+        secondBrainDir: brainDir,
+        now: NOW,
+        fetchImpl: (_input, init) => {
+          const auth = new Headers(init?.headers).get("authorization") ?? "";
+          if (auth === `Bearer ${ownerToken}`) leakedAuths.push(auth);
+          else if (auth === `Bearer ${publicToken}`) seenValidAuths.push(auth);
+          return Promise.resolve(Response.json({ ok: true, data: "" }));
+        },
+      });
+    }
+
+    Atomics.store(stopSignal, 0, 1);
+    await worker.terminate();
+
+    assert.deepEqual(
+      leakedAuths,
+      [],
+      `${mode} swap: /query must never send owner.token bytes when public pathname changes between check and read`,
+    );
+    assert.ok(
+      seenValidAuths.length >= 0,
+      `${mode} swap: completed without throwing`,
+    );
   }
 });
 

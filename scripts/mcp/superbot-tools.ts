@@ -70,6 +70,13 @@ import {
   type WatchTarget,
 } from "#lib/watchlist.ts";
 import { assembleOwnerMorningDigest } from "#lib/owner-digest.ts";
+import {
+  extractOwnerPathsFromRecord,
+  FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
+  isSafePublicProxyTokenFile,
+  readSafePublicProxyTokenFile,
+  scrubChildCredentialEnv,
+} from "#lib/owner-token-guard.ts";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -137,10 +144,14 @@ export function isSecondBrainEnabled(
   return (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
 }
 
-export function loadEnvFileInto(
+function loadEnvFileIntoWithOwnerPaths(
   filePath: string,
-  targetEnv: NodeJS.ProcessEnv = process.env,
+  targetEnv: NodeJS.ProcessEnv,
+  ownerPaths: Set<string>,
 ): number {
+  for (const path of scrubChildCredentialEnv(targetEnv, [...ownerPaths])) {
+    ownerPaths.add(path);
+  }
   if (!filePath) return 0;
   let raw: string;
   try {
@@ -149,9 +160,13 @@ export function loadEnvFileInto(
     return 0;
   }
   const parsed = parseEnv(raw);
+  for (const path of extractOwnerPathsFromRecord(parsed)) {
+    ownerPaths.add(path);
+  }
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
-    // Files supply installation settings, never missing turn identity or routing pins.
+    // Files supply installation settings, never missing turn identity, routing pins, or owner radar credentials.
+    if (FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS.has(key)) continue;
     if (/^IVA_(?:SCOPE_.*|(?:USER|CHAT|THREAD|MESSAGE)_ID|REMINDER_REQUESTED|(?:FACTORY|MEDIA|TOOL)_RELAY_.*|OWNER_FACTORY_GROUP)$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined && targetEnv[key] !== "") continue;
@@ -166,23 +181,41 @@ export function loadEnvFileInto(
       targetEnv.IVA_SCOPE_ROLE !== "owner"
     )
       continue;
+    if (
+      key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
+      !isSafePublicProxyTokenFile(value, targetEnv, {
+        requireResolvable: false,
+        extraOwnerPaths: [...ownerPaths],
+      })
+    ) {
+      continue;
+    }
     targetEnv[key] = value;
     loaded += 1;
   }
   return loaded;
 }
 
+export function loadEnvFileInto(
+  filePath: string,
+  targetEnv: NodeJS.ProcessEnv = process.env,
+): number {
+  return loadEnvFileIntoWithOwnerPaths(filePath, targetEnv, new Set<string>());
+}
+
 export function loadSuperbotEnv(
   ivaRoot: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): void {
+  const ownerPaths = new Set<string>(scrubChildCredentialEnv(targetEnv));
   const primaryEnv =
     targetEnv.IVA_ENV_FILE?.trim() || join(ivaRoot, ".env");
-  loadEnvFileInto(primaryEnv, targetEnv);
+  loadEnvFileIntoWithOwnerPaths(primaryEnv, targetEnv, ownerPaths);
   const geminiEnvFile = targetEnv.GEMINI_API_ENV_FILE?.trim();
   if (geminiEnvFile) {
-    loadEnvFileInto(geminiEnvFile, targetEnv);
+    loadEnvFileIntoWithOwnerPaths(geminiEnvFile, targetEnv, ownerPaths);
   }
+  scrubChildCredentialEnv(targetEnv, [...ownerPaths]);
   if (!factoryOwnerChat(targetEnv)) {
     delete targetEnv.FACTORY_HANDOFF_URL;
     delete targetEnv.FACTORY_HANDOFF_TOKEN_FILE;
@@ -1329,8 +1362,12 @@ async function publicBrainRequest(
     if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "[::1]" &&
         !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)) return failure();
     url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
-    const token = readFileSync(env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "", "utf8").trim();
-    if (!token || /\s/u.test(token)) return failure();
+    const token = readSafePublicProxyTokenFile(
+      env.SECOND_BRAIN_PROXY_TOKEN_FILE,
+      env,
+      { trimMode: "all", tokenPattern: /^\S+$/u },
+    );
+    if (!token) return failure();
     const response = await fetchImpl(url, {
       method: topic ? "GET" : "POST",
       headers: {
@@ -2047,6 +2084,35 @@ async function relayMediaCall(
   }
 }
 
+function pinnedOwnerDmChat(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.IVA_OWNER_FACTORY_GROUP === "1") return undefined;
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (
+    env.IVA_SCOPE_ROLE !== "owner" || env.IVA_SCOPE_ID !== "owner" ||
+    !env.IVA_SCOPE_VAULT || env.IVA_SCOPE_VAULT !== env.ASSISTANT_VAULT_DIR ||
+    !chat || !user || !/^[1-9]\d*$/u.test(user) || chat !== user
+  ) return undefined;
+  const ownerPin = (env.OWNER_USER_ID ?? "").trim();
+  if (ownerPin && (!/^[1-9]\d*$/u.test(ownerPin) || user !== ownerPin)) return undefined;
+  if (usesFactoryRelay(env)) {
+    if ((env.TELEGRAM_ALLOWED_USER_IDS ?? "").trim() && !allowedTelegramUsers(env).has(user))
+      return undefined;
+    return chat;
+  }
+  return isOwnerUserId(user, env, allowedTelegramUsers(env)) ? chat : undefined;
+}
+
+function isOwnerDigestDisallowedChat(
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (env.IVA_OWNER_FACTORY_GROUP === "1") return true;
+  const chat = env.IVA_CHAT_ID?.trim();
+  const user = env.IVA_USER_ID?.trim();
+  if (chat && (!/^[1-9]\d*$/u.test(chat) || (Boolean(user) && chat !== user))) return true;
+  return false;
+}
+
 function factoryOwnerChat(env: NodeJS.ProcessEnv): string | undefined {
   const chat = env.IVA_CHAT_ID?.trim();
   const user = env.IVA_USER_ID?.trim();
@@ -2446,9 +2512,12 @@ async function handleWatchlistCheckNow(
 
 async function handleBuildOwnerDigest(
   args: Record<string, unknown>,
-  env: Readonly<Record<string, string | undefined>>,
+  env: NodeJS.ProcessEnv,
   fetchImpl: typeof fetch,
 ): Promise<McpToolResult> {
+  if (isOwnerDigestDisallowedChat(env)) {
+    return errResult("owner_only_tool");
+  }
   // Validate block names before the first read or fetch.
   let blocks: string[] | undefined;
   if (args.blocks !== undefined) {
@@ -2468,6 +2537,16 @@ async function handleBuildOwnerDigest(
     typeof args.include_watchlist_check !== "boolean"
   )
     return errResult("invalid include_watchlist_check: expected a boolean");
+  if (usesFactoryRelay(env)) {
+    if (!pinnedOwnerDmChat(env)) return errResult("owner_only_tool");
+    const relayArgs: Record<string, unknown> = {
+      ...(args.include_watchlist_check === undefined
+        ? {}
+        : { include_watchlist_check: args.include_watchlist_check }),
+      ...(blocks === undefined ? {} : { blocks }),
+    };
+    return await relayFactoryCall("build_owner_digest", relayArgs, { env, fetchImpl });
+  }
   const digest = await assembleOwnerMorningDigest({
     dataDir: ownerWatchDataDir(env),
     env,
@@ -2513,7 +2592,16 @@ export function createSuperbotDispatcher(
       if (isSecondBrainEnabled(env) && (owner || isScopedRole(env)))
         tools.push(...secondBrainTools(owner, !relayed));
       if (factoryOwnerChat(env)) tools.push(...factoryTools);
-      if (owner && (!relayed || ownerDmRelayed)) tools.push(...ownerWatchTools);
+      if (owner && (!relayed || ownerDmRelayed)) {
+        const allowDigest =
+          !isOwnerDigestDisallowedChat(env) &&
+          (!usesFactoryRelay(env) || Boolean(pinnedOwnerDmChat(env)));
+        tools.push(
+          ...(allowDigest
+            ? ownerWatchTools
+            : ownerWatchTools.filter((tool) => tool.name !== "build_owner_digest")),
+        );
+      }
       return tools;
     },
 

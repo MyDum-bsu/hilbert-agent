@@ -11,9 +11,13 @@
 //     only strict https links are rendered clickable.
 //   - The only persistence is the vacancy snapshot inside the caller's dataDir
 //     (`digest-vacancy-snapshot.json`, mode 0600, atomic write).
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
+import {
+  openAndReadRegularTokenFile,
+  readSafePublicProxyTokenFile,
+} from "./owner-token-guard.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { allowedTelegramUsers, isOwnerUserId } from "./telegram-allowlist.ts";
@@ -464,15 +468,15 @@ function readBrainFile(brainDir: string, relative: string): string {
 }
 
 const PROXY_TEXT_CAP = 50_000;
+const PROXY_BEARER_TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 
 /**
- * Strict owner proxy endpoint resolution, shared by every proxy read: https or literal
- * loopback http only, no userinfo/query/hash, bearer token from the configured file
- * (owner variant preferred). Anything off-policy resolves to null — no request at all.
+ * Strict owner proxy origin resolution, shared by every proxy read: https or literal
+ * loopback http only, no userinfo/query/hash. Anything off-policy resolves to null.
  */
-function resolveOwnerProxy(
+function resolveProxyOrigin(
   env: Readonly<Record<string, string | undefined>>,
-): { readonly url: URL; readonly token: string } | null {
+): URL | null {
   try {
     const raw = (env.SECOND_BRAIN_PROXY_URL ?? "").trim();
     if (raw === "") return null;
@@ -486,18 +490,105 @@ function resolveOwnerProxy(
       !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)
     )
       return null;
-    const tokenFile = (
-      env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ??
-      env.SECOND_BRAIN_PROXY_TOKEN_FILE ??
-      ""
-    ).trim();
-    if (tokenFile === "") return null;
-    const token = readFileSync(tokenFile, "utf8").trim();
-    if (!token || /\s/u.test(token)) return null;
-    return { url, token };
+    return url;
   } catch {
     return null;
   }
+}
+
+function readProxyTokenFile(
+  rawPath: string | undefined,
+): {
+  readonly token: string;
+  readonly realPath: string;
+  readonly dev: number;
+  readonly ino: number;
+} | null {
+  const opened = openAndReadRegularTokenFile(rawPath);
+  if (opened === null) return null;
+  const token = opened.rawText.replace(/\r?\n$/u, "");
+  if (token === "" || !PROXY_BEARER_TOKEN.test(token)) return null;
+  return {
+    token,
+    realPath: opened.realPath,
+    dev: opened.stat.dev,
+    ino: opened.stat.ino,
+  };
+}
+
+/**
+ * Strict `/radar/*` proxy resolution: requires a valid `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE`
+ * distinct from `SECOND_BRAIN_PROXY_TOKEN_FILE`. Never sends `public.token` to `/radar/*`.
+ */
+function resolveOwnerRadarProxy(
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly url: URL; readonly token: string } | null {
+  const url = resolveProxyOrigin(env);
+  if (url === null) return null;
+  const ownerFile = (env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (ownerFile === "") return null;
+  const publicFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (publicFile !== "" && resolve(ownerFile) === resolve(publicFile)) return null;
+  const ownerOpened = readProxyTokenFile(ownerFile);
+  if (ownerOpened === null) return null;
+  if (publicFile !== "") {
+    try {
+      if (ownerOpened.realPath === realpathSync(publicFile)) return null;
+    } catch {
+      // Ignore unreachable public path for realpath check.
+    }
+    try {
+      const publicStat = statSync(publicFile);
+      if (ownerOpened.dev === publicStat.dev && ownerOpened.ino === publicStat.ino) {
+        return null;
+      }
+    } catch {
+      // Ignore missing peer file when checking inode identity.
+    }
+    const publicOpened = readProxyTokenFile(publicFile);
+    if (
+      publicOpened !== null &&
+      (ownerOpened.realPath === publicOpened.realPath ||
+        (ownerOpened.dev === publicOpened.dev &&
+          ownerOpened.ino === publicOpened.ino) ||
+        ownerOpened.token === publicOpened.token)
+    ) {
+      return null;
+    }
+  }
+  return { url, token: ownerOpened.token };
+}
+
+/**
+ * Strict `/query` proxy resolution: prefers `SECOND_BRAIN_PROXY_TOKEN_FILE` (`public.token`),
+ * atomically opening, alias-checking, and reading it from one pinned file descriptor so the
+ * validated file and bearer bytes can never diverge, and falling back to
+ * `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` only when no `SECOND_BRAIN_PROXY_TOKEN_FILE` is set.
+ */
+function resolveOwnerQueryProxy(
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly url: URL; readonly token: string } | null {
+  const url = resolveProxyOrigin(env);
+  if (url === null) return null;
+  const publicPath = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (publicPath !== "") {
+    const publicToken = readSafePublicProxyTokenFile(
+      publicPath,
+      {
+        CREDENTIALS_DIRECTORY: env.CREDENTIALS_DIRECTORY,
+        SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
+      },
+      {
+        tokenPattern: PROXY_BEARER_TOKEN,
+        trimMode: "trailing-newline",
+      },
+    );
+    if (publicToken === null) return null;
+    return { url, token: publicToken };
+  }
+  const ownerOpened = readProxyTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
+  if (ownerOpened === null) return null;
+  return { url, token: ownerOpened.token };
 }
 
 function proxyUrl(base: URL, path: string): URL {
@@ -583,7 +674,7 @@ async function fetchOwnerProxyRadar(
   path: string,
 ): Promise<string> {
   try {
-    const proxy = resolveOwnerProxy(env);
+    const proxy = resolveOwnerRadarProxy(env);
     if (proxy === null) return "";
     const response = await fetchImpl(proxyUrl(proxy.url, path), {
       method: "GET",
@@ -621,7 +712,7 @@ async function fetchOwnerProxyQuery(
   query: string,
 ): Promise<string> {
   try {
-    const proxy = resolveOwnerProxy(env);
+    const proxy = resolveOwnerQueryProxy(env);
     if (proxy === null) return "";
     const response = await fetchImpl(proxyUrl(proxy.url, "/query"), {
       method: "POST",

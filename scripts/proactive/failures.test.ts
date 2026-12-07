@@ -4,6 +4,7 @@
 // выхода — оба формата systemd (@секунды с v251, обычный до v250); PBT на мусоре.
 import "../fixtures/no-host-anthropic.ts";
 import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -282,10 +283,39 @@ test("systemd 249 on the wire: no --timestamp=unix, the exit time in UTC through
     ].join("\n"),
   );
   chmodSync(fake, 0o755);
+  // In read-only Docker L1 sandboxes where /tmp is mounted noexec, direct execve
+  // of a temp script returns EACCES; run the same systemd-249 fixture via /bin/sh.
+  const probe = spawnSync(fake, [], { encoding: "utf8" });
+  const canExecFromTmp = !probe.error && probe.status === 0;
+  const runFakeViaSh: Systemctl = (args) =>
+    new Promise((resolve) => {
+      const env = { ...process.env, TZ: "UTC" };
+      const options = { timeout: 10_000, maxBuffer: 4 << 20, env };
+      execFile(
+        "/bin/sh",
+        [fake, "--user", ...args],
+        options,
+        (error, stdout, stderr) =>
+          resolve({
+            code:
+              error === null
+                ? 0
+                : typeof error.code === "number"
+                  ? error.code
+                  : 1,
+            stdout: String(stdout),
+            stderr: String(stderr),
+          }),
+      );
+    });
   const path = process.env.PATH;
   process.env.PATH = `${bin}:${path ?? ""}`;
   try {
-    const result = await failuresSource(dir()).check(since());
+    const result = await (
+      canExecFromTmp
+        ? failuresSource(dir())
+        : failuresSource(dir(), runFakeViaSh)
+    ).check(since());
     assert.equal(result.error, null);
     assert.deepEqual(
       result.items.map((item) => [item.key, item.failure?.at]),
@@ -511,4 +541,160 @@ test("unfixed failures for the Brief: open job failures and timers whose last ex
     lines[1] ?? "",
     /^a regular job failed: backup\.service: exit status 1/u,
   );
+});
+
+test("unavailable user systemd/D-Bus session errors cleanly skip timers without masking later checks", async () => {
+  const unavailableStderrs = [
+    "Failed to connect to bus: No medium found\n",
+    "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined\n",
+    "System has not been booted with systemd as init system (PID 1). Can't operate.\n",
+    "No medium found\n",
+    "XDG_RUNTIME_DIR not set\n",
+  ];
+
+  for (const stderr of unavailableStderrs) {
+    const calls: string[][] = [];
+    const run: Systemctl = (args) => {
+      calls.push([...args]);
+      return Promise.resolve({ code: 1, stdout: "", stderr });
+    };
+    assert.deepEqual(
+      await failuresSource(dir(), run).check(since()),
+      { items: [], error: null },
+      `expected clean skip for stderr: ${stderr.trim()}`,
+    );
+    assert.deepEqual(
+      calls,
+      [["list-timers", "--all", "--no-legend"]],
+      "unavailable user bus should stop after list-timers",
+    );
+    assert.deepEqual(await unfixedFailures(dir(), NOON, run), []);
+  }
+});
+
+test("real systemctl spawn errors (ENOENT and EACCES) cleanly skip timers without error", async (t) => {
+  const savedPath = process.env.PATH;
+  t.after(() => {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+  });
+
+  // ENOENT: empty PATH directory with no systemctl binary.
+  const emptyBin = join(ROOT, "empty-bin");
+  mkdirSync(emptyBin, { recursive: true });
+  process.env.PATH = emptyBin;
+  assert.deepEqual(await failuresSource(dir()).check(since()), {
+    items: [],
+    error: null,
+  });
+  assert.deepEqual(await unfixedFailures(dir(), NOON), []);
+
+  // EACCES: non-executable systemctl file on PATH.
+  const deniedBin = join(ROOT, "eacces-bin");
+  mkdirSync(deniedBin, { recursive: true });
+  const nonExec = join(deniedBin, "systemctl");
+  writeFileSync(nonExec, "#!/bin/sh\nexit 0\n");
+  chmodSync(nonExec, 0o644);
+  process.env.PATH = deniedBin;
+  assert.deepEqual(await failuresSource(dir()).check(since()), {
+    items: [],
+    error: null,
+  });
+  assert.deepEqual(await unfixedFailures(dir(), NOON), []);
+});
+
+test("IVA_LANDLOCK_SANDBOX=1 and generic Permission denied never mask genuine systemctl errors or failing timers", async (t) => {
+  const savedSandbox = process.env.IVA_LANDLOCK_SANDBOX;
+  process.env.IVA_LANDLOCK_SANDBOX = "1";
+  t.after(() => {
+    if (savedSandbox === undefined) delete process.env.IVA_LANDLOCK_SANDBOX;
+    else process.env.IVA_LANDLOCK_SANDBOX = savedSandbox;
+  });
+
+  const operationalFailures: readonly [string, number | "timeout", string][] = [
+    ["blank stderr exit 1 under sandbox", 1, ""],
+    ["generic Permission denied alone", 1, "Permission denied\n"],
+    [
+      "permission denied while inspecting XDG_RUNTIME_DIR",
+      1,
+      "Failed to list timers: Permission denied while inspecting XDG_RUNTIME_DIR\n",
+    ],
+    [
+      "permission denied mentioning XDG_RUNTIME_DIR with unrelated not-set text",
+      1,
+      "Failed to list timers: XDG_RUNTIME_DIR permission denied; timer not set\n",
+    ],
+    [
+      "permission denied mentioning DBUS_SESSION_BUS_ADDRESS",
+      1,
+      "Failed to parse DBUS_SESSION_BUS_ADDRESS: Permission denied\n",
+    ],
+    ["unknown verb operational error", 2, "Unknown operation 'list-timers'.\n"],
+    [
+      "EACCES reading systemctl configuration without spawnError",
+      1,
+      "Failed to list timers: EACCES reading systemctl configuration\n",
+    ],
+    [
+      "ENOENT reading systemctl unit without spawnError",
+      1,
+      "Failed to list timers: ENOENT reading systemctl unit\n",
+    ],
+    ["timeout even with bus text in stderr", "timeout", "Failed to connect to bus"],
+  ];
+
+  for (const [label, code, stderr] of operationalFailures) {
+    const run: Systemctl = () => Promise.resolve({ code, stdout: "", stderr });
+    const result = await failuresSource(dir(), run).check(since());
+    assert.equal(result.silent, true, `${label}: must remain a reported silent systemctl error`);
+    assert.deepEqual(result.items, []);
+    assert.match(
+      result.error ?? "",
+      code === "timeout" ? /timed out after 10 s/u : new RegExp(`list-timers exited ${code}`, "u"),
+      `${label}: must preserve exact systemctl failure message`,
+    );
+    const briefLines = await unfixedFailures(dir(), NOON, run);
+    assert.equal(briefLines.length, 1, `${label}: unfixedFailures must preserve error`);
+    assert.match(briefLines[0] ?? "", /^failures check failed: systemctl list-timers /u);
+  }
+
+  // Real failing timer under IVA_LANDLOCK_SANDBOX=1 is still reported.
+  const failingTimerRun = fakeSystemctl({
+    timers: { "backup.timer": "backup.service" },
+    units: {
+      "backup.service": {
+        status: "1",
+        result: "exit-code",
+        exited: sec(NOON - HOUR),
+      },
+    },
+  });
+  const timerResult = await failuresSource(dir(), failingTimerRun).check(since());
+  assert.equal(timerResult.error, null);
+  assert.deepEqual(
+    timerResult.items.map((item) => item.key),
+    ["failure:backup.service"],
+  );
+});
+
+test("precheck systemctl child environment strips owner radar credential locators", async () => {
+  const precheck = (await import("./precheck.ts")) as Record<string, unknown>;
+  const buildEnv = precheck.systemctlChildEnv as
+    | ((env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv)
+    | undefined;
+  if (typeof buildEnv !== "function") {
+    assert.fail(
+      "precheck.ts must export systemctlChildEnv to scrub owner credential locators before spawning systemctl",
+    );
+  }
+  const child = buildEnv({
+    PATH: "/usr/bin",
+    CREDENTIALS_DIRECTORY: "/run/credentials/hilbert.service",
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/run/credentials/hilbert.service/owner.token",
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: "/etc/hilbert-proxy/owner.token",
+  });
+  assert.equal(child.TZ, "UTC");
+  assert.equal(child.CREDENTIALS_DIRECTORY, undefined);
+  assert.equal(child.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(child.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
 });

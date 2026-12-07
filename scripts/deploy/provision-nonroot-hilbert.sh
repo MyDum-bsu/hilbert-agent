@@ -174,6 +174,34 @@ if ! absent "$proxy/owner.token"; then
   owner=$(read_token "$proxy/owner.token" hilbert-proxy)
   [[ $owner != "$public" ]] || die 'owner and public bearers must differ'
 fi
+# Optional owner-only radar bearer for hilbert.service (parent-only; never exported into
+# the service-wide environment or forwarded to scheduled/Landlock/MCP children). When
+# /etc/hilbert/owner.token is absent, hilbert.service boots cleanly with public.token only.
+# When present, validate and install a credential-only systemd drop-in:
+#   /etc/systemd/system/hilbert.service.d/owner-radar.conf
+#     [Service]
+#     LoadCredential=owner.token:/etc/hilbert/owner.token
+dropin_dir=$unitdir/hilbert.service.d
+dropin=$dropin_dir/owner-radar.conf
+if ! absent "$bot/owner.token"; then
+  ! absent "$proxy/owner.token" || die 'bot owner.token requires matching proxy owner.token'
+  bot_owner=$(read_token "$bot/owner.token" root)
+  [[ $bot_owner != "$public" ]] || die 'owner and public bearers must differ'
+  [[ $bot_owner == "$owner" ]] || die 'owner token rotation incomplete'
+  ensure_dir "$dropin_dir" root root 755
+  dropin_body=$'[Service]\nLoadCredential=owner.token:/etc/hilbert/owner.token\n'
+  if absent "$dropin"; then
+    stage=$(mktemp "$dropin_dir/.owner-radar.XXXXXXXX")
+    printf '%s' "$dropin_body" >"$stage"
+    chmod 0644 -- "$stage"
+    mv -T -- "$stage" "$dropin"
+    stage=
+  fi
+  check_file "$dropin" root root 644
+  cmp -s -- "$dropin" <(printf '%s' "$dropin_body") || die "drop-in differs; review before replacing $dropin"
+elif ! absent "$dropin"; then
+  die 'owner-radar drop-in selects missing owner.token'
+fi
 
 for file in "$bot/bot.env" "$bot/poll.env" "$proxy/proxy.env"; do
   if absent "$file"; then install -m 0600 -T /dev/null "$file"; fi

@@ -18,6 +18,12 @@ import {
   SAFE_PLUGIN_PART,
 } from "#lib/plugin-store.ts";
 import { resolveScopeVaultDir } from "../agent/lib/access-registry.ts";
+import {
+  extractOwnerPathsFromRecord,
+  FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
+  isSafePublicProxyTokenFile,
+  scrubChildCredentialEnv,
+} from "../agent/lib/owner-token-guard.ts";
 import { allowedTelegramUsers } from "../agent/lib/telegram-allowlist.ts";
 import { toolRole, type ToolActor, type ToolAttributes } from "../agent/lib/tool-scope.ts";
 import { isRecord } from "../packages/guards/index.ts";
@@ -552,11 +558,15 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
  * Load `rootDir/.env` into `targetEnv` using Node's built-in `parseEnv`.
  * Only populates keys not already present in `targetEnv` so explicit overrides
  * passed via ACP `mcpServers.env` always win, while keeping secrets out of ACP JSON-RPC.
+ * Owner radar token locators and `CREDENTIALS_DIRECTORY` are strictly parent-only and are
+ * never loaded or retained here; any `SECOND_BRAIN_PROXY_TOKEN_FILE` aliasing `owner.token`
+ * is rejected fail-closed.
  */
 export function loadIvaDotEnv(
   rootDir: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): number {
+  const discovered = scrubChildCredentialEnv(targetEnv);
   const envFile = targetEnv.IVA_ENV_FILE?.trim() || join(rootDir, ".env");
   let raw: string;
   try {
@@ -565,14 +575,26 @@ export function loadIvaDotEnv(
     return 0;
   }
   const parsed = parseEnv(raw);
+  const ownerPaths = [...discovered, ...extractOwnerPathsFromRecord(parsed)];
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
+    if (FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS.has(key)) continue;
     if (/^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_.*$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined) continue;
+    if (
+      key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
+      !isSafePublicProxyTokenFile(value, targetEnv, {
+        requireResolvable: false,
+        extraOwnerPaths: ownerPaths,
+      })
+    ) {
+      continue;
+    }
     targetEnv[key] = value;
     loaded += 1;
   }
+  scrubChildCredentialEnv(targetEnv, ownerPaths);
   return loaded;
 }
 
@@ -760,7 +782,14 @@ export async function buildAcpMcpServerSpecs(
     ivaEnv.push({ name: "IVA_REMINDER_REQUESTED", value: role === "guest_dm" && attrs.iva_reminder_requested === "true" ? "1" : "0" });
     for (const name of ["SECOND_BRAIN_PROXY_URL", "SECOND_BRAIN_PROXY_TOKEN_FILE", "GUEST_IMAGE_DAILY_CAP"]) {
       const value = process.env[name];
-      if (value) ivaEnv.push({ name, value });
+      if (!value) continue;
+      if (
+        name === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
+        !isSafePublicProxyTokenFile(value, process.env, { requireResolvable: false })
+      ) {
+        continue;
+      }
+      ivaEnv.push({ name, value });
     }
 
     specs.push({
@@ -818,6 +847,7 @@ export async function buildAcpMcpServerSpecs(
       }
       mergedEnv.PLUGIN_ROOT = root;
       mergedEnv.PLUGIN_DATA = data;
+      scrubChildCredentialEnv(mergedEnv);
 
       specs.push({
         name: acpName,
@@ -853,6 +883,7 @@ export async function runStdioServer(): Promise<void> {
   console.debug = (...args: unknown[]) => console.error(...args);
 
   const ivaRoot = resolve(process.env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT);
+  scrubChildCredentialEnv(process.env);
   // Snapshot launch authority before reading configuration; .env is not a turn credential.
   const actor = bridgeActor(process.env);
   const dispatcher = dispatcherFor(actor);

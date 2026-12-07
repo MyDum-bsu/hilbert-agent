@@ -5,17 +5,20 @@
 import assert from "node:assert/strict";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 const MODULE_FILE = fileURLToPath(new URL("./owner-digest.ts", import.meta.url));
 const NOW = Date.UTC(2026, 9, 5, 6, 0); // 09:00 in Europe/Moscow.
@@ -434,12 +437,15 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
     JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
     { mode: 0o600 },
   );
-  const tokenFile = join(root, "proxy.token");
-  writeFileSync(tokenFile, "owner-proxy-token\n", { mode: 0o600 });
-  const seen: string[] = [];
-  const fetchImpl = ((input: string | URL | Request) => {
+  const publicTokenFile = join(root, "public.token");
+  const ownerTokenFile = join(root, "owner.token");
+  writeFileSync(publicTokenFile, "public-proxy-token\n", { mode: 0o600 });
+  writeFileSync(ownerTokenFile, "owner-proxy-token\n", { mode: 0o600 });
+  const seen: Array<{ readonly url: string; readonly auth: string | null }> = [];
+  const fetchImpl = ((input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    seen.push(url);
+    const auth = new Headers(init?.headers).get("authorization");
+    seen.push({ url, auth });
     if (url.endsWith("/radar/vacancies")) {
       return Promise.resolve(Response.json({
         ok: true,
@@ -457,13 +463,16 @@ test("vacancy dynamics read the owner proxy vacancies radar when the local file 
     dataDir,
     env: envFor(brainDir, {
       SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
-      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
     }),
     secondBrainDir: brainDir,
     now: NOW,
     fetchImpl,
   });
-  assert.ok(seen.some((url) => url.endsWith("/radar/vacancies")), "the vacancies radar endpoint must be read");
+  const vacancyCall = seen.find((entry) => entry.url.endsWith("/radar/vacancies"));
+  assert.ok(vacancyCall, "the vacancies radar endpoint must be read");
+  assert.equal(vacancyCall.auth, "Bearer owner-proxy-token");
   assert.match(result.html, /Beta Vision/u);
   assert.match(result.html, /Research Engineer/u);
   assert.match(result.html, /Rust/u);
@@ -477,16 +486,19 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
     JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
     { mode: 0o600 },
   );
-  const tokenFile = join(root, "proxy.token");
-  writeFileSync(tokenFile, "owner-proxy-token\n", { mode: 0o600 });
-  const paths: string[] = [];
+  const publicTokenFile = join(root, "public.token");
+  const ownerTokenFile = join(root, "owner.token");
+  writeFileSync(publicTokenFile, "public-proxy-token\n", { mode: 0o600 });
+  writeFileSync(ownerTokenFile, "owner-proxy-token\n", { mode: 0o600 });
+  const calls: Array<{ readonly path: string; readonly auth: string | null }> = [];
   const realFetch = globalThis.fetch;
   t.after(() => {
     globalThis.fetch = realFetch;
   });
-  globalThis.fetch = ((input: string | URL | Request) => {
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-    paths.push(url.pathname);
+    const auth = new Headers(init?.headers).get("authorization");
+    calls.push({ path: url.pathname, auth });
     const content =
       url.pathname === "/radar/repos"
         ? "Link: https://t.me/ai_tools/300\nSummary: proxy eval post\nHot comment: pin fixtures.\nAdopt: run one eval."
@@ -502,11 +514,13 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
     dataDir,
     env: envFor(brainDir, {
       SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
-      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
     }),
     secondBrainDir: brainDir,
     now: NOW,
   });
+  const paths = calls.map((entry) => entry.path);
   for (const path of [
     "/radar/repos",
     "/radar/projects",
@@ -515,8 +529,320 @@ test("the owner digest uses global fetch for every proxy radar when fetchImpl is
     "/radar/vacancies",
     "/query",
   ]) assert.ok(paths.includes(path), `${path} must be queried in a scheduled run`);
+  for (const call of calls.filter((entry) => entry.path.startsWith("/radar/")))
+    assert.equal(call.auth, "Bearer owner-proxy-token", `${call.path} must use owner token`);
+  for (const call of calls.filter((entry) => entry.path === "/query"))
+    assert.equal(call.auth, "Bearer public-proxy-token", "/query must use public token");
   assert.match(result.html, /proxy eval post/u);
   assert.match(result.html, /Beta Vision/u);
+});
+
+test("when OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE is unset, missing, invalid, or aliases public.token, /radar/* is skipped and only /query uses public.token", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  writeFileSync(
+    join(dataDir, "digest-vacancy-snapshot.json"),
+    JSON.stringify({ companies: ["Acme AI"], roles: ["ML Engineer"], skills: { Python: 8 } }),
+    { mode: 0o600 },
+  );
+  const publicToken = "b".repeat(64);
+  const publicTokenFile = join(root, "public.token");
+  writeFileSync(publicTokenFile, `${publicToken}\n`, { mode: 0o600 });
+
+  const invalidSpaceFile = join(root, "invalid-space.token");
+  writeFileSync(invalidSpaceFile, "bad token with spaces\n", { mode: 0o600 });
+  const emptyFile = join(root, "empty.token");
+  writeFileSync(emptyFile, "   \n", { mode: 0o600 });
+  const multilineFile = join(root, "multiline.token");
+  writeFileSync(multilineFile, `${"a".repeat(64)}\nextra\n`, { mode: 0o600 });
+  const sameContentFile = join(root, "same-content.token");
+  writeFileSync(sameContentFile, `${publicToken}\n`, { mode: 0o600 });
+  const symlinkAliasFile = join(root, "symlink-alias.token");
+  symlinkSync(publicTokenFile, symlinkAliasFile);
+  const hardlinkAliasFile = join(root, "hardlink-alias.token");
+  linkSync(publicTokenFile, hardlinkAliasFile);
+
+  const cases: readonly [string, string | undefined, Record<string, string>?][] = [
+    ["unset", undefined],
+    ["empty string", ""],
+    ["missing file", join(root, "does-not-exist.token")],
+    ["directory", root],
+    ["whitespace in token", invalidSpaceFile],
+    ["empty file", emptyFile],
+    ["multiline file", multilineFile],
+    ["identical token content to public.token", sameContentFile],
+    ["symlink to public.token", symlinkAliasFile],
+    ["hardlink to public.token", hardlinkAliasFile],
+    [
+      "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE alone without OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+      undefined,
+      { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: join(root, "unused-proxy-owner.token") },
+    ],
+  ];
+
+  for (const [label, ownerTokenPath, extraEnv] of cases) {
+    const calls: Array<{ readonly path: string; readonly auth: string | null }> = [];
+    const fetchImpl = ((input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      const auth = new Headers(init?.headers).get("authorization");
+      calls.push({ path: url.pathname, auth });
+      if (url.pathname.startsWith("/radar/")) {
+        return Promise.resolve(
+          Response.json({ ok: false, error: "owner_only_endpoint" }, { status: 403 }),
+        );
+      }
+      if (url.pathname === "/query") {
+        return Promise.resolve(
+          Response.json({
+            ok: true,
+            data: {
+              hits: [
+                {
+                  url: "https://t.me/ai_tools/501",
+                  title: "Fallback query post",
+                  snippet: "Delivered cleanly over /query with public token.",
+                },
+                {
+                  url: "https://events.example/minsk-fallback",
+                  title: "Minsk offline AI meetup",
+                  date: "2026-10-29",
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+    }) as typeof fetch;
+
+    const env = envFor(brainDir, {
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      ...(extraEnv ?? {}),
+      ...(ownerTokenPath === undefined
+        ? {}
+        : { OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenPath }),
+    });
+    const result = await mod.assembleOwnerMorningDigest({
+      dataDir,
+      env,
+      secondBrainDir: brainDir,
+      now: NOW,
+      fetchImpl,
+    });
+
+    const radarCalls = calls.filter((entry) => entry.path.startsWith("/radar/"));
+    assert.deepEqual(
+      radarCalls,
+      [],
+      `${label}: must never send any request to /radar/* without a distinct valid owner token`,
+    );
+    const queryCalls = calls.filter((entry) => entry.path === "/query");
+    assert.ok(queryCalls.length >= 1, `${label}: must still fall back to /query`);
+    for (const call of queryCalls) {
+      assert.equal(
+        call.auth,
+        `Bearer ${publicToken}`,
+        `${label}: /query must authenticate with public.token`,
+      );
+    }
+    assert.equal(result.send, true, `${label}: fallback /query content must produce a digest`);
+    assert.match(result.html, /Fallback query post/u);
+    assert.match(result.html, /Minsk offline AI meetup/u);
+  }
+});
+
+test("resolveOwnerQueryProxy refuses SECOND_BRAIN_PROXY_TOKEN_FILE aliasing owner.token via symlink, hardlink, copy, or raw path", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  const credsDir = join(root, "creds");
+  mkdirSync(credsDir, { recursive: true });
+  const ownerToken = "a".repeat(64);
+  const ownerTokenFile = join(credsDir, "owner.token");
+  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+
+  const symToOwner = join(root, "public-sym.token");
+  symlinkSync(ownerTokenFile, symToOwner);
+  const hardToOwner = join(credsDir, "public-hard.token");
+  linkSync(ownerTokenFile, hardToOwner);
+  const copyOfOwner = join(credsDir, "public-copy.token");
+  writeFileSync(copyOfOwner, `${ownerToken}\n`, { mode: 0o600 });
+
+  for (const [label, badPublicFile] of [
+    ["symlink to owner.token", symToOwner],
+    ["hardlink to sibling owner.token", hardToOwner],
+    ["copy of sibling owner.token", copyOfOwner],
+    ["raw owner.token", ownerTokenFile],
+  ] as const) {
+    const calls: Array<{ readonly path: string; readonly auth: string | null }> = [];
+    const result = await mod.assembleOwnerMorningDigest({
+      dataDir,
+      env: envFor(brainDir, {
+        SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+        SECOND_BRAIN_PROXY_TOKEN_FILE: badPublicFile,
+      }),
+      secondBrainDir: brainDir,
+      now: NOW,
+      fetchImpl: (input, init) => {
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+        );
+        calls.push({ path: url.pathname, auth: new Headers(init?.headers).get("authorization") });
+        return Promise.resolve(Response.json({ ok: true, data: "must not be queried" }));
+      },
+    });
+    assert.deepEqual(calls, [], `${label}: /query must never authenticate using an aliased owner.token`);
+    assert.equal(result.send, false);
+  }
+});
+
+test("resolveOwnerQueryProxy binds bearer bytes to the exact validated file descriptor under concurrent pathname swaps", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { root, dataDir, brainDir } = scratch(t);
+  const credsDir = join(root, "creds");
+  const workDir = join(root, "work");
+  mkdirSync(credsDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const ownerToken = "a".repeat(64);
+  const publicToken = "b".repeat(64);
+  const ownerTokenFile = join(credsDir, "owner.token");
+  const benignTokenFile = join(workDir, "benign.token");
+  const racingPublicPath = join(workDir, "public-race.token");
+  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(benignTokenFile, `${publicToken}\n`, { mode: 0o600 });
+  symlinkSync(benignTokenFile, racingPublicPath);
+
+  // Shared state: [0]=stopFlag, [1]=benignSwapsCompleted, [2]=ownerSwapsCompleted
+  const workerState = new Int32Array(new SharedArrayBuffer(12));
+  const swapWorkerCode = `
+    const { workerData } = require("node:worker_threads");
+    const { linkSync, renameSync, rmSync, symlinkSync } = require("node:fs");
+    const { workerState, mode, racingPath, benignPath, ownerPath, tmpPath } = workerData;
+    let flip = false;
+    while (Atomics.load(workerState, 0) === 0) {
+      flip = !flip;
+      rmSync(tmpPath, { force: true });
+      if (mode === "symlink") {
+        symlinkSync(flip ? ownerPath : benignPath, tmpPath);
+      } else {
+        linkSync(flip ? ownerPath : benignPath, tmpPath);
+      }
+      renameSync(tmpPath, racingPath);
+      Atomics.add(workerState, flip ? 2 : 1, 1);
+    }
+  `;
+
+  for (const mode of ["symlink", "hardlink"] as const) {
+    Atomics.store(workerState, 0, 0);
+    Atomics.store(workerState, 1, 0);
+    Atomics.store(workerState, 2, 0);
+    const workerErrors: unknown[] = [];
+    const worker = new Worker(swapWorkerCode, {
+      eval: true,
+      workerData: {
+        workerState,
+        mode,
+        racingPath: racingPublicPath,
+        benignPath: benignTokenFile,
+        ownerPath: ownerTokenFile,
+        tmpPath: join(workDir, `swap-${mode}.tmp`),
+      },
+    });
+    worker.on("error", (err) => {
+      workerErrors.push(err);
+    });
+    const workerExit = new Promise<number>((resolve) => {
+      worker.once("exit", (code) => resolve(code));
+    });
+    t.after(async () => {
+      Atomics.store(workerState, 0, 1);
+      await worker.terminate();
+    });
+
+    // Wait until the swapper thread has completed at least one benign swap and one owner swap.
+    const readyDeadline = Date.now() + 5_000;
+    while (
+      workerErrors.length === 0 &&
+      (Atomics.load(workerState, 1) === 0 || Atomics.load(workerState, 2) === 0) &&
+      Date.now() < readyDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(workerErrors, [], `${mode} swap: swapper worker must start without errors`);
+    assert.ok(
+      Atomics.load(workerState, 1) > 0 && Atomics.load(workerState, 2) > 0,
+      `${mode} swap: swapper worker must complete both benign and owner swaps before probing`,
+    );
+
+    const benignBefore = Atomics.load(workerState, 1);
+    const ownerBefore = Atomics.load(workerState, 2);
+    const leakedAuths: string[] = [];
+    const seenValidAuths: string[] = [];
+    const unexpectedAuths: string[] = [];
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      if (attempt >= 200 && seenValidAuths.length > 0) break;
+      if (attempt > 0 && attempt % 25 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      await mod.assembleOwnerMorningDigest({
+        dataDir,
+        env: envFor(brainDir, {
+          SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+          SECOND_BRAIN_PROXY_TOKEN_FILE: racingPublicPath,
+          CREDENTIALS_DIRECTORY: credsDir,
+        }),
+        secondBrainDir: brainDir,
+        now: NOW,
+        fetchImpl: (input, init) => {
+          const url = new URL(
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+          );
+          const auth = new Headers(init?.headers).get("authorization") ?? "";
+          if (auth === `Bearer ${ownerToken}`) {
+            leakedAuths.push(`${url.pathname}:${auth}`);
+          } else if (url.pathname === "/query" && auth === `Bearer ${publicToken}`) {
+            seenValidAuths.push(auth);
+          } else {
+            unexpectedAuths.push(`${url.pathname}:${auth}`);
+          }
+          return Promise.resolve(Response.json({ ok: true, data: "" }));
+        },
+      });
+    }
+
+    Atomics.store(workerState, 0, 1);
+    const exitCode = await workerExit;
+    const benignSwapsDuringProbe = Atomics.load(workerState, 1) - benignBefore;
+    const ownerSwapsDuringProbe = Atomics.load(workerState, 2) - ownerBefore;
+
+    assert.deepEqual(workerErrors, [], `${mode} swap: swapper worker must complete without errors`);
+    assert.equal(exitCode, 0, `${mode} swap: swapper worker must exit cleanly`);
+    assert.ok(
+      benignSwapsDuringProbe > 0,
+      `${mode} swap: swapper worker must complete benign swaps during probing (got ${benignSwapsDuringProbe})`,
+    );
+    assert.ok(
+      ownerSwapsDuringProbe > 0,
+      `${mode} swap: swapper worker must complete owner swaps during probing (got ${ownerSwapsDuringProbe})`,
+    );
+    assert.deepEqual(
+      leakedAuths,
+      [],
+      `${mode} swap: /query must never send owner.token bytes when public pathname changes between check and read`,
+    );
+    assert.deepEqual(
+      unexpectedAuths,
+      [],
+      `${mode} swap: every proxy request must be a /query authenticated with the valid public bearer`,
+    );
+    assert.ok(
+      seenValidAuths.length > 0,
+      `${mode} swap: positive control requires at least one /query request authenticated with the valid public bearer`,
+    );
+  }
 });
 
 test("event query links remain valid Telegram HTML through the Markdown wire conversion", async (t) => {

@@ -6,7 +6,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
-import { OWNER_FACTORY_TOOL_NAMES, type OwnerFactoryCall } from "./lib/factory-handoff-relay.ts";
+import {
+  OWNER_DM_RELAY_TOOL_NAMES,
+  OWNER_FACTORY_TOOL_NAMES,
+  type OwnerFactoryCall,
+} from "./lib/factory-handoff-relay.ts";
+import {
+  assertSafeScopedProxyTokenFile,
+  isValidOwnerProxyTokenFile,
+  OWNER_PROXY_TOKEN,
+  PUBLIC_PROXY_TOKEN,
+} from "./lib/owner-token-guard.ts";
 import {
   OWNER_DM_PRIVILEGED_TOOL_NAMES,
   type PrivilegedToolCall,
@@ -1056,6 +1066,7 @@ export type AntigravityTurnContext = {
 
 function isPinnedOwnerDm(turn?: AntigravityTurnContext): boolean {
   return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
+    turn.ownerFactoryGroup !== true &&
     !!turn.userId && /^[1-9]\d*$/u.test(turn.userId) && turn.chatId === turn.userId;
 }
 
@@ -1086,18 +1097,118 @@ const SUPERBOT_FORWARDED_NONSECRET_ENV = [
   "SECOND_BRAIN_BIN",
   "SECOND_BRAIN_REMOTE_BIN",
   // Owner-only watchlist/digest wiring in the private owner config: non-secret config
-  // only. GITHUB_TOKEN itself is never forwarded; the child reads the token file path.
+  // only. GITHUB_TOKEN itself is never forwarded, and OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE
+  // remains strictly inside trusted parent relays — never forwarded to child processes.
   "GITHUB_API_BASE_URL",
   "GITHUB_TOKEN_FILE",
   "OWNER_DIGEST_ENABLED",
   "SECOND_BRAIN_DIR",
   "SECOND_BRAIN_PROXY_URL",
   "SECOND_BRAIN_PROXY_TOKEN_FILE",
-  "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
 ] as const;
 
 const HILBERT_RELEASE = "/opt/hilbert-bot";
-const PUBLIC_PROXY_TOKEN = "/run/credentials/hilbert.service/public.token";
+
+export type ParentOwnerRelayEnvOptions = {
+  readonly superbotEnv: readonly { readonly name: string; readonly value: string }[];
+  readonly env: NodeJS.ProcessEnv;
+  readonly role?: TelegramRole;
+  readonly loadEnvFileInto?: (path: string, targetEnv: NodeJS.ProcessEnv) => number;
+  readonly envFilePath?: string;
+};
+
+/**
+ * Builds the trusted parent-only environment for owner relays.
+ * Keeps `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` strictly in-parent for pinned owner DMs (`role === "owner"`),
+ * re-scrubs owner credentials AFTER `.env` loading for non-owner roles, always deletes
+ * `SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE` and relay self-pins, and rejects invalid or non-64-hex token files.
+ */
+export function buildParentOwnerRelayEnv(
+  options: ParentOwnerRelayEnvOptions,
+): NodeJS.ProcessEnv {
+  const { superbotEnv, env, role, loadEnvFileInto, envFilePath } = options;
+  const parentEnv: NodeJS.ProcessEnv = Object.fromEntries(
+    superbotEnv.map(({ name, value }) => [name, value]),
+  );
+  delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete parentEnv.CREDENTIALS_DIRECTORY;
+  delete parentEnv.IVA_FACTORY_RELAY_URL;
+  delete parentEnv.IVA_FACTORY_RELAY_TOKEN;
+
+  const isOwner =
+    role === "owner" &&
+    (parentEnv.IVA_SCOPE_ROLE === undefined || parentEnv.IVA_SCOPE_ROLE === "owner");
+
+  if (isOwner) {
+    for (const key of [
+      ...FACTORY_LOCATORS,
+      "TELEGRAM_BOT_TOKEN",
+      "TELEGRAM_ALLOWED_USER_IDS",
+      "OWNER_USER_ID",
+      "AGENT_LANGUAGE",
+      "GITHUB_API_BASE_URL",
+      "GITHUB_TOKEN_FILE",
+      "ENABLE_SECOND_BRAIN",
+      "SECOND_BRAIN_DIR",
+      "SECOND_BRAIN_PROXY_URL",
+      "SECOND_BRAIN_PROXY_TOKEN_FILE",
+    ] as const) {
+      if (env[key]) parentEnv[key] = env[key];
+    }
+  }
+
+  loadEnvFileInto?.(envFilePath ?? join(HILBERT_RELEASE, ".env"), parentEnv);
+
+  delete parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete parentEnv.CREDENTIALS_DIRECTORY;
+  delete parentEnv.IVA_FACTORY_RELAY_URL;
+  delete parentEnv.IVA_FACTORY_RELAY_TOKEN;
+  const effectiveOwner =
+    isOwner &&
+    (parentEnv.IVA_SCOPE_ROLE === undefined || parentEnv.IVA_SCOPE_ROLE === "owner");
+  if (!effectiveOwner) {
+    delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+    delete parentEnv.FACTORY_HANDOFF_URL;
+    delete parentEnv.FACTORY_HANDOFF_TOKEN_FILE;
+    return parentEnv;
+  }
+
+  const chat = parentEnv.IVA_CHAT_ID?.trim();
+  const user = parentEnv.IVA_USER_ID?.trim();
+  const nonDmOwnerTurn =
+    parentEnv.IVA_OWNER_FACTORY_GROUP === "1" ||
+    (Boolean(chat) && (!/^[1-9]\d*$/u.test(chat!) || (Boolean(user) && chat !== user)));
+  if (nonDmOwnerTurn) {
+    delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+    return parentEnv;
+  }
+
+  const rawOwnerTokenFile: string | undefined =
+    env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE !== undefined
+      ? env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE
+      : (parentEnv as Record<string, string | undefined>).OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  const explicitOwnerTokenFile = rawOwnerTokenFile?.trim();
+  const mountedOwnerTokenFile = (() => {
+    const credDir = env.CREDENTIALS_DIRECTORY?.trim();
+    if (credDir) return join(credDir, "owner.token");
+    if (parentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim() === PUBLIC_PROXY_TOKEN) {
+      return OWNER_PROXY_TOKEN;
+    }
+    return undefined;
+  })();
+  const ownerTokenFile =
+    rawOwnerTokenFile !== undefined ? explicitOwnerTokenFile : mountedOwnerTokenFile;
+  if (
+    !ownerTokenFile ||
+    !isValidOwnerProxyTokenFile(ownerTokenFile, parentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE)
+  ) {
+    delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  } else {
+    parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE = ownerTokenFile;
+  }
+  return parentEnv;
+}
 
 const SCOPED_PROXY_ENV = [
   "SECOND_BRAIN_PROXY_URL",
@@ -1149,6 +1260,20 @@ export async function resolveAntigravityMcpServers(
       throw new Error(`SECOND_BRAIN_PROXY_TOKEN_FILE must be ${PUBLIC_PROXY_TOKEN}`);
     if (env.SECOND_BRAIN_PROXY_URL !== "http://127.0.0.1:8739")
       throw new Error("SECOND_BRAIN_PROXY_URL must be http://127.0.0.1:8739");
+  }
+  const forwardedProxyTokenFile =
+    (restricted && (!locked || lockedProxyEnabled)) || privateConfig
+      ? env.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim()
+      : undefined;
+  if (forwardedProxyTokenFile) {
+    assertSafeScopedProxyTokenFile(forwardedProxyTokenFile, env, {
+      requireResolvable:
+        locked ||
+        secondBrain === "1" ||
+        Boolean(env.CREDENTIALS_DIRECTORY?.trim()) ||
+        Boolean(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE?.trim()) ||
+        Boolean(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE?.trim()),
+    });
   }
   const { chatId, threadId, messageId, userId } = turnContext;
 
@@ -1281,6 +1406,9 @@ export async function resolveAntigravityMcpServers(
             data: pData,
           });
         }
+        delete mergedEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+        delete mergedEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+        delete mergedEnv.CREDENTIALS_DIRECTORY;
         specs.push({
           name: `plugin-${entry.name}-${serverName}`,
           command,
@@ -1403,12 +1531,39 @@ export function buildLandlockSuperbotMediaRelay(params: {
     loadEnvFileInto(envFilePath, mediaParentEnv);
   }
 
+  delete mediaParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete mediaParentEnv.CREDENTIALS_DIRECTORY;
+
   // Fail-closed owner DM verification: even with role=owner, userId must be authorized
   // by the installation allowlist/pin after loading env, and chatId must equal userId.
   const isOwnerDm = ownerDmCandidate && isOwnerUserId(context?.userId, mediaParentEnv);
   if (!isOwnerDm) {
     for (const key of LANDLOCK_OWNER_ONLY_STRIP_KEYS) {
       delete mediaParentEnv[key];
+    }
+  } else {
+    const rawOwnerTokenFile: string | undefined =
+      env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE !== undefined
+        ? env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE
+        : (mediaParentEnv as Record<string, string | undefined>).OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+    const explicitOwnerTokenFile = rawOwnerTokenFile?.trim();
+    const mountedOwnerTokenFile = (() => {
+      const credDir = env.CREDENTIALS_DIRECTORY?.trim();
+      if (credDir) return join(credDir, "owner.token");
+      if (mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim() === PUBLIC_PROXY_TOKEN) {
+        return OWNER_PROXY_TOKEN;
+      }
+      return undefined;
+    })();
+    const ownerTokenFile =
+      rawOwnerTokenFile !== undefined ? explicitOwnerTokenFile : mountedOwnerTokenFile;
+    if (
+      !ownerTokenFile ||
+      !isValidOwnerProxyTokenFile(ownerTokenFile, mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE)
+    ) {
+      delete mediaParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+    } else {
+      mediaParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE = ownerTokenFile;
     }
   }
   for (const relayKey of [
@@ -1479,6 +1634,7 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
   const threadId = context?.threadId?.trim() || null;
 
   let ownerFactoryCall: OwnerFactoryCall | undefined;
+  let ownerRelayTools: readonly string[] | undefined;
   let superbotMediaRelay:
     | { readonly allowedTools: ReadonlySet<string>; readonly callTool: PrivilegedToolCall }
     | undefined;
@@ -1498,25 +1654,23 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
         createSuperbotDispatcher: (deps: { env: NodeJS.ProcessEnv }) => { callTool: OwnerFactoryCall };
         loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
       };
-      const baseParentEnv: NodeJS.ProcessEnv = Object.fromEntries(
-        superbot.env.map(({ name, value }) => [name, value]),
-      );
       if (isFactoryOwner) {
-        const factoryParentEnv: NodeJS.ProcessEnv = { ...baseParentEnv };
-        for (const key of [
-          ...FACTORY_LOCATORS,
-          "TELEGRAM_BOT_TOKEN",
-          "TELEGRAM_ALLOWED_USER_IDS",
-          "AGENT_LANGUAGE",
-        ]) {
-          if (env[key]) factoryParentEnv[key] = env[key];
-        }
-        loadEnvFileInto(join(HILBERT_RELEASE, ".env"), factoryParentEnv);
-        const factoryDispatcher = createSuperbotDispatcher({ env: factoryParentEnv });
+        const parentEnv = buildParentOwnerRelayEnv({
+          superbotEnv: superbot.env,
+          env,
+          role: context?.scope?.role,
+          loadEnvFileInto,
+          envFilePath: join(HILBERT_RELEASE, ".env"),
+        });
+        const dispatcher = createSuperbotDispatcher({ env: parentEnv });
+        ownerRelayTools = isPinnedOwnerDm(context)
+          ? OWNER_DM_RELAY_TOOL_NAMES
+          : OWNER_FACTORY_TOOL_NAMES;
+        const allowedParentTools: ReadonlySet<string> = new Set(ownerRelayTools);
         ownerFactoryCall = async (name, args) => {
-          if (!(OWNER_FACTORY_TOOL_NAMES as readonly string[]).includes(name))
-            throw new Error("Not an owner factory tool");
-          return factoryDispatcher.callTool(name, args);
+          if (!allowedParentTools.has(name))
+            throw new Error("Not an allowed owner relay tool");
+          return dispatcher.callTool(name, args);
         };
       }
       if (isScopedOrOwnerChat) {
@@ -1565,7 +1719,7 @@ async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityT
     };
   }
 
-  return { servers, readOnly, ownerFactoryCall, superbotMediaRelay, ivaToolRelay };
+  return { servers, readOnly, ownerFactoryCall, ownerRelayTools, superbotMediaRelay, ivaToolRelay };
 }
 
 export function makeAntigravityModel(

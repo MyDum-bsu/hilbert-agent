@@ -42,7 +42,12 @@ import type { TelegramRole } from "./telegram-scope.ts";
 import { ownerFactoryGroupId } from "./telegram-allowlist.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
-import { startFactoryHandoffRelay, type OwnerFactoryCall } from "./factory-handoff-relay.ts";
+import {
+  OWNER_DM_RELAY_TOOL_NAMES,
+  OWNER_FACTORY_TOOL_NAMES,
+  startFactoryHandoffRelay,
+  type OwnerFactoryCall,
+} from "./factory-handoff-relay.ts";
 import {
   OWNER_DM_PRIVILEGED_TOOL_NAMES,
   startPrivilegedToolRelay,
@@ -151,6 +156,7 @@ export type AntigravityAcpModelOptions = {
     readonly servers: readonly AcpMcpServer[];
     readonly readOnly: readonly string[];
     readonly ownerFactoryCall?: OwnerFactoryCall;
+    readonly ownerRelayTools?: readonly string[];
     readonly superbotMediaRelay?: {
       readonly allowedTools: ReadonlySet<string>;
       readonly callTool: PrivilegedToolCall;
@@ -1836,8 +1842,13 @@ function hasAnyRelayEnv(server: AcpMcpServer): boolean {
   return server.env.some(({ name }) => /^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_/u.test(name));
 }
 
+type OwnerRelayKind = "owner_dm" | "owner_factory_group";
+
 // Only consult the installation-built MCP spec, never inherited env or prompt data.
-function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
+function classifyOwnerRelayPins(
+  server: AcpMcpServer,
+  vault: string,
+): OwnerRelayKind | null {
   const pins = new Map(server.env.map(({ name, value }) => [name, value]));
   const user = pins.get("IVA_USER_ID") ?? "";
   const chat = pins.get("IVA_CHAT_ID") ?? "";
@@ -1845,13 +1856,38 @@ function hasOwnerFactoryPins(server: AcpMcpServer, vault: string): boolean {
     pins.size !== server.env.length || pins.get("IVA_SCOPE_ROLE") !== "owner" ||
     pins.get("IVA_SCOPE_ID") !== "owner" || pins.get("IVA_SCOPE_VAULT") !== vault ||
     !/^[1-9]\d*$/u.test(user) || hasAnyRelayEnv(server)
-  ) return false;
-  if (chat === user) return true;
+  ) return null;
+  if (chat === user && pins.get("IVA_OWNER_FACTORY_GROUP") !== "1") return "owner_dm";
   const factoryGroup = ownerFactoryGroupId({
     OWNER_FACTORY_GROUP_ID: pins.get("OWNER_FACTORY_GROUP_ID"),
   });
   return pins.get("IVA_OWNER_FACTORY_GROUP") === "1" &&
-    factoryGroup !== null && chat === factoryGroup;
+    factoryGroup !== null && chat === factoryGroup
+    ? "owner_factory_group"
+    : null;
+}
+
+/**
+ * Resolves the explicit per-turn tool allowlist for the Landlock parent HTTP relay.
+ * Separates pinned owner DMs (factory tools + `build_owner_digest`) from owner factory groups
+ * (factory tools only), and returns `null` for non-owner or improperly pinned turns.
+ */
+export function resolveLandlockOwnerRelayTools(
+  server: AcpMcpServer,
+  vault: string,
+  requestedTools?: readonly string[],
+): readonly string[] | null {
+  const kind = classifyOwnerRelayPins(server, vault);
+  if (kind === null) return null;
+  const ceiling: readonly string[] =
+    kind === "owner_dm" ? OWNER_DM_RELAY_TOOL_NAMES : OWNER_FACTORY_TOOL_NAMES;
+  if (requestedTools === undefined) return [...ceiling];
+  const ceilingSet = new Set(ceiling);
+  const filtered: string[] = [];
+  for (const name of requestedTools) {
+    if (ceilingSet.has(name) && !filtered.includes(name)) filtered.push(name);
+  }
+  return filtered;
 }
 
 function hasScopedRelayPins(server: AcpMcpServer, role: TelegramRole, vault: string): boolean {
@@ -2083,15 +2119,17 @@ async function runAcpTurn(params: {
       const superbotTargets = mcpServers.filter(s => s.name === "superbot-tools");
       if (superbotTargets.length === 1) {
         const superbotTarget = superbotTargets[0];
-        const canFactory =
-          modelOptions.scope.role === "owner" &&
-          builtins?.ownerFactoryCall !== undefined &&
-          hasOwnerFactoryPins(superbotTarget, cwd);
+        const allowedOwnerTools =
+          modelOptions.scope.role === "owner" && builtins?.ownerFactoryCall !== undefined
+            ? resolveLandlockOwnerRelayTools(superbotTarget, cwd, builtins?.ownerRelayTools)
+            : null;
         const canMedia =
           builtins?.superbotMediaRelay !== undefined &&
           hasScopedRelayPins(superbotTarget, modelOptions.scope.role, cwd);
-        if (canFactory) {
-          relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall!);
+        if (allowedOwnerTools !== null && allowedOwnerTools.length > 0 && builtins?.ownerFactoryCall) {
+          relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall, {
+            allowedTools: allowedOwnerTools,
+          });
           if (signal.aborted) throw abortReasonOf(signal);
         }
         if (canMedia) {

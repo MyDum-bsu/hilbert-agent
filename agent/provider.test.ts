@@ -5,10 +5,12 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,6 +42,7 @@ import { writeAuth, type CodexAuth, TOKEN_URL } from "./lib/codex-auth.ts";
 import { MODEL_PROVIDERS, MODEL_PROVIDER_NAMES } from "./lib/model-provider.ts";
 
 process.env.MODEL_PROVIDER = "ollama";
+const providerModule = await import("./provider.ts");
 const {
   attachImagesMiddleware,
   attachVaultImages,
@@ -50,7 +53,7 @@ const {
   reasoningReplayMiddleware,
   resolveAntigravityMcpServers,
   withReplayableReasoning,
-} = await import("./provider.ts");
+} = providerModule;
 const { MAX_ATTACHED_IMAGES, MAX_IMAGE_BYTES } =
   await import("./lib/attachment-ref.ts");
 
@@ -2612,4 +2615,450 @@ void test("resolveAntigravityMcpServers forwards factory locators only for the a
     assert.equal(env.FACTORY_HANDOFF_TOKEN_FILE, undefined);
     assert.equal(env.IVA_OWNER_FACTORY_GROUP, undefined);
   }
+});
+
+void test("resolveAntigravityMcpServers never forwards OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE to any child process", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-provider-owner-token-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ownerTokenFile = join(dir, "owner.token");
+  const publicTokenFile = join(dir, "public.token");
+  writeFileSync(ownerTokenFile, `${"a".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(publicTokenFile, `${"b".repeat(64)}\n`, { mode: 0o600 });
+
+  const baseEnv: NodeJS.ProcessEnv = {
+    ASSISTANT_DATA_DIR: "data",
+    ASSISTANT_VAULT_DIR: "vault",
+    TELEGRAM_ALLOWED_USER_IDS: "701",
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+    SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
+    SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: ownerTokenFile,
+  };
+
+  const contexts: readonly [string, Parameters<typeof resolveAntigravityMcpServers>[1]][] = [
+    [
+      "unlocked owner DM",
+      {
+        scope: { role: "owner", id: "owner", vault: "vault" },
+        userId: "701",
+        chatId: "701",
+      },
+    ],
+    ["unscoped turn", {}],
+    [
+      "guest_dm",
+      {
+        scope: { role: "guest_dm", id: "dm-42", vault: "vault/scopes/dm-42" },
+        userId: "42",
+        chatId: "42",
+      },
+    ],
+    [
+      "group",
+      {
+        scope: { role: "group", id: "group--1001", vault: "vault/scopes/group--1001" },
+        userId: "42",
+        chatId: "-1001",
+      },
+    ],
+  ];
+
+  for (const [label, context] of contexts) {
+    const specs = await resolveAntigravityMcpServers(baseEnv, context);
+    assert.ok(specs.some((spec) => spec.name === "superbot-tools"), `${label}: superbot-tools expected`);
+    for (const spec of specs) {
+      const envMap = Object.fromEntries(spec.env.map((entry) => [entry.name, entry.value]));
+      assert.equal(
+        envMap.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
+        undefined,
+        `${label} (${spec.name}): OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE must never enter child env`,
+      );
+      assert.equal(
+        envMap.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
+        undefined,
+        `${label} (${spec.name}): SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE must never enter child env`,
+      );
+    }
+    assert.equal(
+      JSON.stringify(specs).includes(ownerTokenFile),
+      false,
+      `${label}: owner token path must never appear in serialized child MCP specs`,
+    );
+  }
+});
+
+void test("buildParentOwnerRelayEnv keeps valid 64-hex OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE only for pinned owner DM and scrubs post-.env", async (t) => {
+  const buildRelayEnv = (providerModule as unknown as Record<string, unknown>)
+    .buildParentOwnerRelayEnv as
+    | ((options: {
+        readonly superbotEnv: readonly { readonly name: string; readonly value: string }[];
+        readonly env: NodeJS.ProcessEnv;
+        readonly role?: "owner" | "guest_dm" | "group";
+        readonly loadEnvFileInto?: (path: string, targetEnv: NodeJS.ProcessEnv) => number;
+        readonly envFilePath?: string;
+      }) => NodeJS.ProcessEnv)
+    | undefined;
+  assert.ok(
+    typeof buildRelayEnv === "function",
+    "agent/provider.ts must export buildParentOwnerRelayEnv for trusted parent-only owner relays",
+  );
+
+  const { loadEnvFileInto } = await import("../scripts/mcp/superbot-tools.ts");
+  const dir = mkdtempSync(join(tmpdir(), "iva-provider-parent-relay-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validOwnerTokenFile = join(dir, "owner.token");
+  const validPublicTokenFile = join(dir, "public.token");
+  writeFileSync(validOwnerTokenFile, `${"a".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(validPublicTokenFile, `${"b".repeat(64)}\n`, { mode: 0o600 });
+
+  const envFile = join(dir, ".env");
+  writeFileSync(
+    envFile,
+    [
+      `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${validOwnerTokenFile}`,
+      `SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE=${validOwnerTokenFile}`,
+      "FACTORY_HANDOFF_URL=http://127.0.0.1:18741",
+      `FACTORY_HANDOFF_TOKEN_FILE=${join(dir, "factory.token")}`,
+    ].join("\n") + "\n",
+    { mode: 0o600 },
+  );
+
+  const ownerResult = buildRelayEnv({
+    superbotEnv: [
+      { name: "IVA_SCOPE_ROLE", value: "owner" },
+      { name: "IVA_CHAT_ID", value: "701" },
+      { name: "IVA_USER_ID", value: "701" },
+      { name: "SECOND_BRAIN_PROXY_TOKEN_FILE", value: validPublicTokenFile },
+      { name: "IVA_FACTORY_RELAY_URL", value: "http://127.0.0.1:9999/call" },
+      { name: "IVA_FACTORY_RELAY_TOKEN", value: "f".repeat(64) },
+    ],
+    env: {
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: validPublicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: validOwnerTokenFile,
+      SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: validOwnerTokenFile,
+    },
+    role: "owner",
+    loadEnvFileInto,
+    envFilePath: envFile,
+  });
+  assert.equal(ownerResult.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, validOwnerTokenFile);
+  assert.equal(ownerResult.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE, undefined);
+  assert.equal(ownerResult.IVA_FACTORY_RELAY_URL, undefined);
+  assert.equal(ownerResult.IVA_FACTORY_RELAY_TOKEN, undefined);
+
+  // Factory-group turn keeps factory locators but never receives owner radar credentials.
+  const factoryGroupResult = buildRelayEnv({
+    superbotEnv: [
+      { name: "IVA_SCOPE_ROLE", value: "owner" },
+      { name: "IVA_OWNER_FACTORY_GROUP", value: "1" },
+      { name: "IVA_CHAT_ID", value: "-100900" },
+      { name: "IVA_USER_ID", value: "701" },
+      { name: "SECOND_BRAIN_PROXY_TOKEN_FILE", value: validPublicTokenFile },
+    ],
+    env: {
+      FACTORY_HANDOFF_URL: "http://127.0.0.1:18741",
+      FACTORY_HANDOFF_TOKEN_FILE: join(dir, "factory.token"),
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: validPublicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: validOwnerTokenFile,
+    },
+    role: "owner",
+    loadEnvFileInto,
+    envFilePath: envFile,
+  });
+  assert.equal(factoryGroupResult.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  assert.equal(factoryGroupResult.FACTORY_HANDOFF_URL, "http://127.0.0.1:18741");
+
+  // Post-.env re-scrub: even if a custom loader writes OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE from .env, non-owner roles scrub it.
+  const injectingLoader = (_path: string, target: NodeJS.ProcessEnv): number => {
+    target.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE = validOwnerTokenFile;
+    target.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE = validOwnerTokenFile;
+    target.FACTORY_HANDOFF_URL = "http://127.0.0.1:18741";
+    target.FACTORY_HANDOFF_TOKEN_FILE = join(dir, "factory.token");
+    return 4;
+  };
+  for (const [label, role, superbotScopeRole] of [
+    ["guest_dm", "guest_dm", "guest_dm"],
+    ["group", "group", "group"],
+    ["undefined role", undefined, undefined],
+    ["mismatched superbot scope role", "owner", "guest_dm"],
+  ] as const) {
+    for (const loader of [loadEnvFileInto, injectingLoader] as const) {
+      const scrubbed = buildRelayEnv({
+        superbotEnv: [
+          ...(superbotScopeRole ? [{ name: "IVA_SCOPE_ROLE", value: superbotScopeRole }] : []),
+          { name: "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE", value: validOwnerTokenFile },
+          { name: "SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE", value: validOwnerTokenFile },
+        ],
+        env: {
+          OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: validOwnerTokenFile,
+          SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: validOwnerTokenFile,
+        },
+        role,
+        loadEnvFileInto: loader,
+        envFilePath: envFile,
+      });
+      assert.equal(
+        scrubbed.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
+        undefined,
+        `${label}: OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE must be deleted after loadEnvFileInto`,
+      );
+      assert.equal(
+        scrubbed.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
+        undefined,
+        `${label}: SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE must always be deleted`,
+      );
+      assert.equal(
+        scrubbed.FACTORY_HANDOFF_URL,
+        undefined,
+        `${label}: FACTORY_HANDOFF_URL must be deleted for non-owners`,
+      );
+    }
+  }
+
+  // Invalid / non-64-hex / aliased owner token files must be rejected even for role === "owner".
+  const invalidFiles: readonly [string, string][] = [
+    ["missing", join(dir, "missing.token")],
+    ["directory", dir],
+    ["empty", join(dir, "empty.token")],
+    ["non-hex", join(dir, "non-hex.token")],
+    ["short-63-hex", join(dir, "short.token")],
+    ["long-65-hex", join(dir, "long.token")],
+    ["uppercase-hex", join(dir, "upper.token")],
+    ["extra-newline", join(dir, "extra-nl.token")],
+    ["same-content-as-public", join(dir, "same-public.token")],
+    ["symlink-to-public", join(dir, "symlink-public.token")],
+    ["hardlink-to-public", join(dir, "hardlink-public.token")],
+  ];
+  writeFileSync(join(dir, "empty.token"), "", { mode: 0o600 });
+  writeFileSync(join(dir, "non-hex.token"), "owner-proxy-token\n", { mode: 0o600 });
+  writeFileSync(join(dir, "short.token"), `${"a".repeat(63)}\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "long.token"), `${"a".repeat(65)}\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "upper.token"), `${"A".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "extra-nl.token"), `${"a".repeat(64)}\n\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "same-public.token"), `${"b".repeat(64)}\n`, { mode: 0o600 });
+  symlinkSync(validPublicTokenFile, join(dir, "symlink-public.token"));
+  linkSync(validPublicTokenFile, join(dir, "hardlink-public.token"));
+
+  for (const [label, badTokenPath] of invalidFiles) {
+    const result = buildRelayEnv({
+      superbotEnv: [
+        { name: "IVA_SCOPE_ROLE", value: "owner" },
+        { name: "SECOND_BRAIN_PROXY_TOKEN_FILE", value: validPublicTokenFile },
+      ],
+      env: {
+        SECOND_BRAIN_PROXY_TOKEN_FILE: validPublicTokenFile,
+        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: badTokenPath,
+      },
+      role: "owner",
+    });
+    assert.equal(
+      result.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
+      undefined,
+      `${label}: invalid or aliased owner token file must be rejected`,
+    );
+  }
+});
+
+void test("resolveAntigravityMcpServers rejects guest/group SECOND_BRAIN_PROXY_TOKEN_FILE aliasing owner.token via symlink, hardlink, copy, or unresolvable link", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-provider-symlink-guard-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const ownerSubdir = join(dir, "creds");
+  mkdirSync(ownerSubdir, { recursive: true });
+  const namedOwnerToken = join(ownerSubdir, "owner.token");
+  const customOwnerToken = join(ownerSubdir, "secret-owner-bearer");
+  const publicToken = join(ownerSubdir, "public.token");
+  writeFileSync(namedOwnerToken, `${"a".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(customOwnerToken, `${"c".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(publicToken, `${"b".repeat(64)}\n`, { mode: 0o600 });
+
+  const symlinkToNamedOwner = join(dir, "public-sym-named.token");
+  symlinkSync(namedOwnerToken, symlinkToNamedOwner);
+
+  const symlinkToCustomOwner = join(dir, "public-sym-custom.token");
+  symlinkSync(customOwnerToken, symlinkToCustomOwner);
+
+  const chainedHop = join(dir, "hop.token");
+  symlinkSync(namedOwnerToken, chainedHop);
+  const chainedLink = join(dir, "public-chained.token");
+  symlinkSync(chainedHop, chainedLink);
+
+  const dirLink = join(dir, "dir-link");
+  symlinkSync(ownerSubdir, dirLink);
+  const viaSymlinkedDir = join(dirLink, "owner.token");
+
+  const hardlinkToCustomOwner = join(dir, "public-hardlink.token");
+  linkSync(customOwnerToken, hardlinkToCustomOwner);
+
+  const copiedOwnerToken = join(dir, "public-copy.token");
+  writeFileSync(copiedOwnerToken, `${"c".repeat(64)}\n`, { mode: 0o600 });
+
+  const danglingLink = join(dir, "dangling.token");
+  symlinkSync(join(dir, "does-not-exist", "owner.token"), danglingLink);
+
+  const rejectedPaths: readonly [string, string][] = [
+    ["raw owner.token path", namedOwnerToken],
+    ["raw configured OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE", customOwnerToken],
+    ["symlink to owner.token", symlinkToNamedOwner],
+    ["symlink to configured owner token", symlinkToCustomOwner],
+    ["chained symlink to owner.token", chainedLink],
+    ["symlinked directory to owner.token", viaSymlinkedDir],
+    ["hardlink sharing inode with owner token", hardlinkToCustomOwner],
+    ["regular-file copy with identical owner token content", copiedOwnerToken],
+    ["dangling symlink failing realpathSync", danglingLink],
+  ];
+
+  for (const role of ["guest_dm", "group"] as const) {
+    const context = {
+      scope: {
+        role,
+        id: role === "group" ? "group--1001" : "dm-42",
+        vault: join(dir, `vault-${role}`),
+      },
+      userId: "42",
+      chatId: role === "group" ? "-1001" : "42",
+    };
+
+    for (const [label, candidate] of rejectedPaths) {
+      await assert.rejects(
+        () =>
+          resolveAntigravityMcpServers(
+            {
+              ASSISTANT_DATA_DIR: "data",
+              ASSISTANT_VAULT_DIR: "vault",
+              ENABLE_SECOND_BRAIN: "1",
+              SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+              SECOND_BRAIN_PROXY_TOKEN_FILE: candidate,
+              OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: customOwnerToken,
+            },
+            context,
+          ),
+        /owner\.token|resolve|alias|token/iu,
+        `${role} (${label}): must fail closed`,
+      );
+    }
+
+    // Distinct regular public.token passes cleanly and never exposes owner token.
+    const specs = await resolveAntigravityMcpServers(
+      {
+        ASSISTANT_DATA_DIR: "data",
+        ASSISTANT_VAULT_DIR: "vault",
+        ENABLE_SECOND_BRAIN: "1",
+        SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+        SECOND_BRAIN_PROXY_TOKEN_FILE: publicToken,
+        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: customOwnerToken,
+      },
+      context,
+    );
+    const superbot = specs.find((spec) => spec.name === "superbot-tools");
+    assert.ok(superbot);
+    const envMap = Object.fromEntries(superbot.env.map((entry) => [entry.name, entry.value]));
+    assert.equal(envMap.SECOND_BRAIN_PROXY_TOKEN_FILE, publicToken);
+    assert.equal(envMap.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+  }
+});
+
+void test("buildParentOwnerRelayEnv resolves systemd CREDENTIALS_DIRECTORY owner.token only for owner without service-wide env", (t) => {
+  const buildRelayEnv = (providerModule as unknown as Record<string, unknown>)
+    .buildParentOwnerRelayEnv as
+    | ((options: {
+        readonly superbotEnv: readonly { readonly name: string; readonly value: string }[];
+        readonly env: NodeJS.ProcessEnv;
+        readonly role?: "owner" | "guest_dm" | "group";
+      }) => NodeJS.ProcessEnv)
+    | undefined;
+  assert.ok(
+    typeof buildRelayEnv === "function",
+    "agent/provider.ts must export buildParentOwnerRelayEnv",
+  );
+  const dir = mkdtempSync(join(tmpdir(), "iva-provider-cred-dir-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const credsDir = join(dir, "creds");
+  mkdirSync(credsDir, { recursive: true });
+  const publicTokenFile = join(credsDir, "public.token");
+  const ownerTokenFile = join(credsDir, "owner.token");
+  writeFileSync(publicTokenFile, `${"b".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(ownerTokenFile, `${"a".repeat(64)}\n`, { mode: 0o600 });
+
+  const ownerResult = buildRelayEnv({
+    superbotEnv: [
+      { name: "IVA_SCOPE_ROLE", value: "owner" },
+      { name: "SECOND_BRAIN_PROXY_TOKEN_FILE", value: publicTokenFile },
+    ],
+    env: {
+      CREDENTIALS_DIRECTORY: credsDir,
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+    },
+    role: "owner",
+  });
+  assert.equal(ownerResult.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, ownerTokenFile);
+
+  // Explicit invalid OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE fails closed instead of falling back.
+  const explicitBad = buildRelayEnv({
+    superbotEnv: [
+      { name: "IVA_SCOPE_ROLE", value: "owner" },
+      { name: "SECOND_BRAIN_PROXY_TOKEN_FILE", value: publicTokenFile },
+    ],
+    env: {
+      CREDENTIALS_DIRECTORY: credsDir,
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: join(dir, "missing.token"),
+    },
+    role: "owner",
+  });
+  assert.equal(explicitBad.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE, undefined);
+
+  // Non-owners never resolve CREDENTIALS_DIRECTORY/owner.token.
+  for (const role of ["guest_dm", "group", undefined] as const) {
+    const nonOwner = buildRelayEnv({
+      superbotEnv: [
+        ...(role ? [{ name: "IVA_SCOPE_ROLE", value: role }] : []),
+        { name: "SECOND_BRAIN_PROXY_TOKEN_FILE", value: publicTokenFile },
+      ],
+      env: {
+        CREDENTIALS_DIRECTORY: credsDir,
+        SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+        SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+      },
+      role,
+    });
+    assert.equal(
+      nonOwner.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
+      undefined,
+      `${String(role)}: must never resolve owner.token from CREDENTIALS_DIRECTORY`,
+    );
+  }
+
+  // Systemd drop-in mounts owner.token via LoadCredential only — never service-wide Environment=.
+  const provisioner = readFileSync(
+    join(process.cwd(), "scripts", "deploy", "provision-nonroot-hilbert.sh"),
+    "utf8",
+  );
+  assert.match(provisioner, /LoadCredential=owner\.token:\/etc\/hilbert\/owner\.token/u);
+  assert.doesNotMatch(
+    provisioner,
+    /Environment=OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/u,
+    "provisioner drop-in must not export OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE into service-wide env",
+  );
+  const serviceUnit = readFileSync(
+    join(process.cwd(), "scripts", "deploy", "hilbert.service"),
+    "utf8",
+  );
+  assert.doesNotMatch(
+    serviceUnit,
+    /Environment=OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=/u,
+    "hilbert.service must not export OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE into service-wide env",
+  );
+  assert.match(
+    serviceUnit,
+    /^UnsetEnvironment=.*\bOWNER_SECOND_BRAIN_PROXY_TOKEN_FILE\b/mu,
+    "hilbert.service UnsetEnvironment must scrub OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
+  );
 });

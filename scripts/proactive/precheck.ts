@@ -387,9 +387,21 @@ function exitCode(
   return typeof error.code === "number" ? error.code : 1;
 }
 
+function stripOwnerRadarLocators(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env };
+  delete clean.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+  delete clean.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+  delete clean.CREDENTIALS_DIRECTORY;
+  return clean;
+}
+
 export const runGws: GwsRun = (args, timeoutMs) =>
   new Promise((resolve) => {
-    const options = { timeout: timeoutMs, env: childEnv(), maxBuffer: 4 << 20 };
+    const options = {
+      timeout: timeoutMs,
+      env: stripOwnerRadarLocators(childEnv()),
+      maxBuffer: 4 << 20,
+    };
     execFile(gwsBin(), [...args], options, (error, stdout, stderr) =>
       resolve({
         code: exitCode(error),
@@ -541,18 +553,41 @@ export function mailSource(
 
 // ── Сбои ─────────────────────────────────────────────────────────────────────────────────
 
-/** `systemctl --user …`: код выхода, нет бинаря (macOS) или срок вышел; и stdout. */
-export type Systemctl = (args: readonly string[]) => ReturnType<GwsRun>;
+/** `systemctl --user …`: код выхода, нет бинаря (macOS) или срок вышел; и stdout/stderr. */
+export type SystemctlResult = {
+  code: number | "missing" | "timeout";
+  stdout: string;
+  stderr?: string;
+  spawnError?: string;
+};
+export type Systemctl = (args: readonly string[]) => Promise<SystemctlResult>;
+
+export function systemctlChildEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...stripOwnerRadarLocators(baseEnv), TZ: "UTC" };
+}
 
 // TZ=UTC: время выхода systemd печатает в зоне процесса, и без зоны вроде MSK или CEST, которую не
 // разобрать, оно всегда кончается на «UTC» — на любой версии, без `--timestamp=unix` (только с 251).
 const runSystemctl: Systemctl = (args) =>
   new Promise((resolve) => {
-    const env = { ...process.env, TZ: "UTC" };
+    const env = systemctlChildEnv();
     const options = { timeout: 10_000, maxBuffer: 4 << 20, env };
-    execFile("systemctl", ["--user", ...args], options, (error, stdout) =>
-      resolve({ code: exitCode(error), stdout: String(stdout) }),
-    );
+    execFile("systemctl", ["--user", ...args], options, (error, stdout, stderr) => {
+      const spawnError =
+        error &&
+        typeof error.code === "string" &&
+        (error.code === "ENOENT" || error.code === "EACCES")
+          ? error.code
+          : undefined;
+      resolve({
+        code: exitCode(error),
+        stdout: String(stdout),
+        stderr: String(stderr),
+        ...(spawnError ? { spawnError } : {}),
+      });
+    });
   });
 
 const PLUGIN_UNITS =
@@ -560,16 +595,36 @@ const PLUGIN_UNITS =
 const SHOW =
   "show -p Id -p Result -p ExecMainStatus -p ExecMainExitTimestamp --";
 
+// Narrow match for an unavailable user systemd/D-Bus session inside a hardened non-root service.
+// Never blanket-skip numeric exit codes under IVA_LANDLOCK_SANDBOX=1, generic "Permission denied",
+// operational errors that merely mention XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS, or
+// post-exec systemctl stderr messages containing EACCES/ENOENT without a real spawnError.
+const USER_SYSTEMD_UNAVAILABLE_STDERR =
+  /failed to connect to (?:user scope )?bus|no medium found|system has not been booted with systemd|\$?(?:xdg_runtime_dir|dbus_session_bus_address)(?:\s+and\s+\$?(?:xdg_runtime_dir|dbus_session_bus_address))?\s+(?:is\s+)?(?:not\s+(?:set|defined)|unset)\b|failed to determine\s+\$?xdg_runtime_dir\b/iu;
+
+function isUserSystemdUnavailable(result: SystemctlResult): boolean {
+  if (result.code === 0 || result.code === "timeout") return false;
+  if (result.spawnError === "ENOENT" || result.spawnError === "EACCES") return true;
+  const stderr = result.stderr ?? "";
+  if (stderr === "") return false;
+  return USER_SYSTEMD_UNAVAILABLE_STDERR.test(stderr);
+}
+
 /**
  * systemctl не ответил или его нет (macOS): источник пуст, ошибка только в журнал, без пункта
  * `check:timers` (таблица отказов T3).
  */
 class SystemctlFailed extends Error {}
 class SystemctlMissing extends SystemctlFailed {}
+class SystemctlBusUnavailable extends SystemctlFailed {}
 
 /** Вывод команды; отказ, срок или нет бинаря — SystemctlFailed. */
 async function systemctl(run: Systemctl, ...args: string[]) {
-  const { code, stdout } = await run(args);
+  const result = await run(args);
+  if (isUserSystemdUnavailable(result)) {
+    throw new SystemctlBusUnavailable("user systemd bus unavailable");
+  }
+  const { code, stdout } = result;
   if (code === "missing") throw new SystemctlMissing("systemctl not found");
   if (code !== 0)
     throw new SystemctlFailed(
@@ -630,7 +685,13 @@ async function unitStates(run: Systemctl) {
       error: null,
     };
   }
-  const listed = await systemctl(run, "list-timers", "--all", "--no-legend");
+  let listed: string;
+  try {
+    listed = await systemctl(run, "list-timers", "--all", "--no-legend");
+  } catch (error) {
+    if (error instanceof SystemctlBusUnavailable) return { units: [], error: null };
+    throw error;
+  }
   // Колонки `next left last passed unit activates`: сервисы — после имени таймера.
   const timers = new Set(
     tokens(listed).flatMap((row) =>

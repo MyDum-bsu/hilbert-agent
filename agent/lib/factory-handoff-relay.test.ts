@@ -135,3 +135,96 @@ void test("relay admits exactly the shared owner factory tool allowlist", async 
   }
   assert.deepEqual(calls, [...OWNER_FACTORY_TOOL_NAMES], "a lookalike tool reached the parent dispatcher");
 });
+
+void test("relay per-turn allowlist admits build_owner_digest only for pinned owner DMs and fails closed by default or on factory-group allowlists", async (t) => {
+  const relayMod = (await import("./factory-handoff-relay.ts")) as Record<string, unknown>;
+  const ownerDmTools = relayMod.OWNER_DM_RELAY_TOOL_NAMES as readonly string[] | undefined;
+  assert.ok(
+    Array.isArray(ownerDmTools) && ownerDmTools.includes("build_owner_digest"),
+    "factory-handoff-relay.ts must export OWNER_DM_RELAY_TOOL_NAMES including build_owner_digest",
+  );
+  const { OWNER_FACTORY_TOOL_NAMES, startFactoryHandoffRelay } = await import("./factory-handoff-relay.ts");
+  assert.equal(
+    (OWNER_FACTORY_TOOL_NAMES as readonly string[]).includes("build_owner_digest"),
+    false,
+    "OWNER_FACTORY_TOOL_NAMES must stay factory-only so factory-group relays reject build_owner_digest",
+  );
+
+  // Default relay (no options) must reject build_owner_digest with 400.
+  const defaultCalls: string[] = [];
+  const defaultRelay = await startFactoryHandoffRelay((name) => {
+    defaultCalls.push(name);
+    return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+  });
+  t.after(() => defaultRelay.close());
+  const postTo = (relay: { readonly url: string; readonly token: string }, name: string, args: Record<string, unknown> = {}) =>
+    fetch(relay.url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${relay.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }),
+      redirect: "error",
+    });
+
+  const defaultDigestRes = await postTo(defaultRelay, "build_owner_digest");
+  assert.equal(defaultDigestRes.status, 400, "default relay must reject build_owner_digest");
+  await defaultDigestRes.body?.cancel();
+  assert.deepEqual(defaultCalls, []);
+
+  // Explicit owner-DM allowlist admits build_owner_digest and factory tools, rejecting everything else.
+  const startWithOpts = relayMod.startFactoryHandoffRelay as (
+    callTool: (name: string, args: unknown) => Promise<unknown>,
+    options?: { readonly allowedTools?: Iterable<string> },
+  ) => Promise<{ readonly url: string; readonly token: string; close(): Promise<void> }>;
+
+  const dmCalls: Array<[string, unknown]> = [];
+  const dmRelay = await startWithOpts(
+    (name, args) => {
+      dmCalls.push([name, args]);
+      return Promise.resolve({ content: [{ type: "text", text: JSON.stringify({ ok: true, tool: name }) }] });
+    },
+    { allowedTools: ownerDmTools },
+  );
+  t.after(() => dmRelay.close());
+
+  const dmDigestRes = await postTo(dmRelay, "build_owner_digest", { blocks: ["posts"] });
+  assert.equal(dmDigestRes.status, 200, "owner-DM relay must admit build_owner_digest");
+  assert.deepEqual(await dmDigestRes.json(), {
+    content: [{ type: "text", text: JSON.stringify({ ok: true, tool: "build_owner_digest" }) }],
+  });
+  const dmStatusRes = await postTo(dmRelay, "read_factory_status");
+  assert.equal(dmStatusRes.status, 200);
+  await dmStatusRes.body?.cancel();
+  for (const denied of ["build_owner_digest_extra", "watchlist_add", "send_file", "constructor"]) {
+    const res = await postTo(dmRelay, denied);
+    assert.equal(res.status, 400, `owner-DM relay must reject ${denied}`);
+    await res.body?.cancel();
+  }
+  assert.deepEqual(dmCalls, [
+    ["build_owner_digest", { blocks: ["posts"] }],
+    ["read_factory_status", {}],
+  ]);
+
+  // Explicit factory-group allowlist admits factory tools and rejects build_owner_digest.
+  const groupCalls: string[] = [];
+  const groupRelay = await startWithOpts(
+    (name) => {
+      groupCalls.push(name);
+      return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+    },
+    { allowedTools: OWNER_FACTORY_TOOL_NAMES },
+  );
+  t.after(() => groupRelay.close());
+  const groupDigestRes = await postTo(groupRelay, "build_owner_digest");
+  assert.equal(groupDigestRes.status, 400, "factory-group relay must reject build_owner_digest");
+  await groupDigestRes.body?.cancel();
+  const groupStatusRes = await postTo(groupRelay, "read_factory_status");
+  assert.equal(groupStatusRes.status, 200);
+  await groupStatusRes.body?.cancel();
+  assert.deepEqual(groupCalls, ["read_factory_status"]);
+
+  // Unknown tool names in allowedTools fail closed explicitly.
+  await assert.rejects(
+    () => startWithOpts(() => Promise.resolve({}), { allowedTools: ["send_file"] }),
+    /unsupported|allowed|relay/iu,
+  );
+});

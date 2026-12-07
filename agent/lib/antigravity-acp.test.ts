@@ -2639,7 +2639,8 @@ test("Landlock parent relay per-turn allowlist admits build_owner_digest only fo
   assert.equal(resolveRelayTools(guestServer, vault), null, "guest_dm must never receive a parent relay");
   assert.equal(resolveRelayTools(groupServer, vault), null, "group must never receive a parent relay");
 
-  // Live Landlock ACP turn wire verification (runs whenever kernel Landlock ABI >= 1).
+  // Live Landlock ACP turn wire verification (runs whenever kernel Landlock ABI >= 1
+  // and temp directories allow direct executable scripts).
   const probe = childProcess.spawnSync(
     "python3",
     [
@@ -2655,25 +2656,34 @@ print(abi if abi >= 0 else -c.get_errno())`,
   );
   assert.ifError(probe.error);
   const abi = Number(probe.stdout.trim());
-  if (abi === -constants.errno.ENOSYS) return;
 
-  const runLiveRelayTurn = async (mode: "owner_dm" | "owner_factory_group" | "guest_dm" | "group") => {
-    const root = mkdtempSync(join(tmpdir(), `iva-acp-relay-${mode}-`));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const ownerVault = join(root, "owner-vault");
-    const scopeId =
-      mode === "guest_dm" ? "dm-42" : mode === "group" ? "group--1001" : "owner";
-    const turnVault = scopeId === "owner" ? ownerVault : join(root, "scopes", scopeId);
-    const home = join(root, "home");
-    mkdirSync(ownerVault, { recursive: true });
-    mkdirSync(turnVault, { recursive: true });
-    mkdirSync(home, { recursive: true });
+  const execCheckDir = mkdtempSync(join(tmpdir(), "iva-acp-exec-check-"));
+  t.after(() => rmSync(execCheckDir, { recursive: true, force: true }));
+  const execCheckBin = join(execCheckDir, "probe.sh");
+  writeFileSync(execCheckBin, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const execProbe = childProcess.spawnSync(execCheckBin, [], { encoding: "utf8" });
+  const canExecInTmp = !execProbe.error && execProbe.status === 0;
 
-    const probeResultPath = join(turnVault, "relay-probe.json");
-    const fakeAgy = join(turnVault, "fake-agy.mjs");
-    writeFileSync(
-      fakeAgy,
-      `#!${process.execPath}
+  if (abi !== -constants.errno.ENOSYS && canExecInTmp) {
+    assert.ok(Number.isInteger(abi) && abi >= 1, `Landlock ABI probe returned ${probe.stdout.trim()}`);
+
+    const runLiveRelayTurn = async (mode: "owner_dm" | "owner_factory_group" | "guest_dm" | "group") => {
+      const root = mkdtempSync(join(tmpdir(), `iva-acp-relay-${mode}-`));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const ownerVault = join(root, "owner-vault");
+      const scopeId =
+        mode === "guest_dm" ? "dm-42" : mode === "group" ? "group--1001" : "owner";
+      const turnVault = scopeId === "owner" ? ownerVault : join(root, "scopes", scopeId);
+      const home = join(root, "home");
+      mkdirSync(ownerVault, { recursive: true });
+      mkdirSync(turnVault, { recursive: true });
+      mkdirSync(home, { recursive: true });
+
+      const probeResultPath = join(turnVault, "relay-probe.json");
+      const fakeAgy = join(turnVault, "fake-agy.mjs");
+      writeFileSync(
+        fakeAgy,
+        `#!${process.execPath}
 import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
@@ -2716,119 +2726,112 @@ for await (const line of rl) {
   }
 }
 `,
-      { mode: 0o700 },
-    );
+        { mode: 0o700 },
+      );
 
-    const execProbe = childProcess.spawnSync(fakeAgy, [], { input: "", encoding: "utf8" });
-    if (execProbe.error && (execProbe.error as NodeJS.ErrnoException).code === "EACCES") {
-      return null;
-    }
-
-    const parentCalls: string[] = [];
-    const serverEnv =
-      mode === "owner_dm"
-        ? [
-            { name: "IVA_SCOPE_ROLE", value: "owner" },
-            { name: "IVA_SCOPE_ID", value: "owner" },
-            { name: "IVA_SCOPE_VAULT", value: turnVault },
-            { name: "IVA_USER_ID", value: "701" },
-            { name: "IVA_CHAT_ID", value: "701" },
-          ]
-        : mode === "owner_factory_group"
+      const parentCalls: string[] = [];
+      const serverEnv =
+        mode === "owner_dm"
           ? [
               { name: "IVA_SCOPE_ROLE", value: "owner" },
               { name: "IVA_SCOPE_ID", value: "owner" },
               { name: "IVA_SCOPE_VAULT", value: turnVault },
               { name: "IVA_USER_ID", value: "701" },
-              { name: "IVA_CHAT_ID", value: "-100900" },
-              { name: "IVA_OWNER_FACTORY_GROUP", value: "1" },
-              { name: "OWNER_FACTORY_GROUP_ID", value: "-100900" },
+              { name: "IVA_CHAT_ID", value: "701" },
             ]
-          : mode === "guest_dm"
+          : mode === "owner_factory_group"
             ? [
-                { name: "IVA_SCOPE_ROLE", value: "guest_dm" },
-                { name: "IVA_SCOPE_ID", value: "dm-42" },
+                { name: "IVA_SCOPE_ROLE", value: "owner" },
+                { name: "IVA_SCOPE_ID", value: "owner" },
                 { name: "IVA_SCOPE_VAULT", value: turnVault },
-                { name: "IVA_USER_ID", value: "42" },
-                { name: "IVA_CHAT_ID", value: "42" },
+                { name: "IVA_USER_ID", value: "701" },
+                { name: "IVA_CHAT_ID", value: "-100900" },
+                { name: "IVA_OWNER_FACTORY_GROUP", value: "1" },
+                { name: "OWNER_FACTORY_GROUP_ID", value: "-100900" },
               ]
-            : [
-                { name: "IVA_SCOPE_ROLE", value: "group" },
-                { name: "IVA_SCOPE_ID", value: "group--1001" },
-                { name: "IVA_SCOPE_VAULT", value: turnVault },
-                { name: "IVA_USER_ID", value: "42" },
-                { name: "IVA_CHAT_ID", value: "-1001" },
-              ];
+            : mode === "guest_dm"
+              ? [
+                  { name: "IVA_SCOPE_ROLE", value: "guest_dm" },
+                  { name: "IVA_SCOPE_ID", value: "dm-42" },
+                  { name: "IVA_SCOPE_VAULT", value: turnVault },
+                  { name: "IVA_USER_ID", value: "42" },
+                  { name: "IVA_CHAT_ID", value: "42" },
+                ]
+              : [
+                  { name: "IVA_SCOPE_ROLE", value: "group" },
+                  { name: "IVA_SCOPE_ID", value: "group--1001" },
+                  { name: "IVA_SCOPE_VAULT", value: turnVault },
+                  { name: "IVA_USER_ID", value: "42" },
+                  { name: "IVA_CHAT_ID", value: "-1001" },
+                ];
 
-    const scopeObj =
-      mode === "guest_dm"
-        ? ({ role: "guest_dm", id: "dm-42", vault: turnVault } as const)
-        : mode === "group"
-          ? ({ role: "group", id: "group--1001", vault: turnVault } as const)
-          : ({ role: "owner", id: "owner", vault: turnVault } as const);
+      const scopeObj =
+        mode === "guest_dm"
+          ? ({ role: "guest_dm", id: "dm-42", vault: turnVault } as const)
+          : mode === "group"
+            ? ({ role: "group", id: "group--1001", vault: turnVault } as const)
+            : ({ role: "owner", id: "owner", vault: turnVault } as const);
 
-    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
-      cwd: turnVault,
-      command: fakeAgy,
-      permissions: "sandbox",
-      scoped: false,
-      scope: scopeObj,
-      env: {
-        IVA_LANDLOCK_SANDBOX: "1",
-        ASSISTANT_VAULT_DIR: ownerVault,
-        PATH: `${turnVault}:/usr/bin:/bin`,
-        HOME: home,
-        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/etc/hilbert/owner.token",
-      },
-      landlockMcp: () =>
-        Promise.resolve({
-          servers: [{ name: "superbot-tools", command: process.execPath, args: ["superbot.ts"], env: serverEnv }],
-          readOnly: [],
-          ownerFactoryCall: (name) => {
-            parentCalls.push(name);
-            return Promise.resolve({ content: [{ type: "text", text: JSON.stringify({ ok: true, name }) }] });
-          },
-        }),
-    });
-
-    await model.doGenerate({
-      prompt: [
-        {
-          role: "user",
-          content: [{ type: "text", text: "Probe relay" }],
+      const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+        cwd: turnVault,
+        command: fakeAgy,
+        permissions: "sandbox",
+        scoped: false,
+        scope: scopeObj,
+        env: {
+          IVA_LANDLOCK_SANDBOX: "1",
+          ASSISTANT_VAULT_DIR: ownerVault,
+          PATH: `${turnVault}:/usr/bin:/bin`,
+          HOME: home,
+          OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/etc/hilbert/owner.token",
         },
-      ],
-    });
-    const observed = JSON.parse(readFileSync(probeResultPath, "utf8")) as {
-      hasRelay: boolean;
-      hasOwnerTokenEnv: boolean;
-      digest?: { status: number; text: string };
-      status?: { status: number; text: string };
+        landlockMcp: () =>
+          Promise.resolve({
+            servers: [{ name: "superbot-tools", command: process.execPath, args: ["superbot.ts"], env: serverEnv }],
+            readOnly: [],
+            ownerFactoryCall: (name) => {
+              parentCalls.push(name);
+              return Promise.resolve({ content: [{ type: "text", text: JSON.stringify({ ok: true, name }) }] });
+            },
+          }),
+      });
+
+      await model.doGenerate({
+        prompt: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "Probe relay" }],
+          },
+        ],
+      });
+      const observed = JSON.parse(readFileSync(probeResultPath, "utf8")) as {
+        hasRelay: boolean;
+        hasOwnerTokenEnv: boolean;
+        digest?: { status: number; text: string };
+        status?: { status: number; text: string };
+      };
+      return { observed, parentCalls };
     };
-    return { observed, parentCalls };
-  };
 
-  const dmTurn = await runLiveRelayTurn("owner_dm");
-  if (dmTurn === null) return;
-  assert.equal(dmTurn.observed.hasRelay, true);
-  assert.equal(dmTurn.observed.hasOwnerTokenEnv, false);
-  assert.equal(dmTurn.observed.digest?.status, 200);
-  assert.equal(dmTurn.observed.status?.status, 200);
-  assert.deepEqual(dmTurn.parentCalls, ["build_owner_digest", "read_factory_status"]);
+    const dmTurn = await runLiveRelayTurn("owner_dm");
+    assert.equal(dmTurn.observed.hasRelay, true);
+    assert.equal(dmTurn.observed.hasOwnerTokenEnv, false);
+    assert.equal(dmTurn.observed.digest?.status, 200);
+    assert.equal(dmTurn.observed.status?.status, 200);
+    assert.deepEqual(dmTurn.parentCalls, ["build_owner_digest", "read_factory_status"]);
 
-  const factoryGroupTurn = await runLiveRelayTurn("owner_factory_group");
-  assert.ok(factoryGroupTurn !== null);
-  assert.equal(factoryGroupTurn.observed.hasRelay, true);
-  assert.equal(factoryGroupTurn.observed.hasOwnerTokenEnv, false);
-  assert.equal(factoryGroupTurn.observed.digest?.status, 400);
-  assert.equal(factoryGroupTurn.observed.status?.status, 200);
-  assert.deepEqual(factoryGroupTurn.parentCalls, ["read_factory_status"]);
+    const factoryGroupTurn = await runLiveRelayTurn("owner_factory_group");
+    assert.equal(factoryGroupTurn.observed.hasRelay, true);
+    assert.equal(factoryGroupTurn.observed.hasOwnerTokenEnv, false);
+    assert.equal(factoryGroupTurn.observed.digest?.status, 400);
+    assert.equal(factoryGroupTurn.observed.status?.status, 200);
+    assert.deepEqual(factoryGroupTurn.parentCalls, ["read_factory_status"]);
 
-  for (const role of ["guest_dm", "group"] as const) {
-    const turn = await runLiveRelayTurn(role);
-    assert.ok(turn !== null);
-    assert.equal(turn.observed.hasRelay, false, `${role}: must not receive relay`);
-    assert.equal(turn.observed.hasOwnerTokenEnv, false);
-    assert.deepEqual(turn.parentCalls, []);
+    for (const role of ["guest_dm", "group"] as const) {
+      const turn = await runLiveRelayTurn(role);
+      assert.equal(turn.observed.hasRelay, false, `${role}: must not receive relay`);
+      assert.equal(turn.observed.hasOwnerTokenEnv, false);
+      assert.deepEqual(turn.parentCalls, []);
+    }
   }
 });

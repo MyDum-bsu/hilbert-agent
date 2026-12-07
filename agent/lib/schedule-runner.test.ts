@@ -1042,7 +1042,6 @@ void test("schedule-runner scrubs owner radar token env vars before spawning sch
       "  proxyOwner: process.env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE ?? null,",
       "  publicToken: process.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? null,",
       "}));",
-      "process.exit(0);",
     ].join("\n"),
   );
   await writeFile(
@@ -1054,7 +1053,6 @@ void test("schedule-runner scrubs owner radar token env vars before spawning sch
       "  proxyOwner: process.env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE ?? null,",
       "  publicToken: process.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? null,",
       "}));",
-      "process.exit(0);",
     ].join("\n"),
   );
 

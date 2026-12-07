@@ -715,32 +715,35 @@ test("resolveOwnerQueryProxy binds bearer bytes to the exact validated file desc
   writeFileSync(benignTokenFile, `${publicToken}\n`, { mode: 0o600 });
   symlinkSync(benignTokenFile, racingPublicPath);
 
-  const stopSignal = new Int32Array(new SharedArrayBuffer(4));
+  // Shared state: [0]=stopFlag, [1]=benignSwapsCompleted, [2]=ownerSwapsCompleted
+  const workerState = new Int32Array(new SharedArrayBuffer(12));
   const swapWorkerCode = `
     const { workerData } = require("node:worker_threads");
     const { linkSync, renameSync, rmSync, symlinkSync } = require("node:fs");
-    const { stopSignal, mode, racingPath, benignPath, ownerPath, tmpPath } = workerData;
+    const { workerState, mode, racingPath, benignPath, ownerPath, tmpPath } = workerData;
     let flip = false;
-    while (Atomics.load(stopSignal, 0) === 0) {
+    while (Atomics.load(workerState, 0) === 0) {
       flip = !flip;
-      try { rmSync(tmpPath, { force: true }); } catch {}
-      try {
-        if (mode === "symlink") {
-          symlinkSync(flip ? ownerPath : benignPath, tmpPath);
-        } else {
-          linkSync(flip ? ownerPath : benignPath, tmpPath);
-        }
-        renameSync(tmpPath, racingPath);
-      } catch {}
+      rmSync(tmpPath, { force: true });
+      if (mode === "symlink") {
+        symlinkSync(flip ? ownerPath : benignPath, tmpPath);
+      } else {
+        linkSync(flip ? ownerPath : benignPath, tmpPath);
+      }
+      renameSync(tmpPath, racingPath);
+      Atomics.add(workerState, flip ? 2 : 1, 1);
     }
   `;
 
   for (const mode of ["symlink", "hardlink"] as const) {
-    Atomics.store(stopSignal, 0, 0);
+    Atomics.store(workerState, 0, 0);
+    Atomics.store(workerState, 1, 0);
+    Atomics.store(workerState, 2, 0);
+    const workerErrors: unknown[] = [];
     const worker = new Worker(swapWorkerCode, {
       eval: true,
       workerData: {
-        stopSignal,
+        workerState,
         mode,
         racingPath: racingPublicPath,
         benignPath: benignTokenFile,
@@ -748,17 +751,42 @@ test("resolveOwnerQueryProxy binds bearer bytes to the exact validated file desc
         tmpPath: join(workDir, `swap-${mode}.tmp`),
       },
     });
+    worker.on("error", (err) => {
+      workerErrors.push(err);
+    });
+    const workerExit = new Promise<number>((resolve) => {
+      worker.once("exit", (code) => resolve(code));
+    });
     t.after(async () => {
-      Atomics.store(stopSignal, 0, 1);
+      Atomics.store(workerState, 0, 1);
       await worker.terminate();
     });
 
-    // Allow the swapper thread to enter its loop before probing.
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    // Wait until the swapper thread has completed at least one benign swap and one owner swap.
+    const readyDeadline = Date.now() + 5_000;
+    while (
+      workerErrors.length === 0 &&
+      (Atomics.load(workerState, 1) === 0 || Atomics.load(workerState, 2) === 0) &&
+      Date.now() < readyDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(workerErrors, [], `${mode} swap: swapper worker must start without errors`);
+    assert.ok(
+      Atomics.load(workerState, 1) > 0 && Atomics.load(workerState, 2) > 0,
+      `${mode} swap: swapper worker must complete both benign and owner swaps before probing`,
+    );
 
+    const benignBefore = Atomics.load(workerState, 1);
+    const ownerBefore = Atomics.load(workerState, 2);
     const leakedAuths: string[] = [];
     const seenValidAuths: string[] = [];
-    for (let attempt = 0; attempt < 200; attempt += 1) {
+    const unexpectedAuths: string[] = [];
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      if (attempt >= 200 && seenValidAuths.length > 0) break;
+      if (attempt > 0 && attempt % 25 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
       await mod.assembleOwnerMorningDigest({
         dataDir,
         env: envFor(brainDir, {
@@ -768,26 +796,51 @@ test("resolveOwnerQueryProxy binds bearer bytes to the exact validated file desc
         }),
         secondBrainDir: brainDir,
         now: NOW,
-        fetchImpl: (_input, init) => {
+        fetchImpl: (input, init) => {
+          const url = new URL(
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+          );
           const auth = new Headers(init?.headers).get("authorization") ?? "";
-          if (auth === `Bearer ${ownerToken}`) leakedAuths.push(auth);
-          else if (auth === `Bearer ${publicToken}`) seenValidAuths.push(auth);
+          if (auth === `Bearer ${ownerToken}`) {
+            leakedAuths.push(`${url.pathname}:${auth}`);
+          } else if (url.pathname === "/query" && auth === `Bearer ${publicToken}`) {
+            seenValidAuths.push(auth);
+          } else {
+            unexpectedAuths.push(`${url.pathname}:${auth}`);
+          }
           return Promise.resolve(Response.json({ ok: true, data: "" }));
         },
       });
     }
 
-    Atomics.store(stopSignal, 0, 1);
-    await worker.terminate();
+    Atomics.store(workerState, 0, 1);
+    const exitCode = await workerExit;
+    const benignSwapsDuringProbe = Atomics.load(workerState, 1) - benignBefore;
+    const ownerSwapsDuringProbe = Atomics.load(workerState, 2) - ownerBefore;
 
+    assert.deepEqual(workerErrors, [], `${mode} swap: swapper worker must complete without errors`);
+    assert.equal(exitCode, 0, `${mode} swap: swapper worker must exit cleanly`);
+    assert.ok(
+      benignSwapsDuringProbe > 0,
+      `${mode} swap: swapper worker must complete benign swaps during probing (got ${benignSwapsDuringProbe})`,
+    );
+    assert.ok(
+      ownerSwapsDuringProbe > 0,
+      `${mode} swap: swapper worker must complete owner swaps during probing (got ${ownerSwapsDuringProbe})`,
+    );
     assert.deepEqual(
       leakedAuths,
       [],
       `${mode} swap: /query must never send owner.token bytes when public pathname changes between check and read`,
     );
+    assert.deepEqual(
+      unexpectedAuths,
+      [],
+      `${mode} swap: every proxy request must be a /query authenticated with the valid public bearer`,
+    );
     assert.ok(
-      seenValidAuths.length >= 0,
-      `${mode} swap: completed without throwing`,
+      seenValidAuths.length > 0,
+      `${mode} swap: positive control requires at least one /query request authenticated with the valid public bearer`,
     );
   }
 });

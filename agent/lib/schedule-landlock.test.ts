@@ -276,3 +276,124 @@ try {
     assert.equal(run.stdout, "");
   }
 });
+
+void test("schedule-landlock blocks nested hardlinks in a denied cred dir even when an explicit owner locator traverses a symlink to that cred dir", () => {
+  const work = tempDir("iva-sched-ll-symcred-work-");
+  const creds = tempDir("iva-sched-ll-symcred-creds-");
+  const nestedCredsDir = join(creds, "nested", "inner");
+  mkdirSync(nestedCredsDir, { recursive: true });
+
+  const ownerToken = "f".repeat(64);
+  const publicToken = "9".repeat(64);
+  const ownerFile = join(creds, "owner.token");
+  const publicFile = join(creds, "public.token");
+  const nestedHardlink = join(nestedCredsDir, "nested-owner.token");
+  const nestedExtraSecret = join(nestedCredsDir, "extra.secret");
+  writeFileSync(ownerFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(publicFile, `${publicToken}\n`, { mode: 0o600 });
+  writeFileSync(nestedExtraSecret, "extra-cred-dir-secret\n", { mode: 0o600 });
+  linkSync(ownerFile, nestedHardlink);
+
+  const symCreds = join(work, "sym-creds");
+  symlinkSync(creds, symCreds);
+  const explicitViaSymlink = join(symCreds, "owner.token");
+  const nestedViaSymlink = join(symCreds, "nested", "inner", "nested-owner.token");
+
+  const probe = spawnSync(
+    resolveTrustedPython3(),
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  const abi = Number(probe.stdout.trim());
+
+  const script = `
+import { readFileSync } from "node:fs";
+const out = {};
+for (const [k, path] of [
+  ["pubRead", ${JSON.stringify(publicFile)}],
+  ["ownerRead", ${JSON.stringify(ownerFile)}],
+  ["symOwnerRead", ${JSON.stringify(explicitViaSymlink)}],
+  ["nestedHardRead", ${JSON.stringify(nestedHardlink)}],
+  ["symNestedHardRead", ${JSON.stringify(nestedViaSymlink)}],
+  ["nestedExtraRead", ${JSON.stringify(nestedExtraSecret)}],
+]) {
+  try { out[k] = readFileSync(path, "utf8").trim(); }
+  catch (err) { out[k] = err.code; }
+}
+process.stdout.write(JSON.stringify(out));
+`;
+
+  const cases: readonly [string, Readonly<Record<string, string>>, boolean][] = [
+    [
+      "real CREDENTIALS_DIRECTORY + symlinked explicit owner locator",
+      {
+        CREDENTIALS_DIRECTORY: creds,
+        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: explicitViaSymlink,
+        SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile,
+      },
+      true,
+    ],
+    [
+      "symlinked CREDENTIALS_DIRECTORY + symlinked explicit owner locator",
+      {
+        CREDENTIALS_DIRECTORY: symCreds,
+        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: explicitViaSymlink,
+        SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile,
+      },
+      true,
+    ],
+    [
+      "symlinked explicit owner locator alone without CREDENTIALS_DIRECTORY",
+      {
+        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: explicitViaSymlink,
+        SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile,
+      },
+      false,
+    ],
+  ];
+
+  for (const [label, parentEnv, denyWholeCredDir] of cases) {
+    const wrapped = wrapScheduleCommandWithLandlock(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      parentEnv,
+      { SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+    );
+    const run = spawnSync(wrapped.command, [...wrapped.args], {
+      cwd: work,
+      env: { PATH: process.env.PATH },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+
+    assert.equal(
+      run.stdout.includes(ownerToken),
+      false,
+      `${label}: confined child must never read owner bearer through a nested hardlink or symlinked cred dir`,
+    );
+    if (Number.isInteger(abi) && abi >= 1) {
+      assert.equal(run.status, 0, `${label}: ${run.stderr}`);
+      assert.deepEqual(
+        JSON.parse(run.stdout),
+        {
+          pubRead: publicToken,
+          ownerRead: "EACCES",
+          symOwnerRead: "EACCES",
+          nestedHardRead: "EACCES",
+          symNestedHardRead: "EACCES",
+          nestedExtraRead: denyWholeCredDir ? "EACCES" : "extra-cred-dir-secret",
+        },
+        `${label}: every owner path and nested hardlink must fail with EACCES while public.token stays readable`,
+      );
+    } else {
+      assert.equal(run.status, 126, `${label}: ${run.stderr}`);
+      assert.equal(run.stdout, "");
+    }
+  }
+});

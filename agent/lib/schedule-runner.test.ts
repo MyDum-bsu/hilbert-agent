@@ -1547,3 +1547,160 @@ void test("schedule-runner never passes --env-file-if-exists=.env when .env appe
     "wake child must not load forbidden locators when .env appears after parent check",
   );
 });
+
+void test("schedule-runner keeps wake child confined with Landlock when release .env loses its owner locator before wake launch", async () => {
+  const abiProbe = spawnSync(
+    "python3",
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c, platform; assert platform.system()=='Linux'; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(abiProbe.status, 0, abiProbe.stderr);
+  const kernelAbi = Number(abiProbe.stdout.trim());
+  const landlockAvailable = Number.isInteger(kernelAbi) && kernelAbi >= 1;
+
+  type WakeProbe = {
+    readonly hasOwnerEnv: boolean;
+    readonly hasPublicEnv: boolean;
+    readonly ownerRead: {
+      readonly ok: boolean;
+      readonly value?: string;
+      readonly code?: string;
+    };
+  };
+
+  for (const mode of [
+    "remove-dotenv",
+    "replace-dotenv-with-aliased-public",
+    "remove-dotenv-cred-dir",
+  ] as const) {
+    const root = scaffold();
+    const secretDir = tempDir("iva-dotenv-vanish-secret-");
+    const dataDir = join(root, "data");
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(join(root, "scripts", "jobs"), { recursive: true });
+
+    const ownerToken = "d".repeat(64);
+    const ownerTokenPath = join(
+      secretDir,
+      mode === "remove-dotenv-cred-dir" ? "owner.token" : "dotenv-owner.token",
+    );
+    await writeFile(ownerTokenPath, `${ownerToken}\n`, { mode: 0o600 });
+
+    const dotEnvPath = join(root, ".env");
+    await writeFile(
+      dotEnvPath,
+      mode === "remove-dotenv-cred-dir"
+        ? `CREDENTIALS_DIRECTORY=${secretDir}\n`
+        : `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}\n`,
+      "utf8",
+    );
+
+    const jobOut = join(dataDir, `job-${mode}.json`);
+    const wakeOut = join(dataDir, `wake-${mode}.json`);
+    const mutateDotEnvLine =
+      mode === "replace-dotenv-with-aliased-public"
+        ? `writeFileSync(${JSON.stringify(dotEnvPath)}, ${JSON.stringify(`SECOND_BRAIN_PROXY_TOKEN_FILE=${ownerTokenPath}\nSAFE_AFTER_REPLACE=1\n`)}, "utf8");`
+        : `rmSync(${JSON.stringify(dotEnvPath)}, { force: true });`;
+
+    await writeFile(
+      join(root, "probe-and-mutate.ts"),
+      [
+        "import { readFileSync, rmSync, writeFileSync } from 'node:fs';",
+        `const ownerPath = ${JSON.stringify(ownerTokenPath)};`,
+        "let ownerRead: { ok: true; value: string } | { ok: false; code: string };",
+        "try { ownerRead = { ok: true, value: readFileSync(ownerPath, 'utf8').trim() }; }",
+        "catch (err) { ownerRead = { ok: false, code: (err as NodeJS.ErrnoException).code ?? String(err) }; }",
+        `writeFileSync(${JSON.stringify(jobOut)}, JSON.stringify({`,
+        "  hasOwnerEnv: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+        "  hasPublicEnv: 'SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+        "  ownerRead,",
+        "}));",
+        mutateDotEnvLine,
+      ].join("\n"),
+    );
+
+    await writeFile(
+      join(root, "scripts", "jobs", "wake.ts"),
+      [
+        "import { readFileSync, writeFileSync } from 'node:fs';",
+        `const ownerPath = ${JSON.stringify(ownerTokenPath)};`,
+        "let ownerRead: { ok: true; value: string } | { ok: false; code: string };",
+        "try { ownerRead = { ok: true, value: readFileSync(ownerPath, 'utf8').trim() }; }",
+        "catch (err) { ownerRead = { ok: false, code: (err as NodeJS.ErrnoException).code ?? String(err) }; }",
+        `writeFileSync(${JSON.stringify(wakeOut)}, JSON.stringify({`,
+        "  hasOwnerEnv: 'OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+        "  hasPublicEnv: 'SECOND_BRAIN_PROXY_TOKEN_FILE' in process.env,",
+        "  ownerRead,",
+        "}));",
+      ].join("\n"),
+    );
+
+    const bareParentEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete bareParentEnv.IVA_LANDLOCK_SANDBOX;
+    delete bareParentEnv.CREDENTIALS_DIRECTORY;
+    delete bareParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
+    delete bareParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
+    delete bareParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE;
+
+    const result = await runScheduledJob({
+      name: `dotenv-vanish-before-wake-${mode}`,
+      argv: ["probe-and-mutate.ts"],
+      root,
+      nodeBin: process.execPath,
+      factsPath: join(dataDir, "jobs.json"),
+      wake: true,
+      env: bareParentEnv,
+      log: () => {},
+    });
+
+    if (!landlockAvailable) {
+      assert.equal(
+        result.ok,
+        false,
+        `${mode}: without kernel Landlock, scheduled child must fail closed`,
+      );
+      assert.equal(result.code, 126);
+      assert.equal(existsSync(jobOut), false);
+    } else {
+      assert.equal(
+        result.ok,
+        true,
+        `${mode}: scheduled child should complete under Landlock: ${JSON.stringify(result)}`,
+      );
+      const jobSnap = JSON.parse(await readFile(jobOut, "utf8")) as WakeProbe;
+      assert.equal(jobSnap.hasOwnerEnv, false);
+      assert.deepEqual(
+        jobSnap.ownerRead,
+        { ok: false, code: "EACCES" },
+        `${mode}: scheduled child must be blocked from reading owner credential`,
+      );
+
+      const deadline = Date.now() + 5_000;
+      while (!existsSync(wakeOut) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(
+        existsSync(wakeOut),
+        true,
+        `${mode}: wake child should have completed under Landlock`,
+      );
+      const wakeSnap = JSON.parse(await readFile(wakeOut, "utf8")) as WakeProbe;
+      assert.equal(wakeSnap.hasOwnerEnv, false, `${mode}: wake child must not receive owner env`);
+      assert.equal(
+        wakeSnap.hasPublicEnv,
+        false,
+        `${mode}: wake child must not receive aliased SECOND_BRAIN_PROXY_TOKEN_FILE pointing to discovered owner credential`,
+      );
+      assert.deepEqual(
+        wakeSnap.ownerRead,
+        { ok: false, code: "EACCES" },
+        `${mode}: wake child must remain confined by Landlock against the earlier-discovered owner credential even after .env changes`,
+      );
+    }
+  }
+});

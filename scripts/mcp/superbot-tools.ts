@@ -69,6 +69,7 @@ import {
   extractOwnerPathsFromRecord,
   FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
   isSafePublicProxyTokenFile,
+  readSafePublicProxyTokenFile,
   scrubChildCredentialEnv,
 } from "#lib/owner-token-guard.ts";
 
@@ -1338,10 +1339,12 @@ async function publicBrainRequest(deps: ProxyDeps, topic: string | null, query?:
     if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "[::1]" &&
         !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)) return failure();
     url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
-    const tokenFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
-    if (!isSafePublicProxyTokenFile(tokenFile, env, { requireResolvable: true })) return failure();
-    const token = readFileSync(tokenFile, "utf8").trim();
-    if (!token || /\s/u.test(token)) return failure();
+    const token = readSafePublicProxyTokenFile(
+      env.SECOND_BRAIN_PROXY_TOKEN_FILE,
+      env,
+      { trimMode: "all", tokenPattern: /^\S+$/u },
+    );
+    if (!token) return failure();
     const response = await fetchImpl(url, {
       method: topic ? "GET" : "POST",
       headers: {

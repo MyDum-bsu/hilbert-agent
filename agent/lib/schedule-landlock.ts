@@ -1,14 +1,14 @@
 // Kernel Landlock isolation for scheduled jobs and detached wake children spawned by
 // agent/lib/schedule-runner.ts. Blocks read/list/exec/link/rename access to systemd
 // credential mounts (e.g. /run/credentials/hilbert.service/owner.token), /etc/hilbert,
-// /etc/hilbert-proxy, CREDENTIALS_DIRECTORY, and explicit owner token paths while
-// granting read-only access ONLY to a validated public.token regular file.
+// /etc/hilbert-proxy, CREDENTIALS_DIRECTORY, explicit owner token paths, and any
+// hardlinks to those owner-token inodes while granting read-only access ONLY to a
+// validated public.token regular file.
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   isSafePublicProxyTokenFile,
   KNOWN_OWNER_PROXY_TOKENS,
-  OWNER_PROXY_TOKEN,
 } from "./owner-token-guard.ts";
 
 const DEFAULT_DENY_DIRS = [
@@ -41,17 +41,23 @@ function pathExistsOnDisk(candidate: string | undefined): boolean {
 /**
  * Returns true whenever a scheduled or wake child must run inside a Landlock domain that
  * blocks owner-only credentials: always under IVA_LANDLOCK_SANDBOX=1, whenever systemd
- * CREDENTIALS_DIRECTORY is present, or whenever an owner token file exists on disk.
+ * CREDENTIALS_DIRECTORY is present (in parent env or release `.env`), or whenever any
+ * configured or well-known owner token file exists on disk (including paths discovered
+ * from release `.env`).
  */
 export function needsScheduleLandlock(
   env: Readonly<Record<string, string | undefined>>,
+  extraOwnerPaths: readonly string[] = [],
+  extraCredDirs: readonly string[] = [],
 ): boolean {
   if (env.IVA_LANDLOCK_SANDBOX === "1") return true;
   if ((env.CREDENTIALS_DIRECTORY ?? "").trim() !== "") return true;
+  if (extraCredDirs.some((dir) => dir.trim() !== "")) return true;
+  if (KNOWN_OWNER_PROXY_TOKENS.some((path) => pathExistsOnDisk(path))) return true;
   return (
-    pathExistsOnDisk(OWNER_PROXY_TOKEN) ||
     pathExistsOnDisk(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE) ||
-    pathExistsOnDisk(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE)
+    pathExistsOnDisk(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE) ||
+    extraOwnerPaths.some((path) => pathExistsOnDisk(path))
   );
 }
 
@@ -72,18 +78,27 @@ export function resolveTrustedPython3(): string {
 
 // Self-contained isolated Python (-I -S) Landlock launcher. Uses Linux Landlock syscalls
 // directly via ctypes and fails closed (exit 126) on unsupported kernels, ENOSYS/EPERM,
-// or invalid grants so the target command never runs without kernel isolation.
+// invalid grants, or unaccounted hardlinks to denied owner credential inodes so the target
+// command never runs without complete kernel isolation.
 export const SCHEDULE_LANDLOCK_PYTHON = `
 import ctypes as c
 import os
 import stat
 import sys
+import time
 
 CLOSE_RANGE, CREATE, ADD_RULE, RESTRICT_SELF = 436, 444, 445, 446
 EXECUTE, WRITE_FILE, READ_FILE = 1, 1 << 1, 1 << 2
 MAKE_CHAR, MAKE_BLOCK = 1 << 6, 1 << 11
 TRUNCATE, IOCTL_DEV = 1 << 14, 1 << 15
 SUPPORTED_MACHINES = ("x86_64", "aarch64", "riscv64")
+SHARED_ROOT_DIRS = frozenset({
+    "/", "/tmp", "/var", "/var/tmp", "/run", "/etc", "/usr",
+    "/home", "/root", "/opt", "/srv", "/proc", "/sys", "/dev",
+    "/bin", "/sbin", "/lib", "/lib64",
+})
+SCAN_MAX_ENTRIES = 4000
+SCAN_MAX_SECONDS = 0.25
 
 
 class PathRule(c.Structure):
@@ -170,13 +185,19 @@ def main(argv):
         checked(libc.syscall(ADD_RULE, rules, 1, c.byref(PathRule(access, fd)), 0))
 
     deny_set = set()
+    deny_dir_reals = set()
     deny_file_set = set()
     for path in deny_dirs:
         real = norm_abs(os.path.realpath(path))
         deny_set.add(path)
         deny_set.add(real)
-        deny_file_set.add(os.path.join(path, "owner.token"))
-        deny_file_set.add(os.path.join(real, "owner.token"))
+        deny_dir_reals.add(real)
+        for owner_cand in (os.path.join(path, "owner.token"), os.path.join(real, "owner.token")):
+            owner_real = norm_abs(os.path.realpath(owner_cand))
+            deny_file_set.add(owner_cand)
+            deny_file_set.add(owner_real)
+            deny_set.add(owner_cand)
+            deny_set.add(owner_real)
     for path in deny_files:
         real = norm_abs(os.path.realpath(path))
         deny_set.add(path)
@@ -184,83 +205,255 @@ def main(argv):
         deny_file_set.add(path)
         deny_file_set.add(real)
 
-    denied_inodes = set()
-    for path in deny_file_set:
+    pinned_denied_fds = {}
+    found_link_keys = {}
+    found_link_paths = {}
+    denied_real_files = set()
+
+    def record_denied_link(key, parent_stat, parent_real, name, add_to_deny_set):
+        entry_key = (parent_stat.st_dev, parent_stat.st_ino, name)
+        link_path = "/" + name if parent_real == "/" else parent_real + "/" + name
+        found_link_keys[key].add(entry_key)
+        found_link_paths[key][entry_key] = link_path
+        if add_to_deny_set:
+            deny_set.add(link_path)
+
+    def missing_inodes():
+        out = {}
+        for key, fd in pinned_denied_fds.items():
+            nlink = os.fstat(fd).st_nlink
+            if len(found_link_keys[key]) < nlink:
+                out[key] = nlink
+        return out
+
+    def scan_tree_for_links(root_dir, target_keys, add_to_deny_set, max_entries, deadline, recursive=True):
+        if not target_keys:
+            return
+        target_devs = {dev for dev, _ in target_keys}
+        target_inos = {ino for _, ino in target_keys}
         try:
-            st = os.stat(path)
-            denied_inodes.add((st.st_dev, st.st_ino))
-        except OSError:
-            pass
-
-    ancestors = set()
-    for path in deny_set:
-        cur = os.path.dirname(path)
-        while True:
-            ancestors.add(cur)
-            nxt = os.path.dirname(cur)
-            if nxt == cur:
-                break
-            cur = nxt
-
-    file_access = (EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV) & fs
-    dir_access = fs & ~(MAKE_CHAR | MAKE_BLOCK)
-
-    def grant_entry(path):
-        try:
-            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            root_real = "/" if root_dir == "/" else norm_abs(os.path.realpath(root_dir))
+            root_st = os.stat(root_real)
         except OSError:
             return
-        try:
-            st = os.fstat(fd)
-            mode = st.st_mode
-            if stat.S_ISLNK(mode):
-                return
-            if stat.S_ISDIR(mode):
-                add_rule(fd, dir_access)
-            else:
-                if (st.st_dev, st.st_ino) in denied_inodes:
-                    return
-                add_rule(fd, file_access)
-        finally:
-            os.close(fd)
-
-    def split_dir(dir_path):
-        try:
-            entries = list(os.scandir(dir_path))
-        except OSError:
+        if not stat.S_ISDIR(root_st.st_mode) or root_st.st_dev not in target_devs:
             return
-        for entry in entries:
-            full = "/" + entry.name if dir_path == "/" else dir_path + "/" + entry.name
-            if full in deny_set:
+        stack = [(root_real, root_st)]
+        visited_dirs = {(root_st.st_dev, root_st.st_ino)}
+        seen = 0
+        while stack and seen < max_entries and time.monotonic() < deadline:
+            cur_dir, cur_st = stack.pop()
+            try:
+                it = os.scandir(cur_dir)
+            except OSError:
                 continue
-            if full in ancestors:
-                split_dir(full)
-            else:
-                grant_entry(full)
+            with it:
+                for entry in it:
+                    seen += 1
+                    if seen > max_entries:
+                        return
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not recursive:
+                                continue
+                            child_path = "/" + entry.name if cur_dir == "/" else cur_dir + "/" + entry.name
+                            if add_to_deny_set and child_path in deny_dir_reals:
+                                continue
+                            dst = entry.stat(follow_symlinks=False)
+                            if dst.st_dev not in target_devs:
+                                continue
+                            dkey = (dst.st_dev, dst.st_ino)
+                            if dkey not in visited_dirs:
+                                visited_dirs.add(dkey)
+                                stack.append((child_path, dst))
+                        elif entry.inode() in target_inos:
+                            fst = entry.stat(follow_symlinks=False)
+                            fkey = (fst.st_dev, fst.st_ino)
+                            if fkey in target_keys and stat.S_ISREG(fst.st_mode):
+                                record_denied_link(fkey, cur_st, cur_dir, entry.name, add_to_deny_set)
+                                if not missing_inodes():
+                                    return
+                    except OSError:
+                        continue
 
-    split_dir("/")
+    def compute_ancestors(paths):
+        anc = set()
+        for p in paths:
+            cur = os.path.dirname(p)
+            while True:
+                anc.add(cur)
+                nxt = os.path.dirname(cur)
+                if nxt == cur:
+                    break
+                cur = nxt
+        return anc
 
-    for path in allow_ro:
-        real = norm_abs(os.path.realpath(path))
-        if (
-            os.path.basename(path) == "owner.token"
-            or os.path.basename(real) == "owner.token"
-            or real in deny_file_set
-        ):
-            raise ValueError("allow-ro must not alias owner.token")
-        try:
-            fd = os.open(real, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError:
-            continue
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError("allow-ro must be a regular file")
-            if (st.st_dev, st.st_ino) in denied_inodes:
-                raise ValueError("allow-ro inode aliases owner.token")
-            add_rule(fd, READ_FILE)
-        finally:
-            os.close(fd)
+    try:
+        for path in sorted(deny_file_set):
+            try:
+                lst = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(lst.st_mode):
+                continue
+            key = (lst.st_dev, lst.st_ino)
+            parent = os.path.dirname(path)
+            try:
+                parent_real = "/" if parent == "/" else norm_abs(os.path.realpath(parent))
+                parent_stat = os.stat(parent_real)
+            except OSError:
+                continue
+            name = os.path.basename(path)
+            canon_path = "/" + name if parent_real == "/" else parent_real + "/" + name
+            if key not in pinned_denied_fds:
+                try:
+                    fd = os.open(canon_path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                except OSError:
+                    continue
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != key:
+                    os.close(fd)
+                    continue
+                pinned_denied_fds[key] = fd
+                found_link_keys[key] = set()
+                found_link_paths[key] = {}
+            denied_real_files.add(canon_path)
+            record_denied_link(key, parent_stat, parent_real, name, add_to_deny_set=True)
+
+        denied_inodes = set(pinned_denied_fds.keys())
+
+        # When any denied owner file has hardlinks (st_nlink > 1), first account for links
+        # already inside denied directories, then perform a strictly bounded scan of local
+        # workspace / owner-adjacent directories to discover and exclude sibling hardlinks.
+        # Any hardlink that remains unaccounted before RESTRICT_SELF fails closed (exit 126).
+        missing = missing_inodes()
+        if missing:
+            deadline = time.monotonic() + SCAN_MAX_SECONDS
+            for ddir in sorted(deny_dir_reals):
+                missing = missing_inodes()
+                if not missing:
+                    break
+                scan_tree_for_links(ddir, missing, False, SCAN_MAX_ENTRIES, deadline, recursive=True)
+
+        missing = missing_inodes()
+        if missing:
+            deadline = time.monotonic() + SCAN_MAX_SECONDS
+            scan_roots = []
+            try:
+                cwd_real = os.path.realpath(os.getcwd())
+                if cwd_real not in SHARED_ROOT_DIRS:
+                    scan_roots.append(cwd_real)
+            except OSError:
+                pass
+            for canon_file in sorted(denied_real_files):
+                parent = os.path.dirname(canon_file)
+                if parent not in SHARED_ROOT_DIRS and parent not in deny_dir_reals:
+                    scan_roots.append(parent)
+                grandparent = os.path.dirname(parent)
+                if grandparent not in SHARED_ROOT_DIRS and grandparent not in deny_dir_reals:
+                    scan_roots.append(grandparent)
+            seen_roots = set()
+            for root_dir in scan_roots:
+                if root_dir in seen_roots:
+                    continue
+                seen_roots.add(root_dir)
+                missing = missing_inodes()
+                if not missing:
+                    break
+                scan_tree_for_links(root_dir, missing, True, SCAN_MAX_ENTRIES, deadline, recursive=True)
+
+            missing = missing_inodes()
+            if missing:
+                for anc_dir in sorted(compute_ancestors(deny_set)):
+                    missing = missing_inodes()
+                    if not missing:
+                        break
+                    scan_tree_for_links(anc_dir, missing, True, SCAN_MAX_ENTRIES, deadline, recursive=False)
+
+        ancestors = compute_ancestors(deny_set)
+
+        file_access = (EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV) & fs
+        dir_access = fs & ~(MAKE_CHAR | MAKE_BLOCK)
+
+        def grant_entry(path):
+            try:
+                fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                return
+            try:
+                st = os.fstat(fd)
+                mode = st.st_mode
+                if stat.S_ISLNK(mode):
+                    return
+                if stat.S_ISDIR(mode):
+                    add_rule(fd, dir_access)
+                else:
+                    if (st.st_dev, st.st_ino) in denied_inodes:
+                        return
+                    add_rule(fd, file_access)
+            finally:
+                os.close(fd)
+
+        def split_dir(dir_path):
+            try:
+                entries = list(os.scandir(dir_path))
+            except OSError:
+                return
+            for entry in entries:
+                full = "/" + entry.name if dir_path == "/" else dir_path + "/" + entry.name
+                if full in deny_set:
+                    continue
+                if full in ancestors:
+                    split_dir(full)
+                else:
+                    grant_entry(full)
+
+        split_dir("/")
+
+        for path in allow_ro:
+            real = norm_abs(os.path.realpath(path))
+            if (
+                os.path.basename(path) == "owner.token"
+                or os.path.basename(real) == "owner.token"
+                or real in deny_file_set
+            ):
+                raise ValueError("allow-ro must not alias owner.token")
+            try:
+                fd = os.open(real, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("allow-ro must be a regular file")
+                if (st.st_dev, st.st_ino) in denied_inodes:
+                    raise ValueError("allow-ro inode aliases owner.token")
+                add_rule(fd, READ_FILE)
+            finally:
+                os.close(fd)
+
+        # Mandatory fail-closed gate: every live hardlink of every denied owner inode must
+        # reside inside deny_set or a denied directory; otherwise refuse to launch the child.
+        for key, fd in pinned_denied_fds.items():
+            fresh_st = os.fstat(fd)
+            verified = 0
+            for link_path in found_link_paths[key].values():
+                try:
+                    lst = os.lstat(link_path)
+                    if (lst.st_dev, lst.st_ino) == key and stat.S_ISREG(lst.st_mode):
+                        verified += 1
+                except OSError:
+                    pass
+            if verified < fresh_st.st_nlink:
+                raise ValueError("owner credential has unaccounted hardlinks outside denied paths")
+    finally:
+        for fd in pinned_denied_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
     checked(libc.syscall(RESTRICT_SELF, rules, 0))
@@ -284,14 +477,20 @@ export function wrapScheduleCommandWithLandlock(
   parentEnv: Readonly<Record<string, string | undefined>>,
   cleanChildEnv: Readonly<Record<string, string | undefined>>,
   extraOwnerPaths: readonly string[] = [],
+  extraDenyDirs: readonly string[] = [],
 ): { readonly command: string; readonly args: readonly string[] } {
   const python = resolveTrustedPython3();
 
   const denyDirs = new Set<string>(DEFAULT_DENY_DIRS);
-  const credDir = parentEnv.CREDENTIALS_DIRECTORY?.trim();
-  if (credDir) denyDirs.add(resolve(credDir));
-
   const denyFiles = new Set<string>(KNOWN_OWNER_PROXY_TOKENS);
+  for (const rawDir of [parentEnv.CREDENTIALS_DIRECTORY, ...extraDenyDirs]) {
+    const trimmedDir = rawDir?.trim();
+    if (trimmedDir) {
+      const resolvedDir = resolve(trimmedDir);
+      denyDirs.add(resolvedDir);
+      denyFiles.add(join(resolvedDir, "owner.token"));
+    }
+  }
   for (const raw of [
     parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
     parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
@@ -300,7 +499,6 @@ export function wrapScheduleCommandWithLandlock(
     const trimmed = raw?.trim();
     if (trimmed) denyFiles.add(resolve(trimmed));
   }
-  if (credDir) denyFiles.add(join(resolve(credDir), "owner.token"));
 
   const allowRoFiles = new Set<string>();
   const publicTokenPath = cleanChildEnv.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim();
@@ -308,7 +506,7 @@ export function wrapScheduleCommandWithLandlock(
     publicTokenPath &&
     isSafePublicProxyTokenFile(publicTokenPath, parentEnv, {
       requireResolvable: true,
-      extraOwnerPaths,
+      extraOwnerPaths: [...denyFiles],
     })
   ) {
     try {

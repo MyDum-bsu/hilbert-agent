@@ -1,13 +1,12 @@
 // Thin spawner shared by agent/schedules/*.ts and agent/lib/schedule-migration.ts.
-// Runs an existing cron script exactly the way the (now retired) systemd units did —
-// `flock -w 3900 <lockPath> <nodeBin> --env-file-if-exists=.env <argv...>` — under a
-// deadline (`timeoutMs: null` means none: a reminder turn lives as long as it works), and
-// records the outcome to a status file so `iva doctor` and the /menu → crons screen
-// can see it. Never throws: eve's schedule runner and the fire-and-forget migration hook
-// both need a promise that always settles. The flag is the tolerant one on purpose: the
-// parent (systemd EnvironmentFile, eve start) already carries every key of .env in its own
-// process.env, so a checkout or version tree without the file must not kill the child —
-// node prints one honest `not found. Continuing without it.` line to the tail instead.
+// Runs an existing cron script under an optional flock lock (`flock -w 3900 <lockPath>
+// <nodeBin> <argv...>`) and deadline (`timeoutMs: null` means none: a reminder turn lives
+// as long as it works), and records the outcome to a status file so `iva doctor` and the
+// /menu → crons screen can see it. Never throws: eve's schedule runner and the
+// fire-and-forget migration hook both need a promise that always settles. Any release `.env`
+// is parsed and filtered strictly in the parent before spawning — Node never receives
+// `--env-file-if-exists=.env`, so late-appearing `.env` files cannot reload forbidden
+// credential locators into scheduled or wake children.
 import { lockCommand } from "./lock-command.ts";
 import {
   spawn,
@@ -15,8 +14,8 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { resolveDataDir } from "./data-dir.ts";
-import { lstatSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import { parseEnv } from "node:util";
 import { jobTail, recordFact, recordWake } from "./job-facts.ts";
 import { jobReservation, jobState, OWNER_STARTED_AT } from "./job-state.ts";
@@ -226,41 +225,37 @@ const FORBIDDEN_DOTENV_KEYS: ReadonlySet<string> = new Set([
   MEMORY_LOCK_HELD_ENV,
 ]);
 
-function dotEnvExists(rootDir: string): boolean {
-  try {
-    lstatSync(join(rootDir, ".env"));
-    return true;
-  } catch (error) {
-    return errorCode(error) !== "ENOENT";
-  }
-}
-
 /**
- * Prepares the child environment and determines whether Node may receive `--env-file-if-exists=.env`.
- * Always scrubs owner-token locators, `CREDENTIALS_DIRECTORY`, and any aliased `SECOND_BRAIN_PROXY_TOKEN_FILE`.
- * When `root/.env` exists, safe keys are merged in the parent and `--env-file-if-exists=.env` is omitted
- * so Node can never reload deleted owner-token locators from disk before the child script starts.
+ * Prepares the child environment strictly in the parent and collects any discovered
+ * owner-token paths and `CREDENTIALS_DIRECTORY` entries from both `parentEnv` and
+ * `root/.env`. Always scrubs owner-token locators, `CREDENTIALS_DIRECTORY`, and any
+ * aliased `SECOND_BRAIN_PROXY_TOKEN_FILE`. Safe keys from `root/.env` (when present) are
+ * merged in the parent without overriding inherited keys, and Node never receives
+ * `--env-file-if-exists=.env` so a `.env` file appearing after startup check can never
+ * bypass parent filtering.
  */
 function prepareSafeChildEnv(
   parentEnv: NodeJS.ProcessEnv,
   root: string | undefined,
 ): {
   readonly env: NodeJS.ProcessEnv;
-  readonly passEnvFileFlag: boolean;
   readonly ownerPaths: readonly string[];
+  readonly credDirs: readonly string[];
 } {
   const effectiveRoot = root ?? process.cwd();
   const clean: NodeJS.ProcessEnv = { ...parentEnv };
   const ownerPaths = new Set<string>(scrubChildCredentialEnv(clean));
-  if (!dotEnvExists(effectiveRoot)) {
-    return { env: clean, passEnvFileFlag: true, ownerPaths: [...ownerPaths] };
-  }
+  const credDirs = new Set<string>();
+  const parentCredDir = parentEnv.CREDENTIALS_DIRECTORY?.trim();
+  if (parentCredDir) credDirs.add(parentCredDir);
   try {
     const raw = readFileSync(join(effectiveRoot, ".env"), "utf8");
     const parsed = parseEnv(raw);
     for (const path of extractOwnerPathsFromRecord(parsed)) {
-      ownerPaths.add(path);
+      ownerPaths.add(resolvePath(effectiveRoot, path));
     }
+    const dotEnvCredDir = parsed.CREDENTIALS_DIRECTORY?.trim();
+    if (dotEnvCredDir) credDirs.add(resolvePath(effectiveRoot, dotEnvCredDir));
     const extraOwnerPaths = [...ownerPaths];
     for (const [key, value] of Object.entries(parsed)) {
       if (FORBIDDEN_DOTENV_KEYS.has(key)) continue;
@@ -268,7 +263,7 @@ function prepareSafeChildEnv(
       if (clean[key] !== undefined) continue;
       if (
         key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
-        !isSafePublicProxyTokenFile(value, parentEnv, {
+        !isSafePublicProxyTokenFile(resolvePath(effectiveRoot, value), parentEnv, {
           requireResolvable: false,
           extraOwnerPaths,
         })
@@ -278,10 +273,14 @@ function prepareSafeChildEnv(
       clean[key] = value;
     }
   } catch {
-    // Even if .env is unreadable, omit --env-file-if-exists=.env so Node cannot reload forbidden keys.
+    // Missing or unreadable .env simply contributes no keys; Node never loads .env directly.
   }
   scrubChildCredentialEnv(clean, [...ownerPaths]);
-  return { env: clean, passEnvFileFlag: false, ownerPaths: [...ownerPaths] };
+  return {
+    env: clean,
+    ownerPaths: [...ownerPaths],
+    credDirs: [...credDirs],
+  };
 }
 
 // Fire-and-forget: раннер не ждёт хода агента (он идёт, сколько нужно работе) и не падает, если
@@ -319,9 +318,6 @@ function spawnWake(
     ASSISTANT_DATA_DIR: resolveDataDir(root, prepared.env.ASSISTANT_DATA_DIR),
   };
   const baseArgs = [
-    // Тот же терпимый флаг, что у самого запуска (шапка файла): родитель уже несёт
-    // ключи .env в своём окружении, и дерево без файла не должно убивать пробуждение.
-    ...(prepared.passEnvFileFlag ? ["--env-file-if-exists=.env"] : []),
     join(root, "scripts/jobs/wake.ts"),
     name,
     String(startedAt),
@@ -330,13 +326,17 @@ function spawnWake(
   let cmd = nodeBin;
   let args: readonly string[] = baseArgs;
   try {
-    if (needsScheduleLandlock(env)) {
+    if (
+      prepared.env.IVA_LANDLOCK_SANDBOX === "1" ||
+      needsScheduleLandlock(env, prepared.ownerPaths, prepared.credDirs)
+    ) {
       const wrapped = wrapScheduleCommandWithLandlock(
         cmd,
         args,
         env,
         wakeEnv,
         prepared.ownerPaths,
+        prepared.credDirs,
       );
       cmd = wrapped.command;
       args = wrapped.args;
@@ -368,18 +368,18 @@ function spawnWake(
 // запуска есть срок, и признак замка, если ребёнок идёт под flock. Снимок окружения
 // сервиса ни то, ни другое не перекрывает.
 function childEnv(
-  preparedEnv: NodeJS.ProcessEnv,
+  env: NodeJS.ProcessEnv,
   root: string | undefined,
   stopAt: number | null,
   lockHeld: boolean,
 ): NodeJS.ProcessEnv {
-  const rest: NodeJS.ProcessEnv = { ...preparedEnv };
+  const rest: NodeJS.ProcessEnv = { ...env };
   delete rest[MEMORY_LOCK_HELD_ENV];
   return {
     ...rest,
     ASSISTANT_DATA_DIR: resolveDataDir(
       root ?? process.cwd(),
-      preparedEnv.ASSISTANT_DATA_DIR,
+      env.ASSISTANT_DATA_DIR,
     ),
     ...(stopAt === null ? {} : { [JOB_STOP_AT_ENV]: String(stopAt) }),
     ...(lockHeld ? { [MEMORY_LOCK_HELD_ENV]: "1" } : {}),
@@ -567,9 +567,7 @@ function spawnChild(
     ? lockCommand({ file: lockPath, waitSeconds: LOCK_WAIT_SECONDS })
     : null;
   const node = nodeBin ?? process.execPath;
-  const nodeArgs = prepared.passEnvFileFlag
-    ? ["--env-file-if-exists=.env", ...argv]
-    : [...argv];
+  const nodeArgs = [...argv];
   let cmd = lock?.command ?? node;
   let args: readonly string[] = lock
     ? [...lock.args, node, ...nodeArgs]
@@ -578,13 +576,17 @@ function spawnChild(
   return new Promise<SpawnOutcome>((resolve) => {
     let child: ChildProcess;
     try {
-      if (needsScheduleLandlock(env)) {
+      if (
+        prepared.env.IVA_LANDLOCK_SANDBOX === "1" ||
+        needsScheduleLandlock(env, prepared.ownerPaths, prepared.credDirs)
+      ) {
         const wrapped = wrapScheduleCommandWithLandlock(
           cmd,
           args,
           env,
           effectiveEnv,
           prepared.ownerPaths,
+          prepared.credDirs,
         );
         cmd = wrapped.command;
         args = wrapped.args;

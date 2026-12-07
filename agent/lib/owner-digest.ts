@@ -14,7 +14,10 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
-import { isSafePublicProxyTokenFile } from "./owner-token-guard.ts";
+import {
+  openAndReadRegularTokenFile,
+  readSafePublicProxyTokenFile,
+} from "./owner-token-guard.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { allowedTelegramUsers, isOwnerUserId } from "./telegram-allowlist.ts";
@@ -465,7 +468,6 @@ function readBrainFile(brainDir: string, relative: string): string {
 }
 
 const PROXY_TEXT_CAP = 50_000;
-const PROXY_TOKEN_MAX_BYTES = 4_096;
 const PROXY_BEARER_TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 
 /**
@@ -494,38 +496,24 @@ function resolveProxyOrigin(
   }
 }
 
-function readProxyTokenFile(rawPath: string | undefined): string | null {
-  const tokenFile = (rawPath ?? "").trim();
-  if (tokenFile === "") return null;
-  try {
-    const st = statSync(tokenFile);
-    if (!st.isFile() || st.size > PROXY_TOKEN_MAX_BYTES) return null;
-    const token = readFileSync(tokenFile, "utf8").replace(/\r?\n$/u, "");
-    if (token === "" || !PROXY_BEARER_TOKEN.test(token)) return null;
-    return token;
-  } catch {
-    return null;
-  }
-}
-
-function sameTokenFile(leftPath: string, rightPath: string): boolean {
-  const left = leftPath.trim();
-  const right = rightPath.trim();
-  if (left === "" || right === "") return false;
-  if (resolve(left) === resolve(right)) return true;
-  try {
-    if (realpathSync(left) === realpathSync(right)) return true;
-  } catch {
-    // Fall through to stat/value comparison.
-  }
-  try {
-    const leftStat = statSync(left);
-    const rightStat = statSync(right);
-    if (leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino) return true;
-  } catch {
-    // A missing peer file cannot share an inode with an existing file.
-  }
-  return false;
+function readProxyTokenFile(
+  rawPath: string | undefined,
+): {
+  readonly token: string;
+  readonly realPath: string;
+  readonly dev: number;
+  readonly ino: number;
+} | null {
+  const opened = openAndReadRegularTokenFile(rawPath);
+  if (opened === null) return null;
+  const token = opened.rawText.replace(/\r?\n$/u, "");
+  if (token === "" || !PROXY_BEARER_TOKEN.test(token)) return null;
+  return {
+    token,
+    realPath: opened.realPath,
+    dev: opened.stat.dev,
+    ino: opened.stat.ino,
+  };
 }
 
 /**
@@ -540,17 +528,41 @@ function resolveOwnerRadarProxy(
   const ownerFile = (env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
   if (ownerFile === "") return null;
   const publicFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
-  if (publicFile !== "" && sameTokenFile(ownerFile, publicFile)) return null;
-  const ownerToken = readProxyTokenFile(ownerFile);
-  if (ownerToken === null) return null;
-  const publicToken = readProxyTokenFile(publicFile);
-  if (publicToken !== null && ownerToken === publicToken) return null;
-  return { url, token: ownerToken };
+  if (publicFile !== "" && resolve(ownerFile) === resolve(publicFile)) return null;
+  const ownerOpened = readProxyTokenFile(ownerFile);
+  if (ownerOpened === null) return null;
+  if (publicFile !== "") {
+    try {
+      if (ownerOpened.realPath === realpathSync(publicFile)) return null;
+    } catch {
+      // Ignore unreachable public path for realpath check.
+    }
+    try {
+      const publicStat = statSync(publicFile);
+      if (ownerOpened.dev === publicStat.dev && ownerOpened.ino === publicStat.ino) {
+        return null;
+      }
+    } catch {
+      // Ignore missing peer file when checking inode identity.
+    }
+    const publicOpened = readProxyTokenFile(publicFile);
+    if (
+      publicOpened !== null &&
+      (ownerOpened.realPath === publicOpened.realPath ||
+        (ownerOpened.dev === publicOpened.dev &&
+          ownerOpened.ino === publicOpened.ino) ||
+        ownerOpened.token === publicOpened.token)
+    ) {
+      return null;
+    }
+  }
+  return { url, token: ownerOpened.token };
 }
 
 /**
  * Strict `/query` proxy resolution: prefers `SECOND_BRAIN_PROXY_TOKEN_FILE` (`public.token`),
- * rejecting any alias of `owner.token` before reading, and falling back to
+ * atomically opening, alias-checking, and reading it from one pinned file descriptor so the
+ * validated file and bearer bytes can never diverge, and falling back to
  * `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` only when no `SECOND_BRAIN_PROXY_TOKEN_FILE` is set.
  */
 function resolveOwnerQueryProxy(
@@ -560,24 +572,23 @@ function resolveOwnerQueryProxy(
   if (url === null) return null;
   const publicPath = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
   if (publicPath !== "") {
-    if (
-      !isSafePublicProxyTokenFile(
-        publicPath,
-        {
-          CREDENTIALS_DIRECTORY: env.CREDENTIALS_DIRECTORY,
-          SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
-        },
-        { requireResolvable: true },
-      )
-    ) {
-      return null;
-    }
-    const publicToken = readProxyTokenFile(publicPath);
-    if (publicToken !== null) return { url, token: publicToken };
+    const publicToken = readSafePublicProxyTokenFile(
+      publicPath,
+      {
+        CREDENTIALS_DIRECTORY: env.CREDENTIALS_DIRECTORY,
+        SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
+      },
+      {
+        tokenPattern: PROXY_BEARER_TOKEN,
+        trimMode: "trailing-newline",
+      },
+    );
+    if (publicToken === null) return null;
+    return { url, token: publicToken };
   }
-  const ownerToken = readProxyTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
-  if (ownerToken === null) return null;
-  return { url, token: ownerToken };
+  const ownerOpened = readProxyTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
+  if (ownerOpened === null) return null;
+  return { url, token: ownerOpened.token };
 }
 
 function proxyUrl(base: URL, path: string): URL {

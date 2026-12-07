@@ -518,6 +518,7 @@ export function loadIvaDotEnv(
     targetEnv[key] = value;
     loaded += 1;
   }
+  scrubChildCredentialEnv(targetEnv, ownerPaths);
   return loaded;
 }
 

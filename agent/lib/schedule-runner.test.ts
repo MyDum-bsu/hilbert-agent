@@ -50,9 +50,8 @@ function parseStatus(source: string): TestStatus {
 
 function scaffold() {
   const dir = tempDir("iva-schedule-runner-");
-  // No .env on purpose: the runner spawns `node --env-file-if-exists=.env <argv>`, so a
-  // checkout or version tree without the file still starts the child. The one line node
-  // prints about the missing file is what the tail test below pins.
+  // No .env on purpose: the parent filters .env when present and never passes
+  // --env-file-if-exists=.env to Node, so a checkout or version tree without .env still starts cleanly.
   return dir;
 }
 
@@ -244,7 +243,6 @@ void test("lockPath given: the spawned command is flock-wrapped in the documente
     "3900",
     lockPath,
     "/usr/bin/node-stand-in",
-    "--env-file-if-exists=.env",
     "scripts/memory/rollup.ts",
     "weekly",
   ]);
@@ -276,14 +274,11 @@ void test("no lockPath: the spawned command invokes nodeBin directly (digest cas
   });
 
   assert.equal(seen!.cmd, process.execPath);
-  assert.deepEqual(seen!.args, [
-    "--env-file-if-exists=.env",
-    "scripts/proactive/tick.ts",
-  ]);
+  assert.deepEqual(seen!.args, ["scripts/proactive/tick.ts"]);
   assert.equal(seen!.opts.env?.IVA_MEMORY_LOCK_HELD, undefined);
 });
 
-void test("root без .env: ребёнок стартует, и node говорит об этом одной честной строкой", async () => {
+void test("root без .env: ребёнок стартует чисто без --env-file-if-exists=.env и наследует env родителя", async () => {
   const root = scaffold();
   await writeFile(
     join(root, "ok.ts"),
@@ -306,14 +301,10 @@ void test("root без .env: ребёнок стартует, и node говор
     "без .env ребёнок обязан стартовать: файл больше не обязателен",
   );
   assert.equal(result.code, 0);
-  // Ровно одна строка, и она честная: файла правда нет. На проде .env есть, и строки нет.
-  const missing = lines.filter((line) =>
-    line.includes("not found. Continuing"),
-  );
-  assert.equal(missing.length, 1);
-  assert.match(
-    String(missing[0]),
-    /\.env not found\. Continuing without it\./u,
+  // Родитель сам читает и фильтрует .env и никогда не передаёт Node --env-file-if-exists=.env.
+  assert.equal(
+    lines.some((line) => line.includes("not found. Continuing")),
+    false,
   );
   // Ключи родителя доезжают наследством: файл только добавляет то, чего в env нет.
   assert.ok(lines.some((line) => line.includes("mark=from-parent")));
@@ -1313,6 +1304,20 @@ void test("schedule-runner prevents .env reload of forbidden owner-token locator
   delete cleanParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
   delete cleanParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE;
 
+  const abiProbe = spawnSync(
+    "python3",
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c, platform; assert platform.system()=='Linux'; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(abiProbe.status, 0, abiProbe.stderr);
+  const kernelAbi = Number(abiProbe.stdout.trim());
+  const landlockAvailable = Number.isInteger(kernelAbi) && kernelAbi >= 1;
+
   const result = await runScheduledJob({
     name: "dotenv-no-reload",
     argv: ["dump-env.ts"],
@@ -1323,25 +1328,32 @@ void test("schedule-runner prevents .env reload of forbidden owner-token locator
     env: cleanParentEnv,
     log: () => {},
   });
-  assert.equal(result.ok, true);
 
-  const expected = {
-    safe: "loaded-cleanly",
-    parentWins: "from-parent",
-    emptyParentWins: "",
-    hasOwner: false,
-    hasProxyOwner: false,
-    hasCredDir: false,
-    hasPublicToken: false,
-  };
-  assert.deepEqual(JSON.parse(await readFile(jobOut, "utf8")), expected);
+  if (!landlockAvailable) {
+    assert.equal(result.ok, false, "without kernel Landlock, .env with readable owner credential must fail closed");
+    assert.equal(result.code, 126);
+    assert.equal(existsSync(jobOut), false);
+  } else {
+    assert.equal(result.ok, true);
 
-  const deadline = Date.now() + 5_000;
-  while (!existsSync(wakeOut) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    const expected = {
+      safe: "loaded-cleanly",
+      parentWins: "from-parent",
+      emptyParentWins: "",
+      hasOwner: false,
+      hasProxyOwner: false,
+      hasCredDir: false,
+      hasPublicToken: false,
+    };
+    assert.deepEqual(JSON.parse(await readFile(jobOut, "utf8")), expected);
+
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(wakeOut) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(existsSync(wakeOut), true, "wake child should have written its dotenv snapshot");
+    assert.deepEqual(JSON.parse(await readFile(wakeOut, "utf8")), expected);
   }
-  assert.equal(existsSync(wakeOut), true, "wake child should have written its dotenv snapshot");
-  assert.deepEqual(JSON.parse(await readFile(wakeOut, "utf8")), expected);
 });
 
 void test("schedule-runner confines scheduled and wake children with Landlock when a readable owner credential is declared only in release .env", async () => {

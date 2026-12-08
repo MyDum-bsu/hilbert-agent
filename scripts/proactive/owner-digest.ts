@@ -7,128 +7,24 @@
 // the date only after a confirmed send. The model is never woken here and no wake
 // budgets are spent.
 import { join } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
 import { dataDir } from "#lib/data-dir.ts";
-import { writeFileAtomicSync } from "#lib/fs-atomic.ts";
 import {
-  isOwnerDigestDue,
   parseProactive,
-  PROACTIVE_DEFAULTS,
-  type ProactiveConfig,
 } from "#lib/proactive-config.ts";
 import { readSettingsState } from "#lib/settings.ts";
 import {
-  assertOwnerDigestTarget,
-  assembleOwnerMorningDigest,
   ownerDigestHtmlToMarkdown,
 } from "#lib/owner-digest.ts";
 import { ownerChat } from "../../packages/notification-chat/index.ts";
 import { sendTelegramHtml } from "../lib/telegram-send.ts";
 import { isEntrypoint } from "../lib/version-layout.ts";
 
-const STATE_FILE = "owner-digest-state.json";
-
-type DigestState = {
-  readonly lastDeliveredDate: string | null;
-};
-
-function readDigestState(dir: string): DigestState {
-  const file = join(dir, STATE_FILE);
-  if (!existsSync(file)) return { lastDeliveredDate: null };
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-    const date =
-      typeof parsed === "object" && parsed !== null
-        ? (parsed as Record<string, unknown>).lastDeliveredDate
-        : null;
-    return {
-      lastDeliveredDate: typeof date === "string" && date !== "" ? date : null,
-    };
-  } catch {
-    // A corrupt state file fails closed as "never delivered": the digest is re-sent,
-    // which for a morning digest is the safer direction than silence.
-    return { lastDeliveredDate: null };
-  }
-}
-
-/** The owner's local date in the digest zone — the same clock rule as the slot check. */
-function localDateInZone(nowMs: number, timeZone: string): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(nowMs));
-  const fields: Record<string, string> = {};
-  for (const part of parts) if (part.type !== "literal") fields[part.type] = part.value;
-  return `${fields.year}-${fields.month}-${fields.day}`;
-}
-
-export type OwnerDigestPrepareDeps = {
-  readonly dataDir: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly chatId: string;
-  readonly userId: string;
-  readonly fetchImpl?: typeof fetch;
-};
-
-export type OwnerDigestTickResult = {
-  readonly due: boolean;
-  readonly send: boolean;
-  readonly html?: string;
-  readonly markDelivered?: () => void | Promise<void>;
-};
-
-/**
- * Builds the digest function for the tick. The exact-owner validation runs on every
- * invocation and before any write: a wrong role, a foreign or a group id is a typed
- * OwnerDigestTargetError denial, and the tick sends nothing.
- */
-export function prepareOwnerDigest(
-  deps: OwnerDigestPrepareDeps,
-): (input: {
-  readonly now: number;
-  readonly config: ProactiveConfig;
-}) => Promise<OwnerDigestTickResult> {
-  const env = deps.env ?? process.env;
-  return async ({ now, config }) => {
-    // Fail-closed target validation before any state read, network or assembly.
-    assertOwnerDigestTarget(
-      { role: "owner", chatId: deps.chatId, userId: deps.userId },
-      env,
-    );
-    const state = readDigestState(deps.dataDir);
-    if (!isOwnerDigestDue(now, config, state.lastDeliveredDate))
-      return { due: false, send: false };
-    const digest = await assembleOwnerMorningDigest({
-      dataDir: deps.dataDir,
-      env,
-      secondBrainDir: (env.SECOND_BRAIN_DIR ?? "").trim() || undefined,
-      now,
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-      includeWatchlistCheck: true,
-    });
-    if (!digest.send || digest.html === "") return { due: true, send: false, html: "" };
-    const localDate = localDateInZone(
-      now,
-      config.ownerDigestTimeZone ?? PROACTIVE_DEFAULTS.ownerDigestTimeZone,
-    );
-    return {
-      due: true,
-      send: true,
-      html: digest.html,
-      // Written only after a confirmed send: until then the digest remains due.
-      markDelivered: () => {
-        writeFileAtomicSync(
-          join(deps.dataDir, STATE_FILE),
-          JSON.stringify({ lastDeliveredDate: localDate }),
-          { mode: 0o600 },
-        );
-      },
-    };
-  };
-}
+import {
+  prepareOwnerDigest,
+  type OwnerDigestPrepareDeps,
+  type OwnerDigestTickResult,
+} from "#lib/owner-digest-schedule.ts";
+export { prepareOwnerDigest, type OwnerDigestPrepareDeps, type OwnerDigestTickResult };
 
 /** Manual entrypoint: the recipient comes from the allowlist, the slot from settings.json, delivery to the private chat. */
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {

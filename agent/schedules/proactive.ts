@@ -20,7 +20,7 @@ import {
 import { readSettingsState } from "../lib/settings.js";
 import { ownerChat } from "../../packages/notification-chat/index.js";
 import { sendTelegramHtml } from "../../scripts/lib/telegram-send.js";
-import { prepareOwnerDigest } from "../../scripts/proactive/owner-digest.js";
+import { prepareOwnerDigest } from "../lib/owner-digest-schedule.js";
 
 async function runParentOwnerDigest(): Promise<void> {
   try {

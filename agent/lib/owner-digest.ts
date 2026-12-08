@@ -408,8 +408,8 @@ function extractCuratedPosts(
       url: current.url,
       ...(current.summary ? { summary: current.summary } : {}),
       ...(current.hotComment ? { hotComment: current.hotComment } : {}),
-      ...(current.adopt ?? current.takeaway ?? current.summary
-        ? { takeaway: current.adopt ?? current.takeaway ?? current.summary ?? "" }
+      ...(current.adopt ?? current.takeaway
+        ? { takeaway: current.adopt ?? current.takeaway ?? "" }
         : {}),
     });
     current = null;
@@ -598,7 +598,19 @@ function proxyUrl(base: URL, path: string): URL {
 }
 
 /** Untrusted proxy payload text: string data directly, object data as bounded leaf strings. */
-function proxyDataToText(data: unknown, cap = PROXY_TEXT_CAP): string {
+function isFreshDate(rawDate: unknown, minDateIso?: string): boolean {
+  if (!minDateIso) return true;
+  if (typeof rawDate !== "string") return true;
+  const iso = rawDate.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(iso)) return true;
+  return iso >= minDateIso;
+}
+
+function stripFtsBrackets(text: string): string {
+  return text.replace(/\[([^\]\n]{1,40})\]/gu, "$1");
+}
+
+function proxyDataToText(data: unknown, cap = PROXY_TEXT_CAP, minDateIso?: string): string {
   if (typeof data === "string") return data.slice(0, cap);
   const parts: string[] = [];
   let total = 0;
@@ -624,10 +636,11 @@ function proxyDataToText(data: unknown, cap = PROXY_TEXT_CAP): string {
     // hit with a direct Telegram link into the same DATA_ONLY line shape as curated
     // radar markdown; multiline hit text is flattened so it cannot inject lines.
     if (typeof record.url === "string" && TME_LINK.test(record.url)) {
+      if (!isFreshDate(record.posted_at ?? record.date, minDateIso)) return;
       const url = TME_LINK.exec(record.url)?.[0];
       if (url !== undefined) push(`Link: ${url}`);
-      const title = typeof record.title === "string" ? compact(record.title) : "";
-      const snippet = typeof record.snippet === "string" ? compact(record.snippet) : "";
+      const title = typeof record.title === "string" ? compact(stripFtsBrackets(record.title)) : "";
+      const snippet = typeof record.snippet === "string" ? compact(stripFtsBrackets(record.snippet)) : "";
       const summary = [title, snippet].filter((part) => part !== "").join(" — ");
       if (summary !== "") push(`Summary: ${summary}`);
       const hot = record.hot_comment ?? record.hotComment ?? record.comment;
@@ -639,6 +652,7 @@ function proxyDataToText(data: unknown, cap = PROXY_TEXT_CAP): string {
       return;
     }
     if (typeof record.url === "string") {
+      if (!isFreshDate(record.posted_at ?? record.date, minDateIso)) return;
       // Non-Telegram structured hits (contests/events) still need their title,
       // date, deadline, snippet and link on one markdown line: splitting them
       // into separate leaves would make offline/Minsk extraction impossible.
@@ -710,10 +724,17 @@ async function fetchOwnerProxyQuery(
   env: Readonly<Record<string, string | undefined>>,
   fetchImpl: typeof fetch,
   query: string,
+  options: { readonly days?: number; readonly now?: number } = {},
 ): Promise<string> {
   try {
     const proxy = resolveOwnerQueryProxy(env);
     if (proxy === null) return "";
+    const days = options.days;
+    const refNow = options.now ?? Date.now();
+    const minDateIso =
+      days !== undefined
+        ? new Date(refNow - days * 86_400_000).toISOString().slice(0, 10)
+        : `${new Date(refNow).getUTCFullYear()}-01-01`;
     const response = await fetchImpl(proxyUrl(proxy.url, "/query"), {
       method: "POST",
       headers: {
@@ -721,7 +742,7 @@ async function fetchOwnerProxyQuery(
         "content-type": "application/json",
         "x-iva-scope-role": "owner",
       },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, ...(days !== undefined ? { days } : {}) }),
       redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
@@ -730,7 +751,7 @@ async function fetchOwnerProxyQuery(
     if (typeof payload !== "object" || payload === null) return "";
     const record = payload as Record<string, unknown>;
     if (record.ok !== true || record.blocked === true) return "";
-    return proxyDataToText(record.data);
+    return proxyDataToText(record.data, PROXY_TEXT_CAP, minDateIso);
   } catch {
     return "";
   }
@@ -844,6 +865,7 @@ async function postsBlock(deps: OwnerDigestDeps): Promise<string[]> {
         fetchImpl,
         "curated AI posts: notable recent AI/ML tool, model and repository posts with " +
           "direct t.me links, short summaries, hot comments and practical takeaways",
+        { days: 14, ...(deps.now === undefined ? {} : { now: deps.now }) },
       ),
     ].join("\n");
     posts = extractCuratedPosts(remote, secrets);
@@ -853,8 +875,11 @@ async function postsBlock(deps: OwnerDigestDeps): Promise<string[]> {
   for (const post of posts) {
     if (seen.has(post.url)) continue;
     seen.add(post.url);
-    const head = post.summary
-      ? `• <a href="${post.url}">${escapeHtml(post.url)}</a> — ${escapeHtml(post.summary)}`
+    const channelMatch = /^https:\/\/t\.me\/([A-Za-z0-9_]{1,64})\/\d+/u.exec(post.url);
+    const linkLabel = channelMatch ? `@${channelMatch[1]}` : post.url;
+    const summaryText = post.summary ? stripFtsBrackets(post.summary).slice(0, 200) : "";
+    const head = summaryText
+      ? `• <a href="${post.url}">${escapeHtml(linkLabel)}</a> — ${escapeHtml(summaryText)}`
       : `• <a href="${post.url}">${escapeHtml(post.url)}</a>`;
     lines.push(head);
     if (post.hotComment) lines.push(`Hot comment: ${escapeHtml(post.hotComment)}`);
@@ -914,6 +939,7 @@ async function eventsBlock(deps: OwnerDigestDeps): Promise<string[]> {
         fetchImpl,
         "offline tech and AI meetups, hackathons and contests in Minsk and Belarus, " +
           "with dates, deadlines and links",
+        { days: 30, ...(deps.now === undefined ? {} : { now: deps.now }) },
       ),
     ].join("\n");
     const remoteCleaned = remote
@@ -926,7 +952,11 @@ async function eventsBlock(deps: OwnerDigestDeps): Promise<string[]> {
       (event) => !minsk.some((known) => known.text === event.text),
     );
   }
-  const events = [...minsk, ...hot];
+  const refNow = deps.now ?? Date.now();
+  const minEventDate = `${new Date(refNow).getUTCFullYear()}-01-01`;
+  const events = [...minsk, ...hot].filter(
+    (event) => !event.date || event.date >= minEventDate,
+  );
   const lines: string[] = [];
   const seen = new Set<string>();
   for (const event of events) {
@@ -963,18 +993,164 @@ function vacancyLinesFromDiff(diff: VacancyDiff): string[] {
   return lines;
 }
 
+type StructuredVacancyItem = {
+  readonly date: string;
+  readonly company: string;
+  readonly role: string;
+  readonly meta: string;
+  readonly skills: readonly string[];
+  readonly url: string;
+};
+
+const RU_MONTHS = [
+  "янв", "фев", "мар", "апр", "май", "июн",
+  "июл", "авг", "сен", "окт", "ноя", "дек",
+] as const;
+
+function formatRuShortDate(isoDate: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(isoDate);
+  if (!m) return isoDate;
+  const monthIdx = Number(m[2]) - 1;
+  const day = Number(m[3]);
+  const mon = RU_MONTHS[monthIdx];
+  return mon ? `${day} ${mon}` : isoDate;
+}
+
+function parseVacancyTableRows(
+  markdown: string,
+  secrets: readonly string[],
+  minDateIso: string,
+): readonly StructuredVacancyItem[] {
+  const items: StructuredVacancyItem[] = [];
+  const seenUrls = new Set<string>();
+  for (const rawLine of markdown.split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("|")) continue;
+    const cols = line
+      .slice(1, -1)
+      .split(/(?<!\\)\|/u)
+      .map((cell) => cell.trim().replaceAll("\\|", "|"));
+    if (cols.length < 5) continue;
+    const date = cols[0] ?? "";
+    if (!/^\d{4}-\d{2}-\d{2}$/u.test(date) || date < minDateIso) continue;
+    const linkCol = cols.at(-1) ?? "";
+    const urlMatch = /\((https:\/\/[^\s<>"'\\)]+)\)/u.exec(linkCol);
+    const url = urlMatch?.[1] ?? "";
+    if (!SAFE_HTTPS_URL.test(url) || seenUrls.has(url)) continue;
+    const isNewSchema = cols.length >= 6;
+    const rawCompany = (cols[1] ?? "").replaceAll("`", "").trim();
+    const rawRole = (cols[2] ?? "").trim();
+    const rawMeta = isNewSchema ? (cols[3] ?? "").trim() : "";
+    const rawSkills = isNewSchema ? (cols[4] ?? "") : (cols[3] ?? "");
+    const company = cleanExternalLine(rawCompany, secrets);
+    const role = cleanExternalLine(rawRole, secrets);
+    const meta = rawMeta && rawMeta !== "-" ? cleanExternalLine(rawMeta, secrets) : "";
+    if (!company || !role) continue;
+    const skills = rawSkills
+      .split(",")
+      .map((s) => s.replaceAll("`", "").trim())
+      .filter((s) => s !== "" && s !== "-")
+      .map((s) => cleanExternalLine(s, secrets))
+      .filter((s): s is string => s !== null && s !== "");
+    seenUrls.add(url);
+    items.push({
+      date,
+      company,
+      role,
+      meta: meta ?? "",
+      skills,
+      url,
+    });
+  }
+  items.sort((a, b) => b.date.localeCompare(a.date));
+  return items;
+}
+
+function parseVacancyJsonItems(
+  rawJson: string,
+  secrets: readonly string[],
+  minDateIso: string,
+): readonly StructuredVacancyItem[] {
+  if (!rawJson.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (typeof parsed !== "object" || parsed === null) return [];
+    const itemsRaw = (parsed as Record<string, unknown>).items;
+    if (!Array.isArray(itemsRaw)) return [];
+    const out: StructuredVacancyItem[] = [];
+    const seenUrls = new Set<string>();
+    for (const raw of itemsRaw) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const rec = raw as Record<string, unknown>;
+      const date = typeof rec.date === "string" ? rec.date.slice(0, 10) : "";
+      const url = typeof rec.url === "string" ? rec.url.trim() : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/u.test(date) || date < minDateIso) continue;
+      if (!SAFE_HTTPS_URL.test(url) || seenUrls.has(url)) continue;
+      const company = cleanExternalLine(String(rec.company ?? ""), secrets);
+      const role = cleanExternalLine(String(rec.role ?? ""), secrets);
+      if (!company || !role) continue;
+      const metaRaw = [rec.level, rec.format]
+        .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+        .join(" · ");
+      const meta = metaRaw ? (cleanExternalLine(metaRaw, secrets) ?? "") : "";
+      const skills = Array.isArray(rec.skills)
+        ? rec.skills
+            .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+            .map((v) => cleanExternalLine(v.trim(), secrets))
+            .filter((v): v is string => v !== null && v !== "")
+        : [];
+      seenUrls.add(url);
+      out.push({ date, company, role, meta, skills, url });
+    }
+    out.sort((a, b) => b.date.localeCompare(a.date));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function renderStructuredVacancies(items: readonly StructuredVacancyItem[]): string[] {
+  const lines: string[] = [];
+  for (const item of items.slice(0, 10)) {
+    const parts = [formatRuShortDate(item.date)];
+    if (item.meta) parts.push(item.meta);
+    if (item.skills.length > 0) parts.push(item.skills.slice(0, 3).join(", "));
+    const tail = parts.join(" · ");
+    lines.push(
+      `• <a href="${escapeHtml(item.url)}">${escapeHtml(item.role)}</a> — <b>${escapeHtml(item.company)}</b> (${escapeHtml(tail)})`,
+    );
+  }
+  return lines;
+}
+
 async function vacanciesBlock(deps: OwnerDigestDeps): Promise<string[]> {
   const env = deps.env ?? process.env;
   const secrets = secretValuesOf(env);
   const enabled = (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
   const brainDir = (deps.secondBrainDir ?? env.SECOND_BRAIN_DIR ?? "").trim();
+  const refNow = deps.now ?? Date.now();
+  const cutoff14d = new Date(refNow - 14 * 86_400_000).toISOString().slice(0, 10);
+  const yearFloor = `${new Date(refNow).getUTCFullYear()}-01-01`;
+  const minDateIso = cutoff14d > yearFloor ? cutoff14d : yearFloor;
+
+  let localJson = "";
   let markdown = "";
-  if (enabled && brainDir !== "")
+  if (enabled && brainDir !== "") {
+    localJson = readBrainFile(brainDir, join("radars", "vacancies-and-skills.json"));
     markdown = readBrainFile(brainDir, join("radars", "vacancies-and-skills.md"));
+  }
+  const hasLocalSynthetic =
+    parseVacancySnapshot(markdown).companies.length > 0 ||
+    parseVacancySnapshot(markdown).roles.length > 0 ||
+    Object.keys(parseVacancySnapshot(markdown).skills).length > 0;
+  const localStructured =
+    parseVacancyJsonItems(localJson, secrets, minDateIso).length > 0
+      ? parseVacancyJsonItems(localJson, secrets, minDateIso)
+      : parseVacancyTableRows(markdown, secrets, minDateIso);
+
   if (
-    parseVacancySnapshot(markdown).companies.length === 0 &&
-    parseVacancySnapshot(markdown).roles.length === 0 &&
-    Object.keys(parseVacancySnapshot(markdown).skills).length === 0 &&
+    !hasLocalSynthetic &&
+    localStructured.length === 0 &&
     (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== ""
   ) {
     markdown = await fetchOwnerProxyRadar(
@@ -988,6 +1164,13 @@ async function vacanciesBlock(deps: OwnerDigestDeps): Promise<string[]> {
     .map((line) => cleanExternalLine(line, secrets))
     .filter((line): line is string => line !== null)
     .join("\n");
+  const structured =
+    localStructured.length > 0
+      ? localStructured
+      : parseVacancyTableRows(cleaned, secrets, minDateIso);
+  if (structured.length > 0) {
+    return renderStructuredVacancies(structured);
+  }
   const current = parseVacancySnapshot(cleaned);
   const baseline = readVacancyBaseline(deps.dataDir);
   const nonEmpty =

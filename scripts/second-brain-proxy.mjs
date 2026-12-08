@@ -176,12 +176,16 @@ function ftsFallbackArgs(args) {
 
 function queryArgs(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
-      Object.keys(body).some(k => !['query', 'limit', 'mode', 'kind'].includes(k))) return null;
-  const { query, limit = 8, mode = 'fts', kind = 'post' } = body;
+      Object.keys(body).some(k => !['query', 'limit', 'mode', 'kind', 'days'].includes(k))) return null;
+  const { query, limit = 8, mode = 'fts', kind = 'post', days } = body;
   if (typeof query !== 'string' || query.length > 300 || !query.trim() || query.trimStart().startsWith('-') ||
       /[\x00-\x1f\x7f]/u.test(query) || !Number.isInteger(limit) || limit < 1 || limit > 20 ||
       !['hybrid', 'fts'].includes(mode) || kind !== 'post') return null;
-  return ['search', query.trim(), '--limit', String(limit), '--mode', mode, '--kind', 'post'];
+  if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 365)) return null;
+  return [
+    'search', query.trim(), '--limit', String(limit), '--mode', mode, '--kind', 'post',
+    ...(days !== undefined ? ['--days', String(days)] : []),
+  ];
 }
 
 async function serve(req, res, config) {

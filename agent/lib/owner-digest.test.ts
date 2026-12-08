@@ -867,3 +867,80 @@ test("event query links remain valid Telegram HTML through the Markdown wire con
   ).join("\n");
   assert.match(rendered, /href="https:\/\/events\.example\/minsk-ai\?a=1&amp;b=2"/u);
 });
+
+
+test("vacanciesBlock renders structured fresh ML/AI table cards, drops 2025/stale entries, and avoids Adopt duplication", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { dataDir, brainDir } = scratch(t);
+  writeFileSync(
+    join(brainDir, "radars", "top-repos-and-tools.md"),
+    "- https://t.me/ai_tools/777 — Compact eval harness for agentic loops\n",
+  );
+  writeFileSync(
+    join(brainDir, "radars", "vacancies-and-skills.md"),
+    [
+      "# Vacancies & Skills Radar",
+      "",
+      "| Date | Company | Role | Level / Format | Skills | Link |",
+      "| --- | --- | --- | --- | --- | --- |",
+      "| 2026-10-04 | Яндекс | LLM-разработчик персонализации | Middle · Remote | `AI Agents`, `RAG` | [open](https://t.me/ya_jobs/6211) |",
+      "| 2025-12-29 | Ozon | Old 2025 vacancy that must be dropped | Middle | `RAG` | [open](https://t.me/nlp_jobs/125) |",
+      "| 2026-08-01 | OldCo | Stale 2-month vacancy that must be dropped | Senior | `AI Agents` | [open](https://t.me/datajob/2000) |",
+    ].join("\n"),
+  );
+  const result = await assemble(mod, dataDir, brainDir);
+  assert.equal(result.send, true);
+  assert.match(result.html, /<a href="https:\/\/t\.me\/ya_jobs\/6211">LLM-разработчик персонализации<\/a> — <b>Яндекс<\/b>/u);
+  assert.doesNotMatch(result.html, /Old 2025 vacancy/u);
+  assert.doesNotMatch(result.html, /Stale 2-month vacancy/u);
+  assert.doesNotMatch(result.html, /Adopt: Compact eval harness/u);
+  assert.match(result.html, /<a href="https:\/\/t\.me\/ai_tools\/777">@ai_tools<\/a> — Compact eval harness/u);
+});
+
+test("proxy /query fallback drops stale 2025 hits and forwards bounded days window", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { dataDir, brainDir } = scratch(t);
+  writeFileSync(join(brainDir, "radars", "top-repos-and-tools.md"), "# empty\n");
+  writeFileSync(join(brainDir, "radars", "contests-and-opportunities.md"), "# empty\n");
+  writeFileSync(join(brainDir, "radars", "vacancies-and-skills.md"), "# empty\n");
+  const publicTokenFile = join(dataDir, "public.token");
+  writeFileSync(publicTokenFile, `${"b".repeat(64)}\n`, { mode: 0o600 });
+  const bodies: Array<Record<string, unknown>> = [];
+  const result = await mod.assembleOwnerMorningDigest({
+    dataDir,
+    env: envFor(brainDir, {
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicTokenFile,
+    }),
+    secondBrainDir: brainDir,
+    now: NOW,
+    fetchImpl: (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      return Promise.resolve(
+        Response.json({
+          ok: true,
+          data: {
+            hits: [
+              {
+                url: "https://t.me/old_chan/10",
+                posted_at: "2025-12-20T10:00:00Z",
+                title: "Stale 2025 post",
+                snippet: "old [noise] text",
+              },
+              {
+                url: "https://t.me/fresh_chan/20",
+                posted_at: "2026-10-03T10:00:00Z",
+                title: "Fresh 2026 post",
+                snippet: "clean [bracket] stripped",
+              },
+            ],
+          },
+        }),
+      );
+    },
+  });
+  assert.equal(bodies[0]?.days, 14);
+  assert.doesNotMatch(result.html, /Stale 2025 post/u);
+  assert.match(result.html, /Fresh 2026 post/u);
+  assert.doesNotMatch(result.html, /\[bracket\]/u);
+});

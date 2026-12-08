@@ -840,11 +840,163 @@ async function watchlistBlock(deps: OwnerDigestDeps): Promise<string[]> {
   return lines;
 }
 
+
+type StructuredRepoItem = {
+  readonly label: string;
+  readonly artifactUrl: string;
+  readonly spread: string;
+  readonly mentions: number;
+  readonly date: string;
+  readonly discussionUrl: string;
+  readonly discussionLabel: string;
+  readonly isPaper: boolean;
+};
+
+function extractBestTelegramLink(cell: string): { url: string; label: string } | null {
+  const re = /\[([^\]]+)\]\((https:\/\/t\.me\/[^\s<>"'\\)]+)\)/gu;
+  let fallback: { url: string; label: string } | null = null;
+  for (const m of cell.matchAll(re)) {
+    const rawLabel = (m[1] ?? "").trim();
+    const url = (m[2] ?? "").trim();
+    if (!SAFE_HTTPS_URL.test(url)) continue;
+    const isPrivate = /^https:\/\/t\.me\/c\//u.test(url) || /^@?peer_\d+/u.test(rawLabel);
+    const cleanLabel = isPrivate
+      ? "обсуждение"
+      : rawLabel.startsWith("@")
+        ? rawLabel
+        : `@${rawLabel}`;
+    if (!isPrivate) return { url, label: cleanLabel };
+    fallback ??= { url, label: cleanLabel };
+  }
+  return fallback;
+}
+
+function parseTopReposTableRows(
+  markdown: string,
+  secrets: readonly string[],
+  minDateIso: string,
+): readonly StructuredRepoItem[] {
+  const items: StructuredRepoItem[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of markdown.split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("|")) continue;
+    const cols = line
+      .slice(1, -1)
+      .split(/(?<!\\)\|/u)
+      .map((cell) => cell.trim().replaceAll("\\|", "|"));
+    if (cols.length < 5) continue;
+    const date = cols[3] ?? "";
+    if (!/^\d{4}-\d{2}-\d{2}$/u.test(date) || date < minDateIso) continue;
+    const artMatch = /^\[([^\]]+)\]\((https:\/\/[^\s<>"'\\)]+)\)$/u.exec(cols[0] ?? "");
+    if (!artMatch) continue;
+    const rawLabel = (artMatch[1] ?? "").trim();
+    const artifactUrl = (artMatch[2] ?? "").trim();
+    if (!SAFE_HTTPS_URL.test(artifactUrl) || seen.has(artifactUrl)) continue;
+    const label = cleanExternalLine(rawLabel, secrets);
+    if (!label) continue;
+    const spread = cleanExternalLine((cols[1] ?? "").replace(/\s+/gu, " ").trim(), secrets) ?? "";
+    const mentions = Number.parseInt((cols[2] ?? "").trim(), 10) || 0;
+    const tg = extractBestTelegramLink(cols[4] ?? "");
+    seen.add(artifactUrl);
+    items.push({
+      label,
+      artifactUrl,
+      spread,
+      mentions,
+      date,
+      discussionUrl: tg?.url ?? "",
+      discussionLabel: tg?.label ?? "",
+      isPaper: /^arXiv:/iu.test(label) || /arxiv\.org|openreview\.net/iu.test(artifactUrl),
+    });
+  }
+  const byRecency = (a: StructuredRepoItem, b: StructuredRepoItem) =>
+    b.date.localeCompare(a.date) || b.mentions - a.mentions;
+  const repos = items.filter((item) => !item.isPaper).sort(byRecency).slice(0, 5);
+  const papers = items.filter((item) => item.isPaper).sort(byRecency).slice(0, 3);
+  return [...repos, ...papers].sort(byRecency);
+}
+
+function renderStructuredRepos(items: readonly StructuredRepoItem[]): string[] {
+  return items.map((item) => {
+    const parts = [
+      `<a href="${escapeHtml(item.artifactUrl)}"><b>${escapeHtml(item.label)}</b></a>`,
+      escapeHtml(formatRuShortDate(item.date)),
+    ];
+    if (item.spread) parts.push(escapeHtml(item.spread));
+    if (item.discussionUrl) {
+      parts.push(
+        `<a href="${escapeHtml(item.discussionUrl)}">${escapeHtml(item.discussionLabel)}</a>`,
+      );
+    }
+    return `• ${parts.join(" · ")}`;
+  });
+}
+
+type StructuredContestItem = {
+  readonly verdict: string;
+  readonly score: number;
+  readonly title: string;
+  readonly deadline: string;
+  readonly impact: string;
+  readonly siteUrl: string;
+  readonly tgUrl: string;
+};
+
+function parseContestTableRows(
+  markdown: string,
+  secrets: readonly string[],
+): readonly StructuredContestItem[] {
+  const items: StructuredContestItem[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of markdown.split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("|")) continue;
+    const cols = line
+      .slice(1, -1)
+      .split(/(?<!\\)\|/u)
+      .map((cell) => cell.trim().replaceAll("\\|", "|"));
+    if (cols.length < 8) continue;
+    const verdict = (cols[0] ?? "").replaceAll("*", "").trim().toUpperCase();
+    if (verdict !== "GO") continue;
+    const score = Number.parseInt((cols[1] ?? "").replaceAll("*", "").trim(), 10);
+    if (!Number.isFinite(score)) continue;
+    const title = cleanExternalLine((cols[2] ?? "").replaceAll("*", "").trim(), secrets);
+    if (!title || seen.has(title)) continue;
+    const rawDeadline = (cols[4] ?? "").trim();
+    const deadline = cleanExternalLine(rawDeadline.slice(0, 70), secrets) ?? "";
+    const rawImpact = (cols[5] ?? "").trim();
+    const impact = cleanExternalLine(rawImpact.slice(0, 120), secrets) ?? "";
+    const srcCol = cols[7] ?? "";
+    const siteMatch = /\[site\]\((https:\/\/[^\s<>"'\\)]+)\)/iu.exec(srcCol);
+    const tgMatch = /\[tg\d*\]\((https:\/\/t\.me\/[^\s<>"'\\)]+)\)/iu.exec(srcCol);
+    const siteUrl = siteMatch?.[1] && SAFE_HTTPS_URL.test(siteMatch[1]) ? siteMatch[1] : "";
+    const tgUrl = tgMatch?.[1] && SAFE_HTTPS_URL.test(tgMatch[1]) ? tgMatch[1] : "";
+    seen.add(title);
+    items.push({ verdict, score, title, deadline, impact, siteUrl, tgUrl });
+  }
+  return items.sort((a, b) => b.score - a.score).slice(0, 6);
+}
+
+function renderStructuredContests(items: readonly StructuredContestItem[]): string[] {
+  return items.map((item) => {
+    const titleHtml = item.siteUrl
+      ? `<a href="${escapeHtml(item.siteUrl)}"><b>${escapeHtml(item.title)}</b></a>`
+      : `<b>${escapeHtml(item.title)}</b>`;
+    const parts = [`<b>[GO · ${item.score}]</b> ${titleHtml}`];
+    if (item.deadline) parts.push(`<i>${escapeHtml(item.deadline)}</i>`);
+    if (item.tgUrl) parts.push(`<a href="${escapeHtml(item.tgUrl)}">пост</a>`);
+    return `• ${parts.join(" · ")}`;
+  });
+}
+
 async function postsBlock(deps: OwnerDigestDeps): Promise<string[]> {
   const env = deps.env ?? process.env;
   const secrets = secretValuesOf(env);
   const enabled = (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
   const brainDir = (deps.secondBrainDir ?? env.SECOND_BRAIN_DIR ?? "").trim();
+  const refNow = deps.now ?? Date.now();
+  const minRepoDate = new Date(refNow - 14 * 86_400_000).toISOString().slice(0, 10);
   let markdown = "";
   if (enabled && brainDir !== "") {
     markdown = [
@@ -853,11 +1005,14 @@ async function postsBlock(deps: OwnerDigestDeps): Promise<string[]> {
       readBrainFile(brainDir, "MOC.md"),
     ].join("\n");
   }
+  const localRepos = parseTopReposTableRows(markdown, secrets, minRepoDate);
+  if (localRepos.length > 0) return renderStructuredRepos(localRepos);
   let posts = extractCuratedPosts(markdown, secrets);
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   if (posts.length === 0 && (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "") {
+    const reposRadar = await fetchOwnerProxyRadar(env, fetchImpl, "/radar/repos");
     const remote = [
-      await fetchOwnerProxyRadar(env, fetchImpl, "/radar/repos"),
+      reposRadar,
       await fetchOwnerProxyRadar(env, fetchImpl, "/radar/projects"),
       await fetchOwnerProxyRadar(env, fetchImpl, "/radar/moc"),
       await fetchOwnerProxyQuery(
@@ -868,6 +1023,8 @@ async function postsBlock(deps: OwnerDigestDeps): Promise<string[]> {
         { days: 14, ...(deps.now === undefined ? {} : { now: deps.now }) },
       ),
     ].join("\n");
+    const remoteRepos = parseTopReposTableRows(reposRadar, secrets, minRepoDate);
+    if (remoteRepos.length > 0) return renderStructuredRepos(remoteRepos);
     posts = extractCuratedPosts(remote, secrets);
   }
   const lines: string[] = [];
@@ -923,34 +1080,48 @@ async function eventsBlock(deps: OwnerDigestDeps): Promise<string[]> {
     if (cleaned !== null) cleanedLines.push(cleaned);
   }
   const cleaned = cleanedLines.join("\n");
+  let structuredContests = parseContestTableRows(cleaned, secrets);
   let minsk = extractMinskEvents(cleaned, deps.now);
-  let hot = extractHotContests(cleaned).filter(
-    (event) => !minsk.some((known) => known.text === event.text),
-  );
+  let hot =
+    structuredContests.length > 0
+      ? []
+      : extractHotContests(cleaned).filter(
+          (event) => !minsk.some((known) => known.text === event.text),
+        );
   if (
-    minsk.length + hot.length === 0 &&
+    structuredContests.length + minsk.length + hot.length === 0 &&
     (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== ""
   ) {
     const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-    const remote = [
-      await fetchOwnerProxyRadar(env, fetchImpl, "/radar/contests"),
-      await fetchOwnerProxyQuery(
-        env,
-        fetchImpl,
-        "offline tech and AI meetups, hackathons and contests in Minsk and Belarus, " +
-          "with dates, deadlines and links",
-        { days: 30, ...(deps.now === undefined ? {} : { now: deps.now }) },
-      ),
-    ].join("\n");
-    const remoteCleaned = remote
+    const contestsRadar = await fetchOwnerProxyRadar(env, fetchImpl, "/radar/contests");
+    const remoteQuery = await fetchOwnerProxyQuery(
+      env,
+      fetchImpl,
+      "offline tech and AI meetups, hackathons and contests in Minsk and Belarus, " +
+        "with dates, deadlines and links",
+      { days: 30, ...(deps.now === undefined ? {} : { now: deps.now }) },
+    );
+    const contestsCleaned = contestsRadar
       .split("\n")
       .map((line) => cleanExternalLine(line, secrets))
       .filter((line): line is string => line !== null)
       .join("\n");
-    minsk = extractMinskEvents(remoteCleaned, deps.now);
-    hot = extractHotContests(remoteCleaned).filter(
-      (event) => !minsk.some((known) => known.text === event.text),
+    structuredContests = parseContestTableRows(contestsCleaned, secrets);
+    const remoteCleaned = [contestsRadar, remoteQuery]
+      .join("\n")
+      .split("\n")
+      .map((line) => cleanExternalLine(line, secrets))
+      .filter((line): line is string => line !== null)
+      .join("\n");
+    minsk = extractMinskEvents(remoteCleaned, deps.now).filter(
+      (event) => !event.text.trim().startsWith("|"),
     );
+    hot =
+      structuredContests.length > 0
+        ? []
+        : extractHotContests(remoteCleaned).filter(
+            (event) => !minsk.some((known) => known.text === event.text),
+          );
   }
   const refNow = deps.now ?? Date.now();
   const minEventDate = `${new Date(refNow).getUTCFullYear()}-01-01`;
@@ -964,6 +1135,10 @@ async function eventsBlock(deps: OwnerDigestDeps): Promise<string[]> {
     seen.add(event.text);
     lines.push(renderEvent(event));
     if (lines.length >= MAX_BLOCK_ITEMS) break;
+  }
+  for (const line of renderStructuredContests(structuredContests)) {
+    if (lines.length >= MAX_BLOCK_ITEMS) break;
+    lines.push(line);
   }
   return lines;
 }

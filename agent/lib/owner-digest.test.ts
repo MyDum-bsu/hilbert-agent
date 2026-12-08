@@ -944,3 +944,46 @@ test("proxy /query fallback drops stale 2025 hits and forwards bounded days wind
   assert.match(result.html, /Fresh 2026 post/u);
   assert.doesNotMatch(result.html, /\[bracket\]/u);
 });
+
+test("structured top-repos-and-tools and contests tables render crisp cards without raw pipes or stale rows", async (t) => {
+  const mod = await loadOwnerDigest();
+  const { dataDir, brainDir } = scratch(t);
+  writeFileSync(
+    join(brainDir, "radars", "top-repos-and-tools.md"),
+    [
+      "# Top Repos, Papers & Models Radar",
+      "| Artifact | Channels / Sources | Mentions | Latest | Telegram Evidence |",
+      "| --- | :---: | ---: | --- | --- |",
+      "| [openai/codex](https://github.com/openai/codex) | 2ch / 8src | 13 | 2026-12-07 | [@AiHubFeedChat](https://t.me/AiHubFeedChat/5855) |",
+      "| [arXiv:2611.41696](https://arxiv.org/abs/2611.41696) | 2ch / 3src | 3 | 2026-12-07 | [@peer_1334131803](https://t.me/c/1334131803/76295) |",
+      "| [old/repo-oct](https://github.com/old/repo-oct) | 4ch / 5src | 99 | 2026-10-15 | [@oldchan](https://t.me/oldchan/1) |",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(brainDir, "radars", "contests-and-opportunities.md"),
+    [
+      "# Live Contests & Opportunities Radar",
+      "| Verdict | Score | Opportunity | Category | Deadline | Prize / Impact | Fit / Impact / Cal | Source |",
+      "| --- | ---: | --- | --- | --- | --- | :---: | --- |",
+      "| **GO** | **97** | CayleyPy RapaportM2 Kaggle | `ai4math` | Open / rolling | Co-authorship + Kaggle prizes | 10/9/10 | [tg1](https://t.me/gonzo_ML/6292) · [site](https://www.kaggle.com/competitions/cayley-py) |",
+      "| **BACKLOG** | **59** | Skip Backlog Contest | `kaggle_ml` | 2026-12-21 | $10k | 5/7/6 | [tg1](https://t.me/dealerAI/2013) |",
+    ].join("\n"),
+  );
+  const res = await mod.assembleOwnerMorningDigest({
+    dataDir,
+    env: envFor(brainDir),
+    secondBrainDir: brainDir,
+    now: Date.parse("2026-12-08T06:00:00Z"),
+  });
+  assert.equal(res.send, true);
+  assert.match(res.html, /openai\/codex/u);
+  assert.match(res.html, /@AiHubFeedChat/u);
+  assert.match(res.html, /arXiv:2611\.41696/u);
+  assert.match(res.html, /обсуждение/u);
+  assert.doesNotMatch(res.html, /old\/repo-oct/u);
+  assert.doesNotMatch(res.html, /@peer_1334131803/u);
+  assert.doesNotMatch(res.html, / \| /u);
+  assert.match(res.html, /\[GO · 97\]/u);
+  assert.match(res.html, /CayleyPy RapaportM2 Kaggle/u);
+  assert.doesNotMatch(res.html, /Skip Backlog Contest/u);
+});

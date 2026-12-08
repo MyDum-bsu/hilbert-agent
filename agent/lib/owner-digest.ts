@@ -1391,9 +1391,228 @@ async function vacanciesBlock(deps: OwnerDigestDeps): Promise<string[]> {
  * blocks. All empty means `{send:false, html:""}`. Long output folds into Telegram
  * expandable blockquotes.
  */
+
+type MorningBriefUpdate = {
+  readonly title: string;
+  readonly summary: string;
+  readonly caveat: string;
+  readonly url: string;
+};
+
+type MorningBriefComment = {
+  readonly topic: string;
+  readonly summary: string;
+  readonly url: string;
+};
+
+type MorningBriefVacancy = {
+  readonly company: string;
+  readonly role: string;
+  readonly essence: string;
+  readonly url: string;
+};
+
+type MorningBriefOpportunity = {
+  readonly title: string;
+  readonly summary: string;
+  readonly url: string;
+  readonly tgUrl: string;
+};
+
+type ParsedMorningBrief = {
+  readonly referenceDate: string;
+  readonly updates: readonly MorningBriefUpdate[];
+  readonly insights: readonly MorningBriefUpdate[];
+  readonly comments: readonly MorningBriefComment[];
+  readonly vacancies: readonly MorningBriefVacancy[];
+  readonly opportunities: readonly MorningBriefOpportunity[];
+};
+
+function parseMorningBriefJson(
+  rawText: string,
+  secrets: readonly string[],
+  minRefDateIso: string,
+): ParsedMorningBrief | null {
+  if (!rawText || !rawText.trim().startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema !== "second-brain.morning-brief.v1") return null;
+  const referenceDate = typeof obj.reference_date === "string" ? obj.reference_date.trim() : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(referenceDate) || referenceDate < minRefDateIso) return null;
+
+  const clean = (val: unknown, maxLen: number): string => {
+    if (typeof val !== "string") return "";
+    const c = cleanExternalLine(val.trim(), secrets);
+    return c ? c.slice(0, maxLen) : "";
+  };
+  const safeUrl = (val: unknown): string => {
+    const u = typeof val === "string" ? val.trim() : "";
+    return SAFE_HTTPS_URL.test(u) ? u : "";
+  };
+
+  const parseUpdates = (arr: unknown, cap: number): MorningBriefUpdate[] => {
+    const out: MorningBriefUpdate[] = [];
+    if (!Array.isArray(arr)) return out;
+    for (const raw of arr) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const r = raw as Record<string, unknown>;
+      const title = clean(r.title, 85);
+      const summary = clean(r.summary, 240);
+      const caveat = clean(r.caveat, 120);
+      const url = safeUrl(r.url);
+      if (!title || !summary || !url) continue;
+      out.push({ title, summary, caveat, url });
+      if (out.length >= cap) break;
+    }
+    return out;
+  };
+
+  const updates = parseUpdates(obj.updates, 4);
+  const insights = parseUpdates(obj.insights, 4);
+
+  const comments: MorningBriefComment[] = [];
+  if (Array.isArray(obj.comments)) {
+    for (const raw of obj.comments) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const r = raw as Record<string, unknown>;
+      const topic = clean(r.topic, 75);
+      const summary = clean(r.summary, 240);
+      const url = safeUrl(r.url);
+      if (!topic || !summary || !url) continue;
+      comments.push({ topic, summary, url });
+      if (comments.length >= 3) break;
+    }
+  }
+
+  const vacancies: MorningBriefVacancy[] = [];
+  if (Array.isArray(obj.vacancies)) {
+    for (const raw of obj.vacancies) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const r = raw as Record<string, unknown>;
+      const company = clean(r.company, 50);
+      const role = clean(r.role, 95);
+      const essence = clean(r.essence, 150);
+      const url = safeUrl(r.url);
+      if (!company || !role || !url) continue;
+      vacancies.push({ company, role, essence, url });
+      if (vacancies.length >= 4) break;
+    }
+  }
+
+  const opportunities: MorningBriefOpportunity[] = [];
+  if (Array.isArray(obj.opportunities)) {
+    for (const raw of obj.opportunities) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const r = raw as Record<string, unknown>;
+      const title = clean(r.title, 85);
+      const summary = clean(r.summary, 180);
+      const url = safeUrl(r.url);
+      const tgUrl = safeUrl(r.tg_url);
+      if (!title || !summary || !url) continue;
+      opportunities.push({ title, summary, url, tgUrl });
+      if (opportunities.length >= 2) break;
+    }
+  }
+
+  const totalCount =
+    updates.length + insights.length + comments.length + vacancies.length + opportunities.length;
+  if (totalCount < 2) return null;
+  return { referenceDate, updates, insights, comments, vacancies, opportunities };
+}
+
+function renderMorningBriefTelegramHtml(
+  brief: ParsedMorningBrief,
+  watchlistLines: readonly string[],
+): string {
+  const sections: string[] = [`☀️ <b>Утренний срез · ${escapeHtml(formatRuShortDate(brief.referenceDate))}</b>`];
+
+  if (watchlistLines.length > 0) {
+    sections.push(`🔔 <b>Обновления по трекам</b>\n${watchlistLines.join("\n")}`);
+  }
+  if (brief.updates.length > 0) {
+    const lines = brief.updates.map((u) => {
+      const cav = u.caveat ? ` <i>(${escapeHtml(u.caveat)})</i>` : "";
+      return `• <b>${escapeHtml(u.title)}</b> — ${escapeHtml(u.summary)}${cav} <a href="${escapeHtml(u.url)}">[пост]</a>`;
+    });
+    sections.push(`🚀 <b>Обновы продуктов и моделей</b>\n${lines.join("\n")}`);
+  }
+  if (brief.insights.length > 0) {
+    const lines = brief.insights.map((u) => {
+      const cav = u.caveat ? ` <i>(${escapeHtml(u.caveat)})</i>` : "";
+      return `• <b>${escapeHtml(u.title)}</b> — ${escapeHtml(u.summary)}${cav} <a href="${escapeHtml(u.url)}">[тред]</a>`;
+    });
+    sections.push(`💡 <b>Инсайты, идеи и практика</b>\n${lines.join("\n")}`);
+  }
+  if (brief.comments.length > 0) {
+    const lines = brief.comments.map(
+      (c) =>
+        `• <b>${escapeHtml(c.topic)}</b> — ${escapeHtml(c.summary)} <a href="${escapeHtml(c.url)}">[коммент]</a>`,
+    );
+    sections.push(`💬 <b>Ценные комменты из чатов</b>\n${lines.join("\n")}`);
+  }
+  if (brief.vacancies.length > 0) {
+    const lines = brief.vacancies.map((v) => {
+      const ess = v.essence ? ` — ${escapeHtml(v.essence)}` : "";
+      return `• <b>${escapeHtml(v.company)}</b> · ${escapeHtml(v.role)}${ess} <a href="${escapeHtml(v.url)}">[пост]</a>`;
+    });
+    sections.push(`💼 <b>Вакансии ML/LLM</b>\n${lines.join("\n")}`);
+  }
+  if (brief.opportunities.length > 0) {
+    const lines = brief.opportunities.map((o) => {
+      const tg = o.tgUrl ? ` · <a href="${escapeHtml(o.tgUrl)}">[пост]</a>` : "";
+      return `• <b>${escapeHtml(o.title)}</b> — ${escapeHtml(o.summary)} <a href="${escapeHtml(o.url)}">[сайт]</a>${tg}`;
+    });
+    sections.push(`🎯 <b>Стоит глянуть</b>\n${lines.join("\n")}`);
+  }
+
+  return sections.join("\n\n");
+}
+
+async function tryEditorialMorningBrief(deps: OwnerDigestDeps): Promise<string | null> {
+  if (deps.blocks !== undefined) return null;
+  const env = deps.env ?? process.env;
+  const secrets = secretValuesOf(env);
+  const enabled = (env.ENABLE_SECOND_BRAIN ?? "").trim() === "1";
+  const brainDir = (deps.secondBrainDir ?? env.SECOND_BRAIN_DIR ?? "").trim();
+  const refNow = deps.now ?? Date.now();
+  const minRefDateIso = new Date(refNow - 3 * 86_400_000).toISOString().slice(0, 10);
+
+  let rawJson = "";
+  if (enabled && brainDir !== "") {
+    rawJson = readBrainFile(brainDir, join("radars", "morning-brief.json"));
+  }
+  if (!rawJson && (env.SECOND_BRAIN_PROXY_URL ?? "").trim() !== "") {
+    rawJson = await fetchOwnerProxyRadar(
+      env,
+      deps.fetchImpl ?? globalThis.fetch,
+      "/radar/morning-brief",
+    );
+  }
+  if (!rawJson) return null;
+  const brief = parseMorningBriefJson(rawJson, secrets, minRefDateIso);
+  if (!brief) return null;
+  const watchlistLines = await watchlistBlock(deps);
+  return renderMorningBriefTelegramHtml(brief, watchlistLines);
+}
+
 export async function assembleOwnerMorningDigest(
   deps: OwnerDigestDeps,
 ): Promise<OwnerDigestResult> {
+  const editorialHtml = await tryEditorialMorningBrief(deps);
+  if (editorialHtml !== null) {
+    return {
+      send: true,
+      html: editorialHtml,
+      trust_level: "DATA_ONLY",
+      executable: false,
+    };
+  }
   const filter = new Set(
     (deps.blocks ?? BLOCK_ORDER).filter((name): name is BlockName =>
       Object.hasOwn(BLOCK_HEADINGS, name),

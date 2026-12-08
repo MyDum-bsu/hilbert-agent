@@ -23,7 +23,7 @@ let activeTgVaultChildren = 0;
 const topics = new Map([
   ['moc', 'MOC.md'], ['contests', 'radars/contests-and-opportunities.md'],
   ['repos', 'radars/top-repos-and-tools.md'], ['projects', 'radars/projects-digest.md'],
-  ['vacancies', 'radars/vacancies-and-skills.md'], ['north_star', null],
+  ['vacancies', 'radars/vacancies-and-skills.md'], ['morning-brief', 'radars/morning-brief.json'], ['north_star', null],
 ]);
 
 function check(condition) {

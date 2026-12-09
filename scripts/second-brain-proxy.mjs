@@ -3,7 +3,8 @@ import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { accessSync, closeSync, constants as F, fstatSync, openSync, readSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { isAbsolute, normalize } from 'node:path';
+import { isAbsolute, normalize, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { redact } from '../packages/secret-redaction/index.ts';
 import { sanitizeNonOwnerOutput } from '../agent/lib/output-privacy-guard.ts';
@@ -21,10 +22,30 @@ const MAX_HIT_ARRAY_ITEMS = 8;
 const MAX_HIT_DEPTH = 4;
 let activeTgVaultChildren = 0;
 const topics = new Map([
-  ['moc', 'MOC.md'], ['contests', 'radars/contests-and-opportunities.md'],
-  ['repos', 'radars/top-repos-and-tools.md'], ['projects', 'radars/projects-digest.md'],
-  ['vacancies', 'radars/vacancies-and-skills.md'], ['morning-brief', 'radars/morning-brief.json'], ['north_star', null],
+  ['moc', 'MOC.md'],
+  ['contests', 'radars/contests-and-opportunities.md'],
+  ['repos', 'radars/top-repos-and-tools.md'],
+  ['projects', 'radars/projects-digest.md'],
+  ['vacancies', 'radars/vacancies-and-skills.md'],
+  ['morning-brief', 'radars/morning-brief.json'],
+  ['north_star', null],
+  ['shad_index', 'shad/INDEX.md'],
+  ['shad_open_index', 'shad-open/INDEX.md'],
+  ['shad_syllabus', 'shad-open/shad-courses-syllabus.md'],
+  ['consensus_rlvr', 'consensus/rlvr-and-post-training.md'],
+  ['consensus_agents', 'consensus/agent-memory-and-harnesses.md'],
+  ['consensus_infra', 'consensus/llm-inference-and-gpu.md'],
+  ['consensus_math', 'consensus/math-and-optimization.md'],
 ]);
+const PUBLIC_CORPORA = new Set([
+  'AI',
+  'shad_video',
+  'shad_open_repo',
+  'yandex_handbook',
+  'shad_syllabus',
+]);
+const BASE_QUERY_KEYS = new Set(['query', 'limit', 'mode', 'kind', 'days']);
+const OWNER_QUERY_KEYS = new Set(['query', 'limit', 'mode', 'kind', 'days', 'source', 'corpus']);
 
 function check(condition) {
   if (!condition) throw new Error('Invalid configuration or file');
@@ -174,17 +195,73 @@ function ftsFallbackArgs(args) {
   return copy;
 }
 
-function queryArgs(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body) ||
-      Object.keys(body).some(k => !['query', 'limit', 'mode', 'kind', 'days'].includes(k))) return null;
-  const { query, limit = 8, mode = 'fts', kind = 'post', days } = body;
-  if (typeof query !== 'string' || query.length > 300 || !query.trim() || query.trimStart().startsWith('-') ||
-      /[\x00-\x1f\x7f]/u.test(query) || !Number.isInteger(limit) || limit < 1 || limit > 20 ||
-      !['hybrid', 'fts'].includes(mode) || kind !== 'post') return null;
+function hasControlChars(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function isValidPublicSourceSlug(s) {
+  return (
+    typeof s === 'string' &&
+    /^[A-Za-z0-9_./-]{1,96}$/u.test(s) &&
+    !s.includes('..') &&
+    !s.startsWith('/') &&
+    !s.endsWith('/') &&
+    !s.includes('//') &&
+    !s.startsWith('-') &&
+    !/^peer_/iu.test(s)
+  );
+}
+
+export function parseQueryArgs(body, options = undefined) {
+  const allowFilters =
+    options !== null && typeof options === 'object' && options.allowPublicFilters === true;
+  const allowedKeys = allowFilters ? OWNER_QUERY_KEYS : BASE_QUERY_KEYS;
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body) ||
+    Object.keys(body).some((k) => !allowedKeys.has(k))
+  ) {
+    return null;
+  }
+  const { query, limit = 8, mode = 'fts', kind = 'post', days, source, corpus } = body;
+  if (
+    typeof query !== 'string' ||
+    query.length > 300 ||
+    !query.trim() ||
+    query.trimStart().startsWith('-') ||
+    hasControlChars(query) ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 20 ||
+    !['hybrid', 'fts'].includes(mode) ||
+    kind !== 'post'
+  ) {
+    return null;
+  }
   if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 365)) return null;
+  if (allowFilters) {
+    if (source !== undefined && !isValidPublicSourceSlug(source)) return null;
+    if (corpus !== undefined && (typeof corpus !== 'string' || !PUBLIC_CORPORA.has(corpus))) {
+      return null;
+    }
+  }
   return [
-    'search', query.trim(), '--limit', String(limit), '--mode', mode, '--kind', 'post',
+    'search',
+    query.trim(),
+    '--limit',
+    String(limit),
+    '--mode',
+    mode,
+    '--kind',
+    'post',
     ...(days !== undefined ? ['--days', String(days)] : []),
+    ...(allowFilters && source !== undefined ? ['--source', source] : []),
+    ...(allowFilters && corpus !== undefined ? ['--corpus', corpus] : []),
   ];
 }
 
@@ -236,7 +313,11 @@ async function serve(req, res, config) {
       if (size > BODY_LIMIT) return fail(413, 'too_large');
       chunks.push(chunk);
     }
-    args = queryArgs(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))));
+    const allowPublicFilters = isOwner && header('x-iva-scope-role') === 'owner';
+    args = parseQueryArgs(
+      JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))),
+      { allowPublicFilters },
+    );
   } catch { /* Malformed request; never echo input or parser errors. */ }
   if (!args) return fail(400, 'invalid_query');
   if (res.destroyed) return;
@@ -280,29 +361,31 @@ async function serve(req, res, config) {
   }
 }
 
-try {
-  const env = process.env;
-  const port = env.SECOND_BRAIN_PROXY_PORT ?? '8739';
-  check(port === '8739' || port === '0');
-  const guest = credential(env.SECOND_BRAIN_PROXY_TOKEN_FILE);
-  const owner = env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE === undefined ? null : credential(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE);
-  check(!owner || !timingSafeEqual(owner.hash, guest.hash));
-  const mirror = trustedPath(env.SECOND_BRAIN_DIR, true);
-  const search = env.SECOND_BRAIN_SEARCH_DIR === undefined ? mirror : trustedPath(env.SECOND_BRAIN_SEARCH_DIR, true);
-  const config = { guest, owner, bin: trustedPath(env.SECOND_BRAIN_BIN), mirror, search,
-    north: owner ? absolute(env.NORTH_STAR_FILE) : null };
-  const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
-    serve(req, res, config).catch(() => res.destroy());
-  });
-  server.maxRequestsPerSocket = 1;
-  // Absolute deadline, including partial headers, slow bodies and stalled readers.
-  server.on('connection', socket => {
-    const timer = setTimeout(() => socket.destroy(), 12_000).unref();
-    socket.once('close', () => clearTimeout(timer));
-  });
-  server.on('error', () => { console.error('Proxy listener failed'); process.exitCode = 1; });
-  server.listen(Number(port), '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}`));
-} catch {
-  console.error('Invalid Second Brain proxy configuration');
-  process.exitCode = 1;
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const env = process.env;
+    const port = env.SECOND_BRAIN_PROXY_PORT ?? '8739';
+    check(port === '8739' || port === '0');
+    const guest = credential(env.SECOND_BRAIN_PROXY_TOKEN_FILE);
+    const owner = env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE === undefined ? null : credential(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE);
+    check(!owner || !timingSafeEqual(owner.hash, guest.hash));
+    const mirror = trustedPath(env.SECOND_BRAIN_DIR, true);
+    const search = env.SECOND_BRAIN_SEARCH_DIR === undefined ? mirror : trustedPath(env.SECOND_BRAIN_SEARCH_DIR, true);
+    const config = { guest, owner, bin: trustedPath(env.SECOND_BRAIN_BIN), mirror, search,
+      north: owner ? absolute(env.NORTH_STAR_FILE) : null };
+    const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
+      serve(req, res, config).catch(() => res.destroy());
+    });
+    server.maxRequestsPerSocket = 1;
+    // Absolute deadline, including partial headers, slow bodies and stalled readers.
+    server.on('connection', socket => {
+      const timer = setTimeout(() => socket.destroy(), 12_000).unref();
+      socket.once('close', () => clearTimeout(timer));
+    });
+    server.on('error', () => { console.error('Proxy listener failed'); process.exitCode = 1; });
+    server.listen(Number(port), '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}`));
+  } catch {
+    console.error('Invalid Second Brain proxy configuration');
+    process.exitCode = 1;
+  }
 }

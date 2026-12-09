@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,14 +31,44 @@ const publicFiles = {
   repos: "radars/top-repos-and-tools.md",
   projects: "radars/projects-digest.md",
 };
+const shadConsensusFiles = {
+  shad_index: "shad/INDEX.md",
+  shad_open_index: "shad-open/INDEX.md",
+  shad_syllabus: "shad-open/shad-courses-syllabus.md",
+  consensus_rlvr: "consensus/rlvr-and-post-training.md",
+  consensus_agents: "consensus/agent-memory-and-harnesses.md",
+  consensus_infra: "consensus/llm-inference-and-gpu.md",
+  consensus_math: "consensus/math-and-optimization.md",
+} as const;
+
+const canExecTmpStub = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-brain-exec-probe-"));
+  try {
+    const probe = join(dir, "probe");
+    writeFileSync(probe, `#!${process.execPath}\nprocess.exit(0);\n`, { mode: 0o700 });
+    accessSync(probe, fsConstants.X_OK);
+    const res = spawnSync(probe, [], { timeout: 3_000, stdio: "ignore" });
+    return !res.error && res.status === 0;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "iva-brain-proxy-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const mirror = join(root, "mirror");
   mkdirSync(join(mirror, "radars"), { recursive: true });
+  mkdirSync(join(mirror, "shad"), { recursive: true });
+  mkdirSync(join(mirror, "shad-open"), { recursive: true });
+  mkdirSync(join(mirror, "consensus"), { recursive: true });
   for (const [topic, file] of Object.entries(publicFiles)) {
     writeFileSync(join(mirror, file), `public page: ${topic}\n`);
+  }
+  for (const [topic, file] of Object.entries(shadConsensusFiles)) {
+    writeFileSync(join(mirror, file), `private page: ${topic}\n`);
   }
   const north = join(root, "NORTH_STAR.md");
   writeFileSync(north, "private page: north_star\n");
@@ -35,18 +78,32 @@ function fixture(t: TestContext) {
   writeFileSync(tokenFile, `${guest}\n`, { mode: 0o600 });
   writeFileSync(ownerFile, `${owner}\n`, { mode: 0o600 });
 
-  const bin = join(root, "test installation", "tg-vault");
   const log = join(root, "argv.jsonl");
   writeFileSync(log, "");
-  mkdirSync(join(root, "test installation"));
-  writeFileSync(bin, `#!${process.execPath}\n` +
+  const bin = canExecTmpStub
+    ? join(root, "test installation", "tg-vault")
+    : realpathSync(process.execPath);
+  if (canExecTmpStub) mkdirSync(join(root, "test installation"));
+  const writeBin = (jsBody: string, cwd = mirror) => {
+    if (canExecTmpStub) {
+      writeFileSync(bin, `#!${process.execPath}\n${jsBody}\n`, { mode: 0o700 });
+      chmodSync(bin, 0o700);
+    } else {
+      writeFileSync(
+        join(cwd, "search"),
+        `process.argv = [process.argv[0], process.argv[1], "search", ...process.argv.slice(2)];\n${jsBody}\n`,
+        { mode: 0o600 },
+      );
+    }
+  };
+  writeBin(
     `const argv = process.argv.slice(2);\n` +
-    `require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + '\\n');\n` +
-    `if (argv[0] !== 'search') process.exit(64);\n` +
-    `console.log(JSON.stringify({count: 1, hits: [{id: 'post-1', title: 'public search hit', url: 'https://t.me/c/1/2', snippet: 'public snippet'}]}));\n`,
-    { mode: 0o700 });
+      `require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(argv) + '\\n');\n` +
+      `if (argv[0] !== 'search') process.exit(64);\n` +
+      `console.log(JSON.stringify({count: 1, hits: [{id: 'post-1', title: 'public search hit', url: 'https://t.me/c/1/2', snippet: 'public snippet'}]}));`,
+  );
   const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((s) => JSON.parse(s) as unknown);
-  return { root, mirror, north, tokenFile, ownerFile, bin, calls };
+  return { root, mirror, north, tokenFile, ownerFile, bin, writeBin, calls };
 }
 
 // Deployment binds 127.0.0.1:8739. Tests request port 0 and discover the actual
@@ -203,12 +260,10 @@ await test("Second Brain proxy HTTP contract", async (t) => {
 
   await t.test("hybrid search falls back once to fts and child PATH includes /usr/local/bin", async (t) => {
     const f = fixture(t);
-    writeFileSync(f.bin, `#!${process.execPath}
-const argv = process.argv.slice(2);
+    f.writeBin(`const argv = process.argv.slice(2);
 require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(argv) + '\\n');
 if (argv.includes('hybrid')) process.exit(42);
-console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.env.PATH}]}));
-`);
+console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.env.PATH}]}));`);
     const port = await start(t, f);
     assert.ok(port);
     const hit = await http(port, "POST", "/query", guest, undefined, { query: "offline embedding", mode: "hybrid" });
@@ -225,10 +280,8 @@ console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.e
 
   await t.test("query concurrency is capped at four children with a fail-closed 429", async (t) => {
     const f = fixture(t);
-    writeFileSync(f.bin, `#!${process.execPath}
-require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(process.argv.slice(2)) + '\\n');
-setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]})), 700);
-`);
+    f.writeBin(`require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(process.argv.slice(2)) + '\\n');
+setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]})), 700);`);
     const port = await start(t, f);
     assert.ok(port);
     const firstFour = Array.from({ length: 4 }, (_, index) =>
@@ -253,14 +306,12 @@ setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]}
 
   await t.test("query returns bounded structured hits without slicing JSON mid-stream", async (t) => {
     const f = fixture(t);
-    writeFileSync(f.bin, `#!${process.execPath}
-const secret = ${JSON.stringify(guest)};
+    f.writeBin(`const secret = ${JSON.stringify(guest)};
 console.log(JSON.stringify({count: 3, hits: [
   {id: 'post-1', title: 'first public hit', snippet: 'useful snippet', url: 'https://t.me/c/1/2'},
   {id: 'post-2', title: 'cloud-worker MOC.md ' + secret, snippet: 'x'.repeat(30000), url: 'https://t.me/c/1/3'},
   {id: 'post-3', title: 'third public hit', snippet: 'nested', extra: {token: secret}}
-]}));
-`);
+]}));`);
     const port = await start(t, f);
     assert.ok(port);
     const res = await http(port, "POST", "/query", guest, undefined, { query: "notes", limit: 3 });
@@ -282,15 +333,13 @@ console.log(JSON.stringify({count: 3, hits: [
 
   await t.test("query data stays within the 12000-byte client budget at the packing boundary", async (t) => {
     const f = fixture(t);
-    writeFileSync(f.bin, `#!${process.execPath}
-const hits = Array.from({ length: 12 }, (_, index) => ({
+    f.writeBin(`const hits = Array.from({ length: 12 }, (_, index) => ({
   id: 'post-' + String(index + 1).padStart(2, '0'),
   title: 'boundary hit',
   url: 'https://t.me/c/1/2',
   snippet: 'x'.repeat(930),
 }));
-console.log(JSON.stringify({ count: hits.length, hits }));
-`);
+console.log(JSON.stringify({ count: hits.length, hits }));`);
     const port = await start(t, f);
     assert.ok(port);
     const res = await http(port, "POST", "/query", guest, undefined, { query: "boundary", limit: 12 });
@@ -303,13 +352,11 @@ console.log(JSON.stringify({ count: hits.length, hits }));
 
   await t.test("query redacts internal hostnames, owner projects and local paths before responding", async (t) => {
     const f = fixture(t);
-    writeFileSync(f.bin, `#!${process.execPath}
-console.log(JSON.stringify({hits: [{
+    f.writeBin(`console.log(JSON.stringify({hits: [{
   title: 'cloud-worker Darkfactory MOC.md ${ownerHome}/darkfactory-hub/NORTH_STAR.md',
   snippet: 'public search hit',
   nested: { ownerPath: '${ownerHome}/darkfactory-hub/NORTH_STAR.md' }
-}]}));
-`);
+}]}));`);
     const port = await start(t, f);
     assert.ok(port);
     const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
@@ -325,13 +372,200 @@ console.log(JSON.stringify({hits: [{
     const f = fixture(t);
     const search = join(f.root, "public");
     mkdirSync(search);
-    writeFileSync(f.bin, `#!${process.execPath}\nconsole.log(JSON.stringify({hits: [{title: String(process.cwd() === ${JSON.stringify(search)}), snippet: String(process.env.HOME === ${JSON.stringify(search)})}]}));\n`);
+    f.writeBin(`console.log(JSON.stringify({hits: [{title: String(process.cwd() === ${JSON.stringify(search)}), snippet: String(process.env.HOME === ${JSON.stringify(search)})}]}));`, search);
     const port = await start(t, f, { SECOND_BRAIN_SEARCH_DIR: search, SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
     assert.ok(port);
     assert.equal(snippet(await http(port, "GET", "/radar/vacancies", owner, "owner"), "content"), "private page: vacancies");
     const hit = await http(port, "POST", "/query", guest, undefined, { query: "notes" });
     const body = structuredData(hit);
     assert.deepEqual(body.data.hits[0], { title: "true", snippet: "true" });
+  });
+
+  await t.test("owner query forwards validated --source and --corpus while rejecting peer_*, traversal, invalid corpus, and guest filters", async (t) => {
+    const f = fixture(t);
+    const port = await start(t, f, { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
+    assert.ok(port);
+
+    // Valid owner requests with slash source slugs and all 5 allowed corpora.
+    const ownerRepoHit = await http(port, "POST", "/query", owner, "owner", {
+      query: "agent harness",
+      limit: 5,
+      mode: "fts",
+      kind: "post",
+      source: "shad-open/ai_agents_course",
+      corpus: "shad_open_repo",
+    });
+    assert.match(snippet(ownerRepoHit, "data"), /public search hit/u);
+
+    const handbookHit = await http(port, "POST", "/query", owner, "owner", {
+      query: "gradient boosting",
+      source: "handbook/ml",
+      corpus: "yandex_handbook",
+      days: 30,
+    });
+    assert.match(snippet(handbookHit, "data"), /public search hit/u);
+
+    for (const corpus of ["AI", "shad_video", "shad_syllabus"]) {
+      const res = await http(port, "POST", "/query", owner, "owner", {
+        query: "lecture notes",
+        corpus,
+      });
+      assert.match(snippet(res, "data"), /public search hit/u);
+    }
+
+    assert.deepEqual(f.calls(), [
+      [
+        "search",
+        "agent harness",
+        "--limit",
+        "5",
+        "--mode",
+        "fts",
+        "--kind",
+        "post",
+        "--source",
+        "shad-open/ai_agents_course",
+        "--corpus",
+        "shad_open_repo",
+      ],
+      [
+        "search",
+        "gradient boosting",
+        "--limit",
+        "8",
+        "--mode",
+        "fts",
+        "--kind",
+        "post",
+        "--days",
+        "30",
+        "--source",
+        "handbook/ml",
+        "--corpus",
+        "yandex_handbook",
+      ],
+      ["search", "lecture notes", "--limit", "8", "--mode", "fts", "--kind", "post", "--corpus", "AI"],
+      ["search", "lecture notes", "--limit", "8", "--mode", "fts", "--kind", "post", "--corpus", "shad_video"],
+      ["search", "lecture notes", "--limit", "8", "--mode", "fts", "--kind", "post", "--corpus", "shad_syllabus"],
+    ]);
+
+    const callsBeforeRejects = f.calls().length;
+
+    // Owner bearer + owner role MUST reject peer_*, traversal, invalid source/corpus, and non-post kind.
+    for (const badBody of [
+      { query: "notes", source: "peer_123456" },
+      { query: "notes", source: "PEER_999" },
+      { query: "notes", source: "../secret" },
+      { query: "notes", source: "shad-open/../secret" },
+      { query: "notes", source: "/abs/path" },
+      { query: "notes", source: "shad-open/" },
+      { query: "notes", source: "shad-open//course" },
+      { query: "notes", source: "--db" },
+      { query: "notes", source: "" },
+      { query: "notes", corpus: "invalid_corpus" },
+      { query: "notes", corpus: "ai" },
+      { query: "notes", corpus: "" },
+      { query: "notes", kind: "card", corpus: "AI" },
+    ]) {
+      const res = await http(port, "POST", "/query", owner, "owner", badBody);
+      denied(res, 400);
+      assert.equal(payload(res).error, "invalid_query");
+    }
+
+    // Owner bearer WITHOUT owner role header MUST reject source and corpus.
+    for (const role of [undefined, "guest_dm", "group"]) {
+      for (const filtered of [
+        { query: "notes", source: "handbook/ml" },
+        { query: "notes", corpus: "yandex_handbook" },
+      ]) {
+        const res = await http(port, "POST", "/query", owner, role, filtered);
+        denied(res, 400);
+        assert.equal(payload(res).error, "invalid_query");
+      }
+    }
+
+    // Guest bearer (even with forged owner role header) MUST reject source and corpus.
+    for (const role of [undefined, "guest_dm", "group", "owner"]) {
+      for (const filtered of [
+        { query: "notes", source: "shad-open/ai_agents_course" },
+        { query: "notes", corpus: "shad_video" },
+      ]) {
+        const res = await http(port, "POST", "/query", guest, role, filtered);
+        denied(res, 400);
+        assert.equal(payload(res).error, "invalid_query");
+      }
+    }
+
+    assert.equal(f.calls().length, callsBeforeRejects, "rejected filtered queries must not execute tg-vault");
+
+    // Hybrid fallback to fts preserves owner --source and --corpus flags.
+    f.writeBin(`const argv = process.argv.slice(2);
+require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(argv) + '\\n');
+if (argv.includes('hybrid')) process.exit(42);
+console.log(JSON.stringify({hits: [{title: 'filtered fts fallback'}]}));`);
+    const fallbackHit = await http(port, "POST", "/query", owner, "owner", {
+      query: "offline agents",
+      mode: "hybrid",
+      source: "shad-open/ai_agents_course",
+      corpus: "shad_open_repo",
+    });
+    assert.deepEqual(structuredData(fallbackHit).data.hits[0], { title: "filtered fts fallback" });
+    assert.deepEqual(f.calls().slice(-2), [
+      [
+        "search",
+        "offline agents",
+        "--limit",
+        "8",
+        "--mode",
+        "hybrid",
+        "--kind",
+        "post",
+        "--source",
+        "shad-open/ai_agents_course",
+        "--corpus",
+        "shad_open_repo",
+      ],
+      [
+        "search",
+        "offline agents",
+        "--limit",
+        "8",
+        "--mode",
+        "fts",
+        "--kind",
+        "post",
+        "--source",
+        "shad-open/ai_agents_course",
+        "--corpus",
+        "shad_open_repo",
+      ],
+    ]);
+  });
+
+  await t.test("all 7 SHAD and consensus radar topics require owner bearer and owner role header", async (t) => {
+    const f = fixture(t);
+    const port = await start(t, f, { SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile });
+    assert.ok(port);
+
+    for (const topic of Object.keys(shadConsensusFiles)) {
+      const path = `/radar/${topic}`;
+      for (const role of [undefined, "guest_dm", "group", "owner"]) {
+        ownerOnly(await http(port, "GET", path, guest, role));
+      }
+      for (const role of [undefined, "guest_dm", "group"]) {
+        ownerOnly(await http(port, "GET", path, owner, role));
+      }
+      assert.equal(
+        snippet(await http(port, "GET", path, owner, "owner"), "content"),
+        `private page: ${topic}`,
+      );
+    }
+
+    // Symlink escape on a nested SHAD topic must fail closed even for the owner.
+    unlinkSync(join(f.mirror, shadConsensusFiles.shad_index));
+    symlinkSync(f.north, join(f.mirror, shadConsensusFiles.shad_index));
+    denied(await http(port, "GET", "/radar/shad_index", owner, "owner"), 404);
+    assert.deepEqual(f.calls(), []);
   });
 
   await t.test("private radar access requires an owner credential, not just an owner header", async (t) => {

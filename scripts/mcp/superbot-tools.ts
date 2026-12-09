@@ -74,6 +74,8 @@ import {
   extractOwnerPathsFromRecord,
   FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
   isSafePublicProxyTokenFile,
+  openAndReadRegularTokenFile,
+  OWNER_PROXY_TOKEN_HEX,
   readSafePublicProxyTokenFile,
   scrubChildCredentialEnv,
 } from "#lib/owner-token-guard.ts";
@@ -1343,6 +1345,45 @@ function secondBrainSnippet(text: string, cleanField: "data" | "content", clean 
 
 type ProxyDeps = Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>;
 
+function readSafeOwnerQueryProxyToken(
+  env: Readonly<Record<string, string | undefined>>,
+): string | null {
+  if (env.IVA_SCOPE_ROLE !== "owner" || isOwnerDigestDisallowedChat(env)) return null;
+  const ownerFile = (env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (!ownerFile) return null;
+  const publicFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
+  if (publicFile && resolve(ownerFile) === resolve(publicFile)) return null;
+  const opened = openAndReadRegularTokenFile(ownerFile);
+  if (opened === null) return null;
+  const token = opened.rawText.replace(/\r?\n$/u, "");
+  if (!OWNER_PROXY_TOKEN_HEX.test(token)) return null;
+  if (publicFile) {
+    try {
+      if (opened.realPath === realpathSync(publicFile)) return null;
+    } catch {
+      // Ignore unreachable public path for realpath check.
+    }
+    try {
+      const publicStat = statSync(publicFile);
+      if (opened.stat.dev === publicStat.dev && opened.stat.ino === publicStat.ino) {
+        return null;
+      }
+    } catch {
+      // Ignore missing peer file when checking inode identity.
+    }
+    const publicOpened = openAndReadRegularTokenFile(publicFile);
+    if (
+      publicOpened !== null &&
+      (opened.realPath === publicOpened.realPath ||
+        (opened.stat.dev === publicOpened.stat.dev && opened.stat.ino === publicOpened.stat.ino) ||
+        publicOpened.rawText.replace(/\r?\n$/u, "") === token)
+    ) {
+      return null;
+    }
+  }
+  return token;
+}
+
 async function publicBrainRequest(
   deps: ProxyDeps,
   topic: string | null,
@@ -1362,11 +1403,16 @@ async function publicBrainRequest(
     if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "[::1]" &&
         !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)) return failure();
     url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
-    const token = readSafePublicProxyTokenFile(
-      env.SECOND_BRAIN_PROXY_TOKEN_FILE,
-      env,
-      { trimMode: "all", tokenPattern: /^\S+$/u },
-    );
+    const needsOwnerFilterToken =
+      ownerProxyAllowed &&
+      (query?.source !== undefined || query?.corpus !== undefined) &&
+      Boolean((env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim());
+    const token = needsOwnerFilterToken
+      ? readSafeOwnerQueryProxyToken(env)
+      : readSafePublicProxyTokenFile(env.SECOND_BRAIN_PROXY_TOKEN_FILE, env, {
+          trimMode: "all",
+          tokenPattern: /^\S+$/u,
+        });
     if (!token) return failure();
     const response = await fetchImpl(url, {
       method: topic ? "GET" : "POST",
@@ -1414,6 +1460,27 @@ async function publicBrainRequest(
   }
 }
 
+const SECOND_BRAIN_CORPUS_LIST = [
+  "AI",
+  "shad_video",
+  "shad_open_repo",
+  "yandex_handbook",
+  "shad_syllabus",
+] as const;
+const SECOND_BRAIN_CORPORA: ReadonlySet<string> = new Set(SECOND_BRAIN_CORPUS_LIST);
+
+function isValidSecondBrainSource(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z0-9_./-]{1,96}$/u.test(value) &&
+    !value.includes("..") &&
+    !value.startsWith("/") &&
+    !value.endsWith("/") &&
+    !value.includes("//") &&
+    !value.startsWith("-")
+  );
+}
+
 async function handleQuerySecondBrain(
   args: Record<string, unknown>,
   deps: ProxyDeps & Required<Pick<SuperbotToolsDeps, "execFileImpl">>,
@@ -1435,10 +1502,6 @@ async function handleQuerySecondBrain(
       : deps.env.IVA_SCOPE_ROLE === "owner"
         ? "hybrid"
         : "fts";
-  const source =
-    typeof args.source === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(args.source)
-      ? args.source
-      : undefined;
   const kind =
     args.kind === "post" ||
     args.kind === "card" ||
@@ -1448,9 +1511,30 @@ async function handleQuerySecondBrain(
       : undefined;
 
   if (deps.env.IVA_SCOPE_ROLE !== "owner") {
-    if (source !== undefined || (args.kind !== undefined && kind !== "post"))
+    if (
+      args.source !== undefined ||
+      args.corpus !== undefined ||
+      (args.kind !== undefined && kind !== "post")
+    ) {
       return errResult("public_posts_only");
+    }
     return publicBrainRequest(deps, null, { query, limit, mode, kind: "post" });
+  }
+
+  let source: string | undefined;
+  if (args.source !== undefined) {
+    if (!isValidSecondBrainSource(args.source)) {
+      return errResult("invalid_source");
+    }
+    source = args.source;
+  }
+
+  let corpus: string | undefined;
+  if (args.corpus !== undefined) {
+    if (typeof args.corpus !== "string" || !SECOND_BRAIN_CORPORA.has(args.corpus)) {
+      return errResult("invalid_corpus");
+    }
+    corpus = args.corpus;
   }
 
   const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
@@ -1459,16 +1543,27 @@ async function handleQuerySecondBrain(
     (deps.env.SECOND_BRAIN_PROXY_URL ?? "").trim() &&
     (deps.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim()
   ) {
+    if (source !== undefined && /^peer_/iu.test(source)) {
+      return errResult("invalid_source");
+    }
     return publicBrainRequest(
       deps,
       null,
-      { query, limit, mode, kind: "post" },
+      {
+        query,
+        limit,
+        mode,
+        kind: "post",
+        ...(source !== undefined ? { source } : {}),
+        ...(corpus !== undefined ? { corpus } : {}),
+      },
       { allowOwnerProxy: true },
     );
   }
 
   const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
   if (source) cliArgs.push("--source", source);
+  if (corpus) cliArgs.push("--corpus", corpus);
   if (kind) cliArgs.push("--kind", kind);
 
   let stdout: string;
@@ -1508,7 +1603,6 @@ async function handleQuerySecondBrain(
 
 const DEFAULT_SECOND_BRAIN_DIR = join(homedir(), "darkfactory-hub", "second-brain");
 const DEFAULT_NORTH_STAR_FILE = join(homedir(), "darkfactory-hub", "NORTH_STAR.md");
-const PUBLIC_RADAR_TOPICS = ["moc", "contests", "repos", "projects"];
 const MAX_RADAR_CHARS = 16_000;
 
 const RADAR_TOPICS: Readonly<Record<string, string>> = {
@@ -1518,12 +1612,19 @@ const RADAR_TOPICS: Readonly<Record<string, string>> = {
   repos: "radars/top-repos-and-tools.md",
   projects: "radars/projects-digest.md",
   north_star: "__NORTH_STAR__",
+  shad_index: "shad/INDEX.md",
+  shad_open_index: "shad-open/INDEX.md",
+  shad_syllabus: "shad-open/shad-courses-syllabus.md",
+  consensus_rlvr: "consensus/rlvr-and-post-training.md",
+  consensus_agents: "consensus/agent-memory-and-harnesses.md",
+  consensus_infra: "consensus/llm-inference-and-gpu.md",
+  consensus_math: "consensus/math-and-optimization.md",
 };
 
-async function handleReadSecondBrainRadar(
+function handleReadSecondBrainRadar(
   args: Record<string, unknown>,
   deps: ProxyDeps,
-): Promise<McpToolResult> {
+): McpToolResult {
   const { env } = deps;
   if (isNonOwnerRole(env)) return errResult("owner_only_tool");
   if (!isSecondBrainEnabled(env)) {
@@ -2228,8 +2329,8 @@ const secondBrainTools = (owner: boolean, includeRadar = true): readonly McpTool
   const queryTool: McpToolDefinition = {
     name: "query_second_brain",
     description: owner
-      ? "Query Dmitry's Second Brain Telegram knowledge vault (tg-vault hybrid search)."
-      : "Search Hilbert's public channel posts knowledge brain.",
+      ? "Query Second Brain across Telegram AI channels, SHAD video lectures (with timecodes), 27 SHAD open repos, 6 Yandex handbooks, and 64 course syllabi."
+      : "Search Hilbert's public Second Brain (Telegram AI channels, SHAD video lectures with timecodes, 27 SHAD open repos, 6 Yandex handbooks, 64 course syllabi).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2238,7 +2339,15 @@ const secondBrainTools = (owner: boolean, includeRadar = true): readonly McpTool
         mode: { type: "string", enum: ["hybrid", "fts"] },
         ...(owner
           ? {
-              source: { type: "string" },
+              source: {
+                type: "string",
+                description: "Channel or slug (e.g. shad-open/ai_agents_course, handbook/ml)",
+              },
+              corpus: {
+                type: "string",
+                enum: [...SECOND_BRAIN_CORPUS_LIST],
+                description: "Filter by corpus",
+              },
               kind: { type: "string", enum: ["post", "card", "idea", "comment"] },
             }
           : {}),
@@ -2251,7 +2360,7 @@ const secondBrainTools = (owner: boolean, includeRadar = true): readonly McpTool
     queryTool,
     {
       name: "read_second_brain_radar",
-      description: "Read a Second Brain radar or map of content.",
+      description: "Read a Second Brain radar, SHAD/consensus index, or map of content.",
       inputSchema: {
         type: "object",
         properties: { topic: { type: "string", enum: Object.keys(RADAR_TOPICS) } },
@@ -2670,7 +2779,7 @@ export function createSuperbotDispatcher(
           case "query_second_brain":
             return await handleQuerySecondBrain(args, { env, fetchImpl, execFileImpl });
           case "read_second_brain_radar":
-            return await handleReadSecondBrainRadar(args, { env, fetchImpl });
+            return handleReadSecondBrainRadar(args, { env, fetchImpl });
           default:
             return errResult(`Unknown tool: ${name}`);
         }

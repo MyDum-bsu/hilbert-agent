@@ -1473,7 +1473,8 @@ function isValidSecondBrainSource(value: unknown): value is string {
     !value.startsWith("/") &&
     !value.endsWith("/") &&
     !value.includes("//") &&
-    !value.startsWith("-")
+    !value.startsWith("-") &&
+    !/^peer_/iu.test(value)
   );
 }
 
@@ -1544,9 +1545,6 @@ function runOwnerSecondBrainProxy(
   filters: OwnerSecondBrainFilters,
 ): Promise<McpToolResult> {
   const { source, corpus } = filters;
-  if (source !== undefined && /^peer_/iu.test(source)) {
-    return Promise.resolve(errResult("invalid_source"));
-  }
   const useOwnerToken =
     (source !== undefined || corpus !== undefined) &&
     Boolean((deps.env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim());

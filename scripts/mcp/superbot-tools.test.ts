@@ -2016,7 +2016,7 @@ const SHAD_CONSENSUS_RADAR_TOPICS: Readonly<Record<string, string>> = {
   consensus_math: "consensus/math-and-optimization.md",
 };
 
-test("query_second_brain accepts slash source slugs and all 5 corpora on local and SSH CLI while rejecting traversal and invalid corpora", async () => {
+test("query_second_brain accepts slash source slugs and all 5 corpora on local and SSH CLI while rejecting peer_*, traversal, and invalid corpora", async () => {
   const execCalls: Array<{ file: string; args: readonly string[] }> = [];
   const execFileImpl: ExecFileLike = (file, args) => {
     execCalls.push({ file, args });
@@ -2042,6 +2042,7 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
     { source: "a".repeat(96), corpus: "AI" },
     { source: "A1_b.c/Z9", corpus: "shad_video" },
     { source: "shad-open/syllabus.v2", corpus: "shad_syllabus" },
+    { source: "ai_peer_review", corpus: "AI" },
   ] as const;
 
   for (const { source, corpus } of slugCases) {
@@ -2204,8 +2205,11 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
 
   const countBeforeReject = execCalls.length;
 
-  // 3. Traversal, malformed slugs, boundary overflow, and invalid corpora fail closed before exec.
-  for (const badSource of [
+  // 3. peer_*, traversal, malformed slugs, boundary overflow, and invalid corpora fail closed before local or SSH exec.
+  const badSources: readonly unknown[] = [
+    "peer_123456",
+    "PEER_999",
+    "Peer_channel",
     "../etc/passwd",
     "shad-open/../secret",
     "a..b",
@@ -2220,13 +2224,23 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
     "bad slug",
     123,
     null,
-  ]) {
-    const res = await localDispatcher.callTool("query_second_brain", {
-      query: "test",
-      source: badSource,
-    });
-    assert.equal(res.isError, true, `expected rejection for source=${JSON.stringify(badSource)}`);
-    assert.equal(payload(res).error, "invalid_source");
+  ];
+  for (const [label, dispatcher] of [
+    ["local", localDispatcher],
+    ["ssh", sshDispatcher],
+  ] as const) {
+    for (const badSource of badSources) {
+      const res = await dispatcher.callTool("query_second_brain", {
+        query: "notes",
+        source: badSource,
+      });
+      assert.equal(
+        res.isError,
+        true,
+        `expected ${label} rejection for source=${JSON.stringify(badSource)}`,
+      );
+      assert.equal(payload(res).error, "invalid_source");
+    }
   }
 
   for (const badCorpus of ["unknown", "ai", "SHAD_VIDEO", "", "constructor", 42, null]) {
@@ -2238,7 +2252,7 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
     assert.equal(payload(res).error, "invalid_corpus");
   }
 
-  assert.equal(execCalls.length, countBeforeReject, "rejected calls must never invoke tg-vault");
+  assert.equal(execCalls.length, countBeforeReject, "rejected calls must never invoke tg-vault or ssh");
 });
 
 test("query_second_brain owner proxy forwards validated source and corpus, rejects peer_*, and keeps non-owners public_posts_only", async (t) => {
@@ -2356,6 +2370,7 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
       { query: "notes", corpus: "shad_video" },
       { query: "notes", corpus: "invalid_corpus" },
       { query: "notes", source: "shad-open/ai_agents_course" },
+      { query: "notes", source: "peer_123456" },
       { query: "notes", source: "../etc/passwd" },
       { query: "notes", kind: "card" },
     ]) {

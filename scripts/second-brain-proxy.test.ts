@@ -84,6 +84,7 @@ function fixture(t: TestContext) {
     ? join(root, "test installation", "tg-vault")
     : realpathSync(process.execPath);
   if (canExecTmpStub) mkdirSync(join(root, "test installation"));
+  else writeFileSync(join(root, "package.json"), '{"type":"commonjs"}\n');
   const writeBin = (jsBody: string, cwd = mirror) => {
     if (canExecTmpStub) {
       writeFileSync(bin, `#!${process.execPath}\n${jsBody}\n`, { mode: 0o700 });

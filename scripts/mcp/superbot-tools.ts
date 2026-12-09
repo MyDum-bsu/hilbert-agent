@@ -1348,66 +1348,82 @@ type ProxyDeps = Required<Pick<SuperbotToolsDeps, "env" | "fetchImpl">>;
 function readSafeOwnerQueryProxyToken(
   env: Readonly<Record<string, string | undefined>>,
 ): string | null {
-  if (env.IVA_SCOPE_ROLE !== "owner" || isOwnerDigestDisallowedChat(env)) return null;
-  const ownerFile = (env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
-  if (!ownerFile) return null;
-  const publicFile = (env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim();
-  if (publicFile && resolve(ownerFile) === resolve(publicFile)) return null;
-  const opened = openAndReadRegularTokenFile(ownerFile);
+  if (isOwnerDigestDisallowedChat(env)) return null;
+  const opened = openAndReadRegularTokenFile(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE);
   if (opened === null) return null;
   const token = opened.rawText.replace(/\r?\n$/u, "");
   if (!OWNER_PROXY_TOKEN_HEX.test(token)) return null;
-  if (publicFile) {
-    try {
-      if (opened.realPath === realpathSync(publicFile)) return null;
-    } catch {
-      // Ignore unreachable public path for realpath check.
-    }
-    try {
-      const publicStat = statSync(publicFile);
-      if (opened.stat.dev === publicStat.dev && opened.stat.ino === publicStat.ino) {
-        return null;
-      }
-    } catch {
-      // Ignore missing peer file when checking inode identity.
-    }
-    const publicOpened = openAndReadRegularTokenFile(publicFile);
-    if (
-      publicOpened !== null &&
-      (opened.realPath === publicOpened.realPath ||
-        (opened.stat.dev === publicOpened.stat.dev && opened.stat.ino === publicOpened.stat.ino) ||
-        publicOpened.rawText.replace(/\r?\n$/u, "") === token)
-    ) {
-      return null;
-    }
+  const publicOpened = openAndReadRegularTokenFile(env.SECOND_BRAIN_PROXY_TOKEN_FILE);
+  if (publicOpened !== null && publicOpened.rawText.replace(/\r?\n$/u, "") === token) {
+    return null;
   }
   return token;
 }
 
+function resolveSecondBrainProxyUrl(rawUrl: string): URL | null {
+  const url = new URL(rawUrl);
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+  if (
+    url.protocol === "http:" &&
+    url.hostname !== "localhost" &&
+    url.hostname !== "[::1]" &&
+    !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)
+  ) {
+    return null;
+  }
+  url.pathname = `${url.pathname.replace(/\/$/u, "")}/query`;
+  return url;
+}
+
+async function readBoundedResponseJson(response: Response): Promise<unknown> {
+  if (!response.ok || response.redirected || !response.body) {
+    await response.body?.cancel();
+    return null;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > 128 * 1024) return null;
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+}
+
+function extractProxyDataText(payload: unknown): string | null {
+  if (!isRecord(payload) || payload.ok !== true || payload.blocked === true) return null;
+  const rawField = payload.data;
+  if (typeof rawField === "string") return rawField;
+  if (!isRecord(rawField)) return null;
+  const fieldText = JSON.stringify(rawField);
+  return Buffer.byteLength(fieldText, "utf8") > MAX_SECOND_BRAIN_CHARS ? null : fieldText;
+}
+
 async function publicBrainRequest(
   deps: ProxyDeps,
-  topic: string | null,
-  query?: Record<string, unknown>,
-  options: { readonly allowOwnerProxy?: boolean } = {},
+  query: Record<string, unknown>,
+  options: { readonly allowOwnerProxy?: boolean; readonly useOwnerToken?: boolean } = {},
 ): Promise<McpToolResult> {
   const { env, fetchImpl } = deps;
   const ownerProxyAllowed =
-    options.allowOwnerProxy === true && topic === null && env.IVA_SCOPE_ROLE === "owner";
-  if (!isScopedRole(env) && !ownerProxyAllowed)
+    options.allowOwnerProxy === true && env.IVA_SCOPE_ROLE === "owner";
+  if (!isScopedRole(env) && !ownerProxyAllowed) {
     return errResult("Second Brain requires an authorized scope");
+  }
   const failure = () => errResult("Second Brain proxy unavailable");
   try {
     // Only installation configuration selects the origin and credential. Never follow redirects.
-    const url = new URL(env.SECOND_BRAIN_PROXY_URL ?? "");
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return failure();
-    if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "[::1]" &&
-        !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)) return failure();
-    url.pathname = url.pathname.replace(/\/$/u, "") + (topic ? `/radar/${topic}` : "/query");
-    const needsOwnerFilterToken =
-      ownerProxyAllowed &&
-      (query?.source !== undefined || query?.corpus !== undefined) &&
-      Boolean((env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim());
-    const token = needsOwnerFilterToken
+    const url = resolveSecondBrainProxyUrl(env.SECOND_BRAIN_PROXY_URL ?? "");
+    if (!url) return failure();
+    const token = options.useOwnerToken
       ? readSafeOwnerQueryProxyToken(env)
       : readSafePublicProxyTokenFile(env.SECOND_BRAIN_PROXY_TOKEN_FILE, env, {
           trimMode: "all",
@@ -1415,45 +1431,25 @@ async function publicBrainRequest(
         });
     if (!token) return failure();
     const response = await fetchImpl(url, {
-      method: topic ? "GET" : "POST",
+      method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
-        "X-Iva-Scope-Role": env.IVA_SCOPE_ROLE ?? "",
-        ...(topic ? {} : { "Content-Type": "application/json" }),
+        "X-Iva-Scope-Role": String(env.IVA_SCOPE_ROLE),
+        "Content-Type": "application/json",
       },
-      body: topic ? undefined : JSON.stringify(query),
+      body: JSON.stringify(query),
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
     });
-    if (!response.ok || response.redirected || !response.body) {
-      await response.body?.cancel();
-      return failure();
-    }
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for await (const chunk of response.body) {
-      size += chunk.byteLength;
-      if (size > 128 * 1024) return failure();
-      chunks.push(chunk);
-    }
-    const payload: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    const field = topic ? "content" : "data";
-    if (!isRecord(payload) || payload.ok !== true || payload.blocked === true) return failure();
-    const rawField = payload[field];
-    let fieldText: string;
-    if (typeof rawField === "string") {
-      fieldText = rawField;
-    } else if (field === "data" && isRecord(rawField)) {
-      fieldText = JSON.stringify(rawField);
-      if (Buffer.byteLength(fieldText, "utf8") > MAX_SECOND_BRAIN_CHARS) return failure();
-    } else {
-      return failure();
-    }
-    const snippet = secondBrainSnippet(fieldText, field, (s) =>
+    const payload = await readBoundedResponseJson(response);
+    const fieldText = extractProxyDataText(payload);
+    if (fieldText === null) return failure();
+    const snippet = secondBrainSnippet(fieldText, "data", (s) =>
       sanitizeNonOwnerOutput(
         redactNotice(redactSecretValues(redactSecrets(s, env), [token])),
-      ).text.slice(0, topic ? MAX_RADAR_CHARS : MAX_SECOND_BRAIN_CHARS));
-    return okResult({ source: "second-brain-proxy", ...(topic ? { topic } : {}), ...snippet });
+      ).text.slice(0, MAX_SECOND_BRAIN_CHARS),
+    );
+    return okResult({ source: "second-brain-proxy", ...snippet });
   } catch {
     // Parser, transport and file errors may contain the upstream body or a credential.
     return failure();
@@ -1467,7 +1463,7 @@ const SECOND_BRAIN_CORPUS_LIST = [
   "yandex_handbook",
   "shad_syllabus",
 ] as const;
-const SECOND_BRAIN_CORPORA: ReadonlySet<string> = new Set(SECOND_BRAIN_CORPUS_LIST);
+const SECOND_BRAIN_KIND_LIST = ["post", "card", "idea", "comment"] as const;
 
 function isValidSecondBrainSource(value: unknown): value is string {
   return (
@@ -1481,91 +1477,90 @@ function isValidSecondBrainSource(value: unknown): value is string {
   );
 }
 
-async function handleQuerySecondBrain(
+type ParsedSecondBrainQuery = {
+  readonly query: string;
+  readonly limit: number;
+  readonly mode: "fts" | "hybrid";
+  readonly kind: (typeof SECOND_BRAIN_KIND_LIST)[number] | undefined;
+};
+
+function parseBaseSecondBrainQuery(
   args: Record<string, unknown>,
-  deps: ProxyDeps & Required<Pick<SuperbotToolsDeps, "execFileImpl">>,
-): Promise<McpToolResult> {
-  if (!isSecondBrainEnabled(deps.env)) {
-    return errResult(
-      "query_second_brain is disabled (ENABLE_SECOND_BRAIN!=1)",
-    );
-  }
+  isOwner: boolean,
+): ParsedSecondBrainQuery | McpToolResult {
   const query = typeof args.query === "string" ? args.query.trim() : "";
   if (!query) return errResult("query is required");
   if (query.length > 300) return errResult("query exceeds 300 characters");
-
   const limitRaw = typeof args.limit === "number" ? Math.trunc(args.limit) : 8;
   const limit = Math.max(1, Math.min(20, limitRaw));
-  const mode =
+  const mode: "fts" | "hybrid" =
     args.mode === "fts" || args.mode === "hybrid"
       ? args.mode
-      : deps.env.IVA_SCOPE_ROLE === "owner"
+      : isOwner
         ? "hybrid"
         : "fts";
-  const kind =
-    args.kind === "post" ||
-    args.kind === "card" ||
-    args.kind === "idea" ||
-    args.kind === "comment"
-      ? args.kind
-      : undefined;
+  const kind = SECOND_BRAIN_KIND_LIST.find((entry) => entry === args.kind);
+  return { query, limit, mode, kind };
+}
 
-  if (deps.env.IVA_SCOPE_ROLE !== "owner") {
-    if (
-      args.source !== undefined ||
-      args.corpus !== undefined ||
-      (args.kind !== undefined && kind !== "post")
-    ) {
-      return errResult("public_posts_only");
-    }
-    return publicBrainRequest(deps, null, { query, limit, mode, kind: "post" });
-  }
+type OwnerSecondBrainFilters = {
+  readonly source: string | undefined;
+  readonly corpus: (typeof SECOND_BRAIN_CORPUS_LIST)[number] | undefined;
+};
 
+function parseOwnerSecondBrainFilters(
+  args: Record<string, unknown>,
+): OwnerSecondBrainFilters | McpToolResult {
   let source: string | undefined;
   if (args.source !== undefined) {
-    if (!isValidSecondBrainSource(args.source)) {
-      return errResult("invalid_source");
-    }
+    if (!isValidSecondBrainSource(args.source)) return errResult("invalid_source");
     source = args.source;
   }
-
-  let corpus: string | undefined;
+  let corpus: (typeof SECOND_BRAIN_CORPUS_LIST)[number] | undefined;
   if (args.corpus !== undefined) {
-    if (typeof args.corpus !== "string" || !SECOND_BRAIN_CORPORA.has(args.corpus)) {
-      return errResult("invalid_corpus");
-    }
-    corpus = args.corpus;
+    const matched = SECOND_BRAIN_CORPUS_LIST.find((entry) => entry === args.corpus);
+    if (!matched) return errResult("invalid_corpus");
+    corpus = matched;
   }
+  return { source, corpus };
+}
 
-  const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
-  if (
+function shouldUseOwnerSecondBrainProxy(
+  env: Readonly<Record<string, string | undefined>>,
+  localBin: string,
+): boolean {
+  return (
     !localBin &&
-    (deps.env.SECOND_BRAIN_PROXY_URL ?? "").trim() &&
-    (deps.env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim()
-  ) {
-    if (source !== undefined && /^peer_/iu.test(source)) {
-      return errResult("invalid_source");
-    }
-    return publicBrainRequest(
-      deps,
-      null,
-      {
-        query,
-        limit,
-        mode,
-        kind: "post",
-        ...(source !== undefined ? { source } : {}),
-        ...(corpus !== undefined ? { corpus } : {}),
-      },
-      { allowOwnerProxy: true },
-    );
+    Boolean((env.SECOND_BRAIN_PROXY_URL ?? "").trim()) &&
+    Boolean((env.SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim())
+  );
+}
+
+function runOwnerSecondBrainProxy(
+  deps: ProxyDeps,
+  query: string,
+  limit: number,
+  mode: "fts" | "hybrid",
+  filters: OwnerSecondBrainFilters,
+): Promise<McpToolResult> {
+  const { source, corpus } = filters;
+  if (source !== undefined && /^peer_/iu.test(source)) {
+    return Promise.resolve(errResult("invalid_source"));
   }
+  const useOwnerToken =
+    (source !== undefined || corpus !== undefined) &&
+    Boolean((deps.env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE ?? "").trim());
+  const body: Record<string, unknown> = { query, limit, mode, kind: "post" };
+  if (source !== undefined) body.source = source;
+  if (corpus !== undefined) body.corpus = corpus;
+  return publicBrainRequest(deps, body, { allowOwnerProxy: true, useOwnerToken });
+}
 
-  const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
-  if (source) cliArgs.push("--source", source);
-  if (corpus) cliArgs.push("--corpus", corpus);
-  if (kind) cliArgs.push("--kind", kind);
-
+async function execOwnerSecondBrainCli(
+  cliArgs: readonly string[],
+  localBin: string,
+  deps: Required<Pick<SuperbotToolsDeps, "env" | "execFileImpl">>,
+): Promise<McpToolResult> {
   let stdout: string;
   if (localBin) {
     const out = await deps.execFileImpl(localBin, cliArgs, {
@@ -1599,6 +1594,47 @@ async function handleQuerySecondBrain(
     source: localBin ? "local-tg-vault" : "remote-tg-vault",
     ...secondBrainSnippet(capped, "data"),
   });
+}
+
+async function handleQuerySecondBrain(
+  args: Record<string, unknown>,
+  deps: ProxyDeps & Required<Pick<SuperbotToolsDeps, "execFileImpl">>,
+): Promise<McpToolResult> {
+  if (!isSecondBrainEnabled(deps.env)) {
+    return errResult(
+      "query_second_brain is disabled (ENABLE_SECOND_BRAIN!=1)",
+    );
+  }
+  const isOwner = deps.env.IVA_SCOPE_ROLE === "owner";
+  const parsed = parseBaseSecondBrainQuery(args, isOwner);
+  if ("content" in parsed) return parsed;
+  const { query, limit, mode, kind } = parsed;
+
+  if (!isOwner) {
+    if (
+      args.source !== undefined ||
+      args.corpus !== undefined ||
+      (args.kind !== undefined && kind !== "post")
+    ) {
+      return errResult("public_posts_only");
+    }
+    return publicBrainRequest(deps, { query, limit, mode, kind: "post" });
+  }
+
+  const filters = parseOwnerSecondBrainFilters(args);
+  if ("content" in filters) return filters;
+  const { source, corpus } = filters;
+
+  const localBin = (deps.env.SECOND_BRAIN_BIN ?? "").trim();
+  if (shouldUseOwnerSecondBrainProxy(deps.env, localBin)) {
+    return runOwnerSecondBrainProxy(deps, query, limit, mode, filters);
+  }
+
+  const cliArgs = ["search", query, "--limit", String(limit), "--mode", mode];
+  if (source) cliArgs.push("--source", source);
+  if (corpus) cliArgs.push("--corpus", corpus);
+  if (kind) cliArgs.push("--kind", kind);
+  return execOwnerSecondBrainCli(cliArgs, localBin, deps);
 }
 
 const DEFAULT_SECOND_BRAIN_DIR = join(homedir(), "darkfactory-hub", "second-brain");

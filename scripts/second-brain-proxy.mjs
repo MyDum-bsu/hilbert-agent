@@ -22,13 +22,9 @@ const MAX_HIT_ARRAY_ITEMS = 8;
 const MAX_HIT_DEPTH = 4;
 let activeTgVaultChildren = 0;
 const topics = new Map([
-  ['moc', 'MOC.md'],
-  ['contests', 'radars/contests-and-opportunities.md'],
-  ['repos', 'radars/top-repos-and-tools.md'],
-  ['projects', 'radars/projects-digest.md'],
-  ['vacancies', 'radars/vacancies-and-skills.md'],
-  ['morning-brief', 'radars/morning-brief.json'],
-  ['north_star', null],
+  ['moc', 'MOC.md'], ['contests', 'radars/contests-and-opportunities.md'],
+  ['repos', 'radars/top-repos-and-tools.md'], ['projects', 'radars/projects-digest.md'],
+  ['vacancies', 'radars/vacancies-and-skills.md'], ['morning-brief', 'radars/morning-brief.json'], ['north_star', null],
   ['shad_index', 'shad/INDEX.md'],
   ['shad_open_index', 'shad-open/INDEX.md'],
   ['shad_syllabus', 'shad-open/shad-courses-syllabus.md'],
@@ -44,6 +40,7 @@ const PUBLIC_CORPORA = new Set([
   'yandex_handbook',
   'shad_syllabus',
 ]);
+const VALID_QUERY_MODES = new Set(['hybrid', 'fts']);
 const BASE_QUERY_KEYS = new Set(['query', 'limit', 'mode', 'kind', 'days']);
 const OWNER_QUERY_KEYS = new Set(['query', 'limit', 'mode', 'kind', 'days', 'source', 'corpus']);
 
@@ -196,8 +193,8 @@ function ftsFallbackArgs(args) {
 }
 
 function hasControlChars(s) {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
@@ -216,53 +213,58 @@ export function isValidPublicSourceSlug(s) {
   );
 }
 
-export function parseQueryArgs(body, options = undefined) {
-  const allowFilters =
-    options !== null && typeof options === 'object' && options.allowPublicFilters === true;
+function isValidQueryText(query) {
+  return (
+    typeof query === 'string' &&
+    query.length <= 300 &&
+    query.trim().length > 0 &&
+    !query.trimStart().startsWith('-') &&
+    !hasControlChars(query)
+  );
+}
+
+function isValidIntInRange(value, min, max) {
+  return Number.isInteger(value) && value >= min && value <= max;
+}
+
+function isValidQueryBodyObject(body, allowedKeys) {
+  return (
+    body !== null &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
+    Object.keys(body).every((k) => allowedKeys.has(k))
+  );
+}
+
+function parseBaseQueryArgv(body) {
+  const { query, limit = 8, mode = 'fts', kind = 'post', days } = body;
+  if (!isValidQueryText(query) || !isValidIntInRange(limit, 1, 20)) return null;
+  if (!VALID_QUERY_MODES.has(mode) || kind !== 'post') return null;
+  if (days !== undefined && !isValidIntInRange(days, 1, 365)) return null;
+  const argv = ['search', query.trim(), '--limit', String(limit), '--mode', mode, '--kind', 'post'];
+  if (days !== undefined) argv.push('--days', String(days));
+  return argv;
+}
+
+function parseOptionalPublicFilters(body) {
+  const { source, corpus } = body;
+  if (source !== undefined && !isValidPublicSourceSlug(source)) return null;
+  if (corpus !== undefined && !PUBLIC_CORPORA.has(corpus)) return null;
+  const args = [];
+  if (source !== undefined) args.push('--source', source);
+  if (corpus !== undefined) args.push('--corpus', corpus);
+  return args;
+}
+
+export function parseQueryArgs(body, options) {
+  const allowFilters = options?.allowPublicFilters === true;
   const allowedKeys = allowFilters ? OWNER_QUERY_KEYS : BASE_QUERY_KEYS;
-  if (
-    !body ||
-    typeof body !== 'object' ||
-    Array.isArray(body) ||
-    Object.keys(body).some((k) => !allowedKeys.has(k))
-  ) {
-    return null;
-  }
-  const { query, limit = 8, mode = 'fts', kind = 'post', days, source, corpus } = body;
-  if (
-    typeof query !== 'string' ||
-    query.length > 300 ||
-    !query.trim() ||
-    query.trimStart().startsWith('-') ||
-    hasControlChars(query) ||
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > 20 ||
-    !['hybrid', 'fts'].includes(mode) ||
-    kind !== 'post'
-  ) {
-    return null;
-  }
-  if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 365)) return null;
-  if (allowFilters) {
-    if (source !== undefined && !isValidPublicSourceSlug(source)) return null;
-    if (corpus !== undefined && (typeof corpus !== 'string' || !PUBLIC_CORPORA.has(corpus))) {
-      return null;
-    }
-  }
-  return [
-    'search',
-    query.trim(),
-    '--limit',
-    String(limit),
-    '--mode',
-    mode,
-    '--kind',
-    'post',
-    ...(days !== undefined ? ['--days', String(days)] : []),
-    ...(allowFilters && source !== undefined ? ['--source', source] : []),
-    ...(allowFilters && corpus !== undefined ? ['--corpus', corpus] : []),
-  ];
+  if (!isValidQueryBodyObject(body, allowedKeys)) return null;
+  const baseArgv = parseBaseQueryArgv(body);
+  if (baseArgv === null) return null;
+  if (!allowFilters) return baseArgv;
+  const filterArgs = parseOptionalPublicFilters(body);
+  return filterArgs === null ? null : [...baseArgv, ...filterArgs];
 }
 
 async function serve(req, res, config) {
@@ -277,6 +279,7 @@ async function serve(req, res, config) {
   const isGuest = timingSafeEqual(hash, guest.hash);
   const isOwner = owner !== null && timingSafeEqual(hash, owner.hash);
   if (!isGuest && !isOwner) return fail(401, 'unauthorized');
+  const isOwnerScope = isOwner && header('x-iva-scope-role') === 'owner';
 
   function snippet(text, chars) {
     // Redact before truncation so a length boundary cannot split a credential.
@@ -290,7 +293,7 @@ async function serve(req, res, config) {
     if (req.url === '/health') return send(200, { ok: true });
     const topic = req.url.startsWith('/radar/') && req.url.slice('/radar/'.length);
     if (!topics.has(topic)) return fail(404, 'not_found');
-    if (!isOwner || header('x-iva-scope-role') !== 'owner') return fail(403, 'owner_only_endpoint');
+    if (!isOwnerScope) return fail(403, 'owner_only_endpoint');
     try {
       const path = topic === 'north_star' ? north : `${mirror}/${topics.get(topic)}`;
       return snippet(readFile(path, 64 * 1024), 16_000);
@@ -313,10 +316,9 @@ async function serve(req, res, config) {
       if (size > BODY_LIMIT) return fail(413, 'too_large');
       chunks.push(chunk);
     }
-    const allowPublicFilters = isOwner && header('x-iva-scope-role') === 'owner';
     args = parseQueryArgs(
       JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))),
-      { allowPublicFilters },
+      { allowPublicFilters: isOwnerScope },
     );
   } catch { /* Malformed request; never echo input or parser errors. */ }
   if (!args) return fail(400, 'invalid_query');
@@ -361,31 +363,30 @@ async function serve(req, res, config) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const env = process.env;
-    const port = env.SECOND_BRAIN_PROXY_PORT ?? '8739';
-    check(port === '8739' || port === '0');
-    const guest = credential(env.SECOND_BRAIN_PROXY_TOKEN_FILE);
-    const owner = env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE === undefined ? null : credential(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE);
-    check(!owner || !timingSafeEqual(owner.hash, guest.hash));
-    const mirror = trustedPath(env.SECOND_BRAIN_DIR, true);
-    const search = env.SECOND_BRAIN_SEARCH_DIR === undefined ? mirror : trustedPath(env.SECOND_BRAIN_SEARCH_DIR, true);
-    const config = { guest, owner, bin: trustedPath(env.SECOND_BRAIN_BIN), mirror, search,
-      north: owner ? absolute(env.NORTH_STAR_FILE) : null };
-    const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
-      serve(req, res, config).catch(() => res.destroy());
-    });
-    server.maxRequestsPerSocket = 1;
-    // Absolute deadline, including partial headers, slow bodies and stalled readers.
-    server.on('connection', socket => {
-      const timer = setTimeout(() => socket.destroy(), 12_000).unref();
-      socket.once('close', () => clearTimeout(timer));
-    });
-    server.on('error', () => { console.error('Proxy listener failed'); process.exitCode = 1; });
-    server.listen(Number(port), '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}`));
-  } catch {
-    console.error('Invalid Second Brain proxy configuration');
-    process.exitCode = 1;
-  }
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+try {
+  const env = process.env;
+  const port = env.SECOND_BRAIN_PROXY_PORT ?? '8739';
+  check(port === '8739' || port === '0');
+  const guest = credential(env.SECOND_BRAIN_PROXY_TOKEN_FILE);
+  const owner = env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE === undefined ? null : credential(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE);
+  check(!owner || !timingSafeEqual(owner.hash, guest.hash));
+  const mirror = trustedPath(env.SECOND_BRAIN_DIR, true);
+  const search = env.SECOND_BRAIN_SEARCH_DIR === undefined ? mirror : trustedPath(env.SECOND_BRAIN_SEARCH_DIR, true);
+  const config = { guest, owner, bin: trustedPath(env.SECOND_BRAIN_BIN), mirror, search,
+    north: owner ? absolute(env.NORTH_STAR_FILE) : null };
+  const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000, headersTimeout: 5_000 }, (req, res) => {
+    serve(req, res, config).catch(() => res.destroy());
+  });
+  server.maxRequestsPerSocket = 1;
+  // Absolute deadline, including partial headers, slow bodies and stalled readers.
+  server.on('connection', socket => {
+    const timer = setTimeout(() => socket.destroy(), 12_000).unref();
+    socket.once('close', () => clearTimeout(timer));
+  });
+  server.on('error', () => { console.error('Proxy listener failed'); process.exitCode = 1; });
+  server.listen(Number(port), '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}`));
+} catch {
+  console.error('Invalid Second Brain proxy configuration');
+  process.exitCode = 1;
 }

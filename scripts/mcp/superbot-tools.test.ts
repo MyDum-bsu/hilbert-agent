@@ -2040,7 +2040,7 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
     { source: "shad-open/ai_agents_course", corpus: "shad_open_repo" },
     { source: "handbook/ml", corpus: "yandex_handbook" },
     { source: "a".repeat(96), corpus: "AI" },
-    { source: "shad/lecture_01", corpus: "shad_video" },
+    { source: "A1_b.c/Z9", corpus: "shad_video" },
     { source: "shad-open/syllabus.v2", corpus: "shad_syllabus" },
   ] as const;
 
@@ -2091,24 +2091,116 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
     ],
   });
 
-  // 2. SSH CLI safely quotes slash source and corpus arguments.
+  // 2. SSH CLI safely quotes slash source and corpus arguments, passes kind/limit/custom remote bin, and truncates >12000 chars.
   const sshDispatcher = createSuperbotDispatcher({
     env: {
       IVA_SCOPE_ROLE: "owner",
       ENABLE_SECOND_BRAIN: "1",
       SECOND_BRAIN_HOST: "cloud-worker",
+      SECOND_BRAIN_REMOTE_BIN: "/opt/tg-vault",
     },
     execFileImpl,
   });
   const sshRes = await sshDispatcher.callTool("query_second_brain", {
-    query: "rlvr",
+    query: "  rlvr  ",
+    limit: 3.9,
+    kind: "card",
     source: "shad-open/ai_agents_course",
     corpus: "shad_open_repo",
   });
   assert.equal(sshRes.isError, undefined, sshRes.content[0].text);
+  assert.equal(payload(sshRes).source, "remote-tg-vault");
   const sshCmd = execCalls.at(-1)!.args.at(-1)!;
+  assert.ok(sshCmd.startsWith("/opt/tg-vault "));
+  assert.match(sshCmd, /'search' 'rlvr' '--limit' '3' '--mode' 'hybrid'/u);
   assert.match(sshCmd, /'--source' 'shad-open\/ai_agents_course'/u);
   assert.match(sshCmd, /'--corpus' 'shad_open_repo'/u);
+  assert.match(sshCmd, /'--kind' 'card'/u);
+
+  // Limit clamping (0->1, 25->20, non-number->8) and 300-char query boundary.
+  await localDispatcher.callTool("query_second_brain", { query: "x".repeat(300), limit: 0 });
+  assert.equal(execCalls.at(-1)!.args[3], "1");
+  await localDispatcher.callTool("query_second_brain", { query: "clamped", limit: 25 });
+  assert.equal(execCalls.at(-1)!.args[3], "20");
+  await localDispatcher.callTool("query_second_brain", { query: "default-limit", limit: "5" });
+  assert.equal(execCalls.at(-1)!.args[3], "8");
+
+  // Output length truncation boundary at 12000 vs 12001 chars.
+  for (const [len, truncated] of [
+    [12_000, false],
+    [12_001, true],
+  ] as const) {
+    const truncDispatcher = createSuperbotDispatcher({
+      env: { IVA_SCOPE_ROLE: "owner", ENABLE_SECOND_BRAIN: "1", SECOND_BRAIN_BIN: "/bin/tg-vault" },
+      execFileImpl: () => Promise.resolve({ stdout: "a".repeat(len), stderr: "" }),
+    });
+    const out = await truncDispatcher.callTool("query_second_brain", { query: "len" });
+    assert.equal(out.isError, undefined);
+    const data = String(payload(out).data);
+    assert.equal(data.endsWith("\n…[truncated]"), truncated);
+    assert.equal(data.length, truncated ? 12_000 + "\n…[truncated]".length : 12_000);
+  }
+
+  // Invalid SECOND_BRAIN_HOST fails closed before ssh.
+  const badHostDispatcher = createSuperbotDispatcher({
+    env: { IVA_SCOPE_ROLE: "owner", ENABLE_SECOND_BRAIN: "1", SECOND_BRAIN_HOST: "bad host; rm" },
+    execFileImpl,
+  });
+  const badHostRes = await badHostDispatcher.callTool("query_second_brain", { query: "test" });
+  assert.equal(badHostRes.isError, true);
+  assert.match(String(payload(badHostRes).error), /Invalid SECOND_BRAIN_HOST/u);
+
+  // Query validation errors.
+  for (const badQuery of ["", "   ", 123]) {
+    const res = await localDispatcher.callTool("query_second_brain", { query: badQuery });
+    assert.equal(res.isError, true);
+    assert.equal(payload(res).error, "query is required");
+  }
+  const longQueryRes = await localDispatcher.callTool("query_second_brain", { query: "x".repeat(301) });
+  assert.equal(longQueryRes.isError, true);
+  assert.equal(payload(longQueryRes).error, "query exceeds 300 characters");
+
+  // Default host ("cloud-worker") and default remote bin when omitted, plus proxy-routing guards (localBin / partial proxy env).
+  const defaultSshDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: "   ",
+    },
+    execFileImpl,
+  });
+  const defaultSshRes = await defaultSshDispatcher.callTool("query_second_brain", { query: "default-ssh" });
+  assert.equal(defaultSshRes.isError, undefined);
+  assert.equal(execCalls.at(-1)!.args[4], "cloud-worker");
+  assert.ok(execCalls.at(-1)!.args[5].startsWith("$HOME/.local/bin/tg-vault "));
+
+  const tokenOnlySsh = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "   ",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: "/tmp/public.token",
+    },
+    execFileImpl,
+  });
+  const tokenOnlyRes = await tokenOnlySsh.callTool("query_second_brain", { query: "token-only" });
+  assert.equal(tokenOnlyRes.isError, undefined);
+  assert.equal(execCalls.at(-1)!.file, "ssh");
+
+  const localWinsOverProxy = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_BIN: "/usr/local/bin/tg-vault",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: "/tmp/public.token",
+    },
+    execFileImpl,
+  });
+  const localWinsRes = await localWinsOverProxy.callTool("query_second_brain", { query: "local-wins" });
+  assert.equal(localWinsRes.isError, undefined);
+  assert.equal(execCalls.at(-1)!.file, "/usr/local/bin/tg-vault");
 
   const countBeforeReject = execCalls.length;
 
@@ -2123,6 +2215,7 @@ test("query_second_brain accepts slash source slugs and all 5 corpora on local a
     "/",
     "",
     "-flag",
+    "!bad",
     "a".repeat(97),
     "bad slug",
     123,
@@ -2194,6 +2287,11 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
     query: "plain search",
   });
   assert.equal(plain.isError, undefined, plain.content[0].text);
+  const midPeer = await ownerDispatcher.callTool("query_second_brain", {
+    query: "peer review",
+    source: "ai_peer_review",
+  });
+  assert.equal(midPeer.isError, undefined, midPeer.content[0].text);
 
   assert.deepEqual(sentBodies, [
     {
@@ -2217,6 +2315,13 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
       limit: 8,
       mode: "hybrid",
       kind: "post",
+    },
+    {
+      query: "peer review",
+      limit: 8,
+      mode: "hybrid",
+      kind: "post",
+      source: "ai_peer_review",
     },
   ]);
 
@@ -2259,7 +2364,37 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
       assert.equal(payload(res).error, "public_posts_only");
     }
   }
+  // Missing IVA_SCOPE_ROLE plain query fails with authorized-scope error (0 fetches).
+  const missingRoleDispatcher = createSuperbotDispatcher({
+    env: {
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    },
+    fetchImpl,
+  });
+  const missingRolePlain = await missingRoleDispatcher.callTool("query_second_brain", { query: "notes" });
+  assert.equal(missingRolePlain.isError, true);
+  assert.equal(payload(missingRolePlain).error, "Second Brain requires an authorized scope");
   assert.equal(sentBodies.length, countBeforeOwnerReject, "non-owner rejected queries must never fetch proxy");
+
+  // Guest explicit kind:"post" and mode:"hybrid" are permitted on public proxy.
+  const guestPostDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "guest_dm",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    },
+    fetchImpl,
+  });
+  const guestPost = await guestPostDispatcher.callTool("query_second_brain", {
+    query: "public",
+    kind: "post",
+    mode: "hybrid",
+  });
+  assert.equal(guestPost.isError, undefined);
+  assert.deepEqual(sentBodies.at(-1), { query: "public", limit: 8, mode: "hybrid", kind: "post" });
 
   // Parent owner DM relay with distinct 64-hex OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE authenticates
   // filtered queries with owner.token (and redacts it) while unfiltered queries keep least-privilege public.token.
@@ -2267,7 +2402,7 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
   const publicTokenHex = "b".repeat(64);
   const ownerTokenFile = join(dir, "owner.token");
   const publicHexFile = join(dir, "public-hex.token");
-  writeFileSync(ownerTokenFile, `${ownerToken}\n`, { mode: 0o600 });
+  writeFileSync(ownerTokenFile, `${ownerToken}\r\n`, { mode: 0o600 });
   writeFileSync(publicHexFile, `${publicTokenHex}\n`, { mode: 0o600 });
 
   const authCalls: Array<{ auth: string | null; role: string | null; body: Record<string, unknown> }> = [];
@@ -2301,20 +2436,97 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
 
   const unfilteredDm = await parentOwnerDm.callTool("query_second_brain", { query: "rlvr" });
   assert.equal(unfilteredDm.isError, undefined);
-  const filteredDm = await parentOwnerDm.callTool("query_second_brain", {
+  const sourceOnlyDm = await parentOwnerDm.callTool("query_second_brain", {
     query: "rlvr",
     source: "shad-open/ai_agents_course",
+  });
+  assert.equal(sourceOnlyDm.isError, undefined);
+  const corpusOnlyDm = await parentOwnerDm.callTool("query_second_brain", {
+    query: "rlvr",
     corpus: "shad_open_repo",
   });
-  assert.equal(filteredDm.isError, undefined);
-  assert.equal(filteredDm.content[0].text.includes(ownerToken), false, "owner token must be redacted from proxy output");
+  assert.equal(corpusOnlyDm.isError, undefined);
+  assert.equal(corpusOnlyDm.content[0].text.includes(ownerToken), false, "owner token must be redacted from proxy output");
   assert.deepEqual(
     authCalls.map((c) => [c.auth, c.role, c.body.source, c.body.corpus]),
     [
       [`Bearer ${publicTokenHex}`, "owner", undefined, undefined],
-      [`Bearer ${ownerToken}`, "owner", "shad-open/ai_agents_course", "shad_open_repo"],
+      [`Bearer ${ownerToken}`, "owner", "shad-open/ai_agents_course", undefined],
+      [`Bearer ${ownerToken}`, "owner", undefined, "shad_open_repo"],
     ],
   );
+
+  // Whitespace-only OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE falls back to public token.
+  let wsAuth: string | null = null;
+  const wsOwnerEnvDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      IVA_USER_ID: "701",
+      IVA_CHAT_ID: "701",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicHexFile,
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "   ",
+    },
+    fetchImpl: (_input, init) => {
+      wsAuth = new Headers(init?.headers).get("authorization");
+      return Promise.resolve(Response.json({ ok: true, data: "ws hit" }));
+    },
+  });
+  assert.equal((await wsOwnerEnvDispatcher.callTool("query_second_brain", { query: "ws", corpus: "AI" })).isError, undefined);
+  assert.equal(wsAuth, `Bearer ${publicTokenHex}`);
+
+  // Invalid / missing / aliased owner token files fail closed; valid owner token with unreadable public path succeeds.
+  const badHexFile = join(dir, "bad-hex.token");
+  const copiedPublicFile = join(dir, "copied-public.token");
+  writeFileSync(badHexFile, "not-64-hex\n", { mode: 0o600 });
+  writeFileSync(copiedPublicFile, `${publicTokenHex}\r\n`, { mode: 0o600 });
+  for (const [label, ownerPath] of [
+    ["missing owner token", join(dir, "missing-owner.token")],
+    ["malformed owner token", badHexFile],
+    ["aliased public token", copiedPublicFile],
+  ] as const) {
+    const failedFetches: string[] = [];
+    const badOwnerDispatcher = createSuperbotDispatcher({
+      env: {
+        IVA_SCOPE_ROLE: "owner",
+        IVA_USER_ID: "701",
+        IVA_CHAT_ID: "701",
+        ENABLE_SECOND_BRAIN: "1",
+        SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+        SECOND_BRAIN_PROXY_TOKEN_FILE: publicHexFile,
+        OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerPath,
+      },
+      fetchImpl: (input) => {
+        failedFetches.push(fetchUrlText(input));
+        return Promise.resolve(Response.json({ ok: true, data: "should not send" }));
+      },
+    });
+    const res = await badOwnerDispatcher.callTool("query_second_brain", { query: "rlvr", corpus: "AI" });
+    assert.equal(res.isError, true, `${label} must fail closed`);
+    assert.deepEqual(failedFetches, [], `${label} must not fetch`);
+  }
+
+  // Valid owner token succeeds even if public token file is absent (publicOpened === null).
+  let isolatedAuth: string | null = null;
+  const isolatedOwnerDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "owner",
+      IVA_USER_ID: "701",
+      IVA_CHAT_ID: "701",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: join(dir, "absent-public.token"),
+      OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
+    },
+    fetchImpl: (_input, init) => {
+      isolatedAuth = new Headers(init?.headers).get("authorization");
+      return Promise.resolve(Response.json({ ok: true, data: "isolated owner hit" }));
+    },
+  });
+  const isolatedRes = await isolatedOwnerDispatcher.callTool("query_second_brain", { query: "rlvr", corpus: "AI" });
+  assert.equal(isolatedRes.isError, undefined);
+  assert.equal(isolatedAuth, `Bearer ${ownerToken}`);
 
   // Owner factory group must never use OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE even if present in env.
   const factoryGroupFetches: string[] = [];
@@ -2340,6 +2552,173 @@ test("query_second_brain owner proxy forwards validated source and corpus, rejec
   });
   assert.equal(factoryGroupFiltered.isError, true);
   assert.deepEqual(factoryGroupFetches, []);
+});
+
+test("query_second_brain proxy enforces URL allowlist, bounded responses, and fail-closed payload checks", async (t) => {
+  const dir = makeScratchDir(t, "second-brain-proxy-guards-");
+  const tokenFile = join(dir, "public.token");
+  writeFileSync(tokenFile, "public-proxy-token\n", { mode: 0o600 });
+
+  // Accepted proxy origins normalize trailing slash before /query.
+  const seenUrls: string[] = [];
+  for (const [proxyUrl, expectedUrl] of [
+    ["https://brain.example.com/", "https://brain.example.com/query"],
+    ["http://localhost:8739/", "http://localhost:8739/query"],
+    ["http://[::1]:8739", "http://[::1]:8739/query"],
+    ["http://127.0.0.1:8739", "http://127.0.0.1:8739/query"],
+  ] as const) {
+    const dispatcher = createSuperbotDispatcher({
+      env: {
+        IVA_SCOPE_ROLE: "guest_dm",
+        ENABLE_SECOND_BRAIN: "1",
+        SECOND_BRAIN_PROXY_URL: proxyUrl,
+        SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      },
+      fetchImpl: (input) => {
+        seenUrls.push(fetchUrlText(input));
+        return Promise.resolve(Response.json({ ok: true, data: "ok" }));
+      },
+    });
+    const res = await dispatcher.callTool("query_second_brain", { query: "test" });
+    assert.equal(res.isError, undefined, `expected ${proxyUrl} to succeed`);
+    assert.equal(seenUrls.at(-1), expectedUrl);
+  }
+
+  // Rejected proxy origins fail closed before fetch.
+  for (const badUrl of [
+    "",
+    "ftp://127.0.0.1:8739",
+    "http://user@127.0.0.1:8739",
+    "http://:pass@127.0.0.1:8739",
+    "http://127.0.0.1:8739/?q=1",
+    "http://127.0.0.1:8739/#frag",
+    "http://example.com:8739",
+    "http://127.0.0.1.example.com:8739",
+  ]) {
+    let fetched = false;
+    const dispatcher = createSuperbotDispatcher({
+      env: {
+        IVA_SCOPE_ROLE: "guest_dm",
+        ENABLE_SECOND_BRAIN: "1",
+        SECOND_BRAIN_PROXY_URL: badUrl,
+        SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      },
+      fetchImpl: () => {
+        fetched = true;
+        return Promise.resolve(Response.json({ ok: true, data: "ok" }));
+      },
+    });
+    const res = await dispatcher.callTool("query_second_brain", { query: "test" });
+    assert.equal(res.isError, true, `expected rejection for ${badUrl}`);
+    assert.equal(payload(res).error, "Second Brain proxy unavailable");
+    assert.equal(fetched, false, `must not fetch ${badUrl}`);
+  }
+
+  // Response transport, size-cap, and payload-shape guards.
+  let cancelled = false;
+  const badResponses: Array<{ label: string; fetchImpl: typeof fetch }> = [
+    {
+      label: "HTTP 503 cancels body",
+      fetchImpl: () =>
+        Promise.resolve({
+          ok: false,
+          redirected: false,
+          body: {
+            cancel: () => {
+              cancelled = true;
+              return Promise.resolve();
+            },
+          },
+        } as unknown as Response),
+    },
+    {
+      label: "redirected response",
+      fetchImpl: () => {
+        const res = Response.json({ ok: true, data: "should not accept redirected body" });
+        Object.defineProperty(res, "redirected", { value: true });
+        return Promise.resolve(res);
+      },
+    },
+    {
+      label: "null body",
+      fetchImpl: () => Promise.resolve(new Response(null, { status: 200 })),
+    },
+    {
+      label: "oversized 128KiB+1 response",
+      fetchImpl: () => Promise.resolve(new Response("x".repeat(128 * 1024 + 1), { status: 200 })),
+    },
+    {
+      label: "fetch throws",
+      fetchImpl: () => Promise.reject(new Error("boom")),
+    },
+    {
+      label: "non-record JSON",
+      fetchImpl: () => Promise.resolve(Response.json(["not-a-record"])),
+    },
+    {
+      label: "ok: false",
+      fetchImpl: () => Promise.resolve(Response.json({ ok: false, data: "x" })),
+    },
+    {
+      label: "blocked: true",
+      fetchImpl: () => Promise.resolve(Response.json({ ok: true, blocked: true, data: "x" })),
+    },
+    {
+      label: "non-string/non-record data",
+      fetchImpl: () => Promise.resolve(Response.json({ ok: true, data: 42 })),
+    },
+    {
+      label: "serialized object data exceeding 12000 bytes",
+      fetchImpl: () => Promise.resolve(Response.json({ ok: true, data: { text: "x".repeat(12_000) } })),
+    },
+  ];
+  for (const { label, fetchImpl: badFetch } of badResponses) {
+    const dispatcher = createSuperbotDispatcher({
+      env: {
+        IVA_SCOPE_ROLE: "guest_dm",
+        ENABLE_SECOND_BRAIN: "1",
+        SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+        SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+      },
+      fetchImpl: badFetch,
+    });
+    const res = await dispatcher.callTool("query_second_brain", { query: "test" });
+    assert.equal(res.isError, true, `${label} must fail closed`);
+    assert.equal(payload(res).error, "Second Brain proxy unavailable");
+  }
+  assert.equal(cancelled, true, "error response body must be cancelled");
+
+  // Exact 128KiB response body is accepted (boundary opposite of 128KiB+1 rejection).
+  const exactPrefix = '{"ok":true,"data":"';
+  const exactSuffix = '"}';
+  const exactPayload = exactPrefix + "y".repeat(128 * 1024 - exactPrefix.length - exactSuffix.length) + exactSuffix;
+  assert.equal(Buffer.byteLength(exactPayload, "utf8"), 128 * 1024);
+  const exactCapDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "guest_dm",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    },
+    fetchImpl: () => Promise.resolve(new Response(exactPayload, { status: 200 })),
+  });
+  const exactCapRes = await exactCapDispatcher.callTool("query_second_brain", { query: "test" });
+  assert.equal(exactCapRes.isError, undefined);
+  assert.equal(String(payload(exactCapRes).data).length, 12_000);
+
+  // Long string data is bounded to 12000 chars.
+  const longStrDispatcher = createSuperbotDispatcher({
+    env: {
+      IVA_SCOPE_ROLE: "guest_dm",
+      ENABLE_SECOND_BRAIN: "1",
+      SECOND_BRAIN_PROXY_URL: "http://127.0.0.1:8739",
+      SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    },
+    fetchImpl: () => Promise.resolve(Response.json({ ok: true, data: "z".repeat(12_500) })),
+  });
+  const longStrRes = await longStrDispatcher.callTool("query_second_brain", { query: "test" });
+  assert.equal(longStrRes.isError, undefined);
+  assert.equal(String(payload(longStrRes).data).length, 12_000);
 });
 
 test("Second Brain v2 tool schemas stay <1000 bytes and expose all 5 corpora and 7 SHAD/consensus radar topics", async (t) => {
@@ -2429,11 +2808,13 @@ test("second-brain-proxy pure helpers parseQueryArgs and isValidPublicSourceSlug
     (await import(proxyModulePath)) as ProxyHelpers;
   assert.equal(process.exitCode, prevExitCode, "importing second-brain-proxy.mjs must not trigger startup failure");
 
-  // isValidPublicSourceSlug: valid public slugs (including slash paths and 96-char boundary).
+  // isValidPublicSourceSlug: valid public slugs (including slash paths, mid-string peer_, and 96-char boundary).
   for (const valid of [
     "shad-open/ai_agents_course",
     "handbook/ml",
     "ai_channel",
+    "my_peer_channel",
+    "A1_b.c/Z9",
     "a.b-c_d/e.f",
     "a".repeat(96),
   ]) {
@@ -2455,6 +2836,7 @@ test("second-brain-proxy pure helpers parseQueryArgs and isValidPublicSourceSlug
     "",
     "a".repeat(97),
     "-flag",
+    "!bad",
     "bad slug",
     null,
     undefined,
@@ -2463,22 +2845,34 @@ test("second-brain-proxy pure helpers parseQueryArgs and isValidPublicSourceSlug
     assert.equal(isValidPublicSourceSlug(invalid), false, `expected invalid slug: ${String(invalid)}`);
   }
 
-  // Guest / default (allowPublicFilters=false or omitted or null): base fields only.
-  assert.deepEqual(parseQueryArgs({ query: "  rlvr  ", limit: 5, mode: "hybrid", kind: "post", days: 14 }), [
+  // Guest / default (allowPublicFilters=false or omitted or null): base fields and exact boundaries.
+  assert.deepEqual(parseQueryArgs({ query: "  rlvr  ", limit: 1, mode: "hybrid", kind: "post", days: 1 }), [
     "search",
     "rlvr",
     "--limit",
-    "5",
+    "1",
     "--mode",
     "hybrid",
     "--kind",
     "post",
     "--days",
-    "14",
+    "1",
   ]);
-  assert.deepEqual(parseQueryArgs({ query: "notes" }, null), [
+  assert.deepEqual(parseQueryArgs({ query: "q".repeat(300), limit: 20, mode: "fts", days: 365 }, null), [
     "search",
-    "notes",
+    "q".repeat(300),
+    "--limit",
+    "20",
+    "--mode",
+    "fts",
+    "--kind",
+    "post",
+    "--days",
+    "365",
+  ]);
+  assert.deepEqual(parseQueryArgs({ query: "hello world" }, null), [
+    "search",
+    "hello world",
     "--limit",
     "8",
     "--mode",
@@ -2486,18 +2880,38 @@ test("second-brain-proxy pure helpers parseQueryArgs and isValidPublicSourceSlug
     "--kind",
     "post",
   ]);
+  assert.equal(
+    parseQueryArgs({ query: "ok", corpus: "AI" }, { allowPublicFilters: 1 as unknown as boolean }),
+    null,
+    "non-boolean truthy allowPublicFilters must fail closed",
+  );
   for (const guestRejected of [
+    null,
+    undefined,
+    "not-an-object",
+    [],
+    { query: 123 },
     { query: "notes", source: "shad-open/ai_agents_course" },
     { query: "notes", corpus: "AI" },
     { query: "notes", kind: "card" },
+    { query: "notes", mode: "vector" },
     { query: "notes", extra: 1 },
     { query: "   " },
+    { query: "x".repeat(301) },
     { query: "-flag" },
+    { query: "  -flag" },
+    { query: "bad\x00null" },
+    { query: "bad\x1fctrl" },
+    { query: "bad\x7fdel" },
     { query: "bad\nline" },
     { query: "ok", limit: 0 },
     { query: "ok", limit: 21 },
+    { query: "ok", limit: 1.5 },
+    { query: "ok", limit: "8" },
     { query: "ok", days: 0 },
     { query: "ok", days: 366 },
+    { query: "ok", days: 7.5 },
+    { query: "ok", days: "7" },
   ]) {
     assert.equal(
       parseQueryArgs(guestRejected),
@@ -2510,6 +2924,22 @@ test("second-brain-proxy pure helpers parseQueryArgs and isValidPublicSourceSlug
       `expected allowPublicFilters=false rejection for ${JSON.stringify(guestRejected)}`,
     );
   }
+
+  // Owner (allowPublicFilters=true): accepts source-only, corpus-only, neither, and all 5 corpora.
+  assert.deepEqual(parseQueryArgs({ query: "plain" }, { allowPublicFilters: true }), [
+    "search",
+    "plain",
+    "--limit",
+    "8",
+    "--mode",
+    "fts",
+    "--kind",
+    "post",
+  ]);
+  assert.deepEqual(
+    parseQueryArgs({ query: "agents", source: "shad-open/ai_agents_course" }, { allowPublicFilters: true }),
+    ["search", "agents", "--limit", "8", "--mode", "fts", "--kind", "post", "--source", "shad-open/ai_agents_course"],
+  );
 
   // Owner (allowPublicFilters=true): accepts all 5 corpora and valid slash slugs; preserves immutability on repeat calls.
   const ownerInput = Object.freeze({

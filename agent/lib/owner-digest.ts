@@ -164,8 +164,9 @@ function markdownLinkTarget(url: string): string {
   return decodeGeneratedHtmlEntities(url).replaceAll("(", "%28").replaceAll(")", "%29");
 }
 
+// The URL bound is on source characters: an escaped ampersand still counts as one.
 const GENERATED_HTML_TAG =
-  /<a href="(https:\/\/[^\s<>"'\\]{1,300})">([^<]*)<\/a>|<b>([^<]*)<\/b>|<i>([^<]*)<\/i>|<blockquote expandable>|<\/blockquote>/gu;
+  /<a href="(https:\/\/(?:&amp;|&(?!amp;)|[^\s<>"'\\&]){1,300})">([^<]*)<\/a>|<b>([^<]*)<\/b>|<i>([^<]*)<\/i>|<blockquote expandable>|<\/blockquote>/gu;
 
 /**
  * Converts this module's tightly constrained, already sanitized Telegram HTML into
@@ -1401,6 +1402,12 @@ type MorningBriefUpdate = {
   readonly url: string;
 };
 
+type StackDelta = MorningBriefUpdate & {
+  readonly target: string;
+  readonly verdict: "apply" | "watch" | "skip";
+  readonly actionProposal: string;
+};
+
 type MorningBriefComment = {
   readonly topic: string;
   readonly summary: string;
@@ -1423,12 +1430,60 @@ type MorningBriefOpportunity = {
 
 type ParsedMorningBrief = {
   readonly referenceDate: string;
+  readonly stackDeltas: readonly StackDelta[];
   readonly updates: readonly MorningBriefUpdate[];
   readonly insights: readonly MorningBriefUpdate[];
   readonly comments: readonly MorningBriefComment[];
   readonly vacancies: readonly MorningBriefVacancy[];
   readonly opportunities: readonly MorningBriefOpportunity[];
 };
+
+function safeUrl(val: unknown): string {
+  const u = typeof val === "string" ? val.trim() : "";
+  return SAFE_HTTPS_URL.test(u) ? u : "";
+}
+
+function normalizeDeltaVerdict(value: unknown): StackDelta["verdict"] {
+  const verdict = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return verdict === "apply" || verdict === "skip" ? verdict : "watch";
+}
+
+function parseStackDelta(raw: unknown, secrets: readonly string[]): StackDelta | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  const url = safeUrl(r.url);
+  if (!url || !URL.canParse(url) || cleanExternalLine(url, secrets) !== url) return null;
+
+  const clean = (value: unknown, limit: number): string => {
+    if (typeof value !== "string") return "";
+    const text = cleanExternalLine(value, secrets) ?? "";
+    // The Telegram Markdown converter interprets fold directives before inline escaping.
+    if (/<\/?(?:details|summary)\b/iu.test(text)) return "";
+    return Array.from(text.trim().replace(/\s+/gu, " ")).slice(0, limit).join("");
+  };
+  const target = clean(r.target, 45);
+  const title = clean(r.title, 85);
+  const summary = clean(r.summary, 220);
+  if (!target || !title || !summary) return null;
+  return {
+    target, title, summary, url,
+    verdict: normalizeDeltaVerdict(r.verdict),
+    actionProposal: clean(r.action_proposal, 180),
+    caveat: clean(r.caveat, 120),
+  };
+}
+
+function parseStackDeltas(raw: unknown, secrets: readonly string[]): StackDelta[] {
+  const deltas: StackDelta[] = [];
+  if (!Array.isArray(raw)) return deltas;
+  for (const item of raw) {
+    const delta = parseStackDelta(item, secrets);
+    if (!delta) continue;
+    deltas.push(delta);
+    if (deltas.length === 5) break;
+  }
+  return deltas;
+}
 
 function parseMorningBriefJson(
   rawText: string,
@@ -1444,7 +1499,7 @@ function parseMorningBriefJson(
   }
   if (typeof parsed !== "object" || parsed === null) return null;
   const obj = parsed as Record<string, unknown>;
-  if (obj.schema !== "second-brain.morning-brief.v1") return null;
+  if (obj.schema !== "second-brain.morning-brief.v1" && obj.schema !== "second-brain.morning-brief.v2") return null;
   const referenceDate = typeof obj.reference_date === "string" ? obj.reference_date.trim() : "";
   if (!/^\d{4}-\d{2}-\d{2}$/u.test(referenceDate) || referenceDate < minRefDateIso) return null;
 
@@ -1452,10 +1507,6 @@ function parseMorningBriefJson(
     if (typeof val !== "string") return "";
     const c = cleanExternalLine(val.trim(), secrets);
     return c ? c.slice(0, maxLen) : "";
-  };
-  const safeUrl = (val: unknown): string => {
-    const u = typeof val === "string" ? val.trim() : "";
-    return SAFE_HTTPS_URL.test(u) ? u : "";
   };
 
   const parseUpdates = (arr: unknown, cap: number): MorningBriefUpdate[] => {
@@ -1475,6 +1526,7 @@ function parseMorningBriefJson(
     return out;
   };
 
+  const stackDeltas = parseStackDeltas(obj.stack_deltas, secrets);
   const updates = parseUpdates(obj.updates, 4);
   const insights = parseUpdates(obj.insights, 4);
 
@@ -1523,9 +1575,16 @@ function parseMorningBriefJson(
   }
 
   const totalCount =
-    updates.length + insights.length + comments.length + vacancies.length + opportunities.length;
+    stackDeltas.length + updates.length + insights.length + comments.length + vacancies.length + opportunities.length;
   if (totalCount < 2) return null;
-  return { referenceDate, updates, insights, comments, vacancies, opportunities };
+  return { referenceDate, stackDeltas, updates, insights, comments, vacancies, opportunities };
+}
+
+function renderStackDelta(delta: StackDelta): string {
+  const heading = `[${delta.verdict.toUpperCase()}] ${delta.target} - ${delta.title}`;
+  const action = delta.actionProposal ? ` -&gt; ${escapeHtml(delta.actionProposal)}` : "";
+  const caveat = delta.caveat ? ` <i>(${escapeHtml(delta.caveat)})</i>` : "";
+  return `• <b>${escapeHtml(heading)}</b> — ${escapeHtml(delta.summary)}${action}${caveat} <a href="${escapeHtml(delta.url)}">[пост]</a>`;
 }
 
 function renderMorningBriefTelegramHtml(
@@ -1536,6 +1595,10 @@ function renderMorningBriefTelegramHtml(
 
   if (watchlistLines.length > 0) {
     sections.push(`🔔 <b>Обновления по трекам</b>\n${watchlistLines.join("\n")}`);
+  }
+  const actionable = brief.stackDeltas.filter((d) => d.verdict !== "skip");
+  if (actionable.length > 0) {
+    sections.push(`🎯 <b>Дельта для нашего стека</b>\n${actionable.map(renderStackDelta).join("\n")}`);
   }
   if (brief.updates.length > 0) {
     const lines = brief.updates.map((u) => {

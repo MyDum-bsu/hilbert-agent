@@ -19,6 +19,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
+import { ownerDigestHtmlToMarkdown } from "#lib/owner-digest.ts";
+import { mdToTelegramHtml } from "#lib/telegram-format.ts";
 
 const MODULE_FILE = fileURLToPath(new URL("./owner-digest.ts", import.meta.url));
 const NOW = Date.UTC(2026, 9, 5, 6, 0); // 09:00 in Europe/Moscow.
@@ -845,6 +847,28 @@ test("resolveOwnerQueryProxy binds bearer bytes to the exact validated file desc
   }
 });
 
+test("generated italics escape their content and round-trip through Telegram Markdown", () => {
+  for (const [html, markdown] of [
+    ["<i>(caveat with GPU_4090 and *stars*)</i>", String.raw`_\(caveat with GPU\_4090 and \*stars\*\)_`],
+    ["<i>2026-12-15</i>", "_2026-12-15_"],
+    [String.raw`<i>[a\b]</i>`, String.raw`_\[a\\b\]_`],
+  ] as const) {
+    const wire = ownerDigestHtmlToMarkdown(html);
+    assert.equal(wire, markdown);
+    assert.equal(mdToTelegramHtml(wire), html);
+  }
+  assert.equal(ownerDigestHtmlToMarkdown("<i></i>"), "");
+});
+
+test("malformed and nested italic markup remains literal Telegram text", () => {
+  for (const [html, rendered] of [
+    ["<i>unfinished", "&lt;i&gt;unfinished"],
+    ["<i><script>alert(1)</script></i>", "&lt;i&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;/i&gt;"],
+  ] as const) {
+    assert.equal(mdToTelegramHtml(ownerDigestHtmlToMarkdown(html)), rendered);
+  }
+});
+
 test("event query links remain valid Telegram HTML through the Markdown wire conversion", async (t) => {
   const mod = await loadOwnerDigest();
   const { dataDir, brainDir } = scratch(t);
@@ -1002,7 +1026,7 @@ test("editorial morning-brief.json renders compact Russian essence-first Telegra
         {
           title: "Qwen 4 35B-A3B в NVFP4",
           summary: "Выдаёт 52 ток/с и тянет 1M контекста.",
-          caveat: "есть баги в проде",
+          caveat: "есть баги в «vllm_v1» (на GPU_4090)!",
           url: "https://t.me/countwithsasha/868",
         },
         {
@@ -1047,6 +1071,9 @@ test("editorial morning-brief.json renders compact Russian essence-first Telegra
   assert.equal(res.send, true);
   assert.match(res.html, /Утренний срез · 8 дек/u);
   assert.match(res.html, /Обновы продуктов и моделей/u);
+  const rendered = mdToTelegramHtml(ownerDigestHtmlToMarkdown(res.html));
+  assert.match(rendered, /<i>\(есть баги в «vllm_v1» \(на GPU_4090\)!\)<\/i>/u);
+  assert.doesNotMatch(rendered, /&lt;\/?i&gt;|\\[_()]/u);
   assert.match(res.html, /Ценные комменты из чатов/u);
   assert.match(res.html, /Вакансии ML\/LLM/u);
   assert.match(res.html, /\[пост\]/u);

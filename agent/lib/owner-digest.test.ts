@@ -1048,6 +1048,18 @@ test("v2 stack deltas precede updates and round-trip as safe Telegram entities",
   }
 });
 
+test("a maximum-length HTTPS delta link survives entity expansion on the wire", async (t) => {
+  const path = "example.org/?a=1&b=".padEnd(300, "x");
+  const url = `https://${path}`;
+  const html = await renderStackBrief(t, { stack_deltas: [
+    { ...baseDelta, url, caveat: "<details>not a digest fold</details>" },
+    { ...baseDelta, verdict: "skip" },
+  ] });
+  const rendered = mdToTelegramHtml(ownerDigestHtmlToMarkdown(html));
+  assert.ok(rendered.includes(`<a href="${url.replace("&", "&amp;")}">[пост]</a>`));
+  assert.doesNotMatch(rendered, /<blockquote/u);
+});
+
 test("stack-only briefs cap valid deltas and sanitize bounded fields before rendering", async (t) => {
   const long = { target: "t".repeat(45), title: "n".repeat(85), summary: "s".repeat(220),
     action_proposal: "a".repeat(180), caveat: "c".repeat(120) };

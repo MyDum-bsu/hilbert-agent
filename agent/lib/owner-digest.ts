@@ -165,13 +165,13 @@ function markdownLinkTarget(url: string): string {
 }
 
 const GENERATED_HTML_TAG =
-  /<a href="(https:\/\/[^\s<>"'\\]{1,300})">([^<]*)<\/a>|<b>([^<]*)<\/b>|<blockquote expandable>|<\/blockquote>/gu;
+  /<a href="(https:\/\/[^\s<>"'\\]{1,300})">([^<]*)<\/a>|<b>([^<]*)<\/b>|<i>([^<]*)<\/i>|<blockquote expandable>|<\/blockquote>/gu;
 
 /**
  * Converts this module's tightly constrained, already sanitized Telegram HTML into
  * the Markdown dialect expected by sendTelegramHtml/Outbox. The outbound converter
  * deliberately escapes pre-rendered HTML; sending this Markdown form is what makes
- * bold headings, strict https links and expandable blockquotes arrive as real
+ * bold headings, italics, strict https links and expandable blockquotes arrive as real
  * Telegram entities. Untrusted text is escaped as Markdown before it is inserted.
  */
 export function ownerDigestHtmlToMarkdown(html: string): string {
@@ -180,12 +180,14 @@ export function ownerDigestHtmlToMarkdown(html: string): string {
   for (const match of html.matchAll(GENERATED_HTML_TAG)) {
     const index = match.index ?? 0;
     markdown += escapeTelegramMarkdown(html.slice(position, index));
-    const [token, url, linkLabel, boldText] = match;
+    const [token, url, linkLabel, boldText, italicText] = match;
     if (typeof url === "string") {
       const label = escapeTelegramMarkdown(linkLabel ?? "");
       markdown += `[${label}](${markdownLinkTarget(url)})`;
     } else if (typeof boldText === "string") {
       markdown += `**${escapeTelegramMarkdown(boldText)}**`;
+    } else if (typeof italicText === "string") {
+      if (italicText.length > 0) markdown += `_${escapeTelegramMarkdown(italicText)}_`;
     } else if (token === "<blockquote expandable>") markdown += "<details>\n";
     else markdown += "\n</details>";
     position = index + token.length;

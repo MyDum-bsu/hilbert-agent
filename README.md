@@ -2,12 +2,12 @@
 
 # hilbert-agent
 
-[![Status: v0.2.0-beta](https://img.shields.io/badge/status-v0.2.0--beta%20(pre--v1.0.0)-blue)](#release-status--verification-gate)
+[![Production: v0.5.16](https://img.shields.io/badge/production-v0.5.16-blue)](#release-status--verification-gate)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Node >= 24](https://img.shields.io/badge/node-%3E%3D24-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Landlock: ABI >= 8 operator gate](https://img.shields.io/badge/Landlock-ABI%20%E2%89%A5%208%20operator%20gate-1f2937)](#architecture)
 
-**Hilbert** is a self-hosted, multi-tenant AI research assistant for Telegram with kernel-enforced child-process filesystem isolation (**Linux Landlock**, operator admission gate ABI ≥ 8; launcher fails closed below ABI 1; signal/abstract-socket scoping from ABI 6; no TCP filter), separate Markdown memory vaults per principal (owner, each guest DM, and each approved group), a fail-closed read-only Second Brain proxy, multi-source scientific search with SSRF guards, offline `node:sqlite` FTS5 knowledge packs, quiet-by-default declarative crons, and an owner-confirmed loopback handoff bridge to [Darkfactory](https://github.com/MyDum-bsu/darkfactory) (code only, not enabled live).
+**Hilbert** is a self-hosted research assistant for Telegram. The owner, each guest DM and each approved group have separate Markdown vaults. Linux Landlock confines child processes; a read-only proxy controls access to Second Brain v2. Scientific search, offline FTS5 packs and opt-in scheduled digests are available separately.
 
 Derived from [smixs/iva-agent](https://github.com/smixs/iva-agent) (`v0.5.16`, MIT) and [vercel/eve](https://github.com/vercel/eve) (Apache-2.0); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -18,20 +18,22 @@ Derived from [smixs/iva-agent](https://github.com/smixs/iva-agent) (`v0.5.16`, M
 | **Security architecture & threat model** | Principal matrix (`owner`, `guest_dm`, `group`), fail-closed trust boundaries, non-root admission policy | [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md) |
 | **Kernel sandbox & systemd provisioning** | Per-vault Linux Landlock wrapper (operator admission gate ABI ≥ 8; launcher fails closed below ABI 1; signal/abstract-socket scoping from ABI 6; no TCP filter), dedicated `User=hilbert` and `User=hilbert-proxy` units | [`scripts/landlock-exec.py`](scripts/landlock-exec.py) · [`scripts/deploy/provision-nonroot-hilbert.sh`](scripts/deploy/provision-nonroot-hilbert.sh) |
 | **Scoped vaults, access & output privacy** | Dynamic `/invite` (48h single-use) & `/access` approval/revocation, inbound secret filter, outbound guest redaction, `/forget_me` | [`scripts/poller/access-control.ts`](scripts/poller/access-control.ts) · [`agent/lib/output-privacy-guard.ts`](agent/lib/output-privacy-guard.ts) · [`agent/lib/inbound-secret-filter.ts`](agent/lib/inbound-secret-filter.ts) |
-| **Read-only Second Brain proxy** | Loopback HTTP proxy serving public-only post search from a separately built index; owner-tier `/radar` endpoint exists (separate bearer) but has no client in `hilbert-agent` | [`scripts/second-brain-proxy.mjs`](scripts/second-brain-proxy.mjs) |
+| **Read-only Second Brain proxy** | Guest/group searches use a separately built public index. Owner queries support source and corpus filters; the trusted parent can fetch owner radars with a separate credential. | [`scripts/second-brain-proxy.mjs`](scripts/second-brain-proxy.mjs) · [`scripts/mcp/superbot-tools.ts`](scripts/mcp/superbot-tools.ts) |
 | **Deep scientific search & knowledge packs** | Parallel arXiv / OpenAlex / Semantic Scholar / Crossref / Wikipedia adapters with fail-closed SSRF guard + 7 offline FTS5 science packs | [`scripts/mcp/deep-search.ts`](scripts/mcp/deep-search.ts) · [`agent/lib/knowledge-packs.ts`](agent/lib/knowledge-packs.ts) · [`knowledge-packs/`](knowledge-packs/) |
 | **Quiet-by-default custom crons** | Shell-free declarative subscriptions (`scientific_radar`, `brain_posts_digest`, owner radar) with role caps, quiet hours & deduplication | [`agent/lib/custom-crons.ts`](agent/lib/custom-crons.ts) · [`scripts/poller/cron-runner.ts`](scripts/poller/cron-runner.ts) |
 | **Owner-only factory handoff** | Two-step owner Telegram preview + single-use idempotent claim to loopback Darkfactory bridge (hard-denied for guests/groups; code only, not enabled live, D-77) | [`agent/lib/factory-handoff.ts`](agent/lib/factory-handoff.ts) · [`scripts/poller/factory-handoff-ui.ts`](scripts/poller/factory-handoff-ui.ts) |
 
 ## Release Status & Verification Gate
 
-- **Current tag:** `v0.2.0-beta` (pre-`v1.0.0`, honest SemVer).
-- **Verified in this snapshot:** Landlock launcher (offline tests check ABI ≥ 1; operator admission gate ABI ≥ 8; signal/abstract-socket scoping from ABI 6; no TCP filter), role-scoped Markdown vaults, read-only Second Brain proxy, inbound/outbound privacy guards, deep scientific search + SSRF protection, 7 curated FTS5 science knowledge packs, quiet-by-default `/crons`, and factory handoff code (not enabled live, D-77) (with offline unit/property tests via `node --test`).
-- **In progress before `v1.0.0` public onboarding:** multi-turn adversarial agent-vs-agent red-team evaluation harness (`pass^3` matrix against live Landlock deployment), Telegram long-form formatting polish, and independent 4-family blind security cross-review. Do not onboard untrusted external participants until the live red-team gate passes on your host.
+**Production snapshot:** `v0.5.16` at `a2c59191`, verified `2026-12-11`. Before admitting untrusted participants, run the live red-team gate on the target host.
+
+- **Filesystem grants:** The Landlock schedule runner canonicalizes paths during symlink and hardlink traversal and checks for uncovered hardlinks to denied credentials. It refuses to launch if it cannot account for every link.
+- **Scheduled children:** `spawnWake` inherits confinement. Schedules configured only through dotenv also run under Landlock, without a second dotenv load via `--env-file-if-exists`.
+- **File descriptors:** The proxy token guard checks and reads the same open file descriptor. Under Landlock, `fs-atomic` tolerates a permission denial when opening `/` during directory verification; other directory errors still propagate.
 
 ## Architecture
 
-![hilbert-agent v0.2.0-beta — trust boundaries (locked systemd profile)](docs/architecture-sketchnote.png)
+![hilbert-agent — trust boundaries (locked systemd profile)](docs/architecture-sketchnote.png)
 
 <details>
 <summary>Text / Mermaid architecture diagram</summary>
@@ -48,19 +50,20 @@ flowchart TD
         Eve["hilbert.service / Eve (role recompute, inbound-secret-filter, scoped ACP, output privacy guard)"]
         Child["Landlock child — 1 per call (RW = 1 scope vault; no TCP filter)"]
         Vaults["1 of 3 Scoped Vaults (/var/lib/hilbert/vault | scopes/dm-user-id | scopes/group-chat-id)"]
-        Poller <-->|"127.0.0.1:8723 secret token"| Eve
+        Poller <-->|"authenticated loopback"| Eve
         Eve -->|"spawn"| Child
         Child -->|"Landlock file access"| Vaults
     end
 
-    subgraph ProxyUnit["systemd User=hilbert-proxy (IPAddressDeny=any, allow 127.0.0.1)"]
-        Proxy["second-brain-proxy.mjs (@127.0.0.1:8739, sha256 + timingSafeEqual, DATA_ONLY)"]
+    subgraph ProxyUnit["systemd User=hilbert-proxy (IPAddressDeny=any, allow loopback)"]
+        Proxy["second-brain-proxy.mjs (loopback, sha256 + timingSafeEqual, DATA_ONLY)"]
         Index["/srv/hilbert-brain/public (separately built public-only index) · tg-vault (external)"]
         Proxy -->|"local execFile"| Index
     end
 
     TG <-->|"outbound getUpdates / send"| Poller
     Poller -.->|"owner confirm callback (disabled live, D-77)"| DF
+    Eve -->|"parent-only owner radar relay"| Proxy
     Child -->|"public.token, guest/group"| Proxy
     Child -.-x|"owner: ENABLE_SECOND_BRAIN=0"| Proxy
     Child -->|"prompt + scoped context leaves host"| ModelProvider
@@ -69,28 +72,46 @@ flowchart TD
 
 </details>
 
-The poller and server are **system services** sharing a dedicated non-root identity (`User=hilbert`), never running as the operator. Landlock restricts only the spawned model child process's file access to the active principal's vault; it is **not a network firewall** and does **not isolate** the two trusted parent services from each other (both share RW access to `/var/lib/hilbert`). The bot process has no direct Second Brain filesystem access and never holds owner proxy credentials. Routine proactive messages are **off by default** (replies, explicitly requested reminders/crons, and access notices still go to Telegram, and model calls go to the configured provider).
+The poller and server are **system services** sharing a dedicated non-root identity (`User=hilbert`), never running as the operator. Landlock confines spawned children and limits vault writes to the active principal's scope; it is **not a network firewall** and does **not isolate** the two trusted parent services from each other (both share RW access to `/var/lib/hilbert`). The bot has no direct access to Second Brain files. The trusted parent handles the owner radar credential; sandboxed children never receive it. Routine proactive messages are **off by default** (replies, explicitly requested reminders/crons, and access notices still go to Telegram, and model calls go to the configured provider).
 
 See [`docs/SECURITY_ARCHITECTURE.md`](docs/SECURITY_ARCHITECTURE.md) for the complete trust model and [`scripts/deploy/README.md`](scripts/deploy/README.md) for host verification checks.
 
-## Second Brain Memory Retrieval Metrics
+## Second Brain v2: search and owner radars
 
-> **Scope note:** Measured on the owner's private vault on `cloud-worker` (`personal-intel@44420c6`, `2026-12-04`); **not reproducible from this repo**. Guests query a separately built public-only index (`/srv/hilbert-brain/public`); the proxy cgroup has `IPAddressDeny=any` (no egress), so hybrid query embedding on the guest path is unverified; owner locked turns have `ENABLE_SECOND_BRAIN=0`. `hilbert-agent` itself remains at `v0.2.0-beta` (pre-`v1.0.0`) pending its live multi-turn red-team gate.
+Owner search spans five corpora. The `--corpus` filter selects one:
 
-- **Indexed corpus (live SQLite vault, `717 MiB`):** `163,543` Telegram posts + `10,975` comments across `100` sources, `259` atomic insight cards (`241` active, `15` contested, `3` superseded), and **`95,197` `gemini-embedding-2` (`768d`) vectors** (`259` cards + `94,938` posts; `100%` of non-noise `≥80 char` posts).
-- **Hybrid retrieval stack:** `SQLite FTS5` lexical search fused via fair **Reciprocal Rank Fusion (RRF)** with `gemini-embedding-2` semantic vectors, packed `SharedArrayBuffer` 8-worker exact vector scan, **RU/EN stopword hygiene**, and a calibrated **`0.65` cosine abstention floor** (upgraded from `0.35`).
-- **Golden eval suite (`28` queries):** `7` real sanitized owner queries from Hilbert logs + `9` zero-keyword-overlap semantic paraphrases + `7` contested contradiction-recall queries + `5` out-of-corpus abstention queries.
+| Corpus | Contents |
+| --- | --- |
+| `AI` | Curated Telegram channels |
+| `shad_video` | SHAD video lectures with timecodes |
+| `shad_open_repo` | 27 open SHAD code repositories |
+| `yandex_handbook` | 6 Yandex ML/CS handbooks |
+| `shad_syllabus` | 64 SHAD course syllabi |
 
-| Metric (`personal-intel@44420c6`, Stage 3) | FTS5-only | Calibrated Hybrid (`FTS5 + RRF`) | Verified Result / Notes |
-| --- | ---: | ---: | --- |
-| **Real owner `Recall@5` (`n=7`)** | `14.3%` | **`85.7%`** (`6/7`) | `+71.4pp` vs FTS5; `MRR`: `3.6% → 75.0%` |
-| **Out-of-corpus `Abstention-Accuracy` (`n=5`)** | `100.0%` | **`80.0%`** (`4/5`) | `-20.0pp` vs FTS5 (`+80.0pp` vs uncalibrated `0.35` floor) |
-| **`Contradiction-Recall@5` (`n=7`)** | `100.0%` | **`100.0%`** | `MRR`: `64.3% → 92.9%` |
-| **Overall Pass Rate (`28` queries)** | `46.4%` | **`75.0%`** (`21/28`) | `+28.6pp` vs FTS5 |
-| **Overall `Recall@5` (`n=23` positive queries)** | `34.8%` | **`73.9%`** | `+39.1pp` vs FTS5 |
-| **Overall `MRR` (`n=23` positive queries)** | `20.7%` | **`66.3%`** | Stage 3 peak across `95,197` vectors |
-| **End-to-End latency (`p50` / `p95`)** | `42.9 / 668.0 ms` | **`222.4 / 626.0 ms*`** | `*p95` includes one-time cold load; ~`180–200 ms` of warm E2E is live embedding HTTP |
-| **Warm exact `95k` vector scan (`p50` / `p95`)** | `n/a` | **`18.42 / 25.55 ms`** | Standalone `searchVectors()` (`95,197 × 768d`, `SharedArrayBuffer`, 8 workers, `30` queries) |
+Source slugs can contain `/` (e.g. `shad-open/*`, `handbook/*`). The CLI, SSH and HTTP proxy paths all reject `peer_*` sources. Owner access includes 7 SHAD / Living Truth consensus radars, a structured morning brief at `/radar/morning-brief`, and 14-day ML vacancy signal cards. Guests and groups can search public posts only.
+
+**Live vault:** 178k+ posts; 4,749 insight cards (4,715 active, 25 contested, 9 superseded); 110k+ exact Float32 vectors (`768d`, `gemini-embedding-2`); 67k+ extracted links. The following evaluations use the private vault. They cannot be reproduced from this repository or generalized to the guest index.
+
+### [LIVE] E0 → E3: production retrieval
+
+N = 180 queries: 108 Dev and 72 Frozen Held-Out. The comparison used paired permutation tests (B = 10,000) and a 9-slice non-regression gate.
+
+| Held-Out measure | E0 → E3 |
+| --- | --- |
+| Pass rate | 81.9% → 97.2% (70/72) |
+| `Dup@5` | 12.5% → 0.0% (p = 0.0001) |
+| Temporal knowledge updates | 100% at E3 |
+| Hard-negative abstention | 0% → 100% |
+
+**E4 FTS stemming: REJECTED in hybrid mode.** It failed the slice gate and remains confined to FTS-only fallback.
+
+### [CODE ONLY / opt-in] Hard Unbiased Eval Suite v3
+
+N = 160 queries: 80 Dev and 80 Frozen Held-Out. On Held-Out, `gemini-4-hydrogen` reranking improved `strict_MRR` by 12.6 percentage points (p = 0.0051), `strict_nDCG@5` by 10.8 (p = 0.0025), and `strict_recall@5` by 8.6 (p = 0.032). `vague_owner_intent` rose fivefold (10% → 50%).
+
+Level 4 Dual-Judge swapped answer positions on 24 stratified Held-Out queries: 87.5% wins (21/24), 0% losses, 100% cross-model judge agreement, 95.3% faithfulness, and 0% false-premise hallucinations.
+
+**V3-1 rollout: [CODE ONLY — NOT ENABLED LIVE].** The Vertex → Hydrogen cascade is an opt-in latency optimization in calibration. Bot enablement requires a Held-Out p95 below 3.5 seconds.
 
 ## Scientific Search, Knowledge Packs & Custom Crons
 

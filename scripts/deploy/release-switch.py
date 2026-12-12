@@ -4,6 +4,8 @@ import fcntl
 import http.client
 import json
 import os
+import pwd
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -85,10 +87,70 @@ def check_stage(stage):
             "Missing executable ACP wrapper")
 
 
+def check_clients(slot):
+    # Compare only the fields that must agree across the two services. Do
+    # not source environment files or expose credential values in errors.
+    required = ("OWNER_USER_ID", "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_WEBHOOK_SECRET_TOKEN", "ASSISTANT_BEARER")
+    def fields(path):
+        result = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            key, separator, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            require(separator and re.fullmatch(r"[A-Z][A-Z0-9_]*", key)
+                    and key not in result and "\\" not in value,
+                    "Use one simple assignment per setting")
+            if value and value[0] in "'\"":
+                require(len(value) > 1 and value[-1] == value[0], "Unclosed assignment")
+                value = value[1:-1]
+            require(not any(c in value for c in "\0'\""), "Unsupported quoting")
+            result[key] = value
+        require(all(result.get(k) for k in required), "Incomplete candidate identity")
+        require(len({result[k] for k in required[2:]}) == 3, "Reused client credentials")
+        require(re.fullmatch(r"[1-9][0-9]{0,18}", result["OWNER_USER_ID"]) and
+                result["TELEGRAM_ALLOWED_USER_IDS"] == result["OWNER_USER_ID"],
+                "Invalid owner pin")
+        return [result.get(k) for k in (*required, "HILBERT_PRIVATE_TERMS")]
+    require(fields(slot / "bot.env") == fields(slot / "poll.env"),
+            "Inconsistent client identity or privacy settings")
+
+
+def cursor(root):
+    # The installer's first-run path discards a backlog on ENOENT. Never
+    # enter that path during a switch. Pin both service-owned entries.
+    state = root / "var/lib/hilbert"
+    for path in (root / "var", root / "var/lib", state):
+        inspect(path, True)
+    uid = pwd.getpwnam("hilbert").pw_uid if root == Path("/") else os.geteuid()
+    directory = os.open(state / "data", os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        meta = os.fstat(directory)
+        require(meta.st_uid == uid and stat.S_IMODE(meta.st_mode) == 0o700,
+                "Unsafe data directory")
+        fd = os.open("telegram-offset.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        with os.fdopen(fd, "rb") as handle:
+            meta = os.fstat(fd)
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and
+                    stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1
+                    and 0 < meta.st_size <= 4096, "Unsafe Telegram cursor")
+            obj = json.loads(handle.read(4097).decode("utf-8"))
+            require(isinstance(obj, dict) and type(obj.get("offset")) is int
+                    and 0 <= obj["offset"] < 2**53, "Invalid Telegram cursor")
+            return obj["offset"]
+    finally:
+        os.close(directory)
+
+
 def prepare(root):
     pairs, receipt = layout(root)
     proposed = [identity(pair) for pair in pairs]
     stage = pairs[0][1]
+    check_clients(receipt.parent)
+    cursor(root)
     check_stage(stage)
     for entry in ("scripts/deploy/preflight.py", "scripts/iva-broker-stdio.ts",
                   "agent/lib/schedule-landlock.py", ".output/server/index.mjs",
@@ -172,14 +234,17 @@ def ready(forward):
 
 def switch(root, forward, run, check):
     plan(root, forward)  # detect drift before stopping anything
+    cursor(root)
     run("stop", POLL, SERVER, PROXY)
     try:
+        offset = cursor(root)
         for a, b in plan(root, forward):
             exchange(a, b)
         require(not plan(root, forward), "Incomplete release")
         run("daemon-reload")
         run("start", PROXY, SERVER)
         check(forward)
+        require(cursor(root) == offset, "Telegram cursor changed while polling was stopped")
         run("start", POLL)
         for unit in UNITS:
             run("is-active", "--quiet", unit)

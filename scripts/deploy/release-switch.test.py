@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import runpy
+import secrets
 import tempfile
 import unittest
 
@@ -51,6 +52,14 @@ class ReleaseTests(unittest.TestCase):
                      "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts"):
             fixture(self.stage / name, "sample")
         fixture(self.stage / "scripts/deploy/poll-bin/agy", "sample", 0o755)
+        self.offset = directory(self.root / "var/lib/hilbert/data", 0o700) / "telegram-offset.json"
+        fixture(self.offset, '{"offset":18}', 0o600)
+        self.config = ("OWNER_USER_ID=11\nTELEGRAM_ALLOWED_USER_IDS=11\n"
+                       + "".join(key + "=" + secrets.token_hex(24) + "\n" for key in
+                                 ("TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET_TOKEN",
+                                  "ASSISTANT_BEARER")))
+        for name in ("bot.env", "poll.env"):
+            fixture(self.slot / name, self.config, 0o600)
         self.events = []
 
     def fake(self, *args):
@@ -60,8 +69,10 @@ class ReleaseTests(unittest.TestCase):
         for live, standby, is_dir, _ in self.pairs:
             if is_dir:
                 live, standby = live / "profile.conf", standby / "profile.conf"
-            self.assertEqual(live.read_text(), expected)
-            self.assertNotEqual(standby.read_text(), expected)
+            want = (self.config if expected == "new" and
+                    live.name in ("bot.env", "poll.env") else expected)
+            self.assertEqual(live.read_text(), want)
+            self.assertNotEqual(standby.read_text(), want)
 
     def test_cutover_then_rollback(self):
         prepare(self.root)
@@ -103,6 +114,33 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             switch(self.root, True, self.fake, self.fake)
         self.assertFalse(self.events)
+
+    def test_cursor_must_be_private_valid_and_unaliased_before_stop(self):
+        prepare(self.root)
+        for bad in ('[]', '{}', '{"offset":-1}', '{"offset":true}', '{"offset":9007199254740992}'):
+            fixture(self.offset, bad, 0o600)
+            with self.assertRaises(ValueError):
+                switch(self.root, True, self.fake, self.fake)
+        fixture(self.offset, '{"offset":0}', 0o600)
+        other = self.offset.with_suffix(".alias")
+        os.link(self.offset, other)
+        with self.assertRaises(ValueError):
+            switch(self.root, True, self.fake, self.fake)
+        self.offset.unlink()
+        with self.assertRaises(FileNotFoundError):
+            switch(self.root, True, self.fake, self.fake)
+        self.offset.symlink_to(other.name)
+        with self.assertRaises(OSError):
+            switch(self.root, True, self.fake, self.fake)
+        self.assertFalse(self.events)
+
+    def test_client_mismatch_fails_before_receipt(self):
+        for bad in ("", self.config.replace("11", "12"), self.config +
+                    "HILBERT_PRIVATE_TERMS=isolated\n", self.config + "OWNER_USER_ID=11\n"):
+            fixture(self.slot / "poll.env", bad, 0o600)
+            with self.assertRaises(ValueError):
+                prepare(self.root)
+            self.assertFalse((self.slot / "switch.json").exists())
 
     def test_unsafe_staging_input(self):
         path = self.stage / "external"

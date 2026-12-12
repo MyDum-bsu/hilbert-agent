@@ -3,7 +3,7 @@ import {
   type OpenCodeProtocol,
 } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, fstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   APICallError,
@@ -19,7 +19,11 @@ import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_IMAGE_BYTES,
 } from "./lib/attachment-ref.ts";
-import { resolveAttachmentPath } from "./lib/telegram-media-cache.ts";
+import type { VerifiedTelegramScope } from "./lib/telegram-scope.ts";
+import { withAttachmentFile } from "./lib/telegram-media-cache.ts";
+import { lockedAcpServers } from "./lib/locked-acp.ts";
+import { outputPrivacyGuardMiddleware } from "./lib/output-privacy-guard.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
 import { makeClaudeCliModel } from "./lib/claude-cli.ts";
 import {
   makeAntigravityAcpModel,
@@ -519,13 +523,16 @@ function imageRefsInMessage(
   return refs;
 }
 
-function readVaultImage(rel: string): Uint8Array {
-  // Путь на диске собирает и проверяет резолвер кэша медиа — единственное место, где
-  // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
-  const path = resolveAttachmentPath(rel);
-  if (!path) throw new Error(`вложение недоступно: ${rel}`);
-  const file = readFileSync(path);
-  return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+export function readVaultImage(
+  rel: string,
+  vault = resolveVaultDir(process.cwd()),
+): Uint8Array {
+  return withAttachmentFile(rel, vault, (fd) => {
+    if (fstatSync(fd).size > MAX_IMAGE_BYTES)
+      throw new Error("Image exceeds the attachment limit");
+    const file = readFileSync(fd);
+    return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
+  });
 }
 
 /**
@@ -539,13 +546,17 @@ function readVaultImage(rel: string): Uint8Array {
  */
 export function attachVaultImages(
   prompt: ModelPrompt,
-  { readImage }: { readImage: (rel: string) => Uint8Array },
+  {
+    readImage,
+    allowed,
+  }: { readImage: (rel: string) => Uint8Array; allowed?: readonly string[] },
 ): ModelPrompt {
   if (!Array.isArray(prompt)) return prompt;
   const mentions: { index: number; rel: string }[] = [];
   prompt.forEach((message, index) => {
     if (!isUserMessage(message)) return;
     for (const rel of imageRefsInMessage(message)) {
+      if (allowed && !allowed.includes(rel)) continue;
       // Дедуп по последнему упоминанию: пересланная заново картинка считается свежей.
       const seen = mentions.findIndex((mention) => mention.rel === rel);
       if (seen >= 0) mentions.splice(seen, 1);
@@ -621,6 +632,7 @@ export type ImageCapability = () => Promise<boolean>;
 
 export function attachImagesMiddleware(
   chatModelSeesImages: ImageCapability,
+  scope?: VerifiedTelegramScope,
 ): LanguageModelMiddleware {
   return {
     async transformParams({ params }) {
@@ -629,13 +641,19 @@ export function attachImagesMiddleware(
       if (!Array.isArray(params.prompt)) return params;
       const hasRefs = params.prompt.some(
         (message) =>
-          isUserMessage(message) && imageRefsInMessage(message).length > 0,
+          isUserMessage(message) &&
+          imageRefsInMessage(message).some(
+            (rel) => !scope || scope.images.includes(rel),
+          ),
       );
       if (!hasRefs) return params;
       if (!(await chatModelSeesImages())) return params;
       return {
         ...params,
-        prompt: attachVaultImages(params.prompt, { readImage: readVaultImage }),
+        prompt: attachVaultImages(params.prompt, {
+          readImage: (rel) => readVaultImage(rel, scope?.vault),
+          allowed: scope?.images,
+        }),
       };
     },
   };
@@ -885,6 +903,7 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
  * для хода коллеги — любой провайдер из MODEL_PROVIDER_NAMES).
  */
 export function makeTextModel(options: {
+  scope?: VerifiedTelegramScope;
   provider?: ModelProviderName;
   model?: string;
   sessionId?: string;
@@ -895,6 +914,10 @@ export function makeTextModel(options: {
 }) {
   const targetProvider = options.provider ?? providerName;
   const targetModel = options.model ?? providerConfig.textModel;
+  const restricted =
+    options.scope !== undefined && options.scope.role !== "owner";
+  if (restricted && targetProvider !== "antigravity")
+    throw new Error("Guest conversations require a confined ACP provider");
   return wrapLanguageModel({
     model: makeBareTextModel(
       targetModel,
@@ -902,10 +925,12 @@ export function makeTextModel(options: {
       options.usage,
       targetProvider,
       options.env,
+      options.scope,
     ),
     middleware: [
+      ...(restricted ? [outputPrivacyGuardMiddleware] : []),
       repeatGuardMiddleware,
-      attachImagesMiddleware(options.chatModelSeesImages),
+      attachImagesMiddleware(options.chatModelSeesImages, options.scope),
       toolSchemaRetryMiddleware,
       ...(targetProvider === "claude" || targetProvider === "antigravity"
         ? []
@@ -986,6 +1011,7 @@ function foldConnectionPart(part: string): string {
 export async function resolveAntigravityMcpServers(
   env: NodeJS.ProcessEnv,
 ): Promise<AcpMcpServer[]> {
+  if (env.IVA_LANDLOCK_SANDBOX === "1") return lockedAcpServers();
   const specs: AcpMcpServer[] = [];
   const pluginSpecs: AcpMcpServer[] = [];
   const excludedBrokerConnections: string[] = [];
@@ -1088,21 +1114,29 @@ export function makeAntigravityModel(
     sessionId?: string;
     env?: NodeJS.ProcessEnv;
     withTools?: boolean;
+    scope?: VerifiedTelegramScope;
   } = {},
 ) {
   const env = options.env ?? process.env;
   const root = process.cwd();
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const vault = resolve(root, rawVault || "vault");
+  const vault = options.scope?.vault ?? resolve(root, rawVault || "vault");
+  const state = resolve(root, dataDir());
   return makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
-    dataDir: resolve(root, dataDir()),
-    cwd: existsSync(vault) ? vault : root,
+    dataDir: options.scope
+      ? join(state, "acp-scopes", options.scope.id, "v3")
+      : state,
+    scope: options.scope,
+    brokerTools: options.withTools !== false,
+    cwd: env.IVA_LANDLOCK_SANDBOX === "1" || existsSync(vault) ? vault : root,
     thinkingEffort: antigravityThinkingEffort(env),
     permissions: antigravityPermissions(env),
     env,
     compactionEpoch: () => getActiveBrokerEnv()?.compactionEpoch,
-    compactionThresholdTokens: compactionThreshold(providerConfig.contextWindow),
+    compactionThresholdTokens: compactionThreshold(
+      providerConfig.contextWindow,
+    ),
     onProgress: (label, phase) => {
       getActiveBrokerEnv()?.onProgress?.(label, phase);
     },
@@ -1119,7 +1153,12 @@ function makeBareTextModel(
   usage?: UsageLabel,
   targetProvider: ModelProviderName = providerName,
   env: NodeJS.ProcessEnv = process.env,
+  scope?: VerifiedTelegramScope,
 ) {
+  if (targetProvider === "claude" && env.IVA_LANDLOCK_SANDBOX === "1")
+    throw new Error(
+      "Unconfined CLI providers are disabled in the locked profile",
+    );
   // Codex-подписка говорит на Responses API — отдельная модель-фабрика (@ai-sdk/openai).
   // Claude-подписка — тоже своя модель: рукописная LanguageModelV4 поверх Claude Code CLI
   // (stream-json), потому что API-адреса у неё нет вовсе.
@@ -1133,7 +1172,7 @@ function makeBareTextModel(
       attemptMiddleware: modelFirstChunkDeadlineMiddleware,
     });
   if (targetProvider === "antigravity")
-    return makeAntigravityModel(model, { sessionId, env });
+    return makeAntigravityModel(model, { sessionId, env, scope });
   if (targetProvider === "opencode")
     return makeOpenCodeModel(
       model,

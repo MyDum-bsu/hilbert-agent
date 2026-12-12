@@ -56,6 +56,7 @@ export type TelegramMediaEffects = {
   // приложит middleware провайдера по пути из контекста.
   readonly chatModelSeesImages: () => Promise<boolean>;
   readonly transcribe: (audio: ArrayBuffer) => Promise<string>;
+  readonly onImage?: (rel: string) => void;
 };
 
 export type TelegramMediaPart = {
@@ -317,6 +318,7 @@ export async function processMediaPart(
       }
     }
 
+    if (isStillImage && rel && imageMediaType(rel)) effects.onImage?.(rel);
     const body = vision || transcript;
     const dailyPath =
       effects.botId === undefined

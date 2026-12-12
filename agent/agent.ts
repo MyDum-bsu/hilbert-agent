@@ -6,6 +6,8 @@ import { colleagueBotIdOfTurn, usesHelperModel } from "./lib/eve-auth.ts";
 import { readColleague, type ColleagueEntry } from "./lib/colleagues.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
 import { defineAgent, defineDynamic } from "eve";
+import { currentTelegramScope } from "./lib/telegram-scope.ts";
+import { hilbertEnabled } from "./lib/telegram-allowlist.ts";
 import { hilbertTurnScope } from "./lib/hilbert-turn.ts";
 // Провайдер и его модели — единый источник в provider.ts (тот же конфиг у agent/vision.ts
 // и the selected helper model).
@@ -94,10 +96,17 @@ export default defineAgent({
     events: {
       "step.started": (event, ctx) => {
         const choice = stepModelChoice(ctx);
+        const scope =
+          hilbertEnabled() && ctx.channel?.kind === "channel:telegram"
+            ? currentTelegramScope(ctx.session.auth?.current)
+            : undefined;
+        if (scope === null)
+          throw new Error("Cannot start a model step after scope expiry");
         return {
           model: withReplayableReasoning(
             makeTextModel({
               ...choice,
+              scope,
               chatModelSeesImages: choice.seesImages,
               usage: stepUsageLabel(event, choice.sessionId),
             }),

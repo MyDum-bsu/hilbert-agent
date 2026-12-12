@@ -441,6 +441,7 @@ function buildAuth(
   peerOrigin?: PeerBotOrigin | null,
   scope?: ReturnType<typeof telegramScope>,
   factoryGroup?: boolean,
+  images?: readonly string[],
 ): TelegramInboundAuth | null {
   const u = msg.from;
   if (!u) return null;
@@ -453,6 +454,8 @@ function buildAuth(
   };
   if (scope) {
     attributes.iva_role = scope.role;
+    if (images?.length)
+      attributes.iva_images = JSON.stringify(images.slice(-10));
     attributes.iva_scope_id = scope.id;
     attributes.iva_scope_vault = scope.vault;
     attributes.iva_scope_epoch = scopeEpoch(scope.id);
@@ -910,10 +913,16 @@ export async function runTelegramInbound(
           : {}),
       }
     : undefined;
-  const mediaEffects =
-    scope && role !== "owner"
-      ? { ...effects, describeImage: undefined }
-      : effects;
+  const images: string[] = [];
+  const mediaEffects = scope
+    ? {
+        ...effects,
+        ...(role !== "owner" ? { describeImage: undefined } : {}),
+        onImage: (rel: string) => {
+          images.push(rel);
+        },
+      }
+    : effects;
   const groupSender =
     scope && groupChat ? senderInfoOf(message, raw) : undefined;
   const dailyTag = groupSender
@@ -1141,7 +1150,14 @@ export async function runTelegramInbound(
 
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
   const auth = () =>
-    buildAuth(message, effects.botId, peerOrigin, scope, ownerFactoryVerified);
+    buildAuth(
+      message,
+      effects.botId,
+      peerOrigin,
+      scope,
+      ownerFactoryVerified,
+      images,
+    );
   const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
     preContext.length
       ? { ...res, context: [...preContext, ...(res.context ?? [])] }
@@ -1206,12 +1222,14 @@ export async function runTelegramInbound(
       dailyTag,
       vaultDir,
     );
+    const richMedia = await richMediaEntries(
+      mediaEffects,
+      singleReading.rich,
+      storage,
+    );
     return withPre({
       auth: auth(),
-      context: [
-        ...carrier.entries,
-        ...(await richMediaEntries(mediaEffects, singleReading.rich, storage)),
-      ],
+      context: [...carrier.entries, ...richMedia],
     });
   }
 

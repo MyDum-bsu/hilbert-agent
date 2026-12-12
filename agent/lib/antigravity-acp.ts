@@ -41,6 +41,8 @@ import {
 } from "./attachment-ref.ts";
 import { dataDir as defaultDataDir } from "./data-dir.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
+import { lockedAcpLaunch, mayAllowBrokerCall } from "./locked-acp.ts";
+import type { TelegramRole } from "./telegram-scope.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
 
 export const ACP_PROTOCOL_VERSION = 1;
@@ -132,6 +134,8 @@ export type AcpUsage = {
 };
 
 export type AntigravityAcpModelOptions = {
+  readonly scope?: { role: TelegramRole; id: string; vault: string };
+  readonly brokerTools?: boolean;
   /** Logical eve session ID; enables durable ACP session reuse and per-session serialization. */
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
@@ -1041,6 +1045,7 @@ const activeProcesses = new Set<AcpProcess>();
 class AcpProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly permissions: AcpPermissionProfile;
+  private readonly trustedBroker: boolean;
   private readonly exitGraceMs: number;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly stdoutDecoder = new StringDecoder("utf8");
@@ -1061,9 +1066,11 @@ class AcpProcess {
     readonly cwd: string;
     readonly env: Readonly<Record<string, string>>;
     readonly permissions: AcpPermissionProfile;
+    readonly trustedBroker: boolean;
     readonly exitGraceMs: number;
   }) {
     this.permissions = params.permissions;
+    this.trustedBroker = params.trustedBroker;
     this.exitGraceMs = params.exitGraceMs;
     const detached = process.platform !== "win32";
     this.child = spawn(params.command, [...params.args], {
@@ -1258,6 +1265,16 @@ class AcpProcess {
       }
     }
 
+    if (
+      this.trustedBroker &&
+      this.permissions === "sandbox" &&
+      mayAllowBrokerCall(params)
+    ) {
+      const optionId = asString(
+        options.find((o) => o.kind === "allow_once")?.optionId,
+      );
+      if (optionId) return { outcome: "selected", optionId };
+    }
     this.permissionDenials += 1;
     const reject = options.find((opt) => {
       const kind = asString(opt.kind) ?? "";
@@ -1529,8 +1546,10 @@ export function friendlyAcpProgressLabel(
   ).toLowerCase();
   if (/update_steps|plan/u.test(rawName)) return "обновляю план";
   if (/memory_search|write_card/u.test(rawName)) return "работаю с памятью";
-  if (/web_search|search_web|web_fetch/u.test(rawName)) return "ищу в интернете";
-  if (/helper|invoke_subagent|subagent/u.test(rawName)) return "работаю с помощником";
+  if (/web_search|search_web|web_fetch/u.test(rawName))
+    return "ищу в интернете";
+  if (/helper|invoke_subagent|subagent/u.test(rawName))
+    return "работаю с помощником";
   if (/remind|schedule/u.test(rawName)) return "настраиваю напоминание";
   if (/send_file/u.test(rawName)) return "отправляю файл";
   if (/load_skill/u.test(rawName)) return "читаю инструкцию";
@@ -2053,20 +2072,23 @@ async function runAcpTurn(params: {
     if (signal.aborted) throw abortReasonOf(signal);
 
     const inheritedEnv = modelOptions.env ?? process.env;
-    const permissions = parsePermissionProfile(
-      modelOptions.permissions,
-      inheritedEnv,
-    );
-    const resolvedBinary = resolveAntigravityBinary(
-      inheritedEnv,
-      modelOptions.command,
-    );
-    const childEnv = buildAcpChildEnv(
-      inheritedEnv,
-      resolvedBinary.extraPathEntries,
-    );
-    const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
-    const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
+    const locked = inheritedEnv.IVA_LANDLOCK_SANDBOX === "1";
+    if (
+      modelOptions.scope?.role &&
+      modelOptions.scope.role !== "owner" &&
+      !locked
+    )
+      throw new Error("Scoped ACP requires Landlock");
+    const permissions = locked
+      ? "sandbox"
+      : parsePermissionProfile(modelOptions.permissions, inheritedEnv);
+    const launch = locked
+      ? lockedAcpLaunch(modelOptions, inheritedEnv)
+      : undefined;
+    const cwd =
+      launch?.cwd ?? ensureDirectory(modelOptions.cwd ?? process.cwd());
+    const mcpServers =
+      launch?.mcpServers ?? (await resolveMcpServers(modelOptions.mcpServers));
 
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -2081,18 +2103,24 @@ async function runAcpTurn(params: {
       callOptions.reasoning,
     );
 
-    const args = buildAcpArgs(
-      modelOptions.baseArgs ?? [],
-      permissions,
-      modelOptions.disableTelemetry ?? false,
-      modelOptions.addDirs ?? [],
-    );
-
+    const binary =
+      launch ?? resolveAntigravityBinary(inheritedEnv, modelOptions.command);
     proc = new AcpProcess({
-      command: resolvedBinary.command,
-      args,
+      command: binary.command,
+      args:
+        launch?.args ??
+        buildAcpArgs(
+          modelOptions.baseArgs ?? [],
+          permissions,
+          modelOptions.disableTelemetry ?? false,
+          modelOptions.addDirs ?? [],
+        ),
       cwd,
-      env: childEnv,
+      env:
+        "env" in binary
+          ? binary.env
+          : buildAcpChildEnv(inheritedEnv, binary.extraPathEntries),
+      trustedBroker: locked && mcpServers.length === 1,
       permissions,
       exitGraceMs,
     });
@@ -2138,7 +2166,10 @@ async function runAcpTurn(params: {
             : status === "completed"
               ? "completed"
               : "started";
-        modelOptions.onProgress?.(friendlyAcpProgressLabel(kind, update), phase);
+        modelOptions.onProgress?.(
+          friendlyAcpProgressLabel(kind, update),
+          phase,
+        );
       } else if (kind === "usage_update") {
         const parsed = parseAcpUsage(update.usage ?? update);
         if (parsed !== undefined) {
@@ -2234,7 +2265,9 @@ async function runAcpTurn(params: {
       pendingCompactionCheckpoints.delete(pendingCompactionKey);
     }
     const storedBefore =
-      isDurable && store !== undefined ? store.get(normalizedSessionId) : undefined;
+      isDurable && store !== undefined
+        ? store.get(normalizedSessionId)
+        : undefined;
     const diskPendingSummary =
       pendingCompactionSummary === undefined
         ? storedBefore?.pendingCheckpointSummary?.trim()
@@ -2252,13 +2285,17 @@ async function runAcpTurn(params: {
     const contextOverThreshold =
       storedBefore !== undefined &&
       (storedBefore.lastPeakInputTokens ?? 0) >= thresholdTokens;
-    const durablePendingSummary = pendingCompactionSummary ?? diskPendingSummary;
+    const durablePendingSummary =
+      pendingCompactionSummary ?? diskPendingSummary;
     const rotateForDurableCompaction =
       rotateForAppliedCompaction ||
       epochChanged ||
       contextOverThreshold ||
       (diskPendingSummary !== undefined &&
-        compactionCheckpointIndex(extracted.conversationEntries, diskPendingSummary) >= 0);
+        compactionCheckpointIndex(
+          extracted.conversationEntries,
+          diskPendingSummary,
+        ) >= 0);
     const savedSession =
       isDurable && store !== undefined && !rotateForDurableCompaction
         ? storedBefore
@@ -2543,7 +2580,10 @@ async function runAcpTurn(params: {
       // If usage_update wasn't emitted, estimate conservatively from turn usage capped
       // against total input so long single-request contexts still trigger rotation.
       peakUpdateInputTokens === 0
-        ? Math.min(resultUsage?.inputTokens ?? streamedUsage?.inputTokens ?? 0, thresholdTokens)
+        ? Math.min(
+            resultUsage?.inputTokens ?? streamedUsage?.inputTokens ?? 0,
+            thresholdTokens,
+          )
         : 0,
     );
 
@@ -2552,7 +2592,10 @@ async function runAcpTurn(params: {
         clearConsumedSummary: durablePendingSummary,
         lastPeakInputTokens: 0,
       });
-      if (pendingCompactionKey !== undefined && durablePendingSummary !== undefined) {
+      if (
+        pendingCompactionKey !== undefined &&
+        durablePendingSummary !== undefined
+      ) {
         rememberAppliedCompactionCheckpoint(
           pendingCompactionKey,
           durablePendingSummary,

@@ -95,7 +95,24 @@ export function currentTelegramScope(actor: ToolActor | null | undefined) {
         if (row && row.status !== "approved") return null;
       } else if (!allowedTelegramGroups().has(a.chat_id)) return null;
     }
-    return { ...scope, chatId: a.chat_id, userId: a.user_id };
+    const images: unknown =
+      typeof a.iva_images === "string" ? JSON.parse(a.iva_images) : [];
+    if (
+      !Array.isArray(images) ||
+      images.length > 10 ||
+      !images.every(
+        (x) =>
+          typeof x === "string" &&
+          /^attachments\/\d{4}-\d{2}-\d{2}\/[a-z0-9._-]+$/iu.test(x),
+      )
+    )
+      return null;
+    return {
+      ...scope,
+      chatId: a.chat_id,
+      userId: a.user_id,
+      images: images as string[],
+    };
   } catch {
     return null;
   }
@@ -107,3 +124,7 @@ export function requireOwnerDM(actor: ToolActor | null | undefined) {
     throw new Error("Owner private chat required");
   return scope;
 }
+
+export type VerifiedTelegramScope = NonNullable<
+  ReturnType<typeof currentTelegramScope>
+>;

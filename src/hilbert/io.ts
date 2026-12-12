@@ -1,5 +1,4 @@
-import { join } from "node:path";
-import { openAndReadRegularTokenFile } from "../../agent/lib/owner-token-guard.ts";
+import { credentialFileValues } from "../../agent/lib/owner-token-guard.ts";
 export type Env = Readonly<Record<string, string | undefined>>;
 export interface IO {
   env?: Env;
@@ -70,26 +69,7 @@ export function credentials(env: Env, extra: readonly string[] = []) {
       ? [v]
       : [],
   );
-  const paths = new Set(
-    Object.entries(env)
-      .filter(([key]) =>
-        /(?:TOKEN|PASSWORD|SECRET|CREDENTIAL|KEY)_FILE$/iu.test(key),
-      )
-      .map(([, path]) => path),
-  );
-  if (env.CREDENTIALS_DIRECTORY) {
-    for (const name of ["owner.token", "public.token"])
-      paths.add(join(env.CREDENTIALS_DIRECTORY, name));
-  }
-  for (const path of paths) {
-    const file = openAndReadRegularTokenFile(path);
-    if (file)
-      values.push(
-        ...file.rawText
-          .trim()
-          .split(/\r?\n/u)
-          .filter((s) => s.length >= 8),
-      );
-  }
-  return [...new Set([...extra, ...values])].filter(Boolean);
+  return [
+    ...new Set([...extra, ...values, ...credentialFileValues(env)]),
+  ].filter(Boolean);
 }

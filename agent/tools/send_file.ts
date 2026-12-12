@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, read } from "node:fs";
 import { promisify } from "node:util";
+import { credentialFileValues } from "../lib/owner-token-guard.ts";
 import { hilbertEnabled } from "../lib/telegram-allowlist.ts";
 import { currentTelegramScope } from "../lib/telegram-scope.ts";
 import {
@@ -86,10 +87,16 @@ async function checkedFile(
   const liveEnv = liveTelegramEnv(process.env);
   const entries = [
     ...secretEntriesFromEnv(liveEnv, secretKeyInventory),
+    ...credentialFileValues(liveEnv).map((value) => ({
+      name: "credential_file",
+      value,
+    })),
     ...allTelegramBotTokens(liveEnv)
       .filter(isSecretValue)
       .map((value) => ({ name: "TELEGRAM_COLLEAGUE_BOT_TOKENS", value })),
   ];
+  for (const { name, value } of entries)
+    if (filename.includes(value)) return name;
   const needles = entries.flatMap(({ name, value }) =>
     ["utf8", "utf16le"].map((encoding) => ({
       name,

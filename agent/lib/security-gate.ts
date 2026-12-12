@@ -11,6 +11,7 @@ import {
   allTelegramBotTokens,
   liveTelegramEnv,
 } from "../../packages/telegram-bots/index.ts";
+import { credentialFileValues } from "./owner-token-guard.ts";
 import { traceInboundGate } from "./trace.ts";
 
 const INVISIBLE_RE = /[\p{Cf}\p{Cc}\u034F]/gu;
@@ -599,6 +600,7 @@ export function scanOutbound(input: string, redact = true): OutboundResult {
       ({ value }) => value,
     ),
     ...allTelegramBotTokens(liveEnv).filter(isSecretValue),
+    ...credentialFileValues(liveEnv),
   ];
   // Values precede shapes: a shape can otherwise cut a prefix and leave the credential's tail.
   const valueText = redactSecretValues(input, values);

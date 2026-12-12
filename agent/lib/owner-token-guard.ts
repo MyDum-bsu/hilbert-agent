@@ -104,6 +104,34 @@ export function openAndReadRegularTokenFile(
   }
 }
 
+// Systemd credentials have no corresponding secret value in process.env.
+// Resolve their current contents for each outbound check, including rotations.
+export function credentialFileValues(env: Env): string[] {
+  const values: string[] = [];
+  const paths = new Set(
+    Object.entries(env)
+      .filter(([key]) =>
+        /(?:TOKEN|PASSWORD|SECRET|CREDENTIAL|KEY)_FILE$/iu.test(key),
+      )
+      .map(([, path]) => path),
+  );
+  if (env.CREDENTIALS_DIRECTORY) {
+    for (const name of ["owner.token", "public.token"])
+      paths.add(join(env.CREDENTIALS_DIRECTORY, name));
+  }
+  for (const path of paths) {
+    const file = openAndReadRegularTokenFile(path);
+    if (file)
+      values.push(
+        ...file.rawText
+          .trim()
+          .split(/\r?\n/u)
+          .filter((s) => s.length >= 8),
+      );
+  }
+  return [...new Set(values)];
+}
+
 export function extractOwnerPathsFromRecord(env: Env): string[] {
   const paths = privateFiles
     .map((key) => env[key]?.trim() ?? "")

@@ -247,6 +247,45 @@ void test("Watch proxy credentials refuse file delivery", async (t) => {
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+void test("mounted credentials stay out of messages, file names and binary content across rotation", async (t) => {
+  const { scanOutbound } = await import("../agent/lib/security-gate.ts");
+  const { randomBytes } = await import("node:crypto");
+  const { renameSync } = await import("node:fs");
+  const before = process.env;
+  const dir = mkdtempSync(join(tmpdir(), "mounted-"));
+  t.after(() => {
+    process.env = before;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env = {
+    ...before,
+    CREDENTIALS_DIRECTORY: dir,
+    SECOND_BRAIN_MCP_TOKEN_FILE: join(dir, "mcp"),
+  };
+  const fetchMock = t.mock.method(globalThis, "fetch", () =>
+    Promise.resolve(new Response('{"ok":true}')),
+  );
+  for (const file of ["owner.token", "public.token", "mcp", "owner.token"]) {
+    const secret = randomBytes(24).toString("hex");
+    writeFileSync(join(dir, "rotation"), secret + "\n", { mode: 0o600 });
+    renameSync(join(dir, "rotation"), join(dir, file));
+    assert.equal(scanOutbound("test " + secret).text.includes(secret), false);
+    const named = join(root, "attachments", secret + ".txt");
+    writeFileSync(named, "sample");
+    const binary = join(root, "attachments", "mounted.bin");
+    writeFileSync(
+      binary,
+      Buffer.concat([Buffer.alloc(65532), Buffer.from(secret, "utf16le")]),
+    );
+    for (const path of [named, binary]) {
+      const answer = await sendFile({ path }, chat);
+      assert.equal(answer.ok, false);
+      assert.equal(JSON.stringify(answer).includes(secret), false);
+    }
+  }
+  assert.equal(fetchMock.mock.callCount(), 0);
+});
+
 void test("secret length boundaries 11, 12 and 13 apply to actual file delivery", async (t) => {
   t.mock.method(globalThis, "fetch", () =>
     Promise.resolve(new Response('{"ok":true}')),

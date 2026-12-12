@@ -47,6 +47,18 @@ const rows = (x: unknown) =>
 
 function profile(env: Env) {
   const labels: string[] = [];
+  const secrets = credentials(env);
+  function label(item: unknown) {
+    if (
+      typeof item === "string" &&
+      item.trim() &&
+      item.length <= 96 &&
+      !/[\p{Cc}\p{Cf}<>=]/u.test(item) &&
+      redact(item, secrets) === item &&
+      !scanAndRedactInboundSecrets(item).detected
+    )
+      labels.push(item.trim());
+  }
   if (env.HILBERT_PORTFOLIO_FILE) {
     const obj: unknown = JSON.parse(
       readFile(env.HILBERT_PORTFOLIO_FILE, 64 * 1024),
@@ -55,21 +67,15 @@ function profile(env: Env) {
     for (const group of ["projects", "models", "skills", "repos", "stack"]) {
       const items = obj[group];
       if (Array.isArray(items))
-        for (const item of items.slice(0, 48)) {
-          if (
-            typeof item === "string" &&
-            item.trim() &&
-            item.length <= 96 &&
-            !/[\p{Cc}\p{Cf}<>=]/u.test(item) &&
-            !scanAndRedactInboundSecrets(item).detected
-          )
-            labels.push(item.trim());
-        }
+        for (const item of items.slice(0, 48)) label(item);
     }
     if (!labels.length) throw new Error("Empty portfolio");
   }
-  for (const x of [env.TEXT_MODEL, env.HELPER_MODEL])
-    if (x?.trim()) labels.push(x.trim());
+  // The dedicated poller gets model IDs without starting a model provider.
+  if (!env.MODEL_PROVIDER || env.MODEL_PROVIDER === "antigravity")
+    label(env.ANTIGRAVITY_MODEL);
+  label(env.TEXT_MODEL);
+  label(env.HELPER_MODEL);
   return [...new Set(labels)];
 }
 

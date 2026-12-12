@@ -130,6 +130,25 @@ function setup(t: TestContext) {
   return { root, profile, route, tg, calls, state };
 }
 
+void test("the poller includes the active ACP model but ignores inactive providers and credentials", () => {
+  for (const model of ["ANTIGRAVITY_MODEL", "HELPER_MODEL", "TEXT_MODEL"])
+    assert.equal(rankDigest({ brief }, date, { [model]: target }).length, 1);
+  assert.deepEqual(
+    rankDigest({ brief }, date, {
+      MODEL_PROVIDER: "custom",
+      ANTIGRAVITY_MODEL: target,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    rankDigest({ brief }, date, {
+      ANTIGRAVITY_MODEL: target,
+      GEMINI_API_KEY: target,
+    }),
+    [],
+  );
+});
+
 void test("producer v1/v2/v3 pairings require concrete portfolio changes and render escaped Russian cards", (t) => {
   setup(t);
   for (const version of [1, 2, 3]) {

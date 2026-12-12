@@ -174,8 +174,8 @@ export async function processMediaPart(
     // Старое описание из кэша остаётся в силе: второй раз за ту же картинку не платим.
     const undecidedImage = isStillImage && cached?.vision === undefined;
     let chatSeesImage = false;
-    // Голос необязателен: без локального ASR (LOCAL_ASR_URL) и без ключа Deepgram запись
-    // сохраняется, а модели идёт подводка «расшифровка не настроена» вместо заведомого 401.
+    // Keep the voice note even when transcription is unavailable. Without a
+    // local ASR endpoint or a Deepgram key, skip the unauthorized request.
     const voiceConfigured = Boolean(
       (process.env.LOCAL_ASR_URL ?? "").trim() ||
       (process.env.DEEPGRAM_API_KEY ?? "").trim(),

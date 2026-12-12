@@ -99,7 +99,7 @@ async function addReminder(
   const row = await add(
     {
       id: `r-${randomBytes(3).toString("hex")}`,
-      // addFieldsRefusal пропускает только вызов с text.
+      // addFieldsRefusal requires text for every accepted request.
       text: input.text ?? "",
       content: input.content,
       chat,

@@ -89,9 +89,9 @@ export function withAttachmentFile<T>(
 }
 
 /**
- * Абсолютный путь вложения по rel-пути из кэша. null — если путь уводит за пределы
- * `<vault>/attachments` или файла там нет. Это проверка имени в данный момент,
- * не дескриптор для последующего чтения: для чтения используйте withAttachmentFile.
+ * Resolve a cached relative path only while the file exists under the
+ * current vault's attachments directory. Use withAttachmentFile to read
+ * bytes from the validated descriptor even if a directory changes later.
  */
 export function resolveAttachmentPath(
   rel: string,

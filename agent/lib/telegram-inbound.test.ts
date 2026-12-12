@@ -1080,10 +1080,11 @@ await test("rich_message обрабатывает медиа по порядку
   const { calls, effects } = harness({
     request: (_method, body) => {
       requests += 1;
-      return body?.file_id === "R3"
+      assert.ok(typeof body?.file_id === "string");
+      return body.file_id === "R3"
         ? Promise.reject(new Error("one file failed"))
         : Promise.resolve({
-            body: { result: { file_path: `photos/${body?.file_id}.jpg` } },
+            body: { result: { file_path: `photos/${body.file_id}.jpg` } },
           });
     },
   });

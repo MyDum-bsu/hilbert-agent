@@ -66,7 +66,9 @@ void test("an ownerless stale observer preserves a successor paused between mkdi
         syncBuiltinESMExports();
         const { acquireUpdateLock } = await import(${JSON.stringify(moduleUrl)});
         const lock = acquireUpdateLock(${JSON.stringify(data)});
-        fs.writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ acquired: lock !== null, pid: process.pid }));
+        const ready = ${JSON.stringify(ready)};
+        fs.writeFileSync(ready + ".tmp", JSON.stringify({ acquired: lock !== null, pid: process.pid }));
+        fs.renameSync(ready + ".tmp", ready);
         setInterval(() => {}, 1000);
       `,
           ],

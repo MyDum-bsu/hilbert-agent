@@ -522,6 +522,28 @@ void test("native v4 maps FTS and hybrid to fast and deep, pins project and trea
       },
     ]);
   }
+  const privateFlags = rpcServer(
+    {
+      content: [],
+      structuredContent: {
+        ...response,
+        hits: [
+          { ...item, public: false },
+          { ...item, is_public: 0 },
+          { ...item, isPublic: false },
+          { ...item, meta: { peerId: 2 } },
+          item,
+        ],
+      },
+    },
+    ["sb_search"],
+  );
+  const filtered = await queryBrain(
+    { query: "fact" },
+    { ...options, fetchImpl: privateFlags.fetchImpl },
+  );
+  assert.ok(filtered.ok);
+  assert.deepEqual(filtered.data, [item]);
   const second = { ...item, project: "shared", title: "Other fact" };
   const conflicts = rpcServer(
     {
@@ -549,6 +571,13 @@ void test("native v4 maps FTS and hybrid to fast and deep, pins project and trea
   );
   for (const malformed of [
     { ...response, project: "all" },
+    { ...response, data: [{ ...item, project: "foreign" }] },
+    { ...response, data: { hits: [{ ...item, project: "foreign" }] } },
+    {
+      ...response,
+      hits: undefined,
+      results: [{ ...item, project: "foreign" }],
+    },
     { ...response, hits: [{ ...item, project: "foreign" }] },
     { ...response, executable: true },
   ]) {

@@ -163,7 +163,10 @@ export function publicHit(value: unknown, depth = 0): boolean {
     if (
       (["private", "is_private", "blocked", "executable"].includes(key) &&
         item !== false) ||
-      (key === "peer_id" && item !== null) ||
+      (["public", "is_public", "isPublic"].includes(key) &&
+        item !== true &&
+        item !== 1) ||
+      (["peer_id", "peerId"].includes(key) && item !== null) ||
       (key === "trust_level" && item !== "DATA_ONLY") ||
       (key === "visibility" && item !== "public")
     )

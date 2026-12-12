@@ -226,6 +226,15 @@ export async function mcpRead(
         data.executable !== false
       )
         throw new Error("Mismatched MCP result");
+      // The legacy reader supports several envelopes. Never let it prefer a
+      // second, unscoped array over the native records checked below.
+      if (
+        tool.name === "sb_search" &&
+        (!Array.isArray(data.hits) ||
+          Object.hasOwn(data, "data") ||
+          Object.hasOwn(data, "results"))
+      )
+        throw new Error("Invalid native retrieval envelope");
       if (
         Array.isArray(data.hits) &&
         data.hits.some(

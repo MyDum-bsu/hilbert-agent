@@ -335,8 +335,10 @@ function lineKeys(
     }
     const key = keyOf(line, base, binds, latestPair);
     keys.set(line, key);
-    if (!line.session) continue;
-    if (!base.startsWith("tg:")) latestPair.set(base, key);
+    // A Telegram update can be replayed or claimed by another session.
+    // Only a session's own turn ID can anchor its later keyless events.
+    if (!line.session || base.startsWith("tg:")) continue;
+    latestPair.set(base, key);
     openTurn.set(line.session, key);
     if (!firstTurn.has(line.session)) firstTurn.set(line.session, key);
   }

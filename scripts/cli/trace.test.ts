@@ -1318,6 +1318,34 @@ const eveSessions = (turn: StitchedTurn): Set<string> =>
       .map((event) => event.session),
   );
 
+test("a repeated Telegram update cannot redirect keyless events into another session", () => {
+  const raws = ["sess-a", "sess-b"].flatMap((session, i) => {
+    const event = (turn: string, kind: string, name: string, second: number) =>
+      line({
+        ts: new Date(Date.UTC(2026, 7, 17, 0, 0, i * 3 + second)).toISOString(),
+        session,
+        turn,
+        source: "telegram",
+        kind,
+        name,
+        data: kind === "turn" ? { updateKey: "tg:1:2" } : {},
+      });
+    return [
+      event("turn_5", "turn", "bound", 0),
+      event("tg:1:2", "inbound", "received", 1),
+      event("", "eve", "step.started", 2),
+    ];
+  });
+  const turns = stitchTurns(parseAll(raws));
+  assert.deepEqual(
+    turns.map((turn) => [turn.key, ...eveSessions(turn)]),
+    [
+      ["sess-a|turn_5", "sess-a"],
+      ["sess-b|turn_5", "sess-b"],
+    ],
+  );
+});
+
 test("no turn holds the eve lines of two sessions, and any selector is safe", () => {
   fc.assert(
     fc.property(journal, fc.string(), (raws, selector) => {

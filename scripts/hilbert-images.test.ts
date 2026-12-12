@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { linkSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { classifyTurn } from "#lib/hilbert-gear.ts";
@@ -164,12 +170,16 @@ void test("Cloud edits read only this turn's single-link regular attachment, nev
   symlinkSync(external, join(vault, folder, "alias.png"));
   linkSync(external, join(vault, folder, "linked.png"));
   writeFileSync(join(vault, folder, "bad.png"), "unrelated text");
+  const embedded = Buffer.from(data, "base64");
+  embedded.write("fixture-credential", 30);
+  writeFileSync(join(vault, folder, "private.png"), embedded);
   writeFileSync(join(vault, folder, "ok.png"), Buffer.from(data, "base64"));
   let calls = 0;
   const io = {
     env: {
       TELEGRAM_BOT_TOKEN: "fixture",
       GOOGLE_CLOUD_ACCESS_TOKEN: "offline",
+      HILBERT_RESEARCH_API_KEY: "fixture-credential",
       GOOGLE_CLOUD_PROJECT: "sample-project",
     },
     fetchImpl: offline((url, init) => {
@@ -201,6 +211,7 @@ void test("Cloud edits read only this turn's single-link regular attachment, nev
     ["linked"],
     ["alias"],
     ["bad"],
+    ["private"],
     ["missing"],
     ["ok", "ok"],
   ])
@@ -269,4 +280,54 @@ void test("no network delivery on redirect, malformed output, oversized body, sa
     ),
     /^Error: Telegram media delivery failed$/u,
   );
+});
+
+void test("only photos within Telegram dimensions and without embedded credentials reach sendPhoto", async (t) => {
+  const { turn } = mediaSetup(t);
+  const png = (width: number, height: number) => {
+    const bytes = Buffer.from(data, "base64");
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    return bytes;
+  };
+  const jpeg = readFileSync(new URL("../docs/iva-og.jpg", import.meta.url));
+  const tight = Buffer.from(jpeg);
+  const frame = tight.indexOf(Buffer.from([255, 192]));
+  assert.ok(frame > 0);
+  tight.writeUInt16BE(1, frame + 5);
+  const disguised = Buffer.from(jpeg);
+  disguised.writeUInt16BE(0, 4);
+  const embedded = Buffer.from(jpeg);
+  embedded.write(env.GEMINI_API_KEY, 1002);
+  const wide = Buffer.from(jpeg);
+  wide.write(env.GEMINI_API_KEY, 1001, "utf16le");
+  const inputs: [Buffer, boolean][] = [
+    [png(0, 1), false],
+    [png(5001, 5000), false],
+    [png(1, 21), false],
+    [tight, false],
+    [disguised, false],
+    [embedded, false],
+    [wide, false],
+    [jpeg, true],
+  ];
+  let delivered = 0;
+  for (const [index, [bytes, valid]] of inputs.entries()) {
+    const result = await createImage(false, brief, turn(index + 20, generate), {
+      env,
+      fetchImpl: offline((url) => {
+        if (url.endsWith("/sendPhoto")) {
+          delivered++;
+          return Response.json({ ok: true, result: { message_id: 44 } });
+        }
+        return reply({
+          type: "image",
+          mime_type: bytes[0] === 255 ? "image/jpeg" : "image/png",
+          data: bytes.toString("base64"),
+        });
+      }),
+    });
+    assert.equal(result.sent, valid);
+  }
+  assert.equal(delivered, 1);
 });

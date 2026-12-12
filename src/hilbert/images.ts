@@ -1,8 +1,8 @@
-import { fstatSync, readFileSync } from "node:fs";
+import { fstatSync, readSync } from "node:fs";
 import { z } from "zod";
 import { withAttachmentFile } from "../../agent/lib/telegram-media-cache.ts";
 import { isRecord } from "../../packages/guards/index.ts";
-import { deadline, readJson, type Env, type IO } from "./io.ts";
+import { credentials, deadline, readJson, type Env, type IO } from "./io.ts";
 import { mediaTurn, telegramMedia } from "./media.ts";
 import { publicQuery } from "./search.ts";
 import { transact } from "./state.ts";
@@ -49,11 +49,43 @@ function remember(key: string, picture: Picture) {
   }, lifetime).unref();
 }
 
-function raster(bytes: Buffer): Picture {
+// Check sendPhoto geometry without decoding untrusted pixel data.
+function fitsPhoto(bytes: Buffer, mime: string) {
+  const allowed = (w: number, h: number) =>
+    w > 0 && h > 0 && w + h <= 10_000 && Math.max(w, h) <= 20 * Math.min(w, h);
+  if (mime === "image/png")
+    return (
+      bytes.length >= 45 &&
+      bytes.readUInt32BE(8) === 13 &&
+      bytes.toString("latin1", bytes.length - 8, bytes.length - 4) === "IEND" &&
+      allowed(bytes.readUInt32BE(16), bytes.readUInt32BE(20))
+    );
+  if (mime !== "image/jpeg") return false;
+  // Walk length-prefixed marker segments to the frame header. Stop before
+  // the entropy-coded stream, where marker lookalikes are common.
+  let pos = 2;
+  while (pos + 4 <= bytes.length && bytes[pos] === 0xff) {
+    while (bytes[pos] === 0xff) pos++;
+    const marker = bytes[pos++];
+    if (marker === 0xda || marker === 0xd9 || pos + 2 > bytes.length) break;
+    const length = bytes.readUInt16BE(pos);
+    if (length < 2 || pos + length > bytes.length) break;
+    if ([0xc0, 0xc1, 0xc2].includes(marker))
+      return (
+        length >= 11 &&
+        length === 8 + bytes[pos + 7] * 3 &&
+        allowed(bytes.readUInt16BE(pos + 5), bytes.readUInt16BE(pos + 3))
+      );
+    pos += length;
+  }
+  return false;
+}
+
+function raster(bytes: Buffer, env: Env, delivery = false): Picture {
   if (bytes.length >= 24 && bytes.length <= limit) {
     const mime =
       bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" &&
-      bytes.toString("ascii", 12, 16) === "IHDR"
+      bytes.toString("latin1", 12, 16) === "IHDR"
         ? "image/png"
         : bytes[0] === 255 &&
             bytes[1] === 216 &&
@@ -61,22 +93,38 @@ function raster(bytes: Buffer): Picture {
             bytes.at(-2) === 255 &&
             bytes.at(-1) === 217
           ? "image/jpeg"
-          : bytes.toString("ascii", 0, 4) === "RIFF" &&
-              bytes.toString("ascii", 8, 12) === "WEBP"
+          : bytes.toString("latin1", 0, 4) === "RIFF" &&
+              bytes.toString("latin1", 8, 12) === "WEBP"
             ? "image/webp"
             : null;
-    if (mime) return { mime_type: mime, data: bytes.toString("base64") };
+    if (
+      mime &&
+      (!delivery || fitsPhoto(bytes, mime)) &&
+      !credentials(env).some(
+        (value) =>
+          bytes.includes(value) ||
+          bytes.includes(Buffer.from(value, "utf16le")),
+      )
+    )
+      return { mime_type: mime, data: bytes.toString("base64") };
   }
   throw new Error("Invalid raster image");
 }
 
-function original(call: Invocation, key: string) {
+function original(call: Invocation, key: string, env: Env) {
   const { images, vault } = call.scope;
   if (images.length > 1) throw new Error("Choose one picture");
   if (images.length === 1)
     return withAttachmentFile(images[0], vault, (fd) => {
-      if (fstatSync(fd).size > limit) throw new Error("Image too large");
-      return raster(readFileSync(fd));
+      const before = fstatSync(fd, { bigint: true });
+      if (before.size > limit) throw new Error("Image too large");
+      const bytes = Buffer.alloc(Number(before.size));
+      if (
+        readSync(fd, bytes) !== bytes.length ||
+        fstatSync(fd, { bigint: true }).ctimeNs !== before.ctimeNs
+      )
+        throw new Error("Image changed during read");
+      return raster(bytes, env);
     });
   const last = recent.get(key);
   if (!last || Date.now() - last.at >= lifetime)
@@ -110,7 +158,7 @@ function endpoint(env: Env) {
   }
 }
 
-function output(result: unknown): Picture {
+function output(result: unknown, env: Env): Picture {
   if (
     isRecord(result) &&
     result.status === "completed" &&
@@ -130,12 +178,8 @@ function output(result: unknown): Picture {
           typeof part.data !== "string"
         )
           continue;
-        const picture = raster(Buffer.from(part.data, "base64"));
-        if (
-          picture.mime_type === part.mime_type &&
-          picture.mime_type !== "image/webp" &&
-          picture.data === part.data
-        )
+        const picture = raster(Buffer.from(part.data, "base64"), env, true);
+        if (picture.mime_type === part.mime_type && picture.data === part.data)
           return picture;
       }
     }
@@ -170,7 +214,7 @@ export async function createImage(
     throw new Error("Unsafe media text");
   let source: Picture | undefined;
   try {
-    if (edit) source = original(call, turn.conversation);
+    if (edit) source = original(call, turn.conversation, env);
   } catch {
     return { sent: false, reason: "attach_one_image" };
   }
@@ -227,7 +271,7 @@ export async function createImage(
       }),
       14 * 1024 * 1024,
     );
-    picture = output(result);
+    picture = output(result, env);
   } catch {
     return { sent: false, reason: "image_unavailable" };
   }

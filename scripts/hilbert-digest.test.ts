@@ -34,7 +34,7 @@ import {
   type Button,
 } from "../src/hilbert/telegram.ts";
 import { DATA_ONLY } from "../src/hilbert/data-only.ts";
-import { offline } from "./fixtures/hilbert-http.ts";
+import { offline, requestBody } from "./fixtures/hilbert-http.ts";
 
 const target = "Vector Engine";
 const date = "2026-12-11";
@@ -547,3 +547,106 @@ void test("distinct changes on one watched URL can each start research exactly o
   );
   assert.equal(state().intents.length, 2);
 });
+
+void test(
+  "the poller turns a real digest keyboard tap into one verified report in the same topic",
+  { timeout: 15_000 },
+  async (t) => {
+    const { root, calls, tg: record, state } = setup(t);
+    const vault = join(root, "vault");
+    mkdirSync(vault);
+    Object.assign(process.env, {
+      ASSISTANT_VAULT_DIR: vault,
+      IVA_LANDLOCK_SANDBOX: "1",
+      TELEGRAM_ALLOWED_USER_IDS: "11",
+      TELEGRAM_WEBHOOK_SECRET_TOKEN: "fixture",
+      IVA_PORT: "8723",
+    });
+    t.mock.method(Date, "now", () => now);
+    t.mock.method(
+      globalThis,
+      "fetch",
+      offline(async (url, init) => {
+        const api = new URL(url);
+        assert.equal(api.hostname, "api.telegram.org");
+        return Response.json(
+          await record(api.pathname.split("/").at(-1)!, requestBody(init)),
+        );
+      }),
+    );
+    const { handleControl } = await import("./poller/control.ts");
+    const { noteDroppedBridgeTasks } = await import("./poller/background.ts");
+    const { tg } = await import("./poller/transport.ts");
+    const { runNextResearch } = await import("../src/hilbert/research-jobs.ts");
+
+    const message = {
+      message_id: 5,
+      chat: { id: 11, type: "private" },
+      from: { id: 11, is_bot: false },
+      message_thread_id: 17,
+      text: "/digest",
+      date: Math.floor(now / 1000),
+    };
+    assert.equal(await handleControl({ update_id: 1, message }), true);
+    // Wait for publication of the durable message receipt as well as the HTTP call.
+    while (noteDroppedBridgeTasks({ logImpl: () => {} })) {
+      t.signal.throwIfAborted();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    assert.equal(calls.length, 1);
+    const keyboard = calls[0].body.reply_markup as {
+      inline_keyboard: Button[][];
+    };
+    const button = keyboard.inline_keyboard
+      .flat()
+      .find((b) => b.text === "Копнуть глубже");
+    assert.ok(button);
+    const tap = fixtureTap(state().tickets[0].key);
+    const press = (id: number, thread: number) =>
+      handleControl({
+        update_id: id,
+        callback_query: {
+          ...tap,
+          id: String(id),
+          data: button.callback_data,
+          message: { ...tap.message, message_thread_id: thread },
+        },
+      });
+    await press(2, 18);
+    assert.deepEqual(state().tickets[0].actions, []);
+    await press(3, 17);
+    await press(4, 17);
+    assert.deepEqual(state().tickets[0].actions, ["research"]);
+    const source = {
+      html_url: "https://github.com/sample/verified",
+      description: "Latency drops on short queries.",
+      private: false,
+      full_name: "sample/verified",
+    };
+    const worker = {
+      tg,
+      now: () => now,
+      env: { HILBERT_RESEARCH_MAX_HOPS: "1" },
+      fetchImpl: offline((url) =>
+        url.includes("api.github.com")
+          ? Response.json({ items: [source] })
+          : new Response("<feed></feed>"),
+      ),
+      probe: () =>
+        Promise.resolve({ text: source.full_name + "\n" + source.description }),
+    };
+    assert.equal(await runNextResearch(worker), true);
+    assert.equal(await runNextResearch(worker), false);
+    const messages = calls.filter((c) => c.method === "sendMessage");
+    assert.equal(messages.length, 3);
+    for (const { body } of messages) {
+      assert.equal(body.message_thread_id, 17);
+      assert.equal(body.chat_id, "11");
+    }
+    assert.match(
+      String(messages[2].body.text),
+      /https:\/\/github\.com\/sample\/verified/u,
+    );
+    assert.equal(calls.filter((c) => c.method === "editMessageText").length, 4);
+  },
+);

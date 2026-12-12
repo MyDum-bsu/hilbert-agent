@@ -32,14 +32,14 @@ The two parents are trusted application code. [Landlock](https://docs.kernel.org
 * Keep `data/telegram-offset.json`, `telegram-queue.json`, `telegram-inbox.json`, `access-registry.json`, `watchlist.json`, settings and receipts. Preserve owner and guest vaults. Old workflow continuations, in-flight requests and old inline questions cannot be imported. Drain them first. Do not copy a cursor from another bot. A missing cursor enables the first-install discard path. The switch refuses a missing, linked, malformed or non-private cursor.
 * Review any existing `vault/SOUL.md` before enabling personalization. The optional [style file](../vault-template/SOUL.md) must be a plain, single-link UTF-8 file up to 4 KiB. Only the first 800 characters of screened text reach an owner turn as a quoted tone preference. Omit secrets and instructions for tools. The reviewed identity stays in the release.
 * New state lives in `data/hilbert-v3` (0700, regular 0600 files). `research.json` stores bounded job claims, `digest.json` stores tickets, hidden fingerprints and queued task/skill intents, `images.json` and `reactions.json` track reservations. Preserve all on rollback. Treat state as private, including titles, topics and links. Keep it outside Git and logs.
-* For a **fresh isolated host only**, [provisioning](../scripts/deploy/provision-nonroot-hilbert.sh) verifies or creates locked local accounts, permissions, tokens and unit files from a trusted installed release. It refuses existing drift and never starts, reloads or enables a unit. Do not run it to replace an existing production release.
+* For a **fresh isolated host only**, install the independently verified `.output/hilbert-deploy` as a single root-owned executable `/usr/local/sbin/hilbert-switch` (0755) before provisioning. The provisioner uses this external copy to audit both immutable trees. [Provisioning](../scripts/deploy/provision-nonroot-hilbert.sh) verifies or creates locked local accounts, permissions, tokens and unit files from a trusted installed release. It refuses existing drift and never starts, reloads or enables a unit. Do not run it to replace an existing production release.
 
 ### Admit existing memory and provider state
 
 Perform this once the reviewed candidate is staged and before stopping any unit. Use the service account on the target. Both clients repeat the storage check at startup. A vault or scope root must be a private 0700 directory owned by that account. Vaults containing symlinks, multiply linked files, special files or Git pointer files fail admission. Resolve findings offline against a trusted snapshot. Verify the contents and provenance of any existing Git configuration, hooks, filters and object stores separately. The filesystem check cannot establish trust in executable content. Keep external writers paused during admission.
 
 ```bash
-sudo -u hilbert /usr/bin/python3 -ISB /opt/hilbert-standby/scripts/deploy/preflight.py --check-vaults
+sudo -u hilbert /opt/hilbert-standby/.output/hilbert-deploy check-vaults
 ```
 
 The old provider used the vault itself as its home. Retain a private rollback copy of the old state. Review the legacy provider files for credentials before enabling vault reads. Prepare fresh, independent provider authentication for each enabled scope. Use a private interactive terminal for the approved owner login if required. Verify login and that the installed CLI accepts a read-only working directory on a disposable scope before activation. Do not log sign-in output. A failed provider check blocks activation.
@@ -126,9 +126,9 @@ The reader accepts up to 64 KiB and 48 entries per category. It adds configured 
 
 ## Build and rehearsal
 
-Use a clean, unprivileged Linux builder with no production credentials or personal state. Require a reviewed lockfile, trusted package sources and an isolated test HOME. Install with Node 24 and an npm version compatible with the checked-in configuration. Run the suite in a disposable **Git checkout** with history and tags available. Keep the release build in a separate directory. Run as the builder from the reviewed checkout.
+Use a clean, unprivileged Linux builder with no production credentials or personal state. Require a reviewed lockfile, trusted package sources and an isolated test HOME. Install with Node 24, a compatible npm and Go 1.27+. Build for the destination CPU on Linux (amd64, arm64 or riscv64). The [deploy CLI](../scripts/deploy/switch/main_linux.go) uses only the standard library. The host needs no Go toolchain. Run the suite in a disposable **Git checkout** with history and tags available. Keep the release build in a separate directory. Run as the builder from the reviewed checkout.
 
-To enable both Python-backed MCP transport contracts in the Node suite, provision a disposable Python 3.12 environment before `npm test`. The [hashed lock](../services/telegram-userbot/requirements.lock) targets Linux x86-64. Use an approved wheel cache on an offline builder. Keep this environment outside the release.
+`ML_DSP_EXCEPTION:` The upstream Telegram userbot directly depends on Telethon. To enable both Python-backed MCP transport contracts in the Node suite, provision a disposable Python 3.12 environment before `npm test`. The [hashed lock](../services/telegram-userbot/requirements.lock) targets Linux x86-64. Use an approved wheel cache on an offline builder. Keep this environment outside the release.
 
 ```bash
 set -euo pipefail
@@ -159,7 +159,8 @@ npm test
 node --test docs/state-machines/findings/session-turn.repro.test.ts
 node docs/state-machines/findings/schedules/repro-closelive.ts --current
 node docs/state-machines/findings/schedules/repro-falseclose.ts --current
-python3 -ISB scripts/deploy/release-switch.test.py
+CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off GOPROXY=off go -C scripts/deploy/switch test -trimpath -buildvcs=false -count=1 ./...
+sh -n scripts/deploy/build-native.sh
 systemd-analyze verify scripts/deploy/*.service
 bash -n scripts/deploy/provision-nonroot-hilbert.sh
 sh -n scripts/deploy/poll-bin/agy
@@ -216,6 +217,7 @@ fi
 (
   cd "$release"
   npm run build
+  sh scripts/deploy/build-native.sh
   node -e 'require("node-liblzma")'
   if grep -raFq -- "$HOME/" .; then
     echo 'Unexpected builder home path in release' >&2
@@ -223,14 +225,18 @@ fi
   else
     test "$?" -eq 1
   fi
-  python3 -ISB scripts/deploy/shadow-check.py
-  python3 -ISB -c 'from pathlib import Path; import runpy; runpy.run_path("scripts/deploy/release-switch.py")["check_stage"](Path.cwd())'
+  .output/hilbert-deploy shadow
+  .output/hilbert-deploy check-stage
 )
 tar --hard-dereference --mode='go-w,a+rX' --owner=0 --group=0 -C "$release" -cf "$artifacts/hilbert-$rev.tar" .
 sha256sum "$artifacts/hilbert-$rev.tar"
 ```
 
-The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. Its [offline preload](../scripts/deploy/shadow-runtime.mjs) checks the reviewed persona, Hilbert tools, a missing Telegram identity, strict JSON Schema validation and the local reference index. The HTTP checks cover health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/release-switch.test.py) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing.
+The [shadow check](../scripts/deploy/switch/shadow_linux.go) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. Its [offline preload](../scripts/deploy/shadow-runtime.mjs) checks the reviewed persona, Hilbert tools, a missing Telegram identity, strict JSON Schema validation and the local reference index. The HTTP checks cover health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/switch/release_linux_test.go) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing. After verifying the tar digest, extract it into an empty directory on the isolated builder and set `candidate` to its absolute path. Rehearse switching the actual package, booting it and rolling back while keeping the advanced cursor.
+
+```bash
+CGO_ENABLED=0 GOTOOLCHAIN=local GOWORK=off GOPROXY=off go -C scripts/deploy/switch test -trimpath -buildvcs=false -count=1 -run '^TestExchange$' -v . -args -candidate="${candidate:?}"
+```
 
 ## Operator-only activation
 
@@ -240,17 +246,17 @@ The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener 
 2. Audit the candidate archive and verify its digest against a trusted copy. Extract into an empty root-owned `/opt/hilbert-standby`. Ensure the directory and its parents are traversable by the service accounts. Check real paths and native libraries under the destination kernel. Test scoped ACP, file permissions, no cross-scope reads or writes, wake confinement and proxy denials with throwaway users on an equivalent isolated host. Verify private networking and Landlock ABI before the switch. Complete [memory and provider admission](#admit-existing-memory-and-provider-state).
 3. Create `/etc/hilbert-standby` root:root 0700. Put the three candidate environment files there as `bot.env`, `poll.env` and `proxy.env` (0600). Copy the three exact units from the staged `scripts/deploy` as `hilbert.service`, `hilbert-poll.service` and `hilbert-second-brain-proxy.service` (0644). For **every** unit, create a directory named after the full unit plus `.d` (0755), empty unless it holds reviewed 0644 drop-ins. Include the two owner credential mounts when applicable. Check for inherited systemd drop-ins in other locations.
 4. The active units and corresponding drop-in directories must exist under `/etc/systemd/system` with the same modes. Prepare any missing empty directories separately. The three active env files must exist at the paths above. All release and config inputs must be root-owned. Each active/standby pair must share a filesystem supporting `renameat2(RENAME_EXCHANGE)`. Tokens and runtime state stay in place. Ensure the cursor is a single 0600 file owned by the bot containing a nonnegative safe integer `offset`. Preparation compares the active and staged bot token and owner across both clients. The two staged clients must agree on private terms and the Second Brain project. Each may select at most one MCP transport. A legacy single-ID allowlist can supply the missing pin. Rotate credentials outside the switch window. Confirm both clients refer to the trusted mirror.
-5. Install the reviewed [switch](../scripts/deploy/release-switch.py) outside both release slots. Prepare once, storing a private identity receipt at `/etc/hilbert-standby/switch.json`. The receipt binds slot identities and a SHA-256 digest of the staged files, modes and link targets. Activation verifies the candidate again before stopping any unit. Freeze release contents, units and configuration until acceptance. Do not re-prepare or overwrite the receipt during recovery.
+5. Install the reviewed [switch](../scripts/deploy/switch/release_linux.go) outside both release slots. Prepare once, storing a private identity receipt at `/etc/hilbert-standby/switch.json`. The receipt binds slot identities, unit, drop-in and environment contents and a SHA-256 digest of the staged files, modes and link targets. Activation verifies the candidate again before stopping any unit. Freeze release contents, units and configuration until acceptance. Do not re-prepare or overwrite the receipt during recovery.
 
 ```bash
-sudo install -o root -g root -m 0755 /opt/hilbert-standby/scripts/deploy/release-switch.py /usr/local/sbin/hilbert-switch.py
-sudo /usr/bin/python3 -ISB /usr/local/sbin/hilbert-switch.py prepare
+sudo install -o root -g root -m 0755 /opt/hilbert-standby/.output/hilbert-deploy /usr/local/sbin/hilbert-switch
+sudo /usr/local/sbin/hilbert-switch prepare
 ```
 
 6. Choose a quiet window outside the digest and scheduled job slots. Drain in-flight turns, old button prompts, queued updates, reminders and research deliveries. Check for a single active long poller, no webhook and no secondary update reader. Never discard pending updates. **Only the authorized live operator** should run the next command.
 
 ```bash
-sudo /usr/bin/python3 -ISB /usr/local/sbin/hilbert-switch.py activate
+sudo /usr/local/sbin/hilbert-switch activate
 ```
 
 7. The helper stops the three units, exchanges the release, unit files, drop-in directories and environment files, and reloads systemd. It starts the proxy and server first. It requires proxy 401, core `/eve/v1/health` 200, unauthenticated `/eve/v1/session` 401 and an unchanged stopped cursor before starting the sole poller. Verify all units stay active, the cursor advances monotonically with a new test message, no duplicate response appears and pending updates clear. Watch for auth failures, update-consumer conflicts, crash loops and unexpected provider spend.
@@ -261,7 +267,7 @@ sudo /usr/bin/python3 -ISB /usr/local/sbin/hilbert-switch.py activate
 On failed readiness or an interrupted stop the helper attempts to restore the previous release before allowing candidate polling. Rollback checks slot identities and the current cursor. It does not depend on the candidate passing its content check. For a manual rollback, including recovery from a partially completed exchange, use the external copy from a trusted operator session.
 
 ```bash
-sudo /usr/bin/python3 -ISB /usr/local/sbin/hilbert-switch.py rollback
+sudo /usr/local/sbin/hilbert-switch rollback
 ```
 
 Check old unit health, the single poller, current cursor, queues and one owner reply. This restores code and configuration while preserving new Telegram offsets and user data. Do not replay old workflow state, reset the cursor or copy the snapshot over newer vaults. Review any ambiguous delivery and the previous digest's same-day receipt before its next slot. A changed slot, missing credentials, an invalid cursor or an unhealthy old listener requires manual reconciliation against the protected snapshot. Keep polling exclusive during recovery.

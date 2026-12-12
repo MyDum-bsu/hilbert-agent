@@ -1,4 +1,4 @@
-// Loaded only by shadow-check.py in a disposable, credential-free process.
+// Loaded only by hilbert-deploy shadow in a disposable, credential-free process.
 import assert from "node:assert/strict";
 
 assert.equal(process.env.IVA_HEALTH_PROBE, "1");

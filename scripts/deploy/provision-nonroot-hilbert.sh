@@ -22,53 +22,25 @@ trusted() {
   (( (8#$mode & 0022) == 0 )) || die "writable by non-root: $1"
 }
 # Check every parent before inspecting or creating a child. Never repair ownership.
-for dir in / /etc /etc/systemd "$unitdir" /run /var /var/lib /opt /srv /usr /usr/bin /usr/local /usr/local/bin "$app"; do
+for dir in / /etc /etc/systemd "$unitdir" /run /var /var/lib /opt /srv /usr /usr/bin /usr/local /usr/local/bin /usr/local/sbin "$app"; do
   [[ -d $dir ]] || die "not a directory: $dir"
   trusted "$dir"
 done
 exec 9</etc
 flock -n 9 || die 'another provisioner is running'
 absent /nonexistent || die '/nonexistent must not exist'
-for exe in /usr/bin/node /usr/local/bin/agy /usr/local/bin/tg-vault; do
+for exe in /usr/bin/node /usr/local/bin/agy /usr/local/bin/tg-vault /usr/local/sbin/hilbert-switch; do
   trusted "$exe"
   [[ -f $exe && -x $exe && $(stat -c %h -- "$exe") == 1 ]] || die "missing or aliased executable: $exe"
 done
 
 # Do not traverse links or grant trust by recursively chowning a checkout.
 # The lean runtime keeps its sessions under data. Code must be immutable.
-audit_tree() {
-  /usr/bin/python3 -ISB - "$1" "$app" <<'PY'
-import os, stat, sys
-from pathlib import Path
-root, app = map(Path, sys.argv[1:])
-def audit(directory):
-    for p in directory.iterdir():
-        s = p.lstat()
-        if p.name in {'.env', '.ssh', '.git'} or (p.name.startswith('.env.') and p.name != '.env.example'):
-            sys.exit(f'unexpected private/build input: {p}')
-        if s.st_uid != 0:
-            sys.exit(f'not owned by root: {p}')
-        if stat.S_ISLNK(s.st_mode):
-            target = os.readlink(p)
-            if root != app or os.path.isabs(target) or os.path.normpath(target) != target:
-                sys.exit(f'untrusted symlink: {p}')
-            dest = Path(os.path.normpath(p.parent / target))
-            if not dest.is_relative_to(app) or not dest.resolve(strict=True).is_relative_to(app):
-                sys.exit(f'external symlink: {p}')
-        elif stat.S_ISREG(s.st_mode) and s.st_nlink != 1:
-            sys.exit(f'aliased file: {p}')
-        elif s.st_mode & 0o6022 or not (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode)):
-            sys.exit(f'unsafe type or mode: {p}')
-        elif stat.S_ISDIR(s.st_mode):
-            audit(p)
-audit(root)
-PY
-}
-audit_tree "$app"
+/usr/local/sbin/hilbert-switch audit-install
 for private in .env data vault scopes .eve/.workflow-data; do
   absent "$app/$private" || die "unexpected state in release: $private"
 done
-for entry in .output/server/index.mjs packages/iva-core/src/server.ts node_modules/eve/bin/eve.js prompts/hilbert-soul.md agent/lib/schedule-landlock.py scripts/{telegram-poll.mjs,second-brain-proxy.ts,landlock-exec.py,iva-broker-stdio.ts,deploy/preflight.py}; do
+for entry in .output/server/index.mjs packages/iva-core/src/server.ts node_modules/eve/bin/eve.js prompts/hilbert-soul.md agent/lib/schedule-landlock.py scripts/{telegram-poll.mjs,second-brain-proxy.ts,landlock-exec.py,iva-broker-stdio.ts,deploy/shadow-runtime.mjs} .output/hilbert-deploy; do
   [[ -f $app/$entry ]] || die "missing release input: $entry"
 done
 [[ -x $app/scripts/deploy/poll-bin/agy && ! -L $app/scripts/deploy/poll-bin/agy ]] || die 'missing executable poller wrapper'
@@ -140,7 +112,7 @@ ensure_dir "$proxy" root hilbert-proxy 750
 ensure_dir "$brain" root hilbert-proxy 750
 ensure_dir "$brain/pages" root hilbert-proxy 750
 ensure_dir "$brain/public" root hilbert-proxy 750
-audit_tree "$brain"
+/usr/local/sbin/hilbert-switch audit-brain
 for page in NORTH_STAR.md radars/{vacancies-and-skills.md,morning-brief.json,action-proposals.json}; do
   absent "$brain/public/$page" || die "private page in public search corpus: $page"
 done

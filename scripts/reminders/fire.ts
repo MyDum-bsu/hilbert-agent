@@ -1,3 +1,5 @@
+import { reminderDeliveryAllowed } from "#lib/reminder-authority.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 // Срабатывание одного напоминания:
 //   node --env-file-if-exists=.env scripts/reminders/fire.ts <id>
 // Запускает её минутный тик (agent/lib/reminder-tick.ts) на строке, которую уже перевёл в
@@ -289,6 +291,8 @@ function chatOf(row: Reminder, deps: Wiring): ReminderChat | null {
 }
 
 function route(row: Reminder, deps: Wiring): Route {
+  if (!reminderDeliveryAllowed(row, false))
+    return { reason: "Reminder recipient revoked" };
   const chat = chatOf(row, deps);
   const colleagueBotId = chat?.botId ?? null;
   if (colleagueBotId !== null) {
@@ -368,7 +372,13 @@ function replyOf(
   tr: (en: string, ru: string) => string,
 ): Outcome {
   if (turn.cancelled === true)
-    return { text: fallbackFor(tr("the owner stopped the turn", "владелец остановил ход")), error: CANCELLED_BY_OWNER, cancelled: true };
+    return {
+      text: fallbackFor(
+        tr("the owner stopped the turn", "владелец остановил ход"),
+      ),
+      error: CANCELLED_BY_OWNER,
+      cancelled: true,
+    };
   const outcome = turn.outcome;
   if (outcome.kind === "text") {
     if (isQuietReply(outcome.text))
@@ -484,12 +494,23 @@ async function deliver(
   deps: Wiring,
   beforeAttempt?: () => Promise<boolean>,
 ): Promise<Sent> {
+  const allowed = () =>
+    reminderDeliveryAllowed(row, false, beforeAttempt !== undefined);
+  if (!allowed())
+    return { delivered: false, error: "Reminder recipient revoked" };
   const result = await deps.send(target.token, target.chat, text, {
     retryTransient: true,
     rich: true,
     threadId: target.threadId ?? undefined,
     trace: { source: "reminder" },
-    ...(beforeAttempt === undefined ? {} : { beforeAttempt }),
+    ...(hilbertEnabled()
+      ? {
+          beforeAttempt: async () =>
+            allowed() && (!beforeAttempt || (await beforeAttempt())),
+        }
+      : beforeAttempt === undefined
+        ? {}
+        : { beforeAttempt }),
   });
   const sent = { delivered: result.ok, error: result.ok ? null : result.error };
   deps.log(deliveryLine(row.id, sent));
@@ -800,7 +821,9 @@ async function notifyStillRunning(
   if (typeof row === "number") return row;
   const routed = route(row, deps);
   if (!("target" in routed)) {
-    deps.log(`reminders: ${row.id} running notice not delivered: ${routed.reason}`);
+    deps.log(
+      `reminders: ${row.id} running notice not delivered: ${routed.reason}`,
+    );
     return 1;
   }
   const parsed = Number(minutesArg);

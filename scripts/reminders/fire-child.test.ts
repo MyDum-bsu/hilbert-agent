@@ -173,10 +173,11 @@ void test("the real fire child runs without .env and records a stubbed Telegram 
   const runJob = (options: Parameters<typeof runScheduledJob>[0]) =>
     runScheduledJob({
       ...options,
+      // The launcher drops NODE_OPTIONS. Install test transports in the child argv.
+      argv: [`--import=${pathToFileURL(preload).href}`, ...options.argv],
       env: {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
-        NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
         QA_T17_SEND_LOG: sendLog,
         ASSISTANT_DATA_DIR: process.env.ASSISTANT_DATA_DIR,
         TELEGRAM_BOT_TOKEN: "fake-token",
@@ -242,6 +243,12 @@ globalThis.fetch = async (input, init) => {
     runJob: (options) =>
       runScheduledJob({
         ...options,
+        // The launcher drops NODE_OPTIONS. Install test transports in the child argv.
+        argv: [
+          `--import=${new URL("../fixtures/shifted-clock.ts", import.meta.url).href}`,
+          `--import=${pathToFileURL(preload).href}`,
+          ...options.argv,
+        ],
         env: {
           PATH: process.env.PATH,
           HOME: process.env.HOME,
@@ -251,7 +258,6 @@ globalThis.fetch = async (input, init) => {
           TELEGRAM_DIGEST_CHAT_ID: "555",
           IVA_TEST_NOW: new Date(due).toISOString(),
           REMINDER_WIRE: sendLog,
-          NODE_OPTIONS: `--import=${new URL("../fixtures/shifted-clock.ts", import.meta.url).href} --import=${pathToFileURL(preload).href}`,
         },
       }),
     log: () => {},

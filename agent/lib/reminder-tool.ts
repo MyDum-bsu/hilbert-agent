@@ -1,3 +1,5 @@
+import { hilbertEnabled } from "./telegram-allowlist.ts";
+import { currentTelegramScope } from "./telegram-scope.ts";
 // Общее для действий тула напоминаний: строка напоминания для модели и признак того, что
 // диспетчер жив. Читает таблицу и пульс тика, ничего не решает сам.
 import { colleagueBotIdOfTurn } from "./eve-auth.ts";
@@ -10,6 +12,7 @@ import {
   type ReminderPhase,
 } from "./reminder-store.ts";
 import { readTickPulse, REMINDER_TICK_STALE_MS } from "./reminder-tick.ts";
+import { toolRole, type ToolActor } from "./tool-scope.ts";
 import { formatZoned } from "./zoned-time.ts";
 
 export interface ReminderView {
@@ -67,6 +70,38 @@ export function chatOfTurn(ctx: {
     threadId: typeof thread === "string" && thread !== "" ? thread : null,
     ...(botId === null ? {} : { botId }),
   };
+}
+
+export function reminderAccess(ctx: {
+  readonly session?: {
+    readonly auth?: {
+      readonly current?: ToolActor | null;
+      readonly initiator?: ToolActor | null;
+    };
+  };
+}):
+  | { personalChatId?: undefined }
+  | { personalChatId: string; requested: boolean }
+  | null {
+  const auth = ctx.session?.auth;
+  const actor = auth?.current;
+  if (!hilbertEnabled()) return {};
+  if (
+    actor?.authenticator === "telegram-webhook" &&
+    !currentTelegramScope(actor)
+  )
+    return null;
+  if (
+    auth?.initiator?.authenticator === "telegram-webhook" &&
+    actor?.authenticator !== "telegram-webhook"
+  )
+    return null;
+  const role = toolRole(actor);
+  if (role === "owner") return {};
+  const requested = actor?.attributes?.iva_reminder_requested === "true";
+  if (role === "guest_dm" && typeof actor?.attributes?.chat_id === "string")
+    return { personalChatId: actor.attributes.chat_id, requested };
+  return null;
 }
 
 export function describeReminder(

@@ -1,7 +1,15 @@
+import { constants, fstatSync, readFileSync } from "node:fs";
+import { hilbertEnabled } from "../lib/telegram-allowlist.ts";
+import { currentTelegramScope } from "../lib/telegram-scope.ts";
+import {
+  childPath,
+  withRegularFile,
+  withVaultDirectory,
+} from "../lib/scoped-vault-files.ts";
 import type { Stats } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { notificationChat } from "../../packages/notification-chat/index.ts";
@@ -250,7 +258,12 @@ async function postToTelegram(
 
   const apiMethod = field === "photo" ? "sendPhoto" : "sendDocument";
   const url = `https://api.telegram.org/bot${token}/${apiMethod}`;
-  const response = await fetch(url, { method: "POST", body: form, signal });
+  const response = await fetch(url, {
+    method: "POST",
+    redirect: "error",
+    body: form,
+    signal,
+  });
   const json: Promise<unknown> = response.json();
   const body = await (field === "photo" ? json : json.catch(() => null));
   const ok = (body as { ok?: unknown } | null)?.ok;
@@ -323,7 +336,9 @@ export async function sendFile(
     return fail(
       botId ? `не найден токен бота ${botId}` : "не задан TELEGRAM_BOT_TOKEN",
     );
-  const file = await readAllowed(path, maxBytes);
+  const file = hilbertEnabled()
+    ? readScopeDeliveryFile(path, resolveVaultToolRoot(), maxBytes)
+    : await readAllowed(path, maxBytes);
   if ("ok" in file) return file;
   const name = await secretInFile(file.data, signal);
   if (name !== null)
@@ -333,6 +348,30 @@ export async function sendFile(
 
   const asDocument = as === "document";
   return deliver({ token, chat: target, caption, file, signal, asDocument });
+}
+
+export function readScopeDeliveryFile(
+  path: string,
+  vault: string,
+  maxBytes: number,
+) {
+  try {
+    const full = resolve(vault, path);
+    const parts = relative(vault, full).split(sep);
+    const leaf = parts.pop()!;
+    if (!leaf || [...parts, leaf].some((p) => p.startsWith(".") || !p))
+      throw new Error("Invalid delivery path");
+    return withVaultDirectory(vault, parts, false, (dir) =>
+      withRegularFile(childPath(dir, leaf), constants.O_RDONLY, (fd) => {
+        if (fstatSync(fd).size > maxBytes) throw new Error("Oversize file");
+        const data = readFileSync(fd);
+        if (data.byteLength > maxBytes) throw new Error("Oversize file");
+        return { name: leaf, data };
+      }),
+    );
+  } catch {
+    return fail("Файл недоступен в этом чате или превышает лимит.");
+  }
 }
 
 const PHOTO_MAX_MB = PHOTO_MAX_BYTES / 1024 / 1024;
@@ -360,6 +399,11 @@ export default defineTool({
   }),
   async execute(input, ctx): Promise<SendFileAnswer> {
     try {
+      if (
+        hilbertEnabled() &&
+        currentTelegramScope(ctx.session.auth.current)?.role !== "owner"
+      )
+        return fail("Файлы доступны только в личном чате владельца.");
       return await sendFile(input, chatOfTurn(ctx), {
         signal: ctx.abortSignal,
         botId: botIdOfTurn(ctx),

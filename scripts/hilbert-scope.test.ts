@@ -97,12 +97,15 @@ void test("a forged identity, ambient service or forwarded bot never becomes the
     initiator: owner.initiator,
   });
   assert.ok(restricted);
+  assert.ok(
+    restricted.allowsTool("remind"),
+    "a guest can always inspect their own reminders",
+  );
   for (const name of [
     "bash",
     "load_skill",
     "connection_search",
     "memory_search",
-    "remind",
     "deep_research",
     "generate_image",
     "send_file",

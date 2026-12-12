@@ -17,6 +17,7 @@ const ownerTools = new Set([
   "memory_search",
   "write_card",
   "remind",
+  "send_file",
   "unified_search",
   "deep_research",
   "generate_image",
@@ -63,9 +64,7 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
       return (
         name === "todo" ||
         name === "unified_search" ||
-        (name === "remind" &&
-          role === "guest_dm" &&
-          a.iva_reminder_requested === "true")
+        (name === "remind" && role === "guest_dm")
       );
     },
     acceptsInput(state, responses, options) {

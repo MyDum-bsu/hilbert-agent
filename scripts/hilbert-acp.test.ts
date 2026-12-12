@@ -228,3 +228,27 @@ void test(
     assert.ok(!output.includes(token));
   },
 );
+
+void test("file delivery cannot leave a private vault via a link or an absolute path", async (t) => {
+  const { readScopeDeliveryFile } = await import("../agent/tools/send_file.ts");
+  const dir = mkdtempSync("/tmp/iva-file-delivery-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const vault = join(dir, "vault");
+  mkdirSync(vault);
+  writeFileSync(join(dir, "outside"), "private");
+  writeFileSync(join(vault, "report.txt"), "public");
+  symlinkSync(dir, join(vault, "link"));
+  linkSync(join(dir, "outside"), join(vault, "alias"));
+  for (const path of [
+    join(dir, "outside"),
+    "../outside",
+    "link/outside",
+    "alias",
+    ".env",
+  ]) {
+    const out = readScopeDeliveryFile(path, vault, 100);
+    assert.ok("ok" in out && !out.ok);
+  }
+  const result = readScopeDeliveryFile("report.txt", vault, 100);
+  assert.ok("data" in result && result.data.toString() === "public");
+});

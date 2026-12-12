@@ -22,6 +22,8 @@ import { join } from "node:path";
 import { Client } from "eve/client";
 import { dataDir } from "./data-dir.ts";
 import { nextCronRunMs } from "./reminder-time.ts";
+import { reminderDeliveryAllowed } from "./reminder-authority.ts";
+
 import {
   ABANDONED_RETRY_LIMIT,
   ReminderStoreError,
@@ -196,7 +198,16 @@ async function fireOnce(
   runJob: typeof runScheduledJob,
 ): Promise<RunScheduledJobResult> {
   try {
-    return await runJob(options);
+    // The child also loads .env. Do not let it select a fallback recipient
+    // that wasn't in the dispatcher's environment when admission ran.
+    return await runJob({
+      ...options,
+      env: {
+        ...process.env,
+        TELEGRAM_DIGEST_CHAT_ID: process.env.TELEGRAM_DIGEST_CHAT_ID ?? "",
+        TELEGRAM_ALLOWED_USER_IDS: process.env.TELEGRAM_ALLOWED_USER_IDS ?? "",
+      },
+    });
   } catch (error) {
     return { skipped: false, ok: false, code: null, signal: null, error };
   }
@@ -277,6 +288,8 @@ async function fireRow(
   }
 }
 
+// The stored chat is the only recipient binding on legacy rows. Never treat
+// an unrecognized explicit destination as an owner/CLI job.
 async function fireAndFill(
   row: Reminder,
   file: string,
@@ -284,6 +297,18 @@ async function fireAndFill(
   { root, nodeBin, runJob, log }: TickWiring,
   entry: ActiveChild,
 ): Promise<"spawned" | "filled" | null> {
+  if (!reminderDeliveryAllowed(row, command)) {
+    const recorded = await recordOutcome(
+      row,
+      {
+        delivered: false,
+        error: "delivery blocked by recipient policy",
+      },
+      log,
+      file,
+    );
+    return recorded ? "filled" : null;
+  }
   const result = await fireOnce(
     {
       name: `reminder-${row.id}`,
@@ -351,6 +376,9 @@ async function retryAbandoned(
   command: boolean,
   { root, nodeBin, runJob, log, memory: { firing } }: TickWiring,
 ): Promise<null> {
+  // An alert is a separate proactive message, not the guest's literal text.
+  // Preserve the unknown original outcome; suppress only the alert child.
+  if (!reminderDeliveryAllowed(row, command, true)) return null;
   const key = childKey(file, row);
   firing.add(key);
   try {
@@ -473,7 +501,12 @@ async function reconcileOpenRows(
         fireOnce(
           {
             name: `reminder-${row.id}-running`,
-            argv: ["scripts/reminders/fire.ts", row.id, "running", String(minutes)],
+            argv: [
+              "scripts/reminders/fire.ts",
+              row.id,
+              "running",
+              String(minutes),
+            ],
             root,
             nodeBin,
             timeoutMs: 60_000,

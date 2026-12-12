@@ -22,6 +22,7 @@ const ownerTools = new Set([
   "query_second_brain",
   "read_second_brain_radar",
   "deep_research",
+  "build_owner_digest",
   "generate_image",
   "edit_image",
   "send_gif",

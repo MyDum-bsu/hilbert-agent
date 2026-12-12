@@ -1,3 +1,4 @@
+import { escHtml } from "../../agent/lib/telegram-format.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redactNotice } from "../../agent/lib/outbox.ts";
 import { citationUrl } from "./search.ts";
@@ -14,11 +15,7 @@ export type TelegramCall = (
 ) => Promise<unknown>;
 
 function escapeHtml(text: string) {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+  return escHtml(text).replaceAll('"', "&quot;");
 }
 
 export function plainText(text: string) {

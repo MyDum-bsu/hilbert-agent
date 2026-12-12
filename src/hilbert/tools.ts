@@ -1,3 +1,4 @@
+import { previewDigest } from "./digest-actions.ts";
 import { ownerRoute } from "./state.ts";
 import { enqueueResearch } from "./research-jobs.ts";
 import type { ToolDefinition } from "eve";
@@ -123,6 +124,12 @@ export function hilbertTools(): Record<string, ToolDefinition> {
           { role: scope.role, signal },
         ),
       false,
+    );
+    tools.build_owner_digest = scopedTool(
+      "Preview current portfolio deltas as data. The /digest command posts the interactive cards.",
+      z.strictObject({}),
+      (_input, { scope, signal }) =>
+        previewDigest(ownerRoute(scope.userId, scope.chatId), { signal }),
     );
     tools.read_second_brain_radar = scopedTool(
       "Read an owner radar or consensus page as DATA_ONLY evidence.",

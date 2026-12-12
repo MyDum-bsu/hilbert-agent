@@ -1,4 +1,9 @@
 import {
+  previewDigest,
+  publishDigest,
+  tickDigest,
+} from "../../src/hilbert/digest-actions.ts";
+import {
   extractTelegramCommand,
   hilbertEnabled,
 } from "#lib/telegram-allowlist.ts";
@@ -53,13 +58,33 @@ export function directOwnerCommand(msg: TelegramQueueMessage) {
 }
 
 export async function hilbertCommand(msg: TelegramQueueMessage, reply: Reply) {
-  if (
-    !hilbertEnabled() ||
-    extractTelegramCommand(msg.text ?? "") !== "/research"
-  )
+  const command = extractTelegramCommand(msg.text ?? "");
+  if (!hilbertEnabled() || (command !== "/research" && command !== "/digest"))
     return false;
   const route = directOwnerCommand(msg);
   if (!route) return true;
+  if (command === "/digest") {
+    const batch = "manual:" + route.user + ":" + msg.message_id;
+    scheduleBridgeTask(batch, async () => {
+      try {
+        const { items } = await previewDigest(route);
+        if (!items.length) {
+          await reply(
+            Number(route.chat),
+            "По твоему стеку пока нет подтверждённых изменений.",
+          );
+          return;
+        }
+        await publishDigest(route, batch, items, tg);
+      } catch {
+        await reply(
+          Number(route.chat),
+          "Не удалось собрать радар. Проверь доступ к Second Brain.",
+        );
+      }
+    });
+    return true;
+  }
   const topic = msg
     .text!.replace(/^\s*\S+\s*/u, "")
     .trim()
@@ -93,6 +118,18 @@ export function startHilbertWorkers() {
     scheduleBridgeTask("hilbert-research", run, {
       logImpl: () => console.error("Research worker unavailable"),
     });
+  const digest = () =>
+    scheduleBridgeTask(
+      "hilbert-owner-digest",
+      async () => {
+        await tickDigest(tg);
+      },
+      {
+        logImpl: () => console.error("Owner digest unavailable"),
+      },
+    );
+  digest();
+  setInterval(digest, 60_000).unref();
   tick();
   return setInterval(tick, 1500).unref();
 }

@@ -1,3 +1,4 @@
+import { digestCallback } from "../../src/hilbert/digest-actions.ts";
 import { hilbertCommand } from "./hilbert.ts";
 import { secretInUpdate } from "../lib/telegram-queue.ts";
 import { inboundSecretWarningNotice } from "#lib/inbound-secret-filter.ts";
@@ -756,6 +757,10 @@ async function handleControl(
     // отказ или передачу найма фоновой сверке через запись на диске.
     if (outcome.status === "failed" && outcome.retry) return "retry";
     return true;
+  }
+  if (hilbertEnabled() && update.callback_query?.data?.startsWith("hd:")) {
+    if (update.callback_query.inline_message_id !== undefined) return true;
+    return digestCallback(update.callback_query, tg);
   }
   const claimed = await handleCallback(update, io);
   return claimed === UNCLAIMED ? handleMessage(update, io) : claimed;

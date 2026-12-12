@@ -148,6 +148,17 @@ function toolHint(action: Action, cleanArgs: string): string {
     /* redacted JSON can be incomplete */
   }
   const name = action.toolName ?? action.kind ?? "tool";
+  const hilbertLabels: Record<string, string> = {
+    unified_search: "Проверяю источники…",
+    query_second_brain: "Ищу в Second Brain…",
+    read_second_brain_radar: "Читаю радар…",
+    build_owner_digest: "Сверяю изменения…",
+    deep_research: "Ставлю исследование в очередь…",
+    generate_image: "Рисую…",
+    edit_image: "Правлю изображение…",
+    send_gif: "Подбираю реакцию…",
+  };
+  if (Object.hasOwn(hilbertLabels, name)) return hilbertLabels[name];
   const command =
     name === "bash" && typeof args?.command === "string" ? args.command : "";
   // Recognize literal prefixes only; unknown syntax keeps just the tool name.

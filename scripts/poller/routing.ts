@@ -1,3 +1,4 @@
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import {
   isReplyToBot,
   materializeQueueItem,
@@ -36,6 +37,11 @@ import {
   groupCoordKeyOf,
   resolveTelegramBot,
 } from "../../packages/telegram-bots/index.ts";
+import {
+  allowedTelegramUsers,
+  isOwnerFactoryGroupCandidate,
+} from "#lib/telegram-allowlist.ts";
+import { ownerFactoryGroupAddressed } from "./access-control.ts";
 import { tr } from "#lib/i18n.ts";
 import { traceBridgeQueued } from "#lib/trace.ts";
 import {
@@ -43,15 +49,18 @@ import {
   telegramTurnPolicy,
 } from "#lib/telegram-acceptance-wire.ts";
 import {
-  ACCEPTANCE_ROUTE,
   ALLOWED,
   BOT_USERNAME,
+  ACCEPTANCE_ROUTE,
   DATA_DIR,
   DIRECT_ACCEPTANCE_TIMEOUT_MS,
+  currentGuests,
+  currentGroups,
   SETTLE_MS,
   log,
 } from "./config.ts";
 import { chatKey } from "./offset.ts";
+import { groupMentionUsername } from "./transport.ts";
 import { pacedDeliver, type DeliverOptions } from "./deliver.ts";
 import {
   acknowledgeTelegramQueueItems,
@@ -124,6 +133,35 @@ const errorMessage = (error: unknown) => (error as ErrorLike).message;
 const errorCode = (error: unknown) =>
   (error as ErrorLike | null | undefined)?.code;
 const pacedDelivery: DeliverImpl = pacedDeliver;
+
+// The busy-chat gate is ingress ownership only; eve repeats the member-count
+// verification before it grants the owner factory-group scope.
+function shouldQueueTelegramUpdate(
+  update: TelegramQueueUpdate,
+  options: {
+    allowedUserIds: ReadonlySet<string>;
+    allowedGuestIds?: ReadonlySet<string>;
+    allowedGroupIds?: ReadonlySet<string>;
+    botUsername: unknown;
+  },
+): boolean {
+  if (shouldQueueBusyUpdate(update, options)) return true;
+  if (!hilbertEnabled()) return false;
+  const message = update.message;
+  return (
+    message !== undefined &&
+    ownerFactoryGroupAddressed(message, options.botUsername) &&
+    isOwnerFactoryGroupCandidate({
+      chatType: message.chat?.type,
+      chatId: message.chat?.id,
+      userId: message.from?.id,
+      isBot: message.from?.is_bot,
+      env: process.env,
+      allowedUsers: options.allowedUserIds,
+    })
+  );
+}
+
 // Приёмка падает часто при живой поломке — ждать неделю бессмысленно.
 const TELEGRAM_ACCEPTANCE_ALERT_REPEAT_MS = 10 * 60 * 1000;
 
@@ -286,7 +324,7 @@ export async function routeMessageUpdate(
     inFlight = queueInFlight,
     queueCountImpl = queueCount,
     replyToBotImpl = isReplyToBot,
-    shouldQueueImpl = shouldQueueBusyUpdate,
+    shouldQueueImpl = shouldQueueTelegramUpdate,
     enqueueImpl = (
       key: string,
       candidate: TelegramQueueUpdate,
@@ -307,8 +345,9 @@ export async function routeMessageUpdate(
     alertDataDir = DATA_DIR,
     now = Date.now,
     trImpl = tr,
-    allowedUserIds = ALLOWED,
-    botUsername = BOT_USERNAME,
+    allowedUserIds = hilbertEnabled() ? allowedTelegramUsers() : ALLOWED,
+    allowedGroupIds,
+    botUsername = hilbertEnabled() ? undefined : BOT_USERNAME,
     colleaguesEnabledImpl = () =>
       isColleaguesEnabled(join(DATA_DIR, "settings.json")),
     peerBotIdsImpl = () => configuredTelegramBotIds(),
@@ -326,6 +365,8 @@ export async function routeMessageUpdate(
       update: TelegramQueueUpdate,
       options: {
         allowedUserIds: ReadonlySet<string>;
+        allowedGuestIds?: ReadonlySet<string>;
+        allowedGroupIds?: ReadonlySet<string>;
         botUsername: unknown;
         colleaguesEnabled?: boolean;
         peerBotIds?: ReadonlySet<string>;
@@ -364,6 +405,7 @@ export async function routeMessageUpdate(
     now?: () => number;
     trImpl?: (en: string, ru: string) => string;
     allowedUserIds?: ReadonlySet<string>;
+    allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
     colleaguesEnabledImpl?: () => boolean;
     peerBotIdsImpl?: () => ReadonlySet<string>;
@@ -396,15 +438,27 @@ export async function routeMessageUpdate(
     if (mustQueue) {
       const receiverBotId =
         botIdFromUpdate(update) ?? resolveTelegramBot(null)?.botId ?? null;
-      const shouldQueueOptions = colleaguesEnabled
+      const groups =
+        allowedGroupIds ??
+        (hilbertEnabled() ? currentGroups() : new Set<string>());
+      const shouldQueueOptions = hilbertEnabled()
         ? {
             allowedUserIds,
-            botUsername,
-            colleaguesEnabled: true,
-            peerBotIds: peerBotIdsImpl(),
-            receiverBotId,
+            allowedGuestIds: currentGuests(),
+            allowedGroupIds: groups,
+            botUsername:
+              botUsername ??
+              (await groupMentionUsername(update.message, groups)),
           }
-        : { allowedUserIds, botUsername };
+        : colleaguesEnabled
+          ? {
+              allowedUserIds,
+              botUsername,
+              colleaguesEnabled: true,
+              peerBotIds: peerBotIdsImpl(),
+              receiverBotId,
+            }
+          : { allowedUserIds, botUsername };
       if (!shouldQueueImpl(update, shouldQueueOptions)) {
         return "dropped";
       }
@@ -512,7 +566,7 @@ export async function drainReadyQueueHeads({
       timeoutMs,
     }),
   acknowledgeImpl = acknowledgeTelegramQueueItems,
-  legacyAllowedUserIds = ALLOWED,
+  legacyAllowedUserIds = hilbertEnabled() ? allowedTelegramUsers() : ALLOWED,
   now = Date.now,
   settleUntil = queueSettleUntil,
   inFlight = queueInFlight,

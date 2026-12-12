@@ -22,7 +22,13 @@ function parseIdSet(raw: string | undefined): ReadonlySet<string> {
 export function allowedTelegramUsers(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): ReadonlySet<string> {
-  return parseIdSet(env.TELEGRAM_ALLOWED_USER_IDS);
+  const ids = parseIdSet(env.TELEGRAM_ALLOWED_USER_IDS);
+  const pin = env.OWNER_USER_ID?.trim();
+  return hilbertEnabled(env) && pin
+    ? new Set(
+        /^[1-9]\d*$/u.test(pin) && (!ids.size || ids.has(pin)) ? [pin] : [],
+      )
+    : ids;
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -142,7 +148,7 @@ export async function isAuthorizedOwnerFactoryGroup(options: {
   const cached = ownerFactoryMemberCounts.get(chatId);
   const started = now();
   if (cached) {
-    if (started < cached.expiresAt) return true;
+    if (ttlMs > 0 && started < cached.expiresAt) return true;
     ownerFactoryMemberCounts.delete(chatId);
   }
   let count: unknown;

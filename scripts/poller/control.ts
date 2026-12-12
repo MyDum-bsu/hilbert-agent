@@ -1,3 +1,6 @@
+import { secretInUpdate } from "../lib/telegram-queue.ts";
+import { inboundSecretWarningNotice } from "#lib/inbound-secret-filter.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { TELEGRAM_COMPACT_ROUTE } from "#lib/telegram-compact-route.ts";
 import { localChannelUrl } from "#lib/telegram-cancel-route.ts";
 import { botCommands, helpText, startText, tr } from "#lib/i18n.ts";
@@ -54,6 +57,7 @@ import {
   ENV_PATH,
   ROOT,
   SECRET,
+  currentGuests,
   log,
 } from "./config.ts";
 import { downloadTelegramFile, edit, reply, sc, tg } from "./transport.ts";
@@ -68,6 +72,7 @@ import {
   resetIntentRetryPending,
   type ResetIntentPhase,
 } from "../lib/telegram-reset-intent.ts";
+import { accessIngress, handleOwnerAccessCommand } from "./access-control.ts";
 import { deliverDirectUpdate } from "./routing.ts";
 import { parseUpdateCallbackData } from "./update-callback.ts";
 import {
@@ -102,6 +107,15 @@ import {
   handleManagedBotUpdate,
   type ManagedBotOutcome,
 } from "./managed-bot.ts";
+import {
+  cronsRoleFor,
+  defaultBrainSearch,
+  defaultRadarDigestItems,
+  handleCronsCommand,
+} from "./cron-runner.ts";
+import { resolveScopeVaultDir } from "#lib/access-registry.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { extractTelegramCommand } from "#lib/telegram-allowlist.ts";
 
 type ControlCallbackQuery = TelegramCallbackQuery & { data: string };
 type PendingFlow = {
@@ -713,13 +727,16 @@ async function handleControl(
   update: TelegramUpdate,
   deps: ControlDeps = {},
 ): Promise<ControlResult> {
+  const policy = hilbertEnabled() ? await accessIngress(update) : "control";
+  if (policy !== "control") return policy === "consumed";
+
   const io = controlIo(deps);
   if (update.stopped_message_generation) {
     await handleTelegramDraftStop(update.stopped_message_generation, {
-      allowedImpl: () => ALLOWED,
       urlImpl: () => CANCEL_ROUTE,
       secret: SECRET,
       cancelImpl: io.cancelImpl,
+      allowedImpl: () => ALLOWED,
       logImpl: log,
     });
     return true;
@@ -1143,9 +1160,76 @@ async function handleMessage(
   if (!msg) return false;
   const text = messageText(msg);
   const captured = await capturePendingInput(msg, text);
-  return captured === UNCLAIMED
-    ? handleCommand(update, msg, text, io)
-    : captured;
+  if (captured !== UNCLAIMED) return captured;
+  if (hilbertEnabled() && secretInUpdate(update)) {
+    const chatId = chatIdOf(msg);
+    if (chatId !== undefined && msg.chat?.type === "private")
+      await io.replyImpl(chatId, inboundSecretWarningNotice());
+    return true;
+  }
+  if (
+    hilbertEnabled() &&
+    (await handleOwnerAccessCommand(update.update_id, senderId(msg.from), text))
+  )
+    return true;
+  if (hilbertEnabled() && extractTelegramCommand(text) === "/crons") {
+    const handled = await handleCronsInControl(msg, text, io);
+    if (handled) return true;
+  }
+  return handleCommand(update, msg, text, io);
+}
+
+// /crons — opt-in custom information crons (HILBERT-07). Role is recomputed here from
+// authenticated update attributes, never from message content: owner runs full
+// management, approved guests manage their own capped subscriptions in their own DM,
+// groups get the explicit hard denial. A stranger (neither owner nor approved guest)
+// falls through to normal ingress handling untouched.
+async function handleCronsInControl(
+  msg: TelegramMessage,
+  text: string,
+  io: ControlIo,
+): Promise<boolean> {
+  const userId = senderId(msg.from);
+  const chatId = chatIdOf(msg);
+  if (!/^[1-9]\d*$/u.test(userId) || chatId === undefined) return false;
+  const role = cronsRoleFor({
+    chatType: msg.chat?.type,
+    userId,
+    chatId: String(chatId),
+    ownerIds: ALLOWED,
+    guestIds: currentGuests(),
+  });
+  if (role === null) return false;
+  const ownerVault = resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR);
+  const scopeVaultDir =
+    role === "owner"
+      ? ownerVault
+      : role === "guest_dm"
+        ? resolveScopeVaultDir(ownerVault, `dm-${userId}`)
+        : null;
+  await handleCronsCommand({
+    role,
+    scopeVaultDir,
+    chatId: String(chatId),
+    timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
+    text,
+    reply: async (replyText) => {
+      await io.replyImpl(chatId, replyText);
+    },
+    execDeps: {
+      deliver: async (target, replyText) => {
+        const sent = await io
+          .replyImpl(Number(target), replyText)
+          .catch(() => null);
+        return sent !== null;
+      },
+      brainSearch: (query, limit, brainRole) =>
+        defaultBrainSearch(query, limit, process.env, brainRole),
+      radarDigestItems: (query) =>
+        Promise.resolve(defaultRadarDigestItems(query)),
+    },
+  });
+  return true;
 }
 
 function messageText(msg: TelegramMessage): string {
@@ -1655,9 +1739,10 @@ const SERVICE_RESTART_TIMEOUT_MS = 120_000;
 
 async function restartService(): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const serviceName = process.env.IVA_SERVICE_NAME?.trim() || "iva.service";
   try {
     return await Promise.race([
-      sc("restart", "iva.service"),
+      sc("restart", serviceName),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), SERVICE_RESTART_TIMEOUT_MS);
       }),

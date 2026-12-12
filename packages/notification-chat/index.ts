@@ -7,6 +7,8 @@
 export function notificationChat(
   env: Record<string, string | undefined> = process.env,
 ): string {
+  if (env.HILBERT_ENABLED === "1" || env.IVA_LANDLOCK_SANDBOX === "1")
+    return ownerChat(env);
   const digest = String(env.TELEGRAM_DIGEST_CHAT_ID ?? "").trim();
   return digest || ownerChat(env);
 }
@@ -14,6 +16,16 @@ export function notificationChat(
 export function ownerChat(
   env: Record<string, string | undefined> = process.env,
 ): string {
+  if (env.HILBERT_ENABLED === "1" || env.IVA_LANDLOCK_SANDBOX === "1") {
+    const ids = (env.TELEGRAM_ALLOWED_USER_IDS ?? "")
+      .split(/[,\s]+/u)
+      .filter(Boolean);
+    const pin = env.OWNER_USER_ID?.trim();
+    const id = pin || ids[0] || "";
+    return /^[1-9]\d*$/u.test(id) && (!ids.length || ids.includes(id))
+      ? id
+      : "";
+  }
   return (
     String(env.TELEGRAM_ALLOWED_USER_IDS ?? "")
       .split(/[,\s]+/)

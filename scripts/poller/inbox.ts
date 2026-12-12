@@ -1,5 +1,8 @@
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { resolveScopeVaultDir } from "#lib/access-registry.ts";
 import {
   acknowledgeQueueItems,
   enqueueQueueFile,
@@ -8,6 +11,8 @@ import {
   quarantineQueueRecords,
   queueCount,
   queueKeys,
+  replayableCallback,
+  secretInUpdate,
   shouldQueueBusyUpdate,
   type DamagedQueueRecord,
   type TelegramQueueItem,
@@ -19,9 +24,28 @@ import {
   collectorTakeExpired,
   createCollector,
 } from "../lib/telegram-collect.ts";
+import {
+  allowedTelegramUsers,
+  isOwnerFactoryGroupCandidate,
+  isOwnerOnlyTelegramCommand,
+  isTelegramAccessAllowed,
+  ownerFactoryGroupId,
+} from "#lib/telegram-allowlist.ts";
+import {
+  isGroupPassiveLogEnabled,
+  logPassiveGroupMessage,
+} from "#lib/telegram-group-passive.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
 import { isColleaguesEnabled } from "#lib/colleagues.ts";
-import { ALLOWED, BOT_USERNAME, DATA_DIR, log } from "./config.ts";
+import {
+  ALLOWED,
+  BOT_USERNAME,
+  DATA_DIR,
+  ROOT,
+  currentGroups,
+  currentGuests,
+  log,
+} from "./config.ts";
 import {
   botIdFromUpdate,
   configuredTelegramBotIds,
@@ -29,9 +53,11 @@ import {
   tagUpdateWithBot,
   type TelegramBotConfig,
 } from "../../packages/telegram-bots/index.ts";
+import { groupMentionUsername } from "./transport.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
+import { ownerFactoryGroupAddressed } from "./access-control.ts";
 
 export const TELEGRAM_INBOX_FILE = join(DATA_DIR, "telegram-inbox.json");
 
@@ -191,6 +217,114 @@ function admissionPolicy(
   return { action: "own", key };
 }
 
+function scopedAdmission(
+  update: TelegramQueueUpdate,
+  allowedUserIds: ReadonlySet<string>,
+  allowedGroupIds: ReadonlySet<string>,
+  allowedGuestIds: ReadonlySet<string>,
+  botUsername: unknown,
+  logImpl: (...parts: unknown[]) => void,
+): { action: "own"; key: string } | { action: "terminal-drop" | "unownable" } {
+  const hasMessage = update.message !== undefined;
+  const hasCallback = update.callback_query !== undefined;
+  if (hasMessage === hasCallback) return { action: "unownable" };
+  if (
+    hasCallback &&
+    (typeof update.callback_query?.id !== "string" ||
+      update.callback_query.id.length === 0)
+  ) {
+    return { action: "unownable" };
+  }
+
+  if (hasCallback) {
+    // Callbacks (HITL, menus, auth) remain strictly owner-only.
+    const senderDecision = senderPolicy(
+      update.callback_query?.from,
+      allowedUserIds,
+    );
+    if (senderDecision !== "allowed") return { action: senderDecision };
+    const key = inboxKeyFor(update);
+    if (key === null) return { action: "unownable" };
+    return replayableCallback(update.callback_query!, allowedUserIds)
+      ? { action: "own", key }
+      : { action: "terminal-drop" };
+  }
+
+  const message = update.message;
+  const sender = message?.from;
+  if (sender?.id === undefined) return { action: "unownable" };
+
+  const factoryCandidate =
+    isOwnerFactoryGroupCandidate({
+      chatType: message?.chat?.type,
+      chatId: message?.chat?.id,
+      userId: sender.id,
+      isBot: sender.is_bot,
+      allowedUsers: allowedUserIds,
+    }) && String(message?.chat?.id) === ownerFactoryGroupId();
+  if (factoryCandidate && ownerFactoryGroupAddressed(message!, botUsername)) {
+    // Ingress has already checked the live member count for this update. Durable
+    // ownership is not authority: the inbound pipeline verifies the same gate again
+    // before stamping owner context, so a queued candidate still fails closed there.
+    const key = inboxKeyFor(update);
+    return key === null ? { action: "unownable" } : { action: "own", key };
+  }
+
+  const access = isTelegramAccessAllowed({
+    userId: sender.id,
+    isBot: sender.is_bot,
+    chatType: message?.chat?.type,
+    chatId: message?.chat?.id,
+    allowedUsers: allowedUserIds,
+    allowedGuests: allowedGuestIds,
+    allowedGroups: allowedGroupIds,
+  });
+  if (!access.allowed) return { action: "terminal-drop" };
+
+  const key = inboxKeyFor(update);
+  if (key === null) return { action: "unownable" };
+
+  const rawText = (message?.text || message?.caption || "").trim();
+  if (
+    (!access.isOwner || message?.chat?.type !== "private") &&
+    isOwnerOnlyTelegramCommand(rawText, message?.chat?.type)
+  ) {
+    return { action: "terminal-drop" };
+  }
+
+  if (
+    !shouldQueueBusyUpdate(update, {
+      allowedUserIds,
+      allowedGroupIds,
+      allowedGuestIds,
+      botUsername,
+    })
+  ) {
+    if (access.isAllowedGroup && rawText && isGroupPassiveLogEnabled()) {
+      try {
+        logPassiveGroupMessage({
+          chatType: message?.chat?.type,
+          chatId: message?.chat?.id,
+          from: sender,
+          text: rawText,
+          allowedGroups: allowedGroupIds,
+          vaultDir: resolveScopeVaultDir(
+            resolveVaultDir(ROOT),
+            `group-${message?.chat?.id}`,
+          ),
+        });
+      } catch (error) {
+        logImpl(
+          `passive group log failed for update ${update.update_id}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    return { action: "terminal-drop" };
+  }
+  return { action: "own", key };
+}
+
 function isReadyInboxItem(
   key: string,
   item: TelegramQueueItem,
@@ -252,8 +386,10 @@ const admitFenceFields = (candidate: TelegramQueueUpdate) => {
 export async function admitTelegramUpdate(
   update: TelegramQueueUpdate,
   {
-    allowedUserIds = ALLOWED,
-    botUsername = BOT_USERNAME,
+    allowedUserIds = hilbertEnabled() ? allowedTelegramUsers() : ALLOWED,
+    allowedGroupIds,
+    allowedGuestIds,
+    botUsername = hilbertEnabled() ? undefined : BOT_USERNAME,
     bot,
     trustedLocal = false,
     colleaguesEnabledImpl = () =>
@@ -267,6 +403,8 @@ export async function admitTelegramUpdate(
     logImpl = log,
   }: {
     allowedUserIds?: ReadonlySet<string>;
+    allowedGuestIds?: ReadonlySet<string>;
+    allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
     /** Бот, получивший апдейт; для коллеги вешает метку iva_bot_id и задаёт его username. */
     bot?: Pick<TelegramBotConfig, "botId" | "username" | "isPrimary">;
@@ -287,7 +425,10 @@ export async function admitTelegramUpdate(
   const colleaguesEnabled = colleaguesEnabledImpl();
   const isColleagueUpdate =
     (bot !== undefined && !bot.isPrimary) || botIdFromUpdate(tagged) !== null;
-  if (!trustedLocal && isColleagueUpdate && !colleaguesEnabled) {
+  if (
+    isColleagueUpdate &&
+    (hilbertEnabled() || (!trustedLocal && !colleaguesEnabled))
+  ) {
     traceBridgeAdmission(tagged, "terminal-drop");
     return "terminal-drop";
   }
@@ -299,15 +440,28 @@ export async function admitTelegramUpdate(
     null;
   const peerBotIds = colleaguesEnabled ? peerBotIdsImpl() : undefined;
   const trustedKey = trustedLocal ? inboxKeyFor(tagged) : null;
-  const decision = trustedLocal
-    ? trustedKey === null
-      ? { action: "unownable" as const }
-      : { action: "own" as const, key: trustedKey }
-    : admissionPolicy(tagged, allowedUserIds, effectiveBotUsername, {
-        colleaguesEnabled,
-        peerBotIds,
-        receiverBotId,
-      });
+  if (hilbertEnabled() && secretInUpdate(tagged)) return "terminal-drop";
+  const groups =
+    allowedGroupIds ?? (hilbertEnabled() ? currentGroups() : new Set<string>());
+  const decision = hilbertEnabled()
+    ? scopedAdmission(
+        tagged,
+        allowedUserIds,
+        groups,
+        allowedGuestIds ?? currentGuests(),
+        effectiveBotUsername ??
+          (await groupMentionUsername(tagged.message, groups)),
+        logImpl,
+      )
+    : trustedLocal
+      ? trustedKey === null
+        ? { action: "unownable" as const }
+        : { action: "own" as const, key: trustedKey }
+      : admissionPolicy(tagged, allowedUserIds, effectiveBotUsername, {
+          colleaguesEnabled,
+          peerBotIds,
+          receiverBotId,
+        });
   // Trace: мост принял апдейт или отбросил его своей политикой — первое звено цепочки
   // хода, и пишется оно из ПРОЦЕССА МОСТА в тот же дневной файл (ADR-0010).
   if (decision.action !== "own") {

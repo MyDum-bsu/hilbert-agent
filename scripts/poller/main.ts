@@ -1,3 +1,4 @@
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { reconcileDeferred } from "../lib/deferred-command.ts";
 import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
 import { launchIvaCommand } from "./update-flow.ts";
@@ -25,6 +26,7 @@ import {
   BOTS,
   DATA_DIR,
   ENV_PATH,
+  ROOT,
   ROUTE,
   SECRET,
   TOKEN,
@@ -62,6 +64,13 @@ import * as queue from "./queue.ts";
 import * as routing from "./routing.ts";
 import * as updateFlow from "./update-flow.ts";
 import * as control from "./control.ts";
+import {
+  defaultBrainSearch,
+  defaultRadarDigestItems,
+  runDueCronsOnce,
+  shouldRunCronTick,
+} from "./cron-runner.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
 import * as wizards from "./wizards.ts";
 
 /** Colleagues whose hire wrote both token and role/model settings may be polled at startup. */
@@ -105,7 +114,7 @@ const {
 const { drainReadyQueueHeads, routeMessageUpdate } = routing;
 const { launchSelfUpdate, reconcileUpdateJobs, removeStaleUpdateJobs } =
   updateFlow;
-const { handleControl, registerBotCommands } = control;
+const { registerBotCommands, handleControl } = control;
 
 export { readCappedStream } from "./transport.ts";
 export const loadQueue = queue.loadQueue;
@@ -228,6 +237,7 @@ export async function processTelegramUpdate(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<{ offset: number; ingressBlocked: boolean }> {
+  if (update.update_id < offset) return { offset, ingressBlocked: false };
   const controlResult = await handleControlSafely(update, {
     handleControlImpl,
     logImpl,
@@ -368,7 +378,7 @@ const COLLEAGUE_ALLOWED_UPDATES = [
 
 const PRIMARY_ALLOWED_UPDATES = [
   ...COLLEAGUE_ALLOWED_UPDATES,
-  "managed_bot",
+  ...(hilbertEnabled() ? ["my_chat_member"] : ["managed_bot"]),
 ] as const;
 
 export type BotPollLoopOptions = {
@@ -860,6 +870,30 @@ export async function main({
       await reapStaleRuns();
     } catch (error) {
       log("stale run reaper failed:", errorMessage(error));
+    }
+    // Custom information crons (HILBERT-07): quiet by default — with zero crons
+    // anywhere this pass is two small reads per scope per minute. The bridge task
+    // slot serializes overlapping ticks; the minute throttle keeps long-poll
+    // cycles from re-entering execution.
+    if (hilbertEnabled() && shouldRunCronTick()) {
+      scheduleBridgeTask("custom-crons", async () => {
+        const summary = await runDueCronsOnce({
+          dataDir: DATA_DIR,
+          ownerVaultDir: resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR),
+          ownerChatId: notificationChat(),
+          timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
+          deliver: async (chatId, text) => Boolean(await reply(chatId, text)),
+          brainSearch: (query, limit, brainRole) =>
+            defaultBrainSearch(query, limit, process.env, brainRole),
+          radarDigestItems: (query) =>
+            Promise.resolve(defaultRadarDigestItems(query)),
+          logImpl: log,
+        });
+        if (summary.errors > 0)
+          log(
+            `custom crons pass: ${summary.delivered} delivered, ${summary.errors} error(s)`,
+          );
+      });
     }
     scheduleBridgeTask("deferred-command", async () => {
       await reconcileDeferred(DATA_DIR, {

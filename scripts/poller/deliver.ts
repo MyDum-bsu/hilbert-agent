@@ -1,3 +1,5 @@
+import { authorizedFactoryMessage } from "./access-control.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { logHint } from "../lib/systemd-control.ts";
 import {
   addTelegramQueueReceipt,
@@ -9,6 +11,8 @@ import { tr } from "#lib/i18n.ts";
 import {
   ROUTE,
   ACCEPTANCE_ROUTE,
+  currentGuests,
+  currentGroups,
   SECRET,
   ALLOWED,
   SETTLE_MS,
@@ -16,9 +20,14 @@ import {
   log,
 } from "./config.ts";
 import { traceBridgeDelivery } from "#lib/trace.ts";
-import { tg } from "./transport.ts";
+import { groupMentionUsername, tg } from "./transport.ts";
 import { chatKey } from "./offset.ts";
-import type { TelegramQueueUpdate } from "../lib/telegram-queue.ts";
+import {
+  replayableCallback,
+  secretInUpdate,
+  shouldQueueBusyUpdate,
+  type TelegramQueueUpdate,
+} from "../lib/telegram-queue.ts";
 import {
   botIdFromUpdate,
   TELEGRAM_BOT_ID_HEADER,
@@ -93,9 +102,42 @@ async function deliver(
     }
   };
   for (let attempt = 1; ; attempt++) {
+    // A queue entry (or a retry) is not a grant. Check again at the last
+    // boundary before sending to Eve, and release revoked work silently.
+    if (hilbertEnabled()) {
+      const authorized = update.callback_query
+        ? !update.message &&
+          !update.callback_query.data?.startsWith("hf:") &&
+          !update.callback_query.data?.startsWith("fa:") &&
+          replayableCallback(update.callback_query)
+        : shouldQueueBusyUpdate(update, {
+            botUsername: await groupMentionUsername(
+              update.message,
+              currentGroups(),
+            ),
+            allowedGuestIds: currentGuests(),
+            allowedGroupIds: currentGroups(),
+          });
+      if (
+        botId ||
+        secretInUpdate(update) ||
+        update.managed_bot ||
+        update.my_chat_member ||
+        update.stopped_message_generation ||
+        (!authorized &&
+          (update.callback_query ||
+            !(await authorizedFactoryMessage(update.message))))
+      ) {
+        log(
+          `dropping update ${update.update_id} before delivery: current ingress policy`,
+        );
+        return "handled" as const;
+      }
+    }
     let wait = Math.min(15000, 1000 * attempt);
     try {
       const res = await fetch(route, {
+        redirect: "error",
         method: "POST",
         headers: {
           "Content-Type": "application/json",

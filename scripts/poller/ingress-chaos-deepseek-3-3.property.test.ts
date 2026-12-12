@@ -138,7 +138,11 @@ await test("служебный тип апдейта не клинит offset (�
     },
     my_chat_member: {
       update_id: 204,
-      my_chat_member: { chat: { id: 1 } },
+      my_chat_member: {
+        chat: { id: 1 },
+        from: { id: 1 },
+        new_chat_member: { status: "member", user: { id: 2, is_bot: true } },
+      },
     },
     message_reaction: {
       update_id: 205,

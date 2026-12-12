@@ -431,7 +431,7 @@ function buildAuth(
     attributes.iva_scope_epoch = scopeEpoch(scope.id);
     if (factoryGroup) attributes.iva_owner_factory_group = "true";
     const text = directText(msg, TELEGRAM_BUTTON_TAP_FIELD);
-    const turn = classifyTurn(text);
+    const turn = classifyTurn(text, !!images?.length);
     attributes.iva_gear = turn.gear;
     if (scope.role === "owner") {
       if (turn.research) attributes.iva_research_requested = "true";

@@ -1,3 +1,4 @@
+import { createImage, imageInput } from "./images.ts";
 import { previewDigest } from "./digest-actions.ts";
 import { ownerRoute } from "./state.ts";
 import { enqueueResearch } from "./research-jobs.ts";
@@ -80,6 +81,16 @@ const brain = z.strictObject({
 
 export function hilbertTools(): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {
+    generate_image: scopedTool(
+      "Generate and post one Nano Banana 3 image from a direct request. Use only the requested public visual details. Quote literal text. Never include private context.",
+      imageInput,
+      (input, call) => createImage(false, input, call),
+    ),
+    edit_image: scopedTool(
+      "Post one focused edit of the owner's current attachment or the recent image in this topic. Keep all unrelated details. If the source is unavailable ask for one attachment.",
+      imageInput,
+      (input, call) => createImage(true, input, call),
+    ),
     deep_research: scopedTool(
       "Queue a background research report. Only on direct request. Provide a public search topic without personal context. Acknowledge and end the turn immediately.",
       z.strictObject({ topic: query }),

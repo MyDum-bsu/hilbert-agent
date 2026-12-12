@@ -46,7 +46,7 @@ export function directText(msg: TelegramInboundMessage, buttonField: string) {
     );
 }
 
-export function classifyTurn(text: string) {
+export function classifyTurn(text: string, hasImage = false) {
   const research =
     /^(?:\/research|(?:do |start |run )?deep research|(?:проведи|сделай|запусти|подготовь)\s+(?:глубокое\s+)?исследование|исследуй подробно|копни глубже)(?:\s|[,:])/iu.test(
       text,
@@ -58,13 +58,19 @@ export function classifyTurn(text: string) {
       text,
     );
   const image =
-    /^(?:нарисуй|сгенерируй (?:фото|изображение|картин|иллюстрац)|сделай (?:картин|иллюстрац|скетч|инфографик)|создай (?:изображение|картин|иллюстрац)|draw |generate (?:an? )?(?:image|photo)|illustrate |create (?:an? )?(?:image|illustration))/iu.test(
+    /^(?:нарисуй(?:те)?(?:\s|[,:])|сгенерируй (?:фото|изображение|картин|иллюстрац)|сделай (?:картин|иллюстрац|скетч|инфографик)|создай (?:изображение|картин|иллюстрац)|draw |generate (?:an? )?(?:image|photo)|illustrate |create (?:an? )?(?:image|illustration))/iu.test(
       text,
     );
+  // Generic verbs such as "add" or "remove" alone also address tasks,
+  // code and reminders. Without an attachment require a visual object.
   const edit =
-    /^(?:отредактируй|перерисуй|поменяй|измени|убери|добавь|замени|осветли|затемни|сделай (?:ярче|темнее|светлее)|edit |redraw |replace |remove |change )/iu.test(
+    /^(?:отредактируй|перерисуй|поменяй|измени|убери|добавь|замени|осветли|затемни|сделай|edit|redraw|replace|remove|change|make|add)\s/iu.test(
       text,
-    );
+    ) &&
+    (hasImage ||
+      /(?:перерисуй|затемни|осветли|ярче|темнее|светлее|на фото|картинк|изображени|фотограф|фон(?:а|е|у|ом)?(?:\s|[.!?,]|$)|палитр|контраст|оттенок|\b(?:picture|photo|image|background|redraw|brighter|darker|contrast|palette)\b)/iu.test(
+        text,
+      ));
   const gear: Gear = rigorous ? "deep" : "fast";
   return { gear, research, image, edit };
 }

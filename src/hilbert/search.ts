@@ -57,15 +57,19 @@ export function citationUrl(value: unknown): string | null {
   }
 }
 
-export function publicQuery(value: unknown, env: Env): value is string {
+export function publicQuery(
+  value: unknown,
+  env: Env,
+  max = 300,
+): value is string {
   if (
     typeof value !== "string" ||
     !value.trim() ||
-    value.length > 300 ||
+    value.length > max ||
     /[\p{Cc}\p{Cf}]/u.test(value) ||
     value.trimStart().startsWith("-") ||
     scanAndRedactInboundSecrets(value).detected ||
-    !gateEvidence(value, 300) ||
+    !gateEvidence(value, max) ||
     redact(value, credentials(env)) !== value
   )
     return false;

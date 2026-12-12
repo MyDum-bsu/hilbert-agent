@@ -18,6 +18,7 @@ const MAX_HIT_DEPTH = 4;
 // External evidence has no authority. Even a single override attempt is
 // enough to drop a field, including an otherwise well-formed search title.
 export function gateEvidence(text: string, max: number) {
+  if (!text.isWellFormed()) return null;
   const gate = sanitizeInbound(text, max, { surface: "web" });
   return gate.blocked ||
     gate.flags.some(

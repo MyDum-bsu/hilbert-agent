@@ -20,7 +20,7 @@ function escapeHtml(text: string) {
 }
 
 export function plainText(text: string) {
-  return redactNotice(withoutMarkup(text)).trim();
+  return redactNotice(withoutMarkup(text)).trim().toWellFormed();
 }
 
 export function htmlChunks(lines: readonly Line[], limit = 3900): string[] {
@@ -74,7 +74,8 @@ export async function post(
   keyboard?: Button[][],
 ) {
   verifyRoute(route);
-  if (!html || html.length > 4096) throw new Error("Invalid Telegram chunk");
+  if (!html || html.length > 4096 || !html.isWellFormed())
+    throw new Error("Invalid Telegram chunk");
   const reply = await tg("sendMessage", {
     chat_id: route.chat,
     ...(route.thread ? { message_thread_id: Number(route.thread) } : {}),

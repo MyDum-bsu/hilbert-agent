@@ -136,6 +136,22 @@ void test("mixed links and long Cyrillic reports stay inside HTML and UTF-16 bou
   );
 });
 
+void test("excerpt boundaries and malformed Unicode cannot break a Telegram report", () => {
+  for (const count of [478, 479, 480]) {
+    const prefix = "x".repeat(count);
+    const excerpt = prefix + "🦋 end";
+    const lines = reportLines("metrics", [{ ...proof, excerpt }], []);
+    assert.equal(lines.at(-1)?.text, prefix + (count === 478 ? "🦋" : ""));
+    for (const chunk of htmlChunks(lines)) assert.ok(chunk.isWellFormed());
+  }
+  const invalid = String.fromCharCode(0xd83e);
+  const [body] = htmlChunks([
+    { text: "bad " + invalid, url: "https://example.org/" + invalid },
+  ]);
+  assert.ok(body.isWellFormed());
+  assert.doesNotMatch(body, /href/u);
+});
+
 void test("verification skips private index egress, rejects unreachable or duplicate sources and never trusts forged quotes", async () => {
   for (const ip of [
     "127.0.0.1",

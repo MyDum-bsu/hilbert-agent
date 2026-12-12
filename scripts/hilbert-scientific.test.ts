@@ -241,6 +241,21 @@ test("arXiv adapter parses Atom XML entries without external deps", async () => 
   assert.ok(!first.abstract.includes("\n\n"));
 });
 
+test("an abstract cut at its UTF-16 limit cannot split an emoji", async () => {
+  const prefix = "a".repeat(599);
+  const xml = ARXIV_XML.replace(
+    /<summary>[\s\S]*?<\/summary>/u,
+    "<summary>" + prefix + "🔬 end</summary>",
+  );
+  const [item] = await deep.searchArxiv(
+    "attention",
+    1,
+    null,
+    routerFetch({ "https://export.arxiv.org/api/query": textResponse(xml) }),
+  );
+  assert.equal(item.abstract, prefix + "…");
+});
+
 test("OpenAlex adapter reconstructs abstracts from inverted index and reads citations", async () => {
   const citations = await deep.searchOpenAlex(
     "attention",
@@ -419,6 +434,29 @@ test("deepScientificSearch requires a non-empty query", async () => {
     deep.deepScientificSearch({ query: "  " }, { fetchImpl: fullMockFetch() }),
     /query/u,
   );
+});
+
+test("web headings and related titles stay well formed at their length limits", async () => {
+  const heading = "a".repeat(199);
+  const related = "b".repeat(119);
+  const result = await deep.deepScientificSearch(
+    { query: "web" },
+    {
+      fetchImpl: routerFetch({
+        "https://api.duckduckgo.com/": jsonResponse({
+          AbstractURL: "https://example.org/web",
+          Heading: heading + "💡",
+          RelatedTopics: [
+            { FirstURL: "https://example.org/more", Text: related + "💡" },
+          ],
+        }),
+      }),
+    },
+  );
+  assert.deepEqual(result.citations.map((entry) => entry.title).sort(), [
+    heading,
+    related,
+  ]);
 });
 
 test("include_web=false excludes the web adapter", async () => {

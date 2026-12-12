@@ -15,6 +15,8 @@
 //   - Zero shell execution anywhere in this module.
 //   - Returned citations are verbatim source metadata; nothing is synthesized.
 
+import { utf16Prefix } from "../../packages/secret-redaction/source-text.ts";
+
 export type DeepSearchSource =
   "arxiv" | "openalex" | "semantic_scholar" | "crossref" | "wikipedia" | "web";
 
@@ -63,7 +65,7 @@ const MAX_RESPONSE_BYTES = 1024 * 1024;
 export class SsrfBlockedError extends Error {
   readonly code = "ssrf_blocked" as const;
   constructor(url: string, reason: string) {
-    super(`ssrf_blocked: ${reason} (${url.slice(0, 80)})`);
+    super(`ssrf_blocked: ${reason} (${utf16Prefix(url, 80)})`);
     this.name = "SsrfBlockedError";
   }
 }
@@ -345,7 +347,7 @@ function xmlTagAll(block: string, tag: string): string[] {
 
 function clip(text: string): string {
   return text.length > MAX_ABSTRACT_CHARS
-    ? `${text.slice(0, MAX_ABSTRACT_CHARS)}…`
+    ? `${utf16Prefix(text, MAX_ABSTRACT_CHARS)}…`
     : text;
 }
 
@@ -744,7 +746,7 @@ async function searchWeb(
     )
       return;
     citations.push({
-      title: title.slice(0, 200),
+      title: utf16Prefix(title, 200),
       authors: [],
       year: null,
       venue: "web",
@@ -764,7 +766,7 @@ async function searchWeb(
     const flat = topic.Topics ?? [topic];
     for (const item of flat) {
       if (typeof item.FirstURL === "string" && typeof item.Text === "string") {
-        push(item.Text.slice(0, 120), item.FirstURL, item.Text);
+        push(utf16Prefix(item.Text, 120), item.FirstURL, item.Text);
       }
     }
   }

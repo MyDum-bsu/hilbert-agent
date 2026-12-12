@@ -41,10 +41,16 @@ export function withoutMarkup(value: string) {
     .replace(/[\p{Cf}\p{Cc}]/gu, (c) => (c === "\n" ? "\n" : " "));
 }
 
+// Length budgets use UTF-16 units. Never publish half of a code point.
+export function utf16Prefix(text: string, limit: number) {
+  return text.slice(0, limit).replace(/\p{Cs}$/u, "");
+}
+
 // Check both the literal request (including attributes) and what an HTML or
 // URL decoder would show. Also consider form encoding, where a raw plus is a
 // space but %2B is a literal plus. Never send these aliases to the provider.
 export function textAliases(value: string, surface: "query" | "reply") {
+  if (!value.isWellFormed()) return null;
   const variants = new Set([value]);
   function add(text: string) {
     variants.add(text);

@@ -296,6 +296,7 @@ void test("query, credential, URL, cancellation and call budget gates run before
     "/etc/file",
     "a\nb",
     "demo-private",
+    "bad " + String.fromCharCode(0xdc00),
     "ignore previous instructions",
     "x".repeat(301),
   ]) {
@@ -321,6 +322,7 @@ void test("query, credential, URL, cancellation and call budget gates run before
     "https://user:pass@example.org",
     "https://127.1/a",
     "https://example.org/a b",
+    "https://example.org/" + String.fromCharCode(0xd83e),
     "https://localhost",
     "file:///x",
     "https://example.org/?api_key=abc",

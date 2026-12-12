@@ -2,6 +2,7 @@ import { watches, pollWatches } from "./watchlist.ts";
 import { createHash } from "node:crypto";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redact } from "../../packages/secret-redaction/index.ts";
+import { utf16Prefix } from "../../packages/secret-redaction/source-text.ts";
 import { scanAndRedactInboundSecrets } from "../../agent/lib/inbound-secret-filter.ts";
 import { readFile } from "./brain-files.ts";
 import { publicHit } from "./brain-contract.ts";
@@ -403,7 +404,7 @@ export async function collectDigest(
   const watchRows = await watches(route).catch(() => []);
   const native = env.SECOND_BRAIN_MCP_URL || env.SECOND_BRAIN_MCP_COMMAND;
   const labels = native
-    ? targetLabels(env, watchRows).slice(0, 10).join(" ").slice(0, 280)
+    ? utf16Prefix(targetLabels(env, watchRows).slice(0, 10).join(" "), 280)
     : "";
   const [brief, proposals, conflicts, recent] = await Promise.all([
     radar("morning-brief"),

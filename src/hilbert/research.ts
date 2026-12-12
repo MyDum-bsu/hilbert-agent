@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redact } from "../../packages/secret-redaction/index.ts";
+import { utf16Prefix } from "../../packages/secret-redaction/source-text.ts";
 import { gateEvidence } from "./data-only.ts";
 import { credentials, deadline, readJson, type Env, type IO } from "./io.ts";
 import {
@@ -348,7 +349,7 @@ export function reportLines(
       text: `[${i + 1}] ${e.title} · ${source}`,
       url: e.url,
     });
-    if (e.excerpt) lines.push({ text: e.excerpt.slice(0, 480) });
+    if (e.excerpt) lines.push({ text: utf16Prefix(e.excerpt, 480) });
   }
   return lines;
 }

@@ -11,6 +11,20 @@ import {
 } from "../../packages/secret-redaction/index.ts";
 
 const env = {
+  HILBERT_RESEARCH_API_KEY: "fixtureHilbertResearchApiKeyWithoutPrefix",
+  GITHUB_TOKEN: "fixtureGithubTokenWithoutPrefix",
+  KLIPY_API_KEY: "fixtureKlipyApiKeyWithoutPrefix",
+  GOOGLE_CLOUD_ACCESS_TOKEN: "fixtureGoogleCloudAccessTokenWithoutPrefix",
+  GEMINI_API_KEY: "fixtureGeminiApiKeyWithoutPrefix",
+  GIPHY_API_KEY: "fixtureGiphyApiKeyWithoutPrefix",
+  TENOR_API_KEY: "fixtureTenorApiKeyWithoutPrefix",
+  LOCAL_ASR_API_KEY: "fixtureLocalAsrApiKeyWithoutPrefix",
+  LOCAL_ASR_BEARER_TOKEN: "fixtureLocalAsrBearerTokenWithoutPrefix",
+  GOOGLE_API_KEY: "fixtureGoogleApiKeyWithoutPrefix",
+  SB_MCP_TOKEN: "fixtureSbMcpTokenWithoutPrefix",
+  SB_EMBED_KEY: "fixtureSbEmbedKeyWithoutPrefix",
+  SB_RERANK_KEY: "fixtureSbRerankKeyWithoutPrefix",
+
   ASSISTANT_BEARER: "fixtureBearerValueWithoutPrefix",
   TELEGRAM_WEBHOOK_SECRET_TOKEN: "fixtureWebhookValueWithoutPrefix",
   OLLAMA_API_KEY: "fixtureOllamaValueWithoutPrefix",

@@ -436,6 +436,9 @@ export async function unifiedSearch(
   const secrets = credentials(env);
   const rows = await Promise.all(
     requested.map(async (source) => {
+      // A guest or group can use the public index and open scientific
+      // services, never the owner's billable web account.
+      if (source === "web" && options.role !== "owner") return null;
       const provider = source === "web" ? webProvider(env) : source;
       if (!provider || options.authorize?.(provider) === false) return null;
       try {

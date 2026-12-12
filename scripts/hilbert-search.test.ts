@@ -343,3 +343,24 @@ void test("escaped HTML length cannot break an unrelated Telegram card", () => {
     ["Модель &amp; тест\nВерсия\nИтог"],
   );
 });
+
+void test("paid web credentials cannot be spent by a guest or group", async () => {
+  for (const role of ["guest_dm", "group"] as const) {
+    const requests: string[] = [];
+    const result = await unifiedSearch(
+      { query, sources: ["web", "github"] },
+      {
+        role,
+        env: { GEMINI_API_KEY: key, BRAVE_API_KEY: key, TAVILY_API_KEY: key },
+        fetchImpl: offline((url) => {
+          requests.push(url);
+          return Response.json({ items: [github] });
+        }),
+      },
+    );
+    assert.deepEqual(result.unavailable, ["web"]);
+    assert.equal(requests.length, 1);
+    assert.equal(new URL(requests[0]).hostname, "api.github.com");
+    assert.equal(result.hits[0].source, "github");
+  }
+});

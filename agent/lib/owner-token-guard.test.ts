@@ -95,8 +95,22 @@ void test("private provider credentials never enter a scheduled process or its w
   const { key, pub, env } = fixture();
   const child: NodeJS.ProcessEnv = {
     ...env,
-    GIPHY_API_KEY: "test",
+    HILBERT_RESEARCH_API_KEY: "test",
+    GITHUB_TOKEN: "test",
+    KLIPY_API_KEY: "test",
+    GOOGLE_CLOUD_ACCESS_TOKEN: "test",
     GEMINI_API_KEY: "test",
+    GIPHY_API_KEY: "test",
+    TENOR_API_KEY: "test",
+    LOCAL_ASR_API_KEY: "test",
+    LOCAL_ASR_BEARER_TOKEN: "test",
+    GOOGLE_API_KEY: "test",
+    SB_MCP_TOKEN: "test",
+    SB_EMBED_KEY: "test",
+    SB_RERANK_KEY: "test",
+    BRAVE_API_KEY: "test",
+    TAVILY_API_KEY: "test",
+    DEEPGRAM_API_KEY: "test",
     FACTORY_HANDOFF_TOKEN_FILE: key,
     SECOND_BRAIN_MCP_TOKEN_FILE: key,
   };

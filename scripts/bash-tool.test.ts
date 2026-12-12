@@ -261,21 +261,26 @@ async function runWithExhaustedFileDescriptors(): Promise<{
   return { stdout, stderr, exitCode };
 }
 
-function termResistantCommand(
+function termResistantCommand(pidFile: string): string {
+  return `trap '' TERM HUP; printf '%s\\n' "$$" > ${shellQuote(pidFile)}; exec sleep 3600`;
+}
+
+// Install the signal dispositions before forking, then restore the parent's.
+// $! is the real background PID. A second shell could miss the 100 ms deadline
+// before it writes its own PID, and $$ in a background list is the parent.
+function termResistantChild(
   pidFile: string,
   {
-    asChild = false,
+    wait = false,
     detachIo = false,
-  }: { asChild?: boolean; detachIo?: boolean } = {},
+  }: { wait?: boolean; detachIo?: boolean } = {},
 ): string {
   const redirect = detachIo ? " </dev/null >/dev/null 2>&1" : "";
-  const processCommand =
-    `trap '' TERM HUP; printf '%s\\n' "$$" > ${shellQuote(pidFile)}; ` +
-    `exec sleep 3600${redirect}`;
-  if (!asChild) return processCommand;
-  // Keep exec's /bin/sh as the timed process and make the TERM-resistant process
-  // its child. A timeout must reap the whole tree, not only this outer shell.
-  return `bash -c ${shellQuote(processCommand)} & wait`;
+  return (
+    `trap '' TERM HUP; sleep 3600${redirect} & child=$!; trap - TERM HUP; ` +
+    `printf '%s\\n' "$child" > ${shellQuote(pidFile)}` +
+    (wait ? '; wait "$child"' : "")
+  );
 }
 
 function escapedProcessGroupCommand(
@@ -610,9 +615,7 @@ test("minimum deadline is enforced while the Node event loop is blocked", async 
 test("deadline checks the root PID rather than a surviving process group", async () => {
   const dir = mkdtempSync(join(tmpdir(), "iva-bash-root-pid-"));
   const pidFile = join(dir, "child.pid");
-  const command =
-    `${termResistantCommand(pidFile)} & ` +
-    `while [ ! -s ${shellQuote(pidFile)} ]; do sleep 0.01; done; exit 7`;
+  const command = `${termResistantChild(pidFile)}; exit 7`;
   // The deadline only has to outlast starting a shell and its background child -
   // a loaded machine can take a while over that, and the point of the test is
   // which process the deadline watches, not how fast the box is.
@@ -780,7 +783,7 @@ test("timeout resolves within two seconds when a child ignores SIGTERM", async (
 test("normal shell exit reaps a background TERM-resistant descendant in its group", async () => {
   const dir = mkdtempSync(join(tmpdir(), "iva-bash-normal-reap-"));
   const pidFile = join(dir, "child.pid");
-  const command = `${termResistantCommand(pidFile)} &`;
+  const command = termResistantChild(pidFile);
   let pid: number | null = null;
   try {
     const result = await within(
@@ -806,7 +809,7 @@ test("normal shell exit reaps a background TERM-resistant descendant in its grou
 test("descendant cleanup after a normal shell exit does not report a timeout", async () => {
   const dir = mkdtempSync(join(tmpdir(), "iva-bash-normal-deadline-"));
   const pidFile = join(dir, "child.pid");
-  const command = `${termResistantCommand(pidFile, { detachIo: true })} &`;
+  const command = termResistantChild(pidFile, { detachIo: true });
   let pid: number | null = null;
   try {
     const result = await within(
@@ -906,7 +909,7 @@ test("timeout leaves no TERM-resistant child PID behind", async () => {
   const dir = mkdtempSync(join(tmpdir(), "iva-bash-reap-"));
   const pidFile = join(dir, "child.pid");
   const execution = executeBash({
-    command: termResistantCommand(pidFile, { asChild: true, detachIo: true }),
+    command: termResistantChild(pidFile, { wait: true, detachIo: true }),
     timeoutMs: 100,
   });
   let pid: number | null = null;

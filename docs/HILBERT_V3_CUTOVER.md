@@ -127,7 +127,21 @@ bash -n scripts/deploy/provision-nonroot-hilbert.sh
 sh -n scripts/deploy/poll-bin/agy
 ```
 
-Repeat the proxy tests with a writable noexec scratch directory. Confirm `noexec` with `findmnt -no OPTIONS -T "$TMPDIR"` and run `IVA_TEST_NOEXEC_TMP=1 node --test scripts/second-brain-proxy.test.ts`. Exercise MCP against a disposable v4 index. Use synthetic records and a dummy bot throughout rehearsal. Avoid all live Telegram, model, factory, schedule and subscription traffic.
+Repeat the proxy tests with a writable noexec scratch directory. Confirm `noexec` with `findmnt -no OPTIONS -T "$TMPDIR"` and run `IVA_TEST_NOEXEC_TMP=1 node --test scripts/second-brain-proxy.test.ts`. Use synthetic records and a dummy bot throughout rehearsal. Avoid all live Telegram, model, factory, schedule and subscription traffic.
+
+For [native MCP rehearsal](../scripts/deploy/brain-check.mjs), set `SB_SOURCE` to a reviewed local v4 source checkout and `SB_REV` to its approved commit. Use a canonical, executable scratch filesystem. The probe builds disposable SQLite records, exercises stdio and loopback HTTP, checks project and shared results, excludes an unrelated project and verifies local citations and a contradiction. It prints wall times for this fixture only.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  git -C "$SB_SOURCE" archive "$SB_REV" -- bin/sb-mcp.mjs src | tar -xf - -C "$scratch"
+  chmod 0700 "$scratch/bin/sb-mcp.mjs"
+  env -i PATH="$PATH" HOME="$scratch" TMPDIR="$scratch" node scripts/deploy/brain-check.mjs "$scratch"
+)
+```
 
 ```bash
 umask 022

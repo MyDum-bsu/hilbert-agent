@@ -17,9 +17,12 @@ import {
   resolveScopeVaultDir,
   readAccessRegistry,
 } from "#lib/access-registry.ts";
+import { tr } from "#lib/i18n.ts";
 import { sanitizeNonOwnerOutput } from "#lib/output-privacy-guard.ts";
 import { redactNotice } from "#lib/outbox.ts";
 import {
+  GUEST_MAX_ACTIVE_CRONS,
+  OWNER_MAX_ACTIVE_CRONS,
   addCron,
   canDeliver,
   cronDueState,
@@ -166,17 +169,19 @@ async function collectItems(
   return deps.radarDigestItems ? deps.radarDigestItems(cron.query) : [];
 }
 
-const KIND_TITLES: Record<CustomCron["kind"], string> = {
-  scientific_radar: "Scientific radar",
-  brain_posts_digest: "Second Brain posts",
-  owner_radar_digest: "Radar digest",
-};
+function cronTitle(kind: CustomCron["kind"]) {
+  if (kind === "scientific_radar")
+    return tr("Scientific radar", "Новые исследования");
+  if (kind === "brain_posts_digest")
+    return tr("Second Brain posts", "Публикации из Second Brain");
+  return tr("Radar digest", "Сводка радара");
+}
 
 export function formatCronDigest(
   cron: CustomCron,
   items: readonly CronDigestItem[],
 ): string {
-  const lines = [`${KIND_TITLES[cron.kind]}: ${cron.query}`, ""];
+  const lines = [`${cronTitle(cron.kind)} · ${cron.query}`, ""];
   let chars = lines[0].length;
   for (const item of items.slice(0, MAX_DIGEST_ITEMS)) {
     const head = `• ${clip(item.title, 180)}`;
@@ -399,14 +404,23 @@ const WEEKDAYS: Record<string, number> = {
   sat: 6,
 };
 
-const USAGE = [
-  "Usage:",
-  "/crons — list your crons",
-  "/crons add <scientific_radar|brain_posts_digest|owner_radar_digest> daily HH:MM <query>",
-  "/crons add <kind> weekly <mon..sun> HH:MM <query>",
-  "/crons add <kind> cron <m h dom mon dow> <query>",
-  "/crons pause|resume|delete|run <id>",
-].join("\n");
+function usage(role: CronRole) {
+  return [
+    tr("Usage", "Формат команд"),
+    "/crons — " + tr("list your subscriptions", "мои подписки"),
+    "/crons add scientific_radar daily 09:30 RAG",
+    "/crons add brain_posts_digest weekly mon 10:00 Python",
+    ...(role === "owner"
+      ? ["/crons add owner_radar_digest daily 10:00 repos"]
+      : []),
+    "/crons add <" +
+      tr("kind", "тип") +
+      "> cron <m h dom mon dow> <" +
+      tr("query", "тема") +
+      ">",
+    "/crons pause|resume|delete|run <id>",
+  ].join("\n");
+}
 
 export interface CronsCommandContext {
   readonly role: CronRole;
@@ -479,7 +493,9 @@ function describeCron(cron: CustomCron): string {
       : cron.schedule.type === "weekly"
         ? `weekly ${["sun", "mon", "tue", "wed", "thu", "fri", "sat"][cron.schedule.weekday]} ${cron.schedule.time}`
         : `daily ${cron.schedule.time}`;
-  const state = cron.active ? "active" : "paused";
+  const state = cron.active
+    ? tr("active", "включена")
+    : tr("paused", "на паузе");
   return `• ${cron.id.slice(0, 8)} ${cron.kind} [${state}] ${schedule} (${cron.timezone}) — ${cron.query}`;
 }
 
@@ -490,7 +506,10 @@ export async function handleCronsCommand(
   const now = ctx.now ?? new Date();
   if (ctx.role === "group" || ctx.scopeVaultDir === null) {
     await ctx.reply(
-      "Custom crons are not available in groups: automated pushes are owner/DM only.",
+      tr(
+        "Custom crons are not available in groups: automated pushes are owner/DM only.",
+        "В группах подписки недоступны. Напиши мне в личку.",
+      ),
     );
     return;
   }
@@ -502,13 +521,18 @@ export async function handleCronsCommand(
       const store = await loadCronsStore(vault);
       if (store.crons.length === 0) {
         await ctx.reply(
-          "No crons yet — everything is quiet by default. Add one with:\n" +
-            "/crons add scientific_radar daily 09:30 <topic>",
+          tr(
+            "No crons yet. Try",
+            "Подписок пока нет. Например, так можно следить за статьями по RAG.",
+          ) + "\n/crons add scientific_radar daily 09:30 RAG",
         );
         return;
       }
       await ctx.reply(
-        ["Your crons:", ...store.crons.map(describeCron)].join("\n"),
+        [
+          tr("Your crons:", "Твои подписки"),
+          ...store.crons.map(describeCron),
+        ].join("\n"),
       );
       return;
     }
@@ -526,7 +550,7 @@ export async function handleCronsCommand(
         ctx.timezone,
       );
       await ctx.reply(
-        `Cron added: ${describeCron(cron)}\nId: ${cron.id.slice(0, 8)}`,
+        tr("Cron added", "Подписка добавлена") + "\n" + describeCron(cron),
       );
       return;
     }
@@ -535,7 +559,11 @@ export async function handleCronsCommand(
       if (!id) throw new CronInputError("missing cron id");
       const cron = await setCronActive(vault, id, sub === "resume", ctx.role);
       await ctx.reply(
-        `${sub === "resume" ? "Resumed" : "Paused"}: ${describeCron(cron)}`,
+        (sub === "resume"
+          ? tr("Resumed", "Подписка возобновлена")
+          : tr("Paused", "Подписка приостановлена")) +
+          "\n" +
+          describeCron(cron),
       );
       return;
     }
@@ -543,7 +571,7 @@ export async function handleCronsCommand(
       const id = tokens[1] ?? "";
       if (!id) throw new CronInputError("missing cron id");
       await deleteCron(vault, id, ctx.role);
-      await ctx.reply(`Deleted cron ${id}.`);
+      await ctx.reply(tr("Deleted cron", "Подписка удалена") + " · " + id);
       return;
     }
     if (sub === "run") {
@@ -552,10 +580,36 @@ export async function handleCronsCommand(
       await runCronNow(vault, ctx.role, id, ctx, now);
       return;
     }
-    await ctx.reply(`Unknown /crons action ${JSON.stringify(sub)}.\n${USAGE}`);
+    await ctx.reply(
+      tr("Unknown /crons action.", "Такой команды нет.") +
+        "\n" +
+        usage(ctx.role),
+    );
   } catch (error) {
-    if (error instanceof CronDeniedError || error instanceof CronInputError) {
-      await ctx.reply(`${error.message}\n${USAGE}`);
+    if (error instanceof CronDeniedError) {
+      if (error.message.includes("owner-only"))
+        await ctx.reply(
+          tr(
+            "This radar is owner-only.",
+            "Этот радар доступен только владельцу.",
+          ),
+        );
+      else {
+        const cap =
+          ctx.role === "owner"
+            ? OWNER_MAX_ACTIVE_CRONS
+            : GUEST_MAX_ACTIVE_CRONS;
+        await ctx.reply(
+          tr(
+            `Limit reached (${cap} active subscriptions). Pause one to add another.`,
+            `Лимит активных подписок — ${cap}. Поставь одну на паузу, чтобы добавить новую.`,
+          ),
+        );
+      }
+      return;
+    }
+    if (error instanceof CronInputError) {
+      await ctx.reply(usage(ctx.role));
       return;
     }
     throw error;
@@ -581,20 +635,33 @@ async function runCronNow(
   if (!kindsForRole(role).includes(cron.kind))
     throw new CronDeniedError(`kind ${cron.kind} is owner-only`);
   if (!ctx.execDeps) {
-    await ctx.reply("Cron execution is unavailable right now.");
+    await ctx.reply(
+      tr(
+        "Cron execution is unavailable right now.",
+        "Сейчас не могу запустить подписку. Попробуй позже.",
+      ),
+    );
     return;
   }
   const dayKey = dayKeyInZone(now, ctx.timezone || cron.timezone);
   if (!canDeliver(store, role, dayKey)) {
     await ctx.reply(
-      "Daily delivery cap reached for today — the digest continues tomorrow.",
+      tr(
+        "Daily delivery cap reached for today — the digest continues tomorrow.",
+        "Сегодняшнюю сводку уже отправил. Следующая — завтра.",
+      ),
     );
     return;
   }
   const items = await collectItems(cron, ctx.execDeps, role, now);
   const unseen = items.filter((item) => !cron.seenIds.includes(item.id));
   if (unseen.length === 0) {
-    await ctx.reply("Nothing new since the last run — staying quiet.");
+    await ctx.reply(
+      tr(
+        "Nothing new since the last run — staying quiet.",
+        "С последней проверки ничего нового.",
+      ),
+    );
     return;
   }
   const delivered = await ctx.execDeps.deliver(
@@ -602,7 +669,12 @@ async function runCronNow(
     formatCronDigest(cron, unseen),
   );
   if (!delivered) {
-    await ctx.reply("Delivery failed — the cron state is unchanged.");
+    await ctx.reply(
+      tr(
+        "Delivery failed — the cron state is unchanged.",
+        "Не удалось отправить сводку. Можно повторить.",
+      ),
+    );
     return;
   }
   await updateStore(vault, (current) => ({
@@ -619,7 +691,7 @@ async function runCronNow(
         : entry,
     ),
   }));
-  await ctx.reply(`Ran ${describeCron(cron)} — digest sent.`);
+  await ctx.reply(tr("Digest sent.", "Сводка отправлена."));
 }
 
 // ── production collectors (no shell anywhere; fixed binaries, validated args) ──

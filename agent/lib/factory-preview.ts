@@ -1,3 +1,4 @@
+import { tr } from "./i18n.ts";
 import {
   bindHandoffPreview,
   bindOperatorActionPreview,
@@ -84,20 +85,23 @@ export async function sendFactoryHandoffPreview(
   const body = {
     chat_id: ownerChatId,
     text: [
-      "Proposed factory handoff",
-      `Topic: #${field(draft.target_topic, 128)}`,
-      `Kind: ${draft.kind}`,
-      `Title: ${field(draft.title, 180)}`,
-      `Summary: ${field(draft.summary, 420)}`,
-      `Body: ${field(redactFactoryHandoffText(draft.body), 80)}`,
-      `SHA-256: ${record.payloadSha256}`,
+      tr("Proposed factory handoff", "Передать задачу в работу?"),
+      `${tr("Topic:", "Раздел ·")} #${field(draft.target_topic, 128)}`,
+      `${tr("Kind:", "Тип ·")} ${draft.kind}`,
+      `${tr("Title:", "Задача ·")} ${field(draft.title, 180)}`,
+      `${tr("Summary:", "Суть ·")} ${field(draft.summary, 420)}`,
+      `${tr("Body:", "Фрагмент ·")} ${field(redactFactoryHandoffText(draft.body), 80)}`,
+      `SHA-256${tr(":", " ·")} ${record.payloadSha256}`,
     ].join("\n"),
     link_preview_options: { is_disabled: true },
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "Confirm Send", callback_data: `hf:confirm:${token}` },
-          { text: "Cancel", callback_data: `hf:cancel:${token}` },
+          {
+            text: tr("Confirm Send", "Отправить"),
+            callback_data: `hf:confirm:${token}`,
+          },
+          { text: tr("Cancel", "Отмена"), callback_data: `hf:cancel:${token}` },
         ],
       ],
     },
@@ -154,14 +158,17 @@ export async function decideFactoryHandoff(
   const [, action, token] = match;
   if (action === "cancel") {
     await transitionHandoff(dataDir, token, "canceled", preview);
-    return "Canceled";
+    return tr("Canceled", "Отменено");
   }
   const record = await transitionHandoff(dataDir, token, "confirmed", preview);
   try {
     await deliverConfirmedHandoff(record);
-    return `Sent to #${field(record.draft.target_topic, 128)}`;
+    return `${tr("Sent to", "Отправлено в")} #${field(record.draft.target_topic, 128)}`;
   } catch {
-    return "Delivery uncertain. Check the factory before preparing another handoff.";
+    return tr(
+      "Delivery uncertain. Check the factory before preparing another handoff.",
+      "Нет подтверждения отправки. Проверь очередь перед повтором.",
+    );
   }
 }
 
@@ -179,9 +186,9 @@ function operatorSummary(
 ): readonly [string, string] {
   const params = record.params;
   if (record.action === "enqueue_draft" && "summary" in params)
-    return ["Summary", params.summary];
-  if ("reason" in params) return ["Reason", params.reason];
-  return ["Summary", ""];
+    return [tr("Summary", "Суть"), params.summary];
+  if ("reason" in params) return [tr("Reason", "Причина"), params.reason];
+  return [tr("Summary", "Суть"), ""];
 }
 
 // Rendered only in the already verified owner DM or verified owner factory group.
@@ -214,19 +221,25 @@ export async function sendFactoryOperatorPreview(
   const body = {
     chat_id: ownerChatId,
     text: [
-      "Factory operator action",
-      `Action: ${field(record.action, 64)}`,
-      `Target: ${field(redactFactoryHandoffText(operatorTarget(record)), 180)}`,
-      `${summaryLabel}: ${field(redactFactoryHandoffText(summary), 420)}`,
-      `SHA-256: ${record.payloadSha256.slice(0, 16)}`,
-      "TTL: 15m",
+      tr("Factory operator action", "Подтверди действие"),
+      `${tr("Action:", "Действие ·")} ${field(record.action, 64)}`,
+      `${tr("Target:", "Объект ·")} ${field(redactFactoryHandoffText(operatorTarget(record)), 180)}`,
+      `${summaryLabel}${tr(":", " ·")} ${field(redactFactoryHandoffText(summary), 420)}`,
+      `SHA-256${tr(":", " ·")} ${record.payloadSha256.slice(0, 16)}`,
+      tr("TTL: 15m", "Подтверждение действует 15 минут."),
     ].join("\n"),
     link_preview_options: { is_disabled: true },
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "✅ Выполнить", callback_data: `fa:confirm:${token}` },
-          { text: "❌ Отмена", callback_data: `fa:cancel:${token}` },
+          {
+            text: tr("✅ Execute", "✅ Выполнить"),
+            callback_data: `fa:confirm:${token}`,
+          },
+          {
+            text: tr("❌ Cancel", "❌ Отмена"),
+            callback_data: `fa:cancel:${token}`,
+          },
         ],
       ],
     },
@@ -283,7 +296,7 @@ export async function decideFactoryOperatorAction(
   const [, decision, token] = match;
   if (decision === "cancel") {
     await transitionOperatorAction(dataDir, token, "canceled", preview);
-    return "Canceled";
+    return tr("Canceled", "Отменено");
   }
   const record = await transitionOperatorAction(
     dataDir,
@@ -293,8 +306,11 @@ export async function decideFactoryOperatorAction(
   );
   try {
     await deliverConfirmedOperatorAction(record, env, fetchImpl);
-    return `Executed ${field(record.action, 64)}`;
+    return `${tr("Executed", "Выполнено")} ${field(record.action, 64)}`;
   } catch {
-    return "Delivery uncertain. Check the factory before preparing another operator action.";
+    return tr(
+      "Delivery uncertain. Check the factory before preparing another operator action.",
+      "Нет подтверждения выполнения. Перед повтором проверь статус действия.",
+    );
   }
 }

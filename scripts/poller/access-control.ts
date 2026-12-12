@@ -1,3 +1,4 @@
+import { tr } from "#lib/i18n.ts";
 import { constants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
@@ -135,17 +136,31 @@ function shortLabel(value: unknown): string {
 
 function card(owner: string, kind: Kind, id: string, row: Row) {
   const target = kind === "guests" ? "guest" : "group";
+  const label =
+    kind === "guests" ? tr("Guest", "Гость") : tr("Group", "Группа");
+  const status = tr(
+    row.status,
+    {
+      pending: "ждёт решения",
+      approved: "доступ открыт",
+      denied: "заявка отклонена",
+      revoked: "доступ закрыт",
+    }[row.status],
+  );
   const button = (text: string, action: string) => ({
     text,
     callback_data: `acc:${action}_${target}:${id}`,
   });
   return notice(
     owner,
-    `${kind === "guests" ? "Guest" : "Group"} ${id} ${shortLabel(row.label)} — ${row.status}`,
+    `${label} ${id} ${shortLabel(row.label)} — ${status}`,
     row.status === "pending"
-      ? [button("Approve", "approve"), button("Deny", "deny")]
+      ? [
+          button(tr("Approve", "Разрешить"), "approve"),
+          button(tr("Deny", "Отклонить"), "deny"),
+        ]
       : row.status === "approved"
-        ? [button("Revoke", "revoke")]
+        ? [button(tr("Revoke", "Отозвать доступ"), "revoke")]
         : [],
   );
 }
@@ -167,7 +182,12 @@ function accessList(owner: string) {
   }
   return messages.length
     ? messages
-    : [notice(owner, "No guests or groups yet.")];
+    : [
+        notice(
+          owner,
+          tr("No guests or groups yet.", "Пока нет ни гостей, ни групп."),
+        ),
+      ];
 }
 
 async function accessTap(data: string, owner: string) {
@@ -193,7 +213,15 @@ async function accessTap(data: string, owner: string) {
   await (group ? setGroupStatus : setGuestStatus)(DATA_DIR, id, status);
   const messages = [card(owner, kind, id, { status, label: row?.label ?? "" })];
   if (!group && status === "approved")
-    messages.push(notice(id, "Welcome! Your access is approved."));
+    messages.push(
+      notice(
+        id,
+        tr(
+          "Welcome! Your access is approved.",
+          "Доступ открыт. О чём поговорим?",
+        ),
+      ),
+    );
   return messages;
 }
 
@@ -219,7 +247,13 @@ async function pending(kind: Kind, id: string, label: string) {
   const messages = [card(owner, kind, id, { label, status: "pending" })];
   if (first)
     messages.push(
-      notice(id, "Your access request is waiting for owner approval."),
+      notice(
+        id,
+        tr(
+          "Your access request is waiting for owner approval.",
+          "Заявка у владельца. Напишу, когда откроется доступ.",
+        ),
+      ),
     );
   return messages;
 }
@@ -230,7 +264,10 @@ async function invite(owner: string, label: string) {
     throw new Error("Cannot resolve Telegram bot username");
   const token = await createInviteToken(DATA_DIR, label);
   return [
-    notice(owner, `Single-use invite: https://t.me/${username}?start=${token}`),
+    notice(
+      owner,
+      `${tr("Single-use invite:", "Ссылка на один вход. Действует 48 часов.\n")} https://t.me/${username}?start=${token}`,
+    ),
   ];
 }
 
@@ -246,7 +283,15 @@ export async function handleOwnerAccessCommand(
   else if (cmd === "/invite")
     await publish(id, () => invite(owner, shortLabel(arg)));
   else if (cmd === "/start" && arg)
-    await publish(id, () => [notice(owner, "This invite is not available.")]);
+    await publish(id, () => [
+      notice(
+        owner,
+        tr(
+          "This invite is not available.",
+          "Эта ссылка уже не действует. Попроси новую у владельца.",
+        ),
+      ),
+    ]);
   else return false;
   return true;
 }
@@ -421,7 +466,7 @@ export async function accessIngress(
       // An edit failure must not schedule another send. The tap can still report the outcome.
       await tg("answerCallbackQuery", {
         callback_query_id: cb.id,
-        text: text ?? "Handoff unavailable.",
+        text: text ?? tr("Handoff unavailable.", "Не удалось передать задачу."),
       }).catch(() => {});
       return "consumed";
     }
@@ -470,7 +515,8 @@ export async function accessIngress(
       }
       await tg("answerCallbackQuery", {
         callback_query_id: cb.id,
-        text: text ?? "Operator action unavailable.",
+        text:
+          text ?? tr("Operator action unavailable.", "Действие недоступно."),
       }).catch(() => {});
       return "consumed";
     }
@@ -554,8 +600,24 @@ export async function accessIngress(
           createVault("guests", uid),
         ))
       )
-        return [notice(uid, "This invite is not available.")];
-      const messages = [notice(uid, "Welcome! Your private chat is ready.")];
+        return [
+          notice(
+            uid,
+            tr(
+              "This invite is not available.",
+              "Эта ссылка уже не действует. Попроси новую у владельца.",
+            ),
+          ),
+        ];
+      const messages = [
+        notice(
+          uid,
+          tr(
+            "Welcome! Your private chat is ready.",
+            "Привет, я Гильберт. Это твой личный чат.",
+          ),
+        ),
+      ];
       const admin = ownerChat();
       if (admin)
         messages.push(

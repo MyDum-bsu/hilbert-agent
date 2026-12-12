@@ -12,6 +12,7 @@ import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 const I18N_URL = pathToFileURL(join(import.meta.dirname, "i18n.ts")).href;
 
 type ProbeOptions = {
+  hilbert?: boolean;
   language?: string;
   agentLanguage?: string;
   corrupt?: string;
@@ -41,6 +42,7 @@ process.stdout.write(JSON.stringify({
 
 // language: строка → пишем settings.json {language}; corrupt: строка → пишем как есть.
 function probe({
+  hilbert,
   language,
   agentLanguage,
   corrupt,
@@ -56,6 +58,7 @@ function probe({
     ASSISTANT_DATA_DIR: dataDir,
   };
   delete env.AGENT_LANGUAGE;
+  if (hilbert) env.HILBERT_ENABLED = "1";
   if (agentLanguage !== undefined) env.AGENT_LANGUAGE = agentLanguage;
   const out = execFileSync(
     process.execPath,
@@ -211,4 +214,24 @@ test("/compact is right after /new in the command table, /help, and the blue men
     probe({ language: "ru" }).help,
     /\/new — [^\n]+\n\/compact — сжать историю разговора/u,
   );
+});
+
+test("Hilbert greeting, help and both menu languages advertise the same interactive commands", () => {
+  const { start, help, botEn, botRu } = probe({ hilbert: true });
+  assert.match(start, /Гильберт/u);
+  assert.doesNotMatch(start, /Iva/u);
+  for (const name of [
+    "research",
+    "crons",
+    "digest",
+    "access",
+    "invite",
+    "forget_me",
+  ]) {
+    assert.ok(help.includes("/" + name));
+    for (const menu of [botEn, botRu])
+      assert.equal(menu.filter((c) => c.command === name).length, 1);
+  }
+  assert.doesNotMatch(help, /\/update|\/restart/u);
+  assert.match(probe({ hilbert: true, agentLanguage: "en" }).start, /Hilbert/u);
 });

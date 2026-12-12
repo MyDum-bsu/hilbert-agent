@@ -6,6 +6,7 @@
 // функция, а helpText() генерит текст на каждый вызов. Захватывать можно только
 // САМИ пары {en, ru} (COMMANDS), выбор из них делается в момент вызова.
 
+import { hilbertEnabled } from "./telegram-allowlist.ts";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { readSettings } from "./settings.ts";
@@ -129,20 +130,65 @@ export const COMMANDS: ReadonlyArray<Command> = [
   { command: "digest", en: "daily brief", ru: "обзор дня" },
 ];
 
-// Текст /help на текущем языке. Генерится на каждый вызов (язык мог смениться).
+// Keep menu and help in sync, including after profile changes.
+function commandList(): readonly Command[] {
+  if (!hilbertEnabled()) return COMMANDS;
+  return [
+    {
+      command: "research",
+      en: "research a public topic in the background",
+      ru: "исследовать тему в фоне",
+      args: { en: "<topic>", ru: "<тема>" },
+    },
+    {
+      command: "digest",
+      en: "what changed in your stack",
+      ru: "что изменилось в твоём стеке",
+    },
+    { command: "crons", en: "manage subscriptions", ru: "настроить подписки" },
+    ...COMMANDS.filter(
+      (c) =>
+        !["digest", "update", "restart", "model", "think"].includes(c.command),
+    ),
+    {
+      command: "invite",
+      en: "create a one-use invitation",
+      ru: "пригласить гостя по разовой ссылке",
+    },
+    {
+      command: "access",
+      en: "review requests and access",
+      ru: "проверить заявки и доступ",
+    },
+    {
+      command: "forget_me",
+      en: "erase my scoped notes",
+      ru: "удалить мои записи в этом чате",
+    },
+  ];
+}
+
 export function helpText(): string {
   const isRu = getLang() === "ru";
   const pick = (en: string, ru: string): string => (isRu ? ru : en);
-  const lines = COMMANDS.map((c) => {
+  const lines = commandList().map((c) => {
     const hint = c.args ? ` ${pick(c.args.en, c.args.ru)}` : "";
     return `/${c.command}${hint} — ${pick(c.en, c.ru)}`;
   });
-  return [pick("Iva commands:", "Команды Iva:"), ...lines].join("\n");
+  const title = hilbertEnabled()
+    ? pick("Hilbert", "Гильберт")
+    : pick("Iva commands:", "Команды Iva:");
+  return [title, ...lines].join("\n");
 }
 
 // Ответ на /start: кнопку Start жмут ровно один раз, и до модели она доходить не должна.
 // Генерится на каждый вызов — по тому же правилу, что helpText().
 export function startText(): string {
+  if (hilbertEnabled())
+    return tr(
+      "Hi, I'm Hilbert. Send a question, voice note or screenshot. Use /research for a report with sources and /digest for changes in your stack.",
+      "Привет, я Гильберт. Можешь прислать вопрос, голосовое или скриншот. Для разбора с источниками есть /research, для изменений в твоём стеке — /digest.",
+    );
   const isRu = getLang() === "ru";
   return isRu
     ? [
@@ -164,7 +210,7 @@ export function botCommands(
   lang: string,
 ): Array<{ command: string; description: string }> {
   const isRu = lang === "ru";
-  return COMMANDS.map((c) => ({
+  return commandList().map((c) => ({
     command: c.command,
     description: isRu ? c.ru : c.en,
   }));

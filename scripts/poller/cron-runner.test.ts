@@ -721,7 +721,7 @@ test("/crons run executes immediately out of schedule", async () => {
     text: `/crons run ${prefix}`,
   });
   assert.equal(deliveries.length, 1);
-  assert.match(replies[0], /ran|executed|sent|выполн/iu);
+  assert.match(replies[0], /ran|executed|sent|отправлена/iu);
 });
 
 test("group role is hard-denied on /crons with an explicit refusal", async () => {
@@ -742,7 +742,7 @@ test("guest /crons cannot create owner_radar_digest or a 4th cron", async () => 
     ...h.ctx,
     text: "/crons add owner_radar_digest daily 09:30 radars",
   });
-  assert.match(h.replies[0], /owner/iu);
+  assert.match(h.replies[0], /owner|владельцу/iu);
   assert.equal((await cronsLib!.loadCronsStore(h.vaultDir)).crons.length, 0);
 
   for (const topic of ["a", "b", "c"]) {

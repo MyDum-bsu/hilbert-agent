@@ -656,7 +656,7 @@ function wireOperator(
     const buttons = card.reply_markup?.inline_keyboard.flat() ?? [];
     assert.deepEqual(
       buttons.map((button) => button.text),
-      ["✅ Выполнить", "❌ Отмена"],
+      ["✅ Execute", "❌ Cancel"],
     );
     const confirm = buttons[0]?.callback_data;
     const cancel = buttons[1]?.callback_data;

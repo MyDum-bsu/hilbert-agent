@@ -16,6 +16,7 @@ const ownerVault = join(baseDir, "vault");
 mkdirSync(ownerVault, { recursive: true });
 process.env.ASSISTANT_DATA_DIR = dataDir;
 process.env.ASSISTANT_VAULT_DIR = ownerVault;
+process.env.AGENT_LANGUAGE = "ru";
 process.env.ASSISTANT_TIMEZONE = "Europe/Berlin";
 process.env.TELEGRAM_BOT_TOKEN = "424242:test-token";
 process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN = "test-secret";
@@ -100,7 +101,7 @@ test("owner /crons end-to-end: empty list, add, list, delete through the control
     await control.handleControl(dmUpdate(42, "/crons"), h.deps),
     true,
   );
-  assert.match(h.replies[0].text, /no crons|quiet by default/iu);
+  assert.match(h.replies[0].text, /Подписок пока нет/u);
 
   await control.handleControl(
     dmUpdate(
@@ -109,7 +110,7 @@ test("owner /crons end-to-end: empty list, add, list, delete through the control
     ),
     h.deps,
   );
-  assert.match(h.replies[1].text, /cron added/iu);
+  assert.match(h.replies[1].text, /Подписка добавлена/u);
 
   await control.handleControl(dmUpdate(42, "/crons"), h.deps);
   assert.match(h.replies[2].text, /scientific_radar/u);
@@ -130,7 +131,7 @@ test("owner /crons end-to-end: empty list, add, list, delete through the control
     ),
     h.deps,
   );
-  assert.match(h.replies[3].text, /deleted/iu);
+  assert.match(h.replies[3].text, /Подписка удалена/u);
 });
 
 test("guest /crons is capped to guest kinds through the control path", async () => {
@@ -141,14 +142,14 @@ test("guest /crons is capped to guest kinds through the control path", async () 
   );
   assert.equal(h.replies.length, 1);
   assert.equal(h.replies[0].chatId, 555);
-  assert.match(h.replies[0].text, /owner-only|owner_only/iu);
+  assert.match(h.replies[0].text, /только владельцу/u);
 
   // A legitimate guest subscription lands in the GUEST scope vault, never the owner's.
   await control.handleControl(
     dmUpdate(555, "/crons add scientific_radar daily 08:00 diffusion models"),
     h.deps,
   );
-  assert.match(h.replies[1].text, /cron added/iu);
+  assert.match(h.replies[1].text, /Подписка добавлена/u);
   const guestStore = join(baseDir, "scopes", "dm-555", "crons.json");
   const parsed = JSON.parse(readFileSync(guestStore, "utf8")) as {
     crons: Array<{ query: string }>;
@@ -164,7 +165,7 @@ test("group /crons gets the explicit hard denial in the group", async () => {
   );
   assert.equal(h.replies.length, 1);
   assert.equal(h.replies[0].chatId, -99);
-  assert.match(h.replies[0].text, /not available in groups/iu);
+  assert.match(h.replies[0].text, /В группах подписки недоступны/u);
 });
 
 test("research returns after enqueue, deduplicates Telegram redelivery and never grants a forwarded command", async () => {

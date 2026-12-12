@@ -22,6 +22,7 @@ const dir = join(root, "data");
 const receipt = join(dir, "access-notice-990.json");
 Object.assign(process.env, {
   HOME: root,
+  AGENT_LANGUAGE: "en",
   ASSISTANT_DATA_DIR: dir,
   ASSISTANT_VAULT_DIR: join(root, "vault"),
   TELEGRAM_BOT_TOKEN: "990:fixture",

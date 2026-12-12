@@ -201,7 +201,9 @@ function http(
         port,
         method,
         path,
-        signal: AbortSignal.timeout(3_000),
+        // Outlast the server's five-second search bound so a real failure
+        // is reported as a proxy response rather than a local client abort.
+        signal: AbortSignal.timeout(8_000),
         headers: {
           ...(token && { Authorization: `Bearer ${token}` }),
           ...(role && { "X-Iva-Scope-Role": role }),
@@ -492,7 +494,13 @@ console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.e
     async (t) => {
       const f = fixture(t);
       f.writeBin(`require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(process.argv.slice(2)) + '\\n');
-setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]})), 700);`);
+setTimeout(() => process.exit(1), 6000).unref();
+function finish() {
+  if (!require('node:fs').existsSync(${JSON.stringify(join(f.root, "release"))}))
+    return setTimeout(finish,10);
+  console.log(JSON.stringify({hits: [{title: 'slow public hit'}]}));
+}
+finish();`);
       const port = await start(t, f);
       assert.ok(port);
       const firstFour = Array.from({ length: 4 }, (_, index) =>
@@ -500,7 +508,9 @@ setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]}
           query: `slow ${index}`,
         }),
       );
-      const startedDeadline = Date.now() + 2_000;
+      // Hold every child until the fifth response. A fixed sleep allowed
+      // one child to exit before the last had finished starting.
+      const startedDeadline = Date.now() + 4_000;
       while (f.calls().length < 4 && Date.now() < startedDeadline) {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
@@ -512,6 +522,7 @@ setTimeout(() => console.log(JSON.stringify({hits: [{title: 'slow public hit'}]}
       const limited = await http(port, "POST", "/query", guest, undefined, {
         query: "slow saturated",
       });
+      writeFileSync(join(f.root, "release"), "");
       const replies = [...(await Promise.all(firstFour)), limited];
       const statuses = replies
         .map((reply) => reply.status)

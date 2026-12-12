@@ -289,13 +289,30 @@ export function traceLine(
     [full, TRACE_CONTENT_LIMIT],
     [full, TRACE_CONTENT_FALLBACK],
     [{ ...base, traceTrimmed: true }, TRACE_CONTENT_FALLBACK],
-    [{ ...sizes, traceTrimmed: true }, TRACE_CONTENT_FALLBACK],
   ];
   for (const [data, limit] of attempts) {
     const line = stringify(head, data, limit);
     if (fits(line)) return line;
   }
-  return JSON.stringify({ ...head, data: { traceTrimmed: true } });
+  // A caller can supply sizes up front when capture is off. Keep the same
+  // bounded numeric metadata as for content measured by this writer.
+  const counts = Object.fromEntries(
+    Object.entries(base).filter(
+      ([key, value]) =>
+        key.endsWith("Chars") &&
+        typeof value === "number" &&
+        Number.isSafeInteger(value) &&
+        value >= 0,
+    ),
+  );
+  const line = stringify(
+    head,
+    { ...counts, traceTrimmed: true },
+    TRACE_CONTENT_FALLBACK,
+  );
+  return fits(line)
+    ? line
+    : JSON.stringify({ ...head, data: { traceTrimmed: true } });
 }
 
 // Каталог журнала создаём внутри УЖЕ существующего каталога данных и один раз на процесс.

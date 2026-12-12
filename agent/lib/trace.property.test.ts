@@ -223,6 +223,31 @@ test("property: содержимое обрезано по потолку и п�
   );
 });
 
+test("over-limit metadata preserves numeric sizes identically with or without original content", () => {
+  const data = {
+    detail: Array.from({ length: 15 }, () => "x".repeat(4096)),
+    bogusChars: "sensitive",
+    inputChars: 31,
+    badChars: -1,
+  };
+  const input = { kind: "tool", name: "search", data };
+  const options = { now: AT, captureContent: false };
+  const measured = traceLine(
+    { ...input, content: { query: "small" } },
+    options,
+  );
+  const supplied = traceLine(
+    { ...input, data: { ...data, queryChars: 5 } },
+    options,
+  );
+  assert.equal(measured, supplied);
+  assert.deepEqual(parse(measured).data, {
+    inputChars: 31,
+    queryChars: 5,
+    traceTrimmed: true,
+  });
+});
+
 test("property: captureContent=false не пропускает содержимое, но оставляет размеры", () => {
   fc.assert(
     fc.property(event, (input) => {

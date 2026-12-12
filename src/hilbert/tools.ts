@@ -1,3 +1,4 @@
+import { sendGif } from "./gifs.ts";
 import { createImage, imageInput } from "./images.ts";
 import { previewDigest } from "./digest-actions.ts";
 import { ownerRoute } from "./state.ts";
@@ -81,6 +82,11 @@ const brain = z.strictObject({
 
 export function hilbertTools(): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {
+    send_gif: scopedTool(
+      "Send one matching family-friendly visual reaction or a Telegram reaction. Use when requested or when a quick joke adds something. Skip serious topics and never repeat an attempted reaction.",
+      z.strictObject({}),
+      (_input, call) => sendGif(call),
+    ),
     generate_image: scopedTool(
       "Generate and post one Nano Banana 3 image from a direct request. Use only the requested public visual details. Quote literal text. Never include private context.",
       imageInput,

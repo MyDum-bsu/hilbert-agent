@@ -186,6 +186,7 @@ test("the authored tree has only its explicit package and Hilbert registry edges
       "agent/lib/telegram-bot-context.ts -> ../../packages/telegram-bots/index.ts",
       "agent/lib/telegram-failure-notice.ts -> ../../packages/notification-chat/index.ts",
       "agent/lib/telegram-inbound.ts -> ../../packages/telegram-bots/index.ts",
+      "agent/lib/telegram-inbound.ts -> ../../src/hilbert/gif-taste-gate.ts",
       "agent/lib/telegram-media-cache.ts -> @iva/vault-dir",
       "agent/lib/telegram-media.ts -> @iva/vault-dir",
       "agent/lib/telegram-parts.ts -> ../../packages/telegram-bots/index.ts",

@@ -85,11 +85,12 @@ export async function transact<T, R>(
   schema: z.ZodType<T>,
   initial: () => T,
   change: (state: T) => R,
+  timeoutMs = 5000,
 ): Promise<R> {
   const file = join(checkRoot(), name + ".json");
   const lock = await acquireFileLock(file + ".lock", {
     mode: 0o700,
-    timeoutMs: 5000,
+    timeoutMs,
   });
   if (!lock) throw new Error("State busy");
   try {

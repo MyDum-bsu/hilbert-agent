@@ -8,7 +8,6 @@ import {
   scopeEpoch,
   telegramScope,
 } from "#lib/telegram-scope.ts";
-import type { Invocation } from "../../src/hilbert/tools.ts";
 
 export function mediaSetup(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "media-"));
@@ -27,7 +26,7 @@ export function mediaSetup(t: TestContext) {
     rmSync(root, { recursive: true, force: true });
   });
   const vault = telegramScope("owner", "11", "11").vault;
-  function turn(id: number, fields: Record<string, string> = {}): Invocation {
+  function turn(id: number, fields: Record<string, string> = {}) {
     const actor = {
       authenticator: "telegram-webhook",
       attributes: {

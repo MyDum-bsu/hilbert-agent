@@ -69,6 +69,7 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
       if (owner) {
         if (name === "deep_research")
           return a.iva_research_requested === "true";
+        if (name === "send_gif") return typeof a.iva_gif_mood === "string";
         if (name === "generate_image") return a.iva_image_requested === "true";
         if (name === "edit_image") return a.iva_edit_requested === "true";
         return ownerTools.has(name);

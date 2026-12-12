@@ -1,3 +1,4 @@
+import { noteGifTurn } from "../../src/hilbert/gif-taste-gate.ts";
 import { classifyTurn, directText } from "./hilbert-gear.ts";
 // Inbound-пайплайн Telegram: из сырого апдейта получается ход модели или ничего.
 // Один вход (runTelegramInbound) и один набор эффектов — всё остальное внутри:
@@ -405,14 +406,14 @@ function digestRequest(msg: TelegramInboundMessage): string {
       );
 }
 
-function buildAuth(
+async function buildAuth(
   msg: TelegramInboundMessage,
   botId?: string,
   peerOrigin?: PeerBotOrigin | null,
   scope?: ReturnType<typeof telegramScope>,
   factoryGroup?: boolean,
   images?: readonly string[],
-): TelegramInboundAuth | null {
+): Promise<TelegramInboundAuth | null> {
   const u = msg.from;
   if (!u) return null;
   const isGroup = msg.chat.type === "group" || msg.chat.type === "supergroup";
@@ -452,6 +453,21 @@ function buildAuth(
     attributes.message_thread_id = String(msg.messageThreadId);
   if (u.username !== undefined) attributes.username = u.username;
   if (!u.isBot && !peerOrigin) attributes.iva_session_limit_auto_continue = "1";
+  if (scope?.role === "owner" && !botId && !peerOrigin) {
+    const direct =
+      msg.attachments.length ||
+      msg.replyToMessage ||
+      msg.raw.reply_to_message ||
+      images?.length
+        ? ""
+        : directText(msg, TELEGRAM_BUTTON_TAP_FIELD);
+    try {
+      const mood = await noteGifTurn(attributes, direct);
+      if (mood) attributes.iva_gif_mood = mood;
+    } catch {
+      // A busy or corrupt reactions ledger disables this feature for the turn.
+    }
+  }
   return {
     attributes,
     authenticator: "telegram-webhook",
@@ -1155,7 +1171,7 @@ export async function runTelegramInbound(
         appendDaily(dailyTag, dailyMessageText(cmdText, raw), vaultDir);
       await startTypingIfAddressed();
       return withPre({
-        auth: auth(),
+        auth: await auth(),
         context: [
           rest
             ? tr(
@@ -1171,7 +1187,7 @@ export async function runTelegramInbound(
         appendDaily(dailyTag, dailyMessageText(cmdText, raw), vaultDir);
       await startTypingIfAddressed();
       return withPre({
-        auth: auth(),
+        auth: await auth(),
         context: [
           tr(
             "Show my task list (call the tasks tool).",
@@ -1185,7 +1201,7 @@ export async function runTelegramInbound(
         appendDaily(dailyTag, dailyMessageText(cmdText, raw), vaultDir);
       await startTypingIfAddressed();
       return withPre({
-        auth: auth(),
+        auth: await auth(),
         context: [digestRequest(message)],
       });
     }
@@ -1210,7 +1226,7 @@ export async function runTelegramInbound(
       storage,
     );
     return withPre({
-      auth: auth(),
+      auth: await auth(),
       context: [...carrier.entries, ...richMedia],
     });
   }
@@ -1225,13 +1241,13 @@ export async function runTelegramInbound(
       await effects.onAbandoned();
       return null;
     }
-    return withPre({ auth: auth(), context: result.context });
+    return withPre({ auth: await auth(), context: result.context });
   }
 
   if (singleLocationContext !== null) {
     await startTypingIfAddressed();
     return withPre({
-      auth: auth(),
+      auth: await auth(),
       context: [singleLocationContext],
     });
   }
@@ -1255,8 +1271,8 @@ export async function runTelegramInbound(
     // Пересылку переопределяем всегда: eve несёт модели голый текст, и без контекстной
     // записи метка до модели не доедет.
     if ((carrier.flagged || label !== null) && carrier.entries.length)
-      return withPre({ auth: auth(), context: carrier.entries });
-    return withPre({ auth: auth() });
+      return withPre({ auth: await auth(), context: carrier.entries });
+    return withPre({ auth: await auth() });
   }
 
   await startTypingIfAddressed();
@@ -1322,7 +1338,7 @@ export async function runTelegramInbound(
     if (!isCleanCarrierText) context.push(...carrier.entries);
   }
   return withPre({
-    auth: auth(),
+    auth: await auth(),
     ...(context.length ? { context } : {}),
   });
 }

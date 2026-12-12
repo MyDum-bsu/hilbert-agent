@@ -116,12 +116,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 async function waitForPid(file: string, timeoutMs = 500): Promise<number> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  // Observe the last poll even if the timer itself ran late.
+  for (;;) {
     const pid = readPid(file);
     if (pid !== null) return pid;
+    if (Date.now() >= deadline)
+      assert.fail(`child did not write its PID to ${file}`);
     await delay(10);
   }
-  assert.fail(`child did not write its PID to ${file}`);
 }
 
 // Собственная группа команды проверяется отрицательным PID: так тест видит
@@ -1003,6 +1005,9 @@ test("an aborted turn kills the whole process group within two seconds", async (
       "bash leaked an abort listener after an aborted call",
     );
   } finally {
+    // A setup failure can precede PID publication. Abort owns the process
+    // group even when no fixture PID has reached the filesystem yet.
+    controller.abort();
     pid ??= readPid(pidFile);
     killIfAlive(pid, "SIGKILL", true);
     await within(
@@ -1040,6 +1045,7 @@ test("an aborted turn kills a child that ignores SIGTERM", async () => {
     );
     assert.equal(isGroupAlive(pid), false);
   } finally {
+    controller.abort();
     pid ??= readPid(pidFile);
     killIfAlive(pid, "SIGKILL", true);
     await within(
@@ -1086,6 +1092,7 @@ test("an aborted turn kills the shell's grandchildren", async () => {
     }
     assert.equal(isGroupAlive(rootPid), false);
   } finally {
+    controller.abort();
     rootPid ??= readPid(pidFile);
     for (const pid of children) killIfAlive(pid, "SIGKILL");
     killIfAlive(rootPid, "SIGKILL", true);
@@ -1181,6 +1188,7 @@ test("one shared abort signal cancels concurrent calls without leaking listeners
       "concurrent calls leaked abort listeners",
     );
   } finally {
+    controller.abort();
     for (const pid of pids) killIfAlive(pid, "SIGKILL", true);
     await within(
       Promise.all(executions.map((execution) => execution.catch(() => {}))),
@@ -1223,6 +1231,7 @@ test("an aborted turn does not give the command a SIGTERM grace period", async (
     );
     assert.equal(isGroupAlive(pid), false);
   } finally {
+    controller.abort();
     pid ??= readPid(pidFile);
     killIfAlive(pid, "SIGKILL", true);
     await within(
@@ -1318,6 +1327,7 @@ test("a cancelled result stays under the output ceiling", async () => {
     assert.equal(result.truncated, true);
     assert.match(result.stderr, /Команда отменена/);
   } finally {
+    controller.abort();
     pid ??= readPid(pidFile);
     if (pid === null) killByCommandFragment(pidFile);
     else killIfAlive(pid, "SIGKILL", true);

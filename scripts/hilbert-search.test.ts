@@ -93,6 +93,7 @@ void test("fast fan-out keeps exact URLs, provider attribution and only the cite
         if (host === "generativelanguage.googleapis.com") {
           assert.equal(headers.get("x-goog-api-key"), key);
           const body = requestBody(init);
+          assert.equal(body.model, "gemini-4-neon");
           assert.deepEqual(body.tools, [{ type: "google_search" }]);
           assert.equal(body.store, false);
           return Response.json(google);
@@ -418,4 +419,29 @@ void test("paid web credentials cannot be spent by a guest or group", async () =
     assert.equal(new URL(requests[0]).hostname, "api.github.com");
     assert.equal(result.hits[0].source, "github");
   }
+});
+
+void test("a stale grounding model disables the paid route before any reservation or network request", async () => {
+  let requests = 0;
+  const result = await unifiedSearch(
+    { query, sources: ["web"] },
+    {
+      role,
+      env: {
+        GEMINI_API_KEY: key,
+        BRAVE_API_KEY: key,
+        HILBERT_SEARCH_MODEL: "stale-alias",
+      },
+      authorize: () => {
+        requests++;
+        return true;
+      },
+      fetchImpl: offline(() => {
+        requests++;
+        return Response.json(google);
+      }),
+    },
+  );
+  assert.equal(requests, 0);
+  assert.deepEqual(result.unavailable, ["web"]);
 });

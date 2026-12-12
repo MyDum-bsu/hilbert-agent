@@ -21,6 +21,7 @@ import {
 } from "./lib/attachment-ref.ts";
 import type { VerifiedTelegramScope } from "./lib/telegram-scope.ts";
 import { withAttachmentFile } from "./lib/telegram-media-cache.ts";
+import { hilbertEnabled } from "./lib/telegram-allowlist.ts";
 import { lockedAcpServers } from "./lib/locked-acp.ts";
 import { outputPrivacyGuardMiddleware } from "./lib/output-privacy-guard.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
@@ -1159,6 +1160,15 @@ function makeBareTextModel(
     throw new Error(
       "Unconfined CLI providers are disabled in the locked profile",
     );
+  if (
+    hilbertEnabled(env) &&
+    !(
+      targetProvider === "antigravity" &&
+      /^gemini-4-neon(?:-(?:low|medium|high|xhigh))?$/u.test(model)
+    ) &&
+    !(targetProvider === "codex" && model === "gpt-6.3-astra")
+  )
+    throw new Error("Unapproved Hilbert conversational model");
   // Codex-подписка говорит на Responses API — отдельная модель-фабрика (@ai-sdk/openai).
   // Claude-подписка — тоже своя модель: рукописная LanguageModelV4 поверх Claude Code CLI
   // (stream-json), потому что API-адреса у неё нет вовсе.

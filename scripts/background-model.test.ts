@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MODEL_PROVIDERS } from "../agent/lib/model-provider.ts";
 import test, { after } from "node:test";
 
 const home = mkdtempSync(join(tmpdir(), "iva-background-model-"));
@@ -103,4 +104,40 @@ test("background model: Claude defaults, explicit chat and selected model window
       })),
     );
   }
+});
+
+test("Hilbert helpers inherit the approved ACP model without changing the Iva default", () => {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    MODEL_PROVIDER: "antigravity",
+    ANTIGRAVITY_MODEL: "gemini-4-neon",
+  };
+  delete env.HELPER_MODEL;
+  delete env.IVA_LANDLOCK_SANDBOX;
+  const values: unknown = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+    import './scripts/lib/ts-esm-hooks.ts';
+    const {stepModelChoice} = await import('./agent/agent.ts');
+    const ctx = ${JSON.stringify(context("helper"))};
+    const choices = ["0", "1"].map(flag => {
+      process.env.HILBERT_ENABLED=flag;
+      return stepModelChoice(ctx).model;
+    });
+    process.env.HELPER_MODEL="gemini-4-neon-low";
+    console.log(JSON.stringify([...choices,stepModelChoice(ctx).model]));
+    `,
+      ],
+      { cwd: join(import.meta.dirname, ".."), env, encoding: "utf8" },
+    ),
+  );
+  assert.deepEqual(values, [
+    MODEL_PROVIDERS.antigravity.defaultHelperModel,
+    "gemini-4-neon",
+    "gemini-4-neon-low",
+  ]);
 });

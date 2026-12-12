@@ -220,10 +220,15 @@ function cleanEvidence(
   return [{ source, url, title, excerpt }];
 }
 
+const groundingModel = "gemini-4-neon";
+
 export function webProvider(env: Env): Provider | undefined {
   const configured = env.HILBERT_WEB_PROVIDER;
-  if (env.GEMINI_API_KEY && (!configured || configured === "google"))
+  if (env.GEMINI_API_KEY && (!configured || configured === "google")) {
+    if (env.HILBERT_SEARCH_MODEL && env.HILBERT_SEARCH_MODEL !== groundingModel)
+      return undefined;
     return "google";
+  }
   if (env.BRAVE_API_KEY && (!configured || configured === "brave"))
     return "brave";
   if (env.TAVILY_API_KEY && (!configured || configured === "tavily"))
@@ -436,7 +441,7 @@ async function requestRows(
         "https://generativelanguage.googleapis.com/v1beta/interactions",
         { "x-goog-api-key": env.GEMINI_API_KEY!, "Api-Revision": "2026-05-20" },
         {
-          model: env.HILBERT_SEARCH_MODEL || "gemini-4-hydrogen",
+          model: groundingModel,
           input: query,
           store: false,
           tools: [{ type: "google_search" }],

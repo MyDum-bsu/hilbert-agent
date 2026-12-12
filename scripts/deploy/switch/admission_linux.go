@@ -22,6 +22,7 @@ const (
 )
 
 var (
+	chatModel    = regexp.MustCompile(`^gemini-4-neon(-(low|medium|high|xhigh))?$`)
 	ownerID      = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
 	projectID    = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 	setting      = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -31,6 +32,12 @@ var (
 )
 
 func identity(get func(string) string) error {
+	for _, key := range []string{"ANTIGRAVITY_MODEL", "HELPER_MODEL"} {
+		if model := get(key); model != "" && !chatModel.MatchString(model) {
+			return errors.New("unapproved Hilbert conversational model")
+		}
+	}
+
 	if !ownerID.MatchString(get(owner)) || get(allowed) != get(owner) {
 		return errors.New("pin exactly one owner in both Telegram settings")
 	}

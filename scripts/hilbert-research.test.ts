@@ -201,6 +201,7 @@ void test("provider adapters use bounded public evidence and validate every retu
           return search(url, init);
         assert.equal(init.redirect, "error");
         if (provider === "openai") {
+          assert.equal(requestBody(init).model, "gpt-6.3-astra");
           assert.equal(requestBody(init).store, false);
           return Response.json({
             output: [
@@ -208,9 +209,19 @@ void test("provider adapters use bounded public evidence and validate every retu
             ],
           });
         }
-        if (provider === "anthropic")
+        if (provider === "anthropic") {
+          assert.equal(requestBody(init).model, "claude-opus-5-5");
+          assert.match(
+            JSON.stringify(requestBody(init).messages),
+            /second-level critic/,
+          );
           return Response.json({ content: [{ type: "text", text }] });
+        }
         if (init.method === "POST") {
+          assert.equal(
+            requestBody(init).agent,
+            "deep-research-preview-04-2026",
+          );
           assert.equal(requestBody(init).background, true);
           return Response.json({ id: "research_a", status: "in_progress" });
         }
@@ -574,4 +585,27 @@ void test("source decoding removes hidden controls and nested Telegram markup be
     withoutMarkup("&amp;lt;i&amp;gt;A&lt;/i&gt;&#x202E;<a href='s'>B</a>"),
     "A B",
   );
+});
+
+void test("an unreviewed model override leaves the verified extractive report intact with no synthesis spend", async () => {
+  for (const provider of ["openai", "gemini", "anthropic"]) {
+    const calls: string[] = [];
+    const result = await research(topic, {
+      probe,
+      env: {
+        ...limits,
+        HILBERT_RESEARCH_BACKEND: provider,
+        HILBERT_RESEARCH_MODEL: "stale-alias",
+        HILBERT_RESEARCH_API_KEY: "synthetic-backend",
+      },
+      fetchImpl: offline((url, init) => {
+        calls.push(new URL(url).hostname);
+        return search(url, init);
+      }),
+    });
+    assert.equal(result.used.cents, 0);
+    assert.deepEqual(calls.sort(), ["api.github.com", "export.arxiv.org"]);
+    assert.deepEqual(result.findings, []);
+    assert.ok(result.lines.some((l) => l.url === link));
+  }
 });

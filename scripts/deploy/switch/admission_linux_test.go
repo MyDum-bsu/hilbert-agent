@@ -21,7 +21,7 @@ func TestPreflight(t *testing.T) {
 	if verify(base, 0, 8) == nil || verify(base, 999, 7) == nil {
 		t.Fatal("unsafe kernel or account admitted")
 	}
-	for _, bad := range []map[string]string{{allowed: "11,22"}, {owner: "22"}, {bearer: base[webhook]}, {webhook: ""}, {token: " "}} {
+	for _, bad := range []map[string]string{{allowed: "11,22"}, {owner: "22"}, {bearer: base[webhook]}, {webhook: ""}, {token: " "}, {"HELPER_MODEL": "stale-alias"}, {"ANTIGRAVITY_MODEL": "unknown"}} {
 		env := maps.Clone(base)
 		maps.Copy(env, bad)
 		if verify(env, 999, 8) == nil {

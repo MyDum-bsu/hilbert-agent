@@ -64,7 +64,9 @@ export function stepModelChoice(
       });
     }
   }
-  const helperModel = usesHelperModel(ctx);
+  const helperModel =
+    usesHelperModel(ctx) &&
+    (!hilbertEnabled() || process.env.HELPER_MODEL !== undefined);
   const model = helperModel
     ? process.env.HELPER_MODEL === undefined
       ? MODEL_PROVIDERS[providerName].defaultHelperModel || cfg.textModel

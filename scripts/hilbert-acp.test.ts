@@ -278,3 +278,22 @@ void test("file delivery cannot leave a private vault via a link or an absolute 
   );
   assert.ok("ok" in abort && !abort.ok);
 });
+
+void test("the Hilbert runtime admits only reviewed conversational models", () => {
+  const create = (model: string) =>
+    makeTextModel({
+      provider: "antigravity",
+      model,
+      env: { HILBERT_ENABLED: "1" },
+      chatModelSeesImages: () => Promise.resolve(true),
+    });
+  for (const model of [
+    "",
+    "stale-alias",
+    "gemini-4-neon-unreviewed",
+    "gemini-4-neon\nalias",
+  ])
+    assert.throws(() => create(model), /unapproved Hilbert/i);
+  for (const model of ["gemini-4-neon", "gemini-4-neon-medium"])
+    assert.doesNotThrow(() => create(model));
+});

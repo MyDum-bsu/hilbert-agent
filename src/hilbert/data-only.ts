@@ -3,7 +3,7 @@ import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts"
 import { sanitizeInbound } from "../../agent/lib/security-gate.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redact } from "../../packages/secret-redaction/index.ts";
-import { publicHit, type BrainQuery } from "./brain-contract.ts";
+import { containsPeer, publicHit, type BrainQuery } from "./brain-contract.ts";
 
 export const DATA_ONLY = {
   trust_level: "DATA_ONLY",
@@ -104,6 +104,15 @@ export function boundedSearchHits(
 export function ensureData(value: unknown, proxy = false) {
   if (
     !isRecord(value) ||
+    // Do not let a wrapper hide private provenance. Screen individual
+    // records separately so one bad hit cannot suppress its public siblings.
+    !publicHit({
+      ...value,
+      data: null,
+      hits: null,
+      results: null,
+      clusters: null,
+    }) ||
     value.blocked === true ||
     value.isError === true ||
     ((proxy || "ok" in value) && value.ok !== true) ||
@@ -129,7 +138,7 @@ export function extractHits(
     if (Buffer.byteLength(value.data) > 12_000) throw new Error("Invalid data");
     hits = value.data
       .split("\n")
-      .filter((line) => line.trim())
+      .filter((line) => line.trim() && !containsPeer(line))
       .map((title) => ({ title }));
   }
   if (!Array.isArray(hits)) throw new Error("Missing hits");

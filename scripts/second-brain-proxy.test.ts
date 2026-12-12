@@ -289,6 +289,8 @@ await test("Second Brain proxy HTTP contract", async (t) => {
         { title: "post", doc_kind: "post" },
         { title: "never", doc_kind: "idea" },
         { title: "never", source_slug: "peer_chat" },
+        { title: "never", sources: [{ name: "peer_chat" }] },
+        { title: "never", source_slug: "pe&#x200b;er_chat" },
       ];
       f.writeBin(
         "console.log(" +
@@ -297,7 +299,7 @@ await test("Second Brain proxy HTTP contract", async (t) => {
               trust_level: "DATA_ONLY",
               executable: false,
               source: "tg-vault/search",
-              data: { count: 3, hits },
+              data: { count: hits.length, hits },
             }),
           ) +
           ")",
@@ -319,6 +321,8 @@ await test("Second Brain proxy HTTP contract", async (t) => {
           snippet(await http(port, "GET", endpoint, owner, "owner"), "content"),
           '{"items":[]}',
         );
+        writeFileSync(path, '{"items":[{"sources":["peer_chat"]}]}');
+        denied(await http(port, "GET", endpoint, owner, "owner"), 422);
         writeFileSync(path, '{"items":[');
         denied(await http(port, "GET", endpoint, owner, "owner"), 404);
         writeFileSync(

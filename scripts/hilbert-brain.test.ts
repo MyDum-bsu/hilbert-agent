@@ -247,6 +247,11 @@ void test("reject unsafe endpoints, malformed data, owner aliases and redirects 
   }
   for (const payload of [
     { ...envelope, blocked: true },
+    { ...envelope, sources: ["peer_chat"] },
+    {
+      ...envelope,
+      data: { metadata: { source: { name: "peer_chat" } }, hits: [hit] },
+    },
     { ...envelope, executable: true },
     { ...envelope, trust_level: "TRUSTED" },
     { ok: true, data: { hits: [] } },
@@ -654,6 +659,8 @@ void test("native v4 maps FTS and hybrid to fast and deep, pins project and trea
           { ...item, is_public: 0 },
           { ...item, isPublic: false },
           { ...item, meta: { peerId: 2 } },
+          { ...item, sources: [{ name: "peer_chat" }] },
+          { ...item, ref: "group/p&#101;e&#8203;r_chat" },
           item,
         ],
       },
@@ -673,7 +680,10 @@ void test("native v4 maps FTS and hybrid to fast and deep, pins project and trea
       structuredContent: {
         ...DATA_ONLY,
         project: "hilbert",
-        clusters: [{ items: [item, second] }],
+        clusters: [
+          { source: ["peer_chat"], items: [item, second] },
+          { items: [item, second] },
+        ],
       },
     },
     ["sb_contradictions"],
@@ -731,12 +741,18 @@ void test("every producer link alias and privacy flag is checked before projecti
     "alternate",
     "ref",
     "source_slug",
+    "source.url",
+    "channelSlug",
+    "sourceRef",
   ])
     for (const item of [
       "group/peer_x",
       "a/pe%E2%80%8Ber_x",
       "a/pe<i>er</i>_x",
       "a/p&#101;er_x",
+      "a/pe&#8203;er_x",
+      "a/pe&amp;amp;#101;r_x",
+      "a/pe&#x200b;<i>er</i>_x",
     ])
       assert.equal(publicHit({ meta: [{ [field]: item }] }), false, field);
   for (const field of ["private", "isPrivate", "is_private", "is-private"])
@@ -749,6 +765,31 @@ void test("every producer link alias and privacy flag is checked before projecti
     }),
     true,
   );
+});
+
+void test("private source containers and legacy lines cannot masquerade as public hits", async (t) => {
+  for (const entry of [
+    { source: ["peer_chat"] },
+    { sources: [{ name: "nested/peer_chat" }] },
+    { sources: { peer_chat: "channel" } },
+    { sourceUrl: [{ value: "feed/p%65er_chat" }] },
+    { channel: { name: "peer_chat" } },
+  ])
+    assert.equal(publicHit(entry), false);
+  assert.ok(publicHit({ sources: [{ name: "radar/weekly", peer_id: null }] }));
+  const { env } = fixture(t);
+  const result = await queryBrain(
+    { query: "public" },
+    {
+      role,
+      env,
+      fetchImpl: offline(() =>
+        json({ ...envelope, data: "peer_chat: hidden\nweekly" }),
+      ),
+    },
+  );
+  assert.ok(result.ok);
+  assert.deepEqual(result.data, [{ title: "weekly" }]);
 });
 
 void test("index-only v4 evidence stays local through deduplication, verification and public synthesis", async (t) => {

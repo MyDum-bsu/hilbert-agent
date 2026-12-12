@@ -1,4 +1,4 @@
-import { withoutMarkup } from "../../packages/secret-redaction/source-text.ts";
+import { textAliases } from "../../packages/secret-redaction/source-text.ts";
 
 // Transport-independent policy. The unprivileged proxy imports this file
 // directly with Node and must not pull in the agent or its environment.
@@ -158,13 +158,17 @@ export function parseQueryArgs(
 
 // Reject a private peer even if a remote endpoint misapplies a source filter.
 // Check nested metadata too. Unusually deep records are not valid search hits.
-export function publicHit(value: unknown, depth = 0): boolean {
+export function publicHit(value: unknown, depth = 0, locator = false): boolean {
+  if (locator && typeof value === "string") return !containsPeer(value);
   if (!value || typeof value !== "object") return true;
   if (depth > 8) return false;
   return Object.entries(value).every(([key, item]) => {
     // Producers use snake_case, kebab-case and camelCase for the same
     // privacy flags and source locators. Apply one policy before projection.
-    const field = key.normalize("NFKC").toLowerCase().replace(/[_-]/gu, "");
+    const field = key
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[\p{Cc}\p{Cf}_.-]/gu, "");
     if (
       (["private", "isprivate", "blocked", "executable"].includes(field) &&
         item !== false) ||
@@ -174,32 +178,23 @@ export function publicHit(value: unknown, depth = 0): boolean {
       (field === "visibility" && item !== "public")
     )
       return false;
-    if (
-      /^(?:source|sourceslug|slug|sourceid|channel|peer|id|ref|permalink|link|url|sourceurl|tgurl|alternate)$/u.test(
+    // Preserve the field's meaning through source arrays, keyed maps and
+    // producer-specific objects such as { source: { name: ... } }.
+    if (locator && field !== "peerid" && containsPeer(key)) return false;
+    const nested =
+      locator ||
+      /^(?:source|channel|peer|(?:slug|id|ref|permalink|link|url|tgurl|alternate)s?$)/u.test(
         field,
-      ) &&
-      typeof item === "string" &&
-      containsPeer(item)
-    )
-      return false;
-    return publicHit(item, depth + 1);
+      );
+    return publicHit(item, depth + 1, nested);
   });
 }
 
 // Normalize encoded source identifiers at every transport boundary.
 export function containsPeer(input: string) {
-  let text = input.normalize("NFKC").replace(/[\p{Cc}\p{Cf}]/gu, "");
-  for (let i = 0; i < 3 && /%[a-f0-9]{2}/iu.test(text); i++) {
-    try {
-      text = decodeURIComponent(text).normalize("NFKC");
-    } catch {
-      return true;
-    }
-  }
-  const peer = /(?:^|[^a-z0-9])peer_|%[a-f0-9]{2}/iu;
-  // Decoding can reveal invisible characters or split identifiers.
-  const cleaned = text.replace(/[\p{Cc}\p{Cf}]/gu, "");
-  return (
-    peer.test(cleaned) || peer.test(withoutMarkup(cleaned).normalize("NFKC"))
-  );
+  const aliases = textAliases(input, "query");
+  if (!aliases) return true;
+  const peer = /(?:^|[^a-z0-9])peer_/iu;
+  for (const alias of aliases) if (peer.test(alias)) return true;
+  return false;
 }

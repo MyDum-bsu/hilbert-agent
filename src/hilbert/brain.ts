@@ -288,7 +288,12 @@ export async function brainContradictions(
     );
     if (!Array.isArray(value.clusters)) return [];
     return value.clusters.slice(0, 5).flatMap((cluster: unknown) => {
-      if (!isRecord(cluster) || !Array.isArray(cluster.items)) return [];
+      if (
+        !isRecord(cluster) ||
+        !Array.isArray(cluster.items) ||
+        !publicHit(cluster)
+      )
+        return [];
       const rows = boundedSearchHits(cluster.items, 4, secrets);
       return rows.length >= 2 ? [rows] : [];
     });

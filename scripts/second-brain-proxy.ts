@@ -7,13 +7,13 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { redact } from "../packages/secret-redaction/index.ts";
-import { extractHits } from "../src/hilbert/data-only.ts";
-import { gateEvidence } from "../src/hilbert/data-only.ts";
+import { extractHits, gateEvidence } from "../src/hilbert/data-only.ts";
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   RADARS,
   isRadar,
+  publicHit,
   parseQueryArgs,
 } from "../src/hilbert/brain-contract.ts";
 
@@ -127,7 +127,9 @@ async function serve(
       check(path);
       if (path.endsWith(".json")) {
         const raw = readFile(path, 256 * 1024);
-        JSON.parse(raw); // No partial JSON document can cross the boundary.
+        const value: unknown = JSON.parse(raw);
+        if (!value || typeof value !== "object" || !publicHit(value))
+          return fail(422, "unsafe_content");
         return snippet(raw, 256 * 1024);
       }
       return snippet(readFile(path, 64 * 1024), 16_000);

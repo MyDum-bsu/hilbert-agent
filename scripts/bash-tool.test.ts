@@ -10,8 +10,8 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { spawn, spawnSync } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { getEventListeners } from "node:events";
 import { z } from "zod";
 
@@ -552,9 +552,84 @@ test("worker initialization failure falls back without orphaning the child group
   }
 });
 
+// Start the stall only after the real shell exists. This also covers
+// asynchronously prepared monitors and cannot pass by blocking before spawn.
+async function blockedAtSpawn(input: BashInput, ms: number) {
+  const launches = channel("child_process");
+  let blocked = false;
+  const observe = (message: unknown) => {
+    if (!isRecord(message) || !(message.process instanceof ChildProcess))
+      return;
+    message.process.once("spawn", () => {
+      blocked = true;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    });
+  };
+  launches.subscribe(observe);
+  try {
+    const result = await executeBash(input);
+    assert.ok(blocked, "the test must observe the shell spawn");
+    return result;
+  } finally {
+    launches.unsubscribe(observe);
+  }
+}
+
+test("a slow watchdog boot cannot let a short command overrun its deadline", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "iva-watchdog-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const preload = join(root, "delay.cjs");
+  writeFileSync(
+    preload,
+    "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 350);",
+  );
+  const factory = deadlineWorkerRuntime;
+  // Capture the unmodified implementation before installing the test hook.
+  const start = factory.create.bind(factory);
+  t.mock.method(factory, "create", (options: Parameters<typeof start>[0]) =>
+    start({ ...options, execArgv: ["--require", preload] }),
+  );
+  const result = await within(
+    blockedAtSpawn(
+      { command: "sleep 0.2; printf completed", timeoutMs: MIN_TIMEOUT_MS },
+      300,
+    ),
+    1_800,
+    "watchdog startup or command cleanup did not settle",
+  );
+  assert.equal(result.timedOut, true);
+  assert.equal(result.stdout.includes("completed"), false);
+});
+
+test("cancellation during watchdog startup cannot launch the command", async () => {
+  const controller = new AbortController();
+  const launches = channel("child_process");
+  let spawned = false;
+  const observe = () => {
+    spawned = true;
+  };
+  launches.subscribe(observe);
+  try {
+    const execution = executeBash(
+      { command: ":", timeoutMs: MIN_TIMEOUT_MS },
+      { abortSignal: controller.signal },
+    );
+    controller.abort();
+    const result = await within(
+      execution,
+      1_800,
+      "watchdog startup ignored abort",
+    );
+    assert.equal(result.cancelled, true);
+    assert.equal(spawned, false);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  } finally {
+    launches.unsubscribe(observe);
+  }
+});
+
 test("a delayed exit event does not turn an already-exited command into a timeout", async () => {
-  const execution = executeBash({ command: "exit 7", timeoutMs: 100 });
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+  const execution = blockedAtSpawn({ command: "exit 7", timeoutMs: 100 }, 250);
   const result = await within(
     execution,
     1_800,
@@ -585,11 +660,10 @@ test("portable deadline probe recognizes an exited root while the main loop is b
       });
     },
   );
-  const execution = executeBash({
-    command: "exit 7",
-    timeoutMs: MIN_TIMEOUT_MS,
-  });
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+  const execution = blockedAtSpawn(
+    { command: "exit 7", timeoutMs: MIN_TIMEOUT_MS },
+    250,
+  );
   const result = await within(
     execution,
     1_800,
@@ -600,11 +674,10 @@ test("portable deadline probe recognizes an exited root while the main loop is b
 });
 
 test("minimum deadline is enforced while the Node event loop is blocked", async () => {
-  const execution = executeBash({
-    command: "sleep 0.2; printf completed",
-    timeoutMs: MIN_TIMEOUT_MS,
-  });
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  const execution = blockedAtSpawn(
+    { command: "sleep 0.2; printf completed", timeoutMs: MIN_TIMEOUT_MS },
+    300,
+  );
   const result = await within(
     execution,
     1_800,

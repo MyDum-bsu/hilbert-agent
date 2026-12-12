@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { Worker } from "node:worker_threads";
+import { once } from "node:events";
 
 // Host-native bash. Переопределяет встроенный sandbox-bash eve: команда выполняется
 // напрямую на реальной файловой системе VPS через node:child_process (без sandbox).
@@ -28,6 +29,10 @@ const COMMAND_SHELL = selectCommandShell();
 // Shorter deadlines are rejected instead of pretending they can be enforced reliably.
 export const MIN_TIMEOUT_MS = 100;
 export const MAX_TIMEOUT_MS = 2_147_483_647;
+const WATCHDOG_STARTUP_MS = 1_000;
+// Linux procps can read one PID without scanning unrelated processes.
+// Keep the portable selector on systems with BSD ps.
+const PS_SELECTOR = process.platform === "linux" ? "-q" : "-p";
 const DEADLINE_ARMED = 0;
 const DEADLINE_CANCELLED = 1;
 const DEADLINE_EXPIRED = 2;
@@ -40,10 +45,8 @@ const DEADLINE_PROBE_FAILED = 3;
 const DEADLINE_WATCHDOG_SOURCE = String.raw`
   const { execFileSync } = require("node:child_process");
   const { readFileSync } = require("node:fs");
-  const { workerData } = require("node:worker_threads");
-  const state = new Int32Array(workerData.state);
-  const pid = workerData.pid;
-  const deadlineNs = workerData.deadlineNs;
+  const { workerData, parentPort } = require("node:worker_threads");
+  let state, pid;
   const termGraceNs = BigInt(workerData.termGraceMs) * 1000000n;
   const killGraceNs = BigInt(workerData.killGraceMs) * 1000000n;
   const pollMs = workerData.pollMs;
@@ -70,7 +73,7 @@ const DEADLINE_WATCHDOG_SOURCE = String.raw`
     try {
       const stat = execFileSync(
         "/bin/ps",
-        ["-o", "stat=", "-p", String(pid)],
+        ["-o", "stat=", workerData.psSelector, String(pid)],
         {
           encoding: "utf8",
           maxBuffer: 1024,
@@ -121,25 +124,30 @@ const DEADLINE_WATCHDOG_SOURCE = String.raw`
     return !signalGroup(0);
   }
 
-  const reachedDeadline = waitUntilDeadline(deadlineNs);
-  if (reachedDeadline && Atomics.load(state, 0) === 0) {
-    const observedRootState = rootState();
-    const deadlineResult =
-      observedRootState === 1 ? 2 : observedRootState === 0 ? 1 : 3;
-    Atomics.compareExchange(state, 0, 0, deadlineResult);
-  }
-  const deadlineResult = Atomics.load(state, 0);
-  if (deadlineResult === 2 || deadlineResult === 3) {
-    if (signalGroup("SIGTERM")) {
-      const termDeadline = process.hrtime.bigint() + termGraceNs;
-      if (!waitForGroupExit(termDeadline)) {
-        signalGroup("SIGKILL");
-        waitForGroupExit(process.hrtime.bigint() + killGraceNs);
-      }
+  parentPort.once("message", (command) => {
+    state = new Int32Array(command.state);
+    pid = command.pid;
+    const reachedDeadline = waitUntilDeadline(command.deadlineNs);
+    if (reachedDeadline && Atomics.load(state, 0) === 0) {
+      const observedRootState = rootState();
+      const deadlineResult =
+        observedRootState === 1 ? 2 : observedRootState === 0 ? 1 : 3;
+      Atomics.compareExchange(state, 0, 0, deadlineResult);
     }
-  } else {
-    Atomics.compareExchange(state, 0, 0, 1);
-  }
+    const deadlineResult = Atomics.load(state, 0);
+    if (deadlineResult === 2 || deadlineResult === 3) {
+      if (signalGroup("SIGTERM")) {
+        const termDeadline = process.hrtime.bigint() + termGraceNs;
+        if (!waitForGroupExit(termDeadline)) {
+          signalGroup("SIGKILL");
+          waitForGroupExit(process.hrtime.bigint() + killGraceNs);
+        }
+      }
+    } else {
+      Atomics.compareExchange(state, 0, 0, 1);
+    }
+  });
+  parentPort.postMessage("ready");
 `;
 
 export const deadlineWorkerRuntime = {
@@ -227,12 +235,16 @@ function signalRootExists(pid: number): RootProcessState {
 
 function portableRootProcessState(pid: number): RootProcessState {
   try {
-    const stat = execFileSync("/bin/ps", ["-o", "stat=", "-p", String(pid)], {
-      encoding: "utf8",
-      maxBuffer: 1024,
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 100,
-    }).trim();
+    const stat = execFileSync(
+      "/bin/ps",
+      ["-o", "stat=", PS_SELECTOR, String(pid)],
+      {
+        encoding: "utf8",
+        maxBuffer: 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 100,
+      },
+    ).trim();
     if (!stat || stat.startsWith("Z")) return "exited";
     return "live";
   } catch {
@@ -551,28 +563,52 @@ function enforceDeadline(run: CommandRun): void {
   }
 }
 
-// A per-call Worker owns the deadline signal: setTimeout shares the agent's event loop,
-// and a synchronous tool or native call can block that loop past the deadline.
-function startDeadlineWorker(run: CommandRun): void {
+function createDeadlineWorker() {
+  const worker = deadlineWorkerRuntime.create({
+    eval: true,
+    workerData: {
+      psSelector: PS_SELECTOR,
+      termGraceMs: TERM_GRACE_MS,
+      killGraceMs: KILL_GRACE_MS,
+      pollMs: REAP_POLL_MS,
+    },
+  });
+  // The main timer remains armed if the worker fails after starting.
+  worker.on("error", () => {});
+  return worker;
+}
+
+// A cold isolate can take longer than a short command's entire time limit.
+// Wait asynchronously before spawning those commands. Keep bootstrap bounded
+// and preserve the main-thread fallback on startup failure.
+async function prepareDeadlineWorker(signal?: AbortSignal) {
+  let worker: Worker | undefined;
   try {
-    const deadlineWorker = deadlineWorkerRuntime.create({
-      eval: true,
-      workerData: {
-        state: run.deadlineState.buffer,
-        pid: run.childPid,
-        deadlineNs: run.deadlineNs,
-        termGraceMs: TERM_GRACE_MS,
-        killGraceMs: KILL_GRACE_MS,
-        pollMs: REAP_POLL_MS,
-      },
+    worker = createDeadlineWorker();
+    const limit = AbortSignal.timeout(WATCHDOG_STARTUP_MS);
+    await once(worker, "message", {
+      signal: signal ? AbortSignal.any([signal, limit]) : limit,
     });
-    // An asynchronous Worker failure leaves the already-armed main-thread
-    // deadline and process lifecycle handlers in charge.
-    deadlineWorker.on("error", () => {});
-    deadlineWorker.unref();
+    return worker;
   } catch (error) {
-    // Исчерпание ресурсов: вместо Worker дедлайн держит таймер главного потока,
-    // пока тот отвечает. Причина не теряется — её получает исход вызова.
+    void worker?.terminate();
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
+
+function startDeadlineWorker(run: CommandRun, prepared?: Worker | Error): void {
+  let worker: Worker | undefined;
+  try {
+    if (prepared instanceof Error) throw prepared;
+    worker = prepared ?? createDeadlineWorker();
+    worker.postMessage({
+      state: run.deadlineState.buffer,
+      pid: run.childPid,
+      deadlineNs: run.deadlineNs,
+    });
+    worker.unref();
+  } catch (error) {
+    void worker?.terminate();
     run.workerFailure = error instanceof Error ? error.message : String(error);
   }
 }
@@ -669,12 +705,20 @@ export default defineTool({
     const norm = normalizeCwd(cwd);
     if (norm.error) return { stdout: "", stderr: norm.error, exitCode: 1 };
     const runCwd = norm.cwd ?? process.cwd();
+    const abortSignal = ctx?.abortSignal;
+    const prepared =
+      timeout < WATCHDOG_STARTUP_MS && !abortSignal?.aborted
+        ? await prepareDeadlineWorker(abortSignal)
+        : undefined;
+    const discard = () => {
+      if (prepared instanceof Worker) void prepared.terminate();
+    };
     return await new Promise<BashResult>((resolve) => {
-      const abortSignal = ctx?.abortSignal;
       // Ход может быть отменён и до этой команды: тогда процесс не запускаем вовсе,
       // а не убиваем уже стартовавший.
       const preAborted = cancelledBeforeStart(abortSignal, runCwd);
       if (preAborted) {
+        discard();
         resolve(preAborted);
         return;
       }
@@ -688,6 +732,7 @@ export default defineTool({
           stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (error) {
+        discard();
         resolve(spawnFailureResult(error, runCwd));
         return;
       }
@@ -699,6 +744,7 @@ export default defineTool({
         abortSignal,
       });
       if (!run) {
+        discard();
         // Спавн не отдал ни PID, ни потоков (EMFILE и родственное): о сбое сообщает
         // асинхронное событие error, и его обязан кто-то слушать.
         child.once("error", (error) =>
@@ -717,7 +763,7 @@ export default defineTool({
         abortSignal.addEventListener("abort", run.onAbort, { once: true });
         if (abortSignal.aborted) run.onAbort();
       }
-      startDeadlineWorker(run);
+      startDeadlineWorker(run, prepared);
     });
   },
 });

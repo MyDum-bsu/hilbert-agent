@@ -8,7 +8,7 @@ import { hilbertTurnScope } from "#lib/hilbert-turn.ts";
 import { feedbackKeys, rankDigest } from "../src/hilbert/digest.ts";
 import { ownerRoute } from "../src/hilbert/state.ts";
 import { hilbertTools } from "../src/hilbert/tools.ts";
-import { watchKeys, watchTarget } from "../src/hilbert/watch-target.ts";
+import { watchKeys, watchTarget } from "#lib/watch-target.ts";
 import { changeWatch, watches, pollWatches } from "../src/hilbert/watchlist.ts";
 import { offline } from "./fixtures/hilbert-http.ts";
 import { mediaSetup } from "./fixtures/hilbert-media.ts";

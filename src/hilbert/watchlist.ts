@@ -16,7 +16,7 @@ import {
   type Target,
   segment,
   kind,
-} from "./watch-target.ts";
+} from "../../agent/lib/watch-target.ts";
 const entry = z.strictObject({
   kind,
   key: z.string(),

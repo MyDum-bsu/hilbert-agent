@@ -1,4 +1,8 @@
-import { watchInput, watchTarget, type Target } from "./watch-target.ts";
+import {
+  watchInput,
+  watchTarget,
+  type Target,
+} from "../../agent/lib/watch-target.ts";
 import { changeWatch, pollWatches, watches } from "./watchlist.ts";
 import { DATA_ONLY } from "./data-only.ts";
 import {

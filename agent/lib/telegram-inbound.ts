@@ -1,4 +1,4 @@
-import { watchKeys } from "../../src/hilbert/watch-target.ts";
+import { watchKeys } from "./watch-target.ts";
 import { noteGifTurn } from "../../src/hilbert/gif-taste-gate.ts";
 import { classifyTurn, directText } from "./hilbert-gear.ts";
 // Inbound-пайплайн Telegram: из сырого апдейта получается ход модели или ничего.

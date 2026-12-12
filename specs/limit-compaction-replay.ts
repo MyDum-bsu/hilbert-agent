@@ -97,7 +97,11 @@ function session(id: string): Session {
         turnId: `turn_${String(s.events.length)}`,
         messages: s.messages,
         systemPrompt: "",
-        broker: fake({ listTools: () => Promise.resolve(tools) }),
+        broker: fake({
+          listTools: () => Promise.resolve(tools),
+          allows: (_grant: unknown, name: string) =>
+            tools.some((tool) => tool.name === name),
+        }),
         grant: fake({
           abortController: new AbortController(),
           token: "replay",

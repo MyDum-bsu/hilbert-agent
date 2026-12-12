@@ -87,7 +87,8 @@ const CHILD = `
   const response = Object.assign(
     (async function* () {
       writeFileSync(process.env.R284_CLAIMED, "claimed");
-      await new Promise(() => {});
+      // A pending promise alone lets Node exit with code 13 before SIGTERM.
+      await new Promise((resolve) => setTimeout(resolve, 60_000));
     })(),
     { cancel: () => Promise.resolve(), sessionId: "reminder-session" },
   );

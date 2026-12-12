@@ -72,6 +72,8 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
       )
         return true;
       if (owner) {
+        if (name.startsWith("watchlist_"))
+          return name === "watchlist_" + String(a.iva_watch ?? "");
         if (name === "deep_research")
           return a.iva_research_requested === "true";
         if (name === "send_gif") return typeof a.iva_gif_mood === "string";

@@ -72,7 +72,25 @@ export function classifyTurn(text: string, hasImage = false) {
         text,
       ));
   const gear: Gear = rigorous ? "deep" : "fast";
-  return { gear, research, image, edit };
+  const watch =
+    /^(?:отслеживай|следи за|добавь в (?:вотчлист|список наблюдения)|watch|track|follow)\s/iu.test(
+      text,
+    )
+      ? "add"
+      : /^(?:перестань следить|не отслеживай|убери из (?:вотчлиста|списка наблюдения)|unwatch|stop tracking|unfollow)\s/iu.test(
+            text,
+          )
+        ? "remove"
+        : /^(?:обнови|проверь|check|refresh) (?:вотчлист|список наблюдения|watchlist)/iu.test(
+              text,
+            )
+          ? "check_now"
+          : /(?:вотчлист|список наблюдения|за чем следишь|watchlist)/iu.test(
+                text,
+              )
+            ? "list"
+            : undefined;
+  return { gear, research, image, edit, watch };
 }
 
 export function gearEnv(gear: unknown, env: NodeJS.ProcessEnv = process.env) {

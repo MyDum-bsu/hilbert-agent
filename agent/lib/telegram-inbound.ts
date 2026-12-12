@@ -1,3 +1,4 @@
+import { watchKeys } from "../../src/hilbert/watch-target.ts";
 import { noteGifTurn } from "../../src/hilbert/gif-taste-gate.ts";
 import { classifyTurn, directText } from "./hilbert-gear.ts";
 // Inbound-пайплайн Telegram: из сырого апдейта получается ход модели или ничего.
@@ -433,6 +434,15 @@ async function buildAuth(
     attributes.iva_gear = turn.gear;
     if (scope.role === "owner") {
       if (turn.research) attributes.iva_research_requested = "true";
+      if (turn.watch) {
+        if (turn.watch === "add" || turn.watch === "remove") {
+          const keys = watchKeys(text);
+          if (keys.length) {
+            attributes.iva_watch = turn.watch;
+            attributes.iva_watch_keys = JSON.stringify(keys);
+          }
+        } else attributes.iva_watch = turn.watch;
+      }
       if (turn.image) attributes.iva_image_requested = "true";
       if (turn.edit) attributes.iva_edit_requested = "true";
     }

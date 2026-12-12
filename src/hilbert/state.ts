@@ -60,7 +60,7 @@ export function verifyRoute(route: Recipient) {
     throw new Error("Owner route expired");
 }
 
-type StoreName = "research" | "digest" | "reactions" | "images";
+type StoreName = "research" | "digest" | "reactions" | "images" | "watchlist";
 export function privateRoot() {
   return join(dataDir(), "hilbert-v3");
 }
@@ -87,11 +87,17 @@ export async function transact<T, R>(
   change: (state: T) => R,
   timeoutMs = 5000,
 ): Promise<R> {
-  const file = join(checkRoot(), name + ".json");
-  const lock = await acquireFileLock(file + ".lock", {
-    mode: 0o700,
-    timeoutMs,
-  });
+  const dir = checkRoot();
+  // Keep the v2 watchlist and its lock in place so upgrades share one ledger.
+  const legacy = name === "watchlist";
+  const file = join(legacy ? dataDir() : dir, name + ".json");
+  const lock = await acquireFileLock(
+    legacy ? join(dataDir(), "watchlist.lock") : file + ".lock",
+    {
+      mode: 0o700,
+      timeoutMs,
+    },
+  );
   if (!lock) throw new Error("State busy");
   try {
     let state: T;

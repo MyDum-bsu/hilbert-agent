@@ -1,3 +1,4 @@
+import { watches, pollWatches } from "./watchlist.ts";
 import { createHash } from "node:crypto";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redact } from "../../packages/secret-redaction/index.ts";
@@ -34,6 +35,7 @@ export interface Feed {
   proposals?: unknown;
   conflicts?: BrainHit[][];
   deltas?: BrainHit[];
+  watches?: Awaited<ReturnType<typeof watches>>;
 }
 
 const eventDay = (row: BrainHit) =>
@@ -166,7 +168,14 @@ export function rankDigest(
           .filter((x) => x.length >= 8),
       );
   }
-  const targets = profile(env);
+  const targets = [
+    ...new Set([
+      ...profile(env),
+      ...(feed.watches ?? []).flatMap((w) =>
+        w.repo ? [w.target, w.repo] : [w.target],
+      ),
+    ]),
+  ];
   const brief = document(feed.brief, "morning-brief", day);
   const manifest = document(feed.proposals, "action-proposals", day);
   const selected = new Map<string, Proposal & { score: number }>();
@@ -262,6 +271,25 @@ export function rankDigest(
   for (const item of proposals.values())
     if (typeof item.summary === "string")
       add(item, manifest?.reference_date, true);
+  for (const row of feed.watches ?? []) {
+    for (const change of row.changes.slice(0, 1))
+      add(
+        {
+          target: row.target,
+          title: row.key.startsWith("issue:")
+            ? "Изменения в " + row.key.slice(6)
+            : "Обновление в списке наблюдения",
+          url: change.url,
+          verdict: "watch",
+          summary: change.summary,
+          action_proposal: row.key.startsWith("issue:")
+            ? "Проверить, снят ли блокер."
+            : "Сверить изменения с текущей версией.",
+        },
+        change.date,
+        true,
+      );
+  }
   for (const delta of feed.deltas ?? []) {
     if (delta.kind !== "tool_delta" || !publicHit(delta)) continue;
     const target = targetIn([delta.title, delta.text].join(" "), targets);
@@ -357,6 +385,9 @@ export async function collectDigest(
       }
     return undefined;
   };
+  if (env.HILBERT_WATCH_AUTO === "1")
+    await pollWatches(route, options, Date.now(), true).catch(() => {});
+  const watchRows = await watches(route).catch(() => []);
   const native = env.SECOND_BRAIN_MCP_URL || env.SECOND_BRAIN_MCP_COMMAND;
   const labels = native
     ? profile(env).slice(0, 10).join(" ").slice(0, 280)
@@ -373,7 +404,13 @@ export async function collectDigest(
   return {
     ...DATA_ONLY,
     items: rankDigest(
-      { brief, proposals, conflicts, deltas: recent?.ok ? recent.data : [] },
+      {
+        brief,
+        proposals,
+        conflicts,
+        watches: watchRows,
+        deltas: recent?.ok ? recent.data : [],
+      },
       day,
       env,
       hidden,

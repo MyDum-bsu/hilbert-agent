@@ -1,3 +1,6 @@
+import { watchInput, watchTarget, type Target } from "./watch-target.ts";
+import { changeWatch, pollWatches, watches } from "./watchlist.ts";
+import { DATA_ONLY } from "./data-only.ts";
 import {
   localInput,
   searchKnowledge,
@@ -85,12 +88,57 @@ const brain = z.strictObject({
   days: z.number().int().min(1).max(365).optional(),
 });
 
+function watchRoute(call: Invocation, verb: string, input?: Target) {
+  if (call.actor.attributes?.iva_watch !== verb)
+    throw new Error("Watch action was not requested");
+  if (input) {
+    const keys = z
+      .array(z.string())
+      .parse(
+        JSON.parse(
+          z.string().parse(call.actor.attributes.iva_watch_keys ?? "[]"),
+        ) as unknown,
+      );
+    if (
+      !keys.includes(watchTarget(input).key) ||
+      (input.repo && !keys.includes("repo:" + input.repo))
+    )
+      throw new Error("Unrequested watch target");
+  }
+  return ownerRoute(call.scope.userId, call.scope.chatId);
+}
+
 export function hilbertTools(): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {
     send_gif: scopedTool(
       "Send one matching family-friendly visual reaction or a Telegram reaction. Use when requested or when a quick joke adds something. Skip serious topics and never repeat an attempted reaction.",
       z.strictObject({}),
       (_input, call) => sendGif(call),
+    ),
+    watchlist_add: scopedTool(
+      "Follow an explicitly requested public GitHub owner/repo, owner/repo#issue, or tool:slug. Tool watches may specify a repo and radar keyword.",
+      watchInput,
+      (input, call) => changeWatch(watchRoute(call, "add", input), input, true),
+    ),
+    watchlist_remove: scopedTool(
+      "Remove one explicitly named watch.",
+      z.strictObject({ target: query }),
+      (input, call) =>
+        changeWatch(watchRoute(call, "remove", input), input, false),
+    ),
+    watchlist_list: scopedTool(
+      "List current watch targets.",
+      z.strictObject({}),
+      async (_input, call) => ({
+        ...DATA_ONLY,
+        keys: (await watches(watchRoute(call, "list"))).map((row) => row.key),
+      }),
+    ),
+    watchlist_check_now: scopedTool(
+      "Check the twelve least recently sampled watches for changes.",
+      z.strictObject({}),
+      (_input, call) =>
+        pollWatches(watchRoute(call, "check_now"), { signal: call.signal }),
     ),
     generate_image: scopedTool(
       "Generate and post one Nano Banana 3 image from a direct request. Use only the requested public visual details. Quote literal text. Never include private context.",

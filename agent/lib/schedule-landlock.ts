@@ -64,7 +64,8 @@ export function needsScheduleLandlock(
   return (
     Boolean(
       env.SECOND_BRAIN_MCP_TOKEN_FILE?.trim() ||
-      env.FACTORY_HANDOFF_TOKEN_FILE?.trim(),
+      env.FACTORY_HANDOFF_TOKEN_FILE?.trim() ||
+      env.GITHUB_TOKEN_FILE?.trim(),
     ) ||
     pathExistsOnDisk(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE) ||
     pathExistsOnDisk(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE) ||
@@ -110,6 +111,7 @@ export function wrapScheduleCommandWithLandlock(
   for (const raw of [
     parentEnv.SECOND_BRAIN_MCP_TOKEN_FILE,
     parentEnv.FACTORY_HANDOFF_TOKEN_FILE,
+    parentEnv.GITHUB_TOKEN_FILE,
     parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE,
     parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE,
     ...extraOwnerPaths,

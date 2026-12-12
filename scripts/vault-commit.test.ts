@@ -1284,6 +1284,68 @@ test("force tracked add не выходит из vault через символи
   assert.equal(fingerprint(foreign), before);
 });
 
+test("a linked worktree preserves literal names, custom hook paths and the original index", async (t) => {
+  const parent = foreignRepo(t);
+  const vault = join(parent, "linked");
+  sh(["worktree", "add", "-q", "-b", "linked", vault], parent);
+  const hooks = "review hooks ";
+  mkdirSync(join(vault, hooks));
+  sh(["config", "core.hooksPath", hooks], vault);
+  writeFileSync(
+    join(vault, hooks, "commit-msg"),
+    '#!/bin/sh\necho checked >"$1"\n',
+    { mode: 0o700 },
+  );
+  const name = "? odd\tname\n[1].md";
+  const file = join(vault, name);
+  const ignored = join(vault, "ignored.md");
+  writeFileSync(join(vault, ".gitignore"), "ignored.md\n");
+  writeFileSync(ignored, "skip");
+  writeFileSync(file, "visible");
+  const before = fingerprint(parent);
+  const { value } = await journal(() =>
+    tool.seam.commitVaultWrite("note", [file, ignored], vault),
+  );
+  assert.deepEqual(value, {
+    ok: true,
+    committed: true,
+    skipped: ["ignored.md"],
+  });
+  assert.equal(sh(["show", `HEAD:${name}`], vault), "visible");
+  assert.equal(sh(["log", "-1", "--format=%s"], vault), "checked");
+  assert.equal(sh(["ls-files", "--", "ignored.md"], vault), "");
+  assert.equal(fingerprint(parent), before);
+});
+
+test("leaf writes replace a former directory and directory writes drop removed children", async (t) => {
+  const vault = makeVault(t);
+  const leaf = join(vault, "leaf");
+  const folder = join(vault, "folder");
+  for (const path of [leaf, folder]) {
+    mkdirSync(path);
+    writeFileSync(join(path, "old"), "old");
+  }
+  sh(["add", "--", "leaf", "folder"], vault);
+  sh(["commit", "-qm", "seed"], vault);
+  rmSync(leaf, { recursive: true });
+  writeFileSync(leaf, "flat");
+  rmSync(join(folder, "old"));
+  writeFileSync(join(folder, "new"), "fresh");
+  const result = await tool.seam.commitVaultWrite(
+    "replace",
+    [leaf, folder],
+    vault,
+  );
+  assert.deepEqual(result, { ok: true, committed: true });
+  assert.equal(
+    sh(["ls-tree", "--name-only", "-r", "HEAD", "--", "leaf", "folder"], vault),
+    "folder/new\nleaf",
+  );
+  assert.equal(sh(["show", "HEAD:leaf"], vault), "flat");
+  assert.equal(sh(["show", "HEAD:folder/new"], vault), "fresh");
+  assert.equal(porcelain(vault), "");
+});
+
 test("a previously valid vault cannot fall through to an enclosing Git repository", async (t) => {
   const parent = foreignRepo(t);
   const vault = join(parent, "vault");

@@ -412,41 +412,50 @@ async function commitTree(
  * от нового (до HEAD_MOVES раз), дальше обычная ошибка записи. Пустой репозиторий: первая
  * ветка создаётся тем же `update-ref` с нулевым старым значением. */
 async function commitWith(
-  vault: string,
+  repo: VaultRepository,
   message: string,
   paths: readonly string[],
   staged: ReadonlyMap<string, StagedBlob>,
   oversize: ReadonlySet<string>,
 ): Promise<GitRun> {
+  const { vault, hooks, messageFile } = repo;
   const dir = mkdtempSync(join(tmpdir(), "iva-vault-index-"));
   const index = join(dir, "index");
   try {
-    const places = await git(
-      ["rev-parse", "--git-path", "hooks", "--git-path", "COMMIT_EDITMSG"],
-      vault,
-    );
-    if (places.code !== 0) return places;
-    const [hooks, messageFile] = places.out
-      .split("\n")
-      .map((path) => resolve(vault, path.trim()));
-    const shared = await git(["rev-parse", "--git-path", "index"], vault);
-    if (shared.code !== 0) return shared;
     try {
-      copyFileSync(resolve(vault, shared.out.trim()), index);
+      copyFileSync(repo.index, index);
     } catch (error) {
       return { code: 1, err: String(error), out: "", timeout: false };
     }
     let text = message;
     for (let attempt = 1; ; attempt += 1) {
-      const head = await git(["rev-parse", "-q", "--verify", "HEAD"], vault);
-      const snapshot = head.code === 0 ? head.out.trim() : "";
-      const parent = snapshot
-        ? await git(
-            ["rev-parse", "-q", "--verify", `${snapshot}^{tree}`],
-            vault,
-          )
-        : undefined;
-      if (parent !== undefined && parent.code !== 0) return parent;
+      // Resolve the commit and its tree in one walk. A second lookup of
+      // HEAD could observe a different writer's commit.
+      const head = await git(
+        ["rev-list", "--no-walk", "--format=%T", "HEAD", "--"],
+        vault,
+      );
+      const match = /^commit ([a-f0-9]{40,64})\n([a-f0-9]{40,64})\n$/u.exec(
+        head.out,
+      );
+      if (head.code !== 0) {
+        // Only an unborn branch starts with an empty tree. Propagate real
+        // Git errors and timeouts instead of preparing a root commit.
+        if (
+          head.code !== 128 || head.out !== "" ||
+          (await git(["rev-parse", "-q", "--verify", "HEAD"], vault)).code !== 1
+        )
+          return head;
+      } else if (!match) {
+        return {
+          code: 1,
+          err: "Invalid Git snapshot",
+          out: "",
+          timeout: false,
+        };
+      }
+      const snapshot = match?.[1] ?? "";
+      const parent = match?.[2];
       const read = await git(
         ["read-tree", ...(snapshot ? ["--reset", snapshot] : ["--empty"])],
         vault,
@@ -454,15 +463,18 @@ async function commitWith(
         index,
       );
       if (read.code !== 0) return read;
-      // Как `commit -- <пути>`: всё, что HEAD держит под нашими путями, сменяется записями
-      // общего индекса (путь-каталог - его файлами); нет записи - это удаление. Блоб больше
-      // порога не идёт, его прежняя версия остаётся.
-      const held = await git(
-        ["ls-files", "-z", "--", ...paths],
-        vault,
-        undefined,
-        index,
-      );
+      // --index-info replaces a staged leaf directly. Enumerate the old
+      // entries only for deletions and directory pathspecs. Oversized blobs
+      // keep their old version in the temporary index.
+      const replace = paths.filter((path) => !staged.has(path));
+      const held = replace.length
+        ? await git(
+            ["ls-files", "-z", "--", ...replace],
+            vault,
+            undefined,
+            index,
+          )
+        : OK_RUN;
       if (held.code !== 0) return held;
       const payload = [
         ...held.out
@@ -486,8 +498,7 @@ async function commitWith(
       }
       const tree = await git(["write-tree"], vault, undefined, index);
       if (tree.code !== 0) return tree;
-      if (parent !== undefined && parent.out.trim() === tree.out.trim())
-        return NOTHING_TO_COMMIT_RUN;
+      if (parent === tree.out.trim()) return NOTHING_TO_COMMIT_RUN;
       if (attempt === 1) {
         const checked = await messageWithHooks(
           vault,
@@ -561,18 +572,43 @@ function vaultPath(vault: string, path: string): string | null {
   return rel;
 }
 
-type RepoCheck =
-  { readonly kind: "own" } | { readonly kind: "skip"; readonly reason: string };
+interface VaultRepository {
+  readonly kind: "own";
+  readonly vault: string;
+  readonly hooks: string;
+  readonly messageFile: string;
+  readonly index: string;
+}
 
-/** Свой ли это репозиторий: шов коммитит только в vault, иначе память легла бы в историю
- * репозитория кода, который двигает обновлятор. Отказ git называет себя сам, а найденный
- * корень выше vault называем как есть: он не обязательно чужой, но коммитить в него нельзя. */
-async function checkRepository(vault: string): Promise<RepoCheck> {
-  const run = await git(["rev-parse", "--show-toplevel"], vault);
+/** Ask Git for its actual paths (including core.hooksPath and linked worktrees)
+ * during the ownership check. Ambiguous line boundaries fail before staging. */
+async function checkRepository(
+  vault: string,
+): Promise<
+  VaultRepository | { readonly kind: "skip"; readonly reason: string }
+> {
+  const run = await git(
+    [
+      "rev-parse",
+      "--show-toplevel",
+      "--git-path",
+      "hooks",
+      "--git-path",
+      "COMMIT_EDITMSG",
+      "--git-path",
+      "index",
+    ],
+    vault,
+  );
   if (run.code !== 0) return { kind: "skip", reason: reasonOf(run) };
-  const root = run.out.trim();
+  const paths = run.out.replace(/\n$/u, "").split("\n");
+  if (paths.length !== 4 || paths.some((path) => !path))
+    return { kind: "skip", reason: "Invalid Git paths for vault" };
+  const [root, hooks, messageFile, index] = paths.map((path) =>
+    resolve(vault, path),
+  );
   const owner = realOf(root) ?? root;
-  if (owner === vault) return { kind: "own" };
+  if (owner === vault) return { kind: "own", vault, hooks, messageFile, index };
   return { kind: "skip", reason: `репозиторий выше vault: ${owner}` };
 }
 
@@ -602,20 +638,41 @@ async function markedIntentToAdd(
 async function indexEntries(
   vault: string,
   paths: readonly string[],
-): Promise<Map<string, IndexEntry> | null> {
-  const run = await git(["ls-files", "-s", "-z", "--", ...paths], vault);
+): Promise<{ entries: Map<string, IndexEntry>; visible: Set<string> } | null> {
+  // A tagged, untracked result already passed Git's ignore rules. Keep add
+  // unforced for it so a concurrent change to those rules is still respected.
+  const run = await git(
+    [
+      "ls-files",
+      "-t",
+      "-s",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ...paths,
+    ],
+    vault,
+  );
   if (run.code !== 0) return null;
   const entries = new Map<string, IndexEntry>();
-  for (const record of run.out.split("\0").filter(Boolean)) {
+  const visible = new Set<string>();
+  for (const line of run.out.split("\0").filter(Boolean)) {
+    const record = line.slice(2);
+    if (line.startsWith("? ")) {
+      visible.add(record);
+      continue;
+    }
     const tab = record.indexOf("\t");
-    if (tab <= 0) continue;
+    if (tab <= 0) return null;
     const path = record.slice(tab + 1);
     const object = record.slice(0, tab).split(" ")[1];
     const empty =
       object === EMPTY_BLOB && (await markedIntentToAdd(vault, path));
     entries.set(path, { intentToAdd: empty, record });
   }
-  return entries;
+  return { entries, visible };
 }
 
 /** Запись общего индекса по нашему пути после `git add` и размер её блоба: это и уйдёт в коммит. */
@@ -638,7 +695,7 @@ async function stagedBlobs(
   const measured: { path: string; object: string }[] = [];
   for (const record of run.out.split("\0").filter(Boolean)) {
     const tab = record.indexOf("\t");
-    if (tab <= 0) continue;
+    if (tab <= 0) return null;
     const [mode, object] = record.slice(0, tab).split(" ");
     const path = record.slice(tab + 1);
     staged.set(path, { record, bytes: 0 });
@@ -744,24 +801,29 @@ async function commitFitting(
   const repo = await checkRepository(vault);
   if (repo.kind === "skip")
     return { ok: true, committed: false, reason: repo.reason };
-  const before = await indexEntries(vault, paths);
-  if (before === null)
+  const initial = await indexEntries(vault, paths);
+  if (initial === null)
     return { ok: false, reason: "не удалось прочитать индекс vault" };
-  // Ignore исключает только новые файлы. Уже взятый под git файл остаётся в истории,
-  // даже если владелец позже исключил его родительский каталог (git 2.52 отказывает
-  // обычному add такого пути). -f получает только точные пути, уже лежащие в индексе.
-  const deleted = await git(
-    [
-      "diff",
-      "--cached",
-      "--name-only",
-      "--diff-filter=D",
-      "-z",
-      "--",
-      ...paths,
-    ],
-    vault,
+  const { entries: before, visible } = initial;
+  // Only a missing path without an index entry can be a staged deletion.
+  // Keep the original pathspec set for Git's rename and deletion semantics.
+  const mayBeDeleted = paths.some(
+    (path) => !before.has(path) && absent(join(vault, path)),
   );
+  const deleted = mayBeDeleted
+    ? await git(
+        [
+          "diff",
+          "--cached",
+          "--name-only",
+          "--diff-filter=D",
+          "-z",
+          "--",
+          ...paths,
+        ],
+        vault,
+      )
+    : OK_RUN;
   if (deleted.code !== 0) return { ok: false, reason: reasonOf(deleted) };
   const removed = new Set(deleted.out.split("\0").filter(Boolean));
   const tracked = paths.filter((path) => before.has(path));
@@ -772,13 +834,14 @@ async function commitFitting(
   const untracked = paths.filter(
     (path) => !before.has(path) && !deleting.has(path),
   );
-  // check-ignore читает имена, не pathspec: эта команда не поддерживает
-  // GIT_LITERAL_PATHSPECS. NUL-stdin сохраняет переводы строк и имена с глобами.
-  const ignored = untracked.length
+  // check-ignore requires NUL-separated literal names via stdin. Force-add
+  // only exact tracked paths, even under a subsequently ignored parent.
+  const unchecked = untracked.filter((path) => !visible.has(path));
+  const ignored = unchecked.length
     ? await git(
         ["--no-literal-pathspecs", "check-ignore", "-z", "--stdin"],
         vault,
-        `${untracked.join("\0")}\0`,
+        `${unchecked.join("\0")}\0`,
       )
     : { code: 1, out: "", err: "", timeout: false };
   if (ignored.code !== 0 && ignored.code !== 1)
@@ -825,7 +888,7 @@ async function commitFitting(
   };
   if (!going.length) return { ok: true, committed: false, ...extra };
   const committed = await withIndexRetry(vault, () =>
-    commitWith(vault, message, going, blobs, new Set(oversize)),
+    commitWith(repo, message, going, blobs, new Set(oversize)),
   );
   if (committed.code === 0) return { ok: true, committed: true, ...extra };
   // Коммит не состоялся (hook, отказ git): бросок не должен остаться в индексе, иначе его

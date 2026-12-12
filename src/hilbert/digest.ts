@@ -73,6 +73,17 @@ function profile(env: Env) {
   return [...new Set(labels)];
 }
 
+function targetLabels(env: Env, watchRows: Feed["watches"]) {
+  return [
+    ...new Set([
+      ...profile(env),
+      ...(watchRows ?? []).flatMap((w) =>
+        w.repo ? [w.target, w.repo] : [w.target],
+      ),
+    ]),
+  ];
+}
+
 function dateOk(date: unknown, day: string): date is string {
   if (typeof date !== "string" || !/^\d{4}-\d\d-\d\d$/u.test(date))
     return false;
@@ -132,6 +143,11 @@ export function proposalId(target: string, url: string) {
     .digest("hex");
 }
 
+// A repository or issue can change many times at exactly the same URL.
+export function changeKey(p: Proposal) {
+  return fingerprint(p.id, p.title, p.summary, p.alternate ?? "");
+}
+
 export function feedbackKeys(p: Proposal) {
   return [p.id, fingerprint(normalized(p.target), normalized(p.title))];
 }
@@ -156,14 +172,7 @@ export function rankDigest(
   hidden: readonly string[] = [],
 ): Proposal[] {
   const secrets = credentials(env);
-  const targets = [
-    ...new Set([
-      ...profile(env),
-      ...(feed.watches ?? []).flatMap((w) =>
-        w.repo ? [w.target, w.repo] : [w.target],
-      ),
-    ]),
-  ];
+  const targets = targetLabels(env, feed.watches);
   const brief = document(feed.brief, "morning-brief", day);
   const manifest = document(feed.proposals, "action-proposals", day);
   const selected = new Map<string, Proposal & { score: number }>();
@@ -249,7 +258,11 @@ export function rankDigest(
       score,
       ...(alternate ? { alternate } : {}),
     };
-    if (feedbackKeys(entry).some((key) => hidden.includes(key))) return;
+    if (
+      hidden.includes(changeKey(entry)) ||
+      feedbackKeys(entry).some((key) => hidden.includes(key))
+    )
+      return;
     if ((selected.get(id)?.score ?? -1) < score) selected.set(id, entry);
   }
   if (brief) {
@@ -260,13 +273,18 @@ export function rankDigest(
     if (typeof item.summary === "string")
       add(item, manifest?.reference_date, true);
   for (const row of feed.watches ?? []) {
-    for (const change of row.changes.slice(0, 1))
+    for (const change of row.changes.slice(0, 1)) {
+      const version = /^Вышла версия (v?\d[\w.-]{0,31})$/u.exec(
+        change.summary,
+      )?.[1];
       add(
         {
           target: row.target,
           title: row.key.startsWith("issue:")
             ? "Изменения в " + row.key.slice(6)
-            : "Обновление в списке наблюдения",
+            : ["Обновление", row.repo || row.target, version]
+                .filter(Boolean)
+                .join(" "),
           url: change.url,
           verdict: "watch",
           summary: change.summary,
@@ -277,6 +295,7 @@ export function rankDigest(
         change.date,
         true,
       );
+    }
   }
   for (const delta of feed.deltas ?? []) {
     if (delta.kind !== "tool_delta" || !publicHit(delta)) continue;
@@ -310,7 +329,7 @@ export function rankDigest(
     add(
       {
         target,
-        title: "Источники расходятся",
+        title: "Расходятся данные о " + target,
         summary: `«${first}» ↔ «${second}»`,
         verdict: "conflict",
         url: a.ref,
@@ -378,7 +397,7 @@ export async function collectDigest(
   const watchRows = await watches(route).catch(() => []);
   const native = env.SECOND_BRAIN_MCP_URL || env.SECOND_BRAIN_MCP_COMMAND;
   const labels = native
-    ? profile(env).slice(0, 10).join(" ").slice(0, 280)
+    ? targetLabels(env, watchRows).slice(0, 10).join(" ").slice(0, 280)
     : "";
   const [brief, proposals, conflicts, recent] = await Promise.all([
     radar("morning-brief"),

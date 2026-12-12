@@ -457,3 +457,74 @@ void test("callbacks fail closed on expired, forwarded, forged, wrong-bot, revok
   assert.deepEqual(state().intents, []);
   assert.deepEqual(state().tickets[0].actions, []);
 });
+
+void test("empty checks back off without hiding manual previews or repeating yesterday's evidence", async (t) => {
+  const { root, route, tg, calls } = setup(t);
+  const paths = ["morning-brief", "action-proposals"].map((n) =>
+    join(root, "radars", n + ".json"),
+  );
+  for (const file of paths) writeFileSync(file, "{}");
+  assert.equal(await tickDigest(tg, now), 0);
+  writeFileSync(paths[0], JSON.stringify(brief));
+  writeFileSync(paths[1], JSON.stringify(proposals));
+  assert.equal((await previewDigest(route, {}, now + 60_000)).items.length, 1);
+  assert.equal(await tickDigest(tg, now + 60_000), 0);
+  assert.equal(await tickDigest(tg, now + 10 * 60_000), 1);
+  const tomorrow = now + 24 * 3600_000;
+  assert.equal(await tickDigest(tg, tomorrow), 0);
+  writeFileSync(
+    paths[0],
+    JSON.stringify({
+      ...brief,
+      stack_deltas: [{ ...delta, summary: "p95 вырос до 120 мс." }],
+    }),
+  );
+  assert.equal(await tickDigest(tg, tomorrow + 10 * 60_000), 1);
+  assert.equal(calls.length, 2);
+  assert.match(String(calls.at(-1)?.body.text), /120 мс/u);
+});
+
+void test("distinct changes on one watched URL can each start research exactly once and only export the headline", async (t) => {
+  const { route, tg, state } = setup(t);
+  const research = () =>
+    JSON.parse(readFileSync(join(privateRoot(), "research.json"), "utf8")) as {
+      topic: string;
+    }[];
+  for (const [batch, version] of ["v1", "v1", "v2"].entries()) {
+    const items = rankDigest(
+      {
+        watches: [
+          {
+            key: "repo:demo/repo",
+            target: "demo/repo",
+            changes: [
+              {
+                date,
+                summary: "Вышла версия " + version,
+                url: "https://github.com/demo/repo",
+              },
+            ],
+          },
+        ],
+      },
+      date,
+      process.env,
+    );
+    assert.equal(items.length, 1);
+    await publishDigest(route, String(batch), items, tg, now);
+    const saved = state().tickets.at(-1)!;
+    const tap = fixtureTap(saved.key, saved.message);
+    tap.data = "hd:" + saved.key + ":research";
+    await digestCallback(tap, tg, now);
+    await digestCallback(
+      { ...tap, data: "hd:" + saved.key + ":task" },
+      tg,
+      now,
+    );
+  }
+  assert.deepEqual(
+    research().map((job) => job.topic),
+    ["Обновление demo/repo v1", "Обновление demo/repo v2"],
+  );
+  assert.equal(state().intents.length, 2);
+});

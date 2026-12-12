@@ -14,6 +14,7 @@ import {
 } from "./state.ts";
 import {
   collectDigest,
+  changeKey,
   digestLines,
   feedbackKeys,
   type Proposal,
@@ -74,6 +75,7 @@ const ledgerSchema = z.strictObject({
     .max(500),
   hidden: z.array(z.string()).max(5000),
   delivered: z.string().optional(),
+  emptyUntil: z.number().optional(),
 });
 type Store = z.infer<typeof ledgerSchema>;
 type Ticket = z.infer<typeof ticketSchema>;
@@ -199,7 +201,13 @@ export async function publishDigest(
     };
     const reserved = await ledger((s) => {
       assertOwner(route);
-      s.tickets = s.tickets.filter((t) => t.expires > now);
+      // Automated deliveries double as a four-day history, matching the
+      // maximum feed age. Their buttons still expire after 48 hours.
+      s.tickets = s.tickets.filter(
+        (t) =>
+          t.expires > now ||
+          (!t.batch.startsWith("manual:") && t.expires + 48 * 3600_000 > now),
+      );
       if (
         feedbackKeys(item).some((key) => s.hidden.includes(key)) ||
         s.tickets.some(
@@ -252,13 +260,36 @@ export async function tickDigest(
   const route = digestRoute();
   const legacy = setting("owner-digest-state.json");
   if (isRecord(legacy) && legacy.lastDeliveredDate === day) return 0;
-  if (await ledger((s) => s.delivered === day)) return 0;
-  const { items } = await previewDigest(route, options, now);
-  if (!items.length) return 0;
+  const omit = await ledger((s) => {
+    if (s.delivered === day || (s.emptyUntil ?? 0) > now) return null;
+    return [
+      ...s.hidden,
+      ...s.tickets
+        .filter(
+          (t) =>
+            t.message &&
+            t.route.user === route.user &&
+            !t.batch.startsWith("manual:") &&
+            t.expires + 48 * 3600_000 > now,
+        )
+        .map((t) => changeKey(t.item)),
+    ];
+  });
+  if (!omit) return 0;
+  const { items } = await collectDigest(route, day, options, omit);
+  if (!items.length) {
+    await ledger((s) => {
+      assertOwner(route);
+      s.emptyUntil = now + 10 * 60_000;
+    });
+    return 0;
+  }
   const count = await publishDigest(route, day, items, tg, now);
   if (count)
     await ledger((s) => {
+      assertOwner(route);
       s.delivered = day;
+      delete s.emptyUntil;
     });
   return count;
 }
@@ -318,8 +349,15 @@ async function applyTap(tap: Tap, now: number) {
   if (!ticket) return null;
   if (action === "research") {
     // Idempotency covers a crash after enqueue and before the button receipt.
+    // Only the visible headline is a public query. Never append the
+    // portfolio, evidence body, caveats or private links from the ledger.
     const topic = ticket.item.title;
-    await enqueueResearch(ticket.route, topic, "digest:" + ticket.item.id, now);
+    await enqueueResearch(
+      ticket.route,
+      topic,
+      "digest:" + changeKey(ticket.item),
+      now,
+    );
   }
   return ledger((s) => {
     const row = s.tickets.find((t) => t.key === key);
@@ -329,7 +367,8 @@ async function applyTap(tap: Tap, now: number) {
     if (action === "task" || action === "skill") {
       if (
         !s.intents.some(
-          (i) => i.kind === action && i.proposal.id === row.item.id,
+          (i) =>
+            i.kind === action && changeKey(i.proposal) === changeKey(row.item),
         )
       )
         s.intents.push({

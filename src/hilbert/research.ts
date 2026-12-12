@@ -89,6 +89,7 @@ export function checkedFindings(
   // The model supplies no URLs, HTML or free-form citation numbers to the
   // renderer. Every quotation must occur in the record it claims to cite.
   try {
+    const secrets = credentials(env);
     const body: unknown = JSON.parse(
       text.trim().replace(/^```(?:json)?\s*|\s*```$/gu, ""),
     );
@@ -114,14 +115,15 @@ export function checkedFindings(
       const source = evidence[id - 1];
       if (
         source.verifiedBy !== "https" ||
-        !(source.title + "\n" + source.excerpt).includes(quote)
+        (!source.title.includes(quote) && !source.excerpt.includes(quote))
       )
         continue;
       const data = claim + " " + quote;
       if (
         /(?:https?:|www\.|<[^>]*>|\[\d+\])/iu.test(data) ||
         !gateEvidence(data, 1000) ||
-        redact(data, credentials(env)) !== data ||
+        redact(data, secrets) !== data ||
+        !publicQuery(data, env, 1000, secrets) ||
         seen.has(claim)
       )
         continue;
@@ -364,7 +366,11 @@ export async function research(topic: string, options: ResearchOptions) {
     candidates.slice(0, 16),
     options.probe ?? probeCitation,
     signal,
-    () => budget.charge(),
+    () => {
+      options.recheck?.();
+      return budget.charge();
+    },
+    env,
   );
   await stage("synthesis");
   const findings = await synthesize(

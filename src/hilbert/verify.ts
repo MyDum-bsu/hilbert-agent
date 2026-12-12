@@ -1,100 +1,158 @@
-import { lookup } from "node:dns/promises";
-import { request } from "node:https";
-import { isIP } from "node:net";
-import { deadline } from "./io.ts";
-import { citationUrl, type Evidence } from "./search.ts";
-import { isPrivateOrLocalHost } from "./scientific.ts";
-
-export type Probe = (url: string, signal: AbortSignal) => Promise<boolean>;
-
-export function publicAddress(ip: string) {
-  // Restrict IPv6 to global unicast and reject mapped or transition space.
-  return (
-    !isPrivateOrLocalHost(ip) &&
-    (isIP(ip) === 4 || (isIP(ip) === 6 && /^[23][0-9a-f]{3}:/iu.test(ip)))
-  );
-}
-
-// A search result must not turn the service into a network proxy. Resolve once,
-// check every answer, then connect to one of those literal addresses with the
-// original Host, SNI and certificate validation. Never send cookies or keys.
-export const probeCitation: Probe = async (raw, outer) => {
-  if (!citationUrl(raw)) return false;
-  const url = new URL(raw);
-  if (url.port || isIP(url.hostname) || url.hostname.endsWith("."))
-    return false;
-  const signal = deadline(4500, outer);
-  signal.throwIfAborted();
-  const addresses = await lookup(url.hostname, { all: true });
-  signal.throwIfAborted();
-  if (!addresses.length || addresses.some((a) => !publicAddress(a.address)))
-    return false;
-  const address = addresses.find((a) => a.family === 4) ?? addresses[0];
-  return new Promise<boolean>((resolve) => {
-    const req = request(
-      {
-        method: "GET",
-        host: address.address,
-        family: address.family,
-        port: 443,
-        agent: false,
-        path: url.pathname + url.search,
-        servername: url.hostname,
-        rejectUnauthorized: true,
-        headers: {
-          Host: url.hostname,
-          Range: "bytes=0-8191",
-          "User-Agent": "Hilbert citation verifier/3",
-          "Accept-Encoding": "identity",
-          Accept: "text/html, text/plain, application/pdf, application/json",
-        },
-        signal,
-        maxHeaderSize: 16 * 1024,
-      },
-      (response) => {
-        // No implicit redirects. An unverified redirect target must not enter
-        // a report or become a second unbudgeted request.
-        const type = response.headers["content-type"] ?? "";
-        const ok =
-          [200, 206].includes(response.statusCode ?? 0) &&
-          /^(?:text\/(?:html|plain)|application\/(?:pdf|json|xhtml\+xml))\b/iu.test(
-            type,
-          );
-        response.destroy();
-        resolve(ok);
-      },
-    );
-    req.on("error", () => resolve(false));
-    req.end();
-  });
-};
+import { credentials, type Env } from "./io.ts";
+import { citationUrl, publicQuery, type Evidence } from "./search.ts";
+import { decodeEntities } from "./source-text.ts";
+import type { Probe } from "./citation-http.ts";
+export { probeCitation, publicAddress, type Probe } from "./citation-http.ts";
 
 export interface Verified extends Evidence {
   verifiedBy: "https" | "index";
 }
+
+const words = (s: string) =>
+  new Set(s.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []);
+const flat = (s: string) => s.normalize("NFC").replace(/\s+/gu, " ").trim();
+
+// Extract text only. Never use script, style, comments or element attributes
+// as corroboration. Each match is bounded even on unfinished HTML.
+function pageText(html: string) {
+  const parts: string[] = [];
+  let start = 0,
+    skip = "";
+  for (const match of html.matchAll(
+    /<!--|-->|<\/?([a-z][\w:-]*)\b[^<>]{0,4096}>/giu,
+  )) {
+    const token = match[0],
+      tag = match[1]?.toLowerCase();
+    if (!skip) {
+      parts.push(html.slice(start, match.index));
+      if (token === "<!--") skip = "comment";
+      else if (
+        tag &&
+        ["style", "script", "svg", "template", "noscript"].includes(tag) &&
+        !token.startsWith("</")
+      )
+        skip = tag;
+      else if (
+        tag &&
+        [
+          "p",
+          "h1",
+          "h2",
+          "h3",
+          "li",
+          "div",
+          "br",
+          "tr",
+          "title",
+          "section",
+        ].includes(tag)
+      )
+        parts.push("\n");
+    } else if (
+      skip === "comment"
+        ? token === "-->"
+        : tag === skip && token.startsWith("</")
+    )
+      skip = "";
+    start = match.index + token.length;
+  }
+  if (!skip) parts.push(html.slice(start));
+  return decodeEntities(parts.join(""));
+}
+
+function supported(
+  e: Evidence,
+  page: string,
+  destination: string,
+  env: Env,
+  secrets: string[],
+): Verified | null {
+  const text = flat(page);
+  const label = flat(e.title);
+  const snippet = flat(e.excerpt);
+  const titlePresent = label.length >= 4 && text.includes(label);
+  let excerpt = snippet.length >= 8 && text.includes(snippet) ? snippet : "";
+  // A generated summary is not a quotation. Prefer a short, directly
+  // supported passage, falling back to an exact sentence from the page.
+  if (!excerpt && snippet) {
+    const terms = words(snippet);
+    let best = 2;
+    const blocks = page.split(/[\r\n]+|(?<=[.!?])\s+/u, 2000);
+    for (const block of blocks) {
+      const sentence = flat(block);
+      if (
+        sentence.length < 24 ||
+        sentence.length > 700 ||
+        /[<>]|https?:|www\./iu.test(sentence)
+      )
+        continue;
+      let score = 0;
+      for (const word of words(sentence)) if (terms.has(word)) score++;
+      if (score > best && publicQuery(sentence, env, 700, secrets)) {
+        best = score;
+        excerpt = sentence;
+      }
+    }
+  }
+  if (!titlePresent && !excerpt) return null;
+  const title = titlePresent ? label : new URL(destination).hostname;
+  if (!publicQuery(title, env, 240, secrets)) return null;
+  if (excerpt && !publicQuery(excerpt, env, 850, secrets)) excerpt = "";
+  if (!titlePresent && !excerpt) return null;
+  return { source: e.source, url: e.url, title, excerpt, verifiedBy: "https" };
+}
+
 export async function verifyEvidence(
   candidates: readonly Evidence[],
   probe: Probe,
   signal: AbortSignal,
   allow: () => boolean,
+  env: Env = process.env,
 ): Promise<Verified[]> {
+  const secrets = credentials(env);
   const seen = new Set<string>();
+  const indexed = new Set(
+    candidates
+      .filter((e) => e.source === "brain" && citationUrl(e.url))
+      .map((e) => new URL(e.url).href),
+  );
   const checked = await Promise.all(
     candidates.map(async (e): Promise<Verified | null> => {
       if (!e.title || !citationUrl(e.url) || signal.aborted) return null;
       const key = new URL(e.url).href;
-      if (seen.has(key)) return null;
+      if (seen.has(key) || (e.source !== "brain" && indexed.has(key)))
+        return null;
       seen.add(key);
-      // Private index citations are backed by the exact record returned for
-      // this request. Do not disclose interest in those URLs via a public probe.
+      // A private index record must never trigger a request to its link or
+      // become public synthesis input, even when the URL is also a web hit.
       if (e.source === "brain") return { ...e, verifiedBy: "index" };
-      if (!allow()) return null;
+      if (!publicQuery(e.url, env, 1800, secrets) || !allow()) return null;
       try {
-        if (await probe(e.url, signal)) return { ...e, verifiedBy: "https" };
+        let target = e.url;
+        let result = await probe(target, signal);
+        if (result && "redirect" in result) {
+          const url = new URL(target);
+          if (
+            e.source !== "google" ||
+            url.hostname !== "vertexaisearch.cloud.google.com" ||
+            !url.pathname.startsWith("/grounding-api-redirect/") ||
+            !citationUrl(result.redirect) ||
+            !publicQuery(result.redirect, env, 1800, secrets) ||
+            signal.aborted ||
+            seen.has(new URL(result.redirect).href) ||
+            !allow()
+          )
+            return null;
+          target = result.redirect;
+          seen.add(new URL(target).href);
+          result = await probe(target, signal);
+        }
+        if (!result || !("text" in result)) return null;
+        const text = result.html ? pageText(result.text) : result.text;
+        return supported(e, text, target, env, secrets);
       } catch {
-        /* A source that cannot be checked is not evidence for this report. */
+        return null;
       }
-      return null;
     }),
   );
   signal.throwIfAborted();

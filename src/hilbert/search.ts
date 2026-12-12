@@ -84,6 +84,13 @@ export function citationUrl(value: unknown): string | null {
   }
 }
 
+// Compare the HTTPS request target used by the verifier. Fragments and
+// empty query markers never reach the server. Keep citation bytes for display.
+export function citationKey(link: string) {
+  const url = new URL(link);
+  return url.origin + url.pathname + url.search;
+}
+
 export function publicQuery(
   value: unknown,
   env: Env,
@@ -495,7 +502,7 @@ export async function unifiedSearch(
       const key =
         item.url === undefined
           ? "brain:" + item.recordId
-          : new URL(item.url).href;
+          : citationKey(item.url);
       if (seen.has(key)) continue;
       seen.add(key);
       hits.push(item);

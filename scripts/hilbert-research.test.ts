@@ -421,7 +421,11 @@ void test("at most one Google grounding redirect is revalidated and charged with
 void test("private index entries suppress probes even if a parallel source returns the same URI first", async () => {
   let requests = 0;
   const sources = await verifyEvidence(
-    [proof, { ...proof, source: "brain" }],
+    [
+      proof,
+      { ...proof, url: link + "?#other" },
+      { ...proof, source: "brain", url: link + "#local" },
+    ],
     () => {
       requests++;
       return probe();
@@ -433,6 +437,7 @@ void test("private index entries suppress probes even if a parallel source retur
   assert.equal(requests, 0);
   assert.equal(sources.length, 1);
   assert.equal(sources[0].verifiedBy, "index");
+  assert.equal(sources[0].url, link + "#local");
 });
 
 void test("a pending remote interaction reserves a bounded cancellation on exhaustion and abort", async () => {

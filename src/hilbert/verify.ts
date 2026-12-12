@@ -1,5 +1,6 @@
 import { credentials, type Env } from "./io.ts";
 import {
+  citationKey,
   citationUrl,
   indexReference,
   publicQuery,
@@ -119,7 +120,7 @@ export async function verifyEvidence(
   const indexed = new Set(
     candidates.flatMap((e) => {
       const url = e.source === "brain" && citationUrl(e.url);
-      return url ? [new URL(url).href] : [];
+      return url ? [citationKey(url)] : [];
     }),
   );
   const checked = await Promise.all(
@@ -134,7 +135,7 @@ export async function verifyEvidence(
         return { ...e, verifiedBy: "index" };
       }
       if (!citationUrl(e.url)) return null;
-      const key = new URL(e.url).href;
+      const key = citationKey(e.url);
       if (seen.has(key) || (e.source !== "brain" && indexed.has(key)))
         return null;
       seen.add(key);
@@ -154,13 +155,13 @@ export async function verifyEvidence(
             !citationUrl(result.redirect) ||
             !publicQuery(result.redirect, env, 1800, secrets) ||
             signal.aborted ||
-            indexed.has(new URL(result.redirect).href) ||
-            seen.has(new URL(result.redirect).href) ||
+            indexed.has(citationKey(result.redirect)) ||
+            seen.has(citationKey(result.redirect)) ||
             !allow()
           )
             return null;
           target = result.redirect;
-          seen.add(new URL(target).href);
+          seen.add(citationKey(target));
           result = await probe(target, signal);
         }
         if (!result || !("text" in result)) return null;

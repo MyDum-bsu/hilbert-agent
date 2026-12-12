@@ -93,12 +93,33 @@ try {
     http: { SECOND_BRAIN_MCP_URL: endpoint, SECOND_BRAIN_MCP_TOKEN_FILE: file },
   };
   for (const [name, transport] of Object.entries(transports)) {
+    const opened = new Set();
+    const closing = [];
     const options = {
       role: "owner",
       env: { ENABLE_SECOND_BRAIN: "1", HOME: dir, ...transport },
-      fetchImpl: (url, init) => {
+      fetchImpl: async (url, init) => {
         assert.equal(String(url), endpoint);
-        return fetch(url, init);
+        const signal = init?.signal;
+        assert.ok(
+          signal instanceof AbortSignal,
+          "Missing MCP request deadline",
+        );
+        const request = fetch(url, { ...init, signal });
+        if (init.method === "DELETE") {
+          const id = new Headers(init.headers).get("mcp-session-id");
+          closing.push(
+            request.then(
+              (res) => (res.status === 204 ? id : null),
+              () => null,
+            ),
+          );
+          return request;
+        }
+        const response = await request;
+        const id = response.headers.get("mcp-session-id");
+        if (id) opened.add(id);
+        return response;
       },
     };
     const query = "synthetic recall";
@@ -128,6 +149,15 @@ try {
     assert.ok(verified.some((row) => row.recordId === "t2" && !row.url));
     assert.ok(verified.every((row) => row.verifiedBy === "index"));
     assert.equal((await brainContradictions(options)).length, 1);
+    await new Promise((resolve) => setImmediate(resolve));
+    const closed = await Promise.all(closing);
+    assert.ok(
+      closed.length === opened.size &&
+        new Set(closed).size === opened.size &&
+        closed.every((id) => opened.has(id)),
+      "A v4 HTTP session was not released",
+    );
+    if (opened.size) console.log("Released", closed.length, "v4 sessions.");
   }
   console.log(
     "Passed both transports, project isolation, local citations and contradiction lookup.",

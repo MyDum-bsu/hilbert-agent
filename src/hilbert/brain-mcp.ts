@@ -62,11 +62,15 @@ function httpTransport(
       if (init?.method === "GET") return new Response(null, { status: 405 });
       const headers = new Headers(init?.headers);
       if (token) headers.set("authorization", "Bearer " + token);
+      // Only the SDK's session release can outlive the user turn. It has
+      // no body and stays on the same authenticated endpoint.
+      const budget =
+        init?.method === "DELETE" ? AbortSignal.timeout(1500) : signal;
       const res = await fetchImpl(url, {
         ...init,
         headers,
         redirect: "manual",
-        signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+        signal: init?.signal ? AbortSignal.any([budget, init.signal]) : budget,
       });
       if (!res.ok || res.redirected) {
         await res.body?.cancel();
@@ -280,13 +284,12 @@ export async function mcpRead(
     if (signal.aborted || networkFailure(error)) throw new BrainUnavailable();
     throw error;
   } finally {
-    // DELETE is best effort. Never let disposal of a broken service eat the
-    // reserved HTTP fallback budget or hold up a Telegram turn.
-    if (
-      transport instanceof StreamableHTTPClientTransport &&
-      transport.sessionId
-    )
-      void transport.terminateSession().catch(() => {});
-    void client.close().catch(() => {});
+    // Closing the client also aborts the SDK's DELETE. Release in the
+    // background first, preserving both the proxy budget and the session pool.
+    const release =
+      transport instanceof StreamableHTTPClientTransport && transport.sessionId
+        ? transport.terminateSession()
+        : Promise.resolve();
+    void release.finally(() => client.close()).catch(() => {});
   }
 }

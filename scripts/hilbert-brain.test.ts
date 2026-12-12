@@ -724,3 +724,45 @@ void test("index-only v4 evidence stays local through deduplication, verificatio
   );
   assert.ok(report.lines.some((l) => l.text.includes(record.id) && !l.url));
 });
+
+void test("a completed lookup releases its HTTP session without delaying chat or inheriting turn cancellation", async (t) => {
+  const { env, mcp } = fixture(t);
+  const server = rpcServer({
+    content: [],
+    structuredContent: {
+      ...DATA_ONLY,
+      source: "tg-vault/search",
+      data: envelope.data,
+    },
+  });
+  const outer = new AbortController();
+  let ending: RequestInit | undefined;
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  try {
+    const result = await queryBrain(request, {
+      env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
+      role,
+      signal: outer.signal,
+      fetchImpl: offline((url, init) => {
+        if (init.method !== "DELETE") return server.fetchImpl(url, init);
+        ending = init;
+        return pending;
+      }),
+    });
+    outer.abort();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(result.ok, true);
+    assert.ok(ending?.signal);
+    assert.equal(ending.signal.aborted, false);
+    assert.equal(ending.redirect, "manual");
+    assert.equal(ending.body, undefined);
+    const headers = new Headers(ending.headers);
+    assert.equal(headers.get("authorization"), "Bearer " + mcp);
+    assert.equal(headers.get("mcp-session-id"), "session");
+  } finally {
+    finish(new Response(null, { status: 204 }));
+  }
+});

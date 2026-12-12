@@ -19,6 +19,8 @@
 
 </div>
 
+> **Hilbert v3** runs on the in-tree `iva-core` 0.5.17 release line. For the dedicated Telegram deployment, use the [D-109 cutover and rollback guide](docs/HILBERT_V3_CUTOVER.md) and [persona evaluation](docs/HILBERT_PERSONA_EVAL.md).
+
 ---
 
 Iva is a self-hosted Telegram AI assistant with layered memory that turns your messages into an Obsidian-compatible vault. You talk, it files: voice notes, photos, forwarded posts and decisions become plain-markdown cards it actually remembers. Everything runs on your own server, with your keys and your data.

@@ -59,7 +59,7 @@ Use systemd environment files at `/etc/hilbert/bot.env` (server), `/etc/hilbert/
 | Both clients | `OWNER_USER_ID`, `TELEGRAM_ALLOWED_USER_IDS` | Identical single positive decimal user ID. The list must contain only the owner. Use the access registry for guests. Verify the existing bot identity independently before preparing. |
 | Both clients | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET_TOKEN`, `ASSISTANT_BEARER` | Three distinct credentials, each identical across clients. Preserve the existing bot during the switch. Do not enable development auth. |
 | Both clients | `TELEGRAM_BOT_USERNAME`, `TELEGRAM_ALLOWED_GROUP_IDS`, `ASSISTANT_TIMEZONE`, `AGENT_LANGUAGE=ru`, `IVA_STATS=off` | Pin the username for invitations and mentions. Omit groups pending host review. Set an IANA timezone. Existing settings can override the language. Disable optional statistics during staging. |
-| Both clients | `HILBERT_PRIVATE_TERMS` | Matching comma-separated private project terms and internal labels, used before public requests. Include private bare names here. Never put secrets in search questions, captions or research topics. Automatic filtering cannot infer every confidential term. |
+| Both clients | `HILBERT_PRIVATE_TERMS` | Matching comma-separated private project terms and internal labels. Public requests and guest replies screen literal, encoded and whitespace-normalized forms. Include private bare names here. Never put secrets in search questions, captions or research topics. Automatic filtering cannot infer every confidential term. |
 | Both clients | `ANTIGRAVITY_MODEL`, `HELPER_MODEL` | Use `gemini-4-neon` or its advertised `-low`, `-medium`, `-high` or `-xhigh` variant. Check the actual ACP config options. An unset helper inherits the main model. Copy the approved IDs into the poller for portfolio matching. |
 | Server | `HILBERT_FAST_EFFORT=low`, `HILBERT_DEEP_EFFORT=high` | Deep effort falls back to `THINKING_EFFORT` then high. Verify image support with that exact account. No model was called by the offline checks. |
 | Server | `IVA_EXTERNAL_MAX_TURNS_PER_HOUR=20`, `IVA_EXTERNAL_MAX_CHARS=4000` | External-user defaults. Do not put user IDs or per-user histories in release files. |
@@ -88,7 +88,7 @@ LoadCredential=owner.token:/etc/hilbert/owner.token
 ```
 
 4. Publish the mirror to `SECOND_BRAIN_DIR=/srv/hilbert-brain/pages` with `NORTH_STAR_FILE=/srv/hilbert-brain/NORTH_STAR.md`. Keep directories root:hilbert-proxy 0750 and files 0640, with no alias into the public tree. Verify `POST /query` with a synthetic public query, then `GET /radar/morning-brief` and `GET /radar/action-proposals` with the owner bearer and `X-Iva-Scope-Role: owner`. Check the public bearer cannot fetch either page or use owner filters. No credentials in shell history, logs or process arguments.
-5. Owner source filters preserve slash-separated slugs. Every path rejects `peer_*` segments. Allowed corpora are `AI`, `shad_video`, `shad_open_repo`, `yandex_handbook` and `shad_syllabus`. Seven extra topics are `shad_index`, `shad_open_index`, `shad_syllabus`, `consensus_rlvr`, `consensus_agents`, `consensus_infra` and `consensus_math`. A standalone owner reader can select `SECOND_BRAIN_BIN` or `SECOND_BRAIN_HOST` and `SECOND_BRAIN_REMOTE_BIN` (default `$HOME/.local/bin/tg-vault`) over SSH. Omit these client overrides in the system deployment. Guests always go through the public posts proxy.
+5. Owner source filters preserve slash-separated slugs. Every transport rejects `peer_*` segments. This also covers nested source metadata, encoded locators and the JSON radars. Allowed corpora are `AI`, `shad_video`, `shad_open_repo`, `yandex_handbook` and `shad_syllabus`. Seven extra topics are `shad_index`, `shad_open_index`, `shad_syllabus`, `consensus_rlvr`, `consensus_agents`, `consensus_infra` and `consensus_math`. A standalone owner reader can select `SECOND_BRAIN_BIN` or `SECOND_BRAIN_HOST` and `SECOND_BRAIN_REMOTE_BIN` (default `$HOME/.local/bin/tg-vault`) over SSH. Omit these client overrides in the system deployment. Guests always go through the public posts proxy.
 
 For v4, leave the v2 proxy up. Configure both clients for **one** trusted transport and pin `SECOND_BRAIN_MCP_PROJECT` (default `hilbert`). Reject `all`, `private` and names beginning with `private_` or `peer_`. The server must identify as `second-brain` or `sb-mcp`. Require read-only project access and audit what is in `shared` before enabling. Only `sb_search`, `sb_contradictions` and optional `sb_radar` are eligible. Each must have one unambiguous definition, an explicit read-only hint, a project parameter accepting the configured scope and a structured `DATA_ONLY` result echoing that scope. Every hit and contradiction item must belong to the pinned project or `shared`. No tool discovery data enters the chat prompt.
 
@@ -145,12 +145,13 @@ export IVA_USERBOT_TEST_PYTHON="$PWD/$userbot/.venv/bin/python"
 )
 ```
 
-Run the checkout checks in the same shell.
+Run the checkout checks in the same shell. In a clean Linux environment set `SHELL=/bin/bash` for the test process. A missing shell can trigger account lookups at every Bash launch and consume the shortest command deadlines on a loaded host.
 
 ```bash
 set -euo pipefail
 test -z "$(git status --porcelain)"
 test ! -e .env
+export SHELL=/bin/bash
 rev=$(git rev-parse HEAD)
 npm ci --legacy-peer-deps
 npm run typecheck

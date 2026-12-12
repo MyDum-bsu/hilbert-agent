@@ -6,7 +6,7 @@ import { queryBrain, type BrainOptions } from "./brain.ts";
 import { containsPeer } from "./brain-contract.ts";
 import { DATA_ONLY, gateEvidence } from "./data-only.ts";
 import { credentials, deadline, readJson, type Env } from "./io.ts";
-import { withoutMarkup } from "./source-text.ts";
+import { decodeEntities, withoutMarkup } from "./source-text.ts";
 import {
   assertPublicHttpUrl,
   searchArxiv,
@@ -58,6 +58,7 @@ export function citationUrl(value: unknown): string | null {
     // Reserve room for a label after escaping ampersands in an HTML href.
     value.replaceAll("&", "&amp;").length > 3000 ||
     !value.startsWith("https://") ||
+    containsPeer(value) ||
     /[\p{Cc}\p{Cf}\s<>"`\\]/u.test(value)
   )
     return null;
@@ -89,43 +90,53 @@ export function publicQuery(
   max = 300,
   secrets = credentials(env),
 ): value is string {
-  if (
-    typeof value !== "string" ||
-    !value.trim() ||
-    value.length > max ||
-    /[\p{Cc}\p{Cf}]/u.test(value) ||
-    value.trimStart().startsWith("-") ||
-    scanAndRedactInboundSecrets(value).detected ||
-    !gateEvidence(value, max) ||
-    redact(value, secrets) !== value
-  )
+  if (typeof value !== "string" || !value.trim() || value.length > max)
     return false;
-  // Never export private locators or a secret hidden in markup/encoding.
-  const normalized = withoutMarkup(value.normalize("NFKC"));
-  let unwrapped = normalized;
-  for (let i = 0; i < 3 && /%[a-f0-9]{2}/iu.test(unwrapped); i++) {
-    try {
-      unwrapped = decodeURIComponent(unwrapped);
-    } catch {
-      return false;
-    }
+  const terms = env.HILBERT_PRIVATE_TERMS?.split(",").map((word) =>
+    word.normalize("NFKC").trim().toLowerCase(),
+  );
+  // The provider receives the original string. Check attributes as well as
+  // visible text, including mixed entity, Unicode and percent encodings.
+  const variants = new Set([value]);
+  let raw = value.normalize("NFKC");
+  for (let i = 0; i < 4; i++) {
+    const text = decodeEntities(raw).normalize("NFKC");
+    variants.add(text);
+    variants.add(withoutMarkup(text).normalize("NFKC"));
+    if (/%[a-f0-9]{2}/iu.test(text)) {
+      if (i === 3) return false;
+      try {
+        raw = decodeURIComponent(text).normalize("NFKC");
+      } catch {
+        return false;
+      }
+    } else if (raw !== text) {
+      if (i === 3) return false;
+      raw = text;
+    } else break;
   }
-  if (
-    unwrapped !== value &&
-    (redact(unwrapped, secrets) !== unwrapped ||
-      scanAndRedactInboundSecrets(unwrapped).detected ||
-      !gateEvidence(unwrapped, max))
-  )
-    return false;
-  if (
-    env.HILBERT_PRIVATE_TERMS?.split(",").some(
-      (t) =>
-        t.trim() && unwrapped.toLowerCase().includes(t.trim().toLowerCase()),
+  for (const candidate of variants) {
+    if (
+      !candidate.trim() ||
+      candidate.trimStart().startsWith("-") ||
+      /[\p{Cc}\p{Cf}]/u.test(candidate) ||
+      terms?.some((term) => term && candidate.toLowerCase().includes(term)) ||
+      !safePublicText(candidate, max, secrets)
     )
+      return false;
+  }
+  return true;
+}
+
+function safePublicText(unwrapped: string, max: number, secrets: string[]) {
+  if (
+    redact(unwrapped, secrets) !== unwrapped ||
+    scanAndRedactInboundSecrets(unwrapped).detected ||
+    !gateEvidence(unwrapped, max)
   )
     return false;
   if (
-    /(?:^|[^\p{L}\p{N}])(?:file:|\/(?:home|etc|var|srv|run|opt|Users)\/)|\bpeer_[a-z0-9_]+|\b(?:localhost|[\w.-]+\.(?:local|lan|internal|home|corp))\b|%[a-f0-9]{2}/iu.test(
+    /(?:^|[^\p{L}\p{N}])(?:file:|\/(?:home|etc|var|srv|run|opt|Users)\/)|(?:^|[^a-z0-9])peer_|\b(?:localhost|[\w.-]+\.(?:local|lan|internal|home|corp))\b/iu.test(
       unwrapped,
     )
   )

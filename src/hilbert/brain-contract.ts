@@ -1,3 +1,5 @@
+import { withoutMarkup } from "./source-text.ts";
+
 // Transport-independent policy. The unprivileged proxy imports this file
 // directly with Node and must not pull in the agent or its environment.
 export const BRAIN_CORPORA = [
@@ -160,20 +162,21 @@ export function publicHit(value: unknown, depth = 0): boolean {
   if (!value || typeof value !== "object") return true;
   if (depth > 8) return false;
   return Object.entries(value).every(([key, item]) => {
+    // Producers use snake_case, kebab-case and camelCase for the same
+    // privacy flags and source locators. Apply one policy before projection.
+    const field = key.normalize("NFKC").toLowerCase().replace(/[_-]/gu, "");
     if (
-      (["private", "is_private", "blocked", "executable"].includes(key) &&
+      (["private", "isprivate", "blocked", "executable"].includes(field) &&
         item !== false) ||
-      (["public", "is_public", "isPublic"].includes(key) &&
-        item !== true &&
-        item !== 1) ||
-      (["peer_id", "peerId"].includes(key) && item !== null) ||
-      (key === "trust_level" && item !== "DATA_ONLY") ||
-      (key === "visibility" && item !== "public")
+      (["public", "ispublic"].includes(field) && item !== true && item !== 1) ||
+      (field === "peerid" && item !== null) ||
+      (field === "trustlevel" && item !== "DATA_ONLY") ||
+      (field === "visibility" && item !== "public")
     )
       return false;
     if (
-      /^(?:source|source[_-]?slug|slug|source[_-]?id|channel|peer|id|ref|permalink|url)$/iu.test(
-        key,
+      /^(?:source|sourceslug|slug|sourceid|channel|peer|id|ref|permalink|link|url|sourceurl|tgurl|alternate)$/u.test(
+        field,
       ) &&
       typeof item === "string" &&
       containsPeer(item)
@@ -193,5 +196,10 @@ export function containsPeer(input: string) {
       return true;
     }
   }
-  return /(?:^|[^a-z0-9])peer_|%[a-f0-9]{2}/iu.test(text);
+  const peer = /(?:^|[^a-z0-9])peer_|%[a-f0-9]{2}/iu;
+  // Decoding can reveal invisible characters or split identifiers.
+  const cleaned = text.replace(/[\p{Cc}\p{Cf}]/gu, "");
+  return (
+    peer.test(cleaned) || peer.test(withoutMarkup(cleaned).normalize("NFKC"))
+  );
 }

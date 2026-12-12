@@ -26,6 +26,7 @@ import {
   BRAIN_CORPORA,
   isValidPublicSourceSlug,
   parseBrainQuery,
+  publicHit,
   parseQueryArgs,
 } from "../src/hilbert/brain-contract.ts";
 import { DATA_ONLY } from "../src/hilbert/data-only.ts";
@@ -597,6 +598,36 @@ void test("native v4 maps FTS and hybrid to fast and deep, pins project and trea
   for (const q of ["peer_1", "nested/peer_name", "%2570eer_private"]) {
     assert.equal(parseQueryArgs({ query: q }), null);
   }
+});
+
+void test("every producer link alias and privacy flag is checked before projecting a hit", () => {
+  for (const field of [
+    "url",
+    "tg_url",
+    "sourceUrl",
+    "source-url",
+    "link",
+    "alternate",
+    "ref",
+    "source_slug",
+  ])
+    for (const item of [
+      "group/peer_x",
+      "a/pe%E2%80%8Ber_x",
+      "a/pe<i>er</i>_x",
+      "a/p&#101;er_x",
+    ])
+      assert.equal(publicHit({ meta: [{ [field]: item }] }), false, field);
+  for (const field of ["private", "isPrivate", "is_private", "is-private"])
+    assert.equal(publicHit({ nested: { [field]: true } }), false);
+  assert.equal(
+    publicHit({
+      source_slug: "radar/weekly",
+      isPrivate: false,
+      isPublic: true,
+    }),
+    true,
+  );
 });
 
 void test("index-only v4 evidence stays local through deduplication, verification and public synthesis", async (t) => {

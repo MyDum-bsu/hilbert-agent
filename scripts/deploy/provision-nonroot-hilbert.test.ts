@@ -349,6 +349,57 @@ for changes,uid,abi in [({},0,8),({},999,7),({"TELEGRAM_ALLOWED_USER_IDS":"11,22
   assert.equal(result.status, 0, result.stderr);
 });
 
+void test("the storage gate rejects imported links before either client can read memory", () => {
+  const script = fileURLToPath(new URL("preflight.py", import.meta.url));
+  const result = spawnSync(
+    "python3",
+    [
+      "-ISB",
+      "-c",
+      `
+import os, sys, runpy, tempfile
+from pathlib import Path
+verify = runpy.run_path(sys.argv[1])["verify_vaults"]
+with tempfile.TemporaryDirectory() as root:
+    state = Path(root)
+    vault, scopes = state/"vault", state/"scopes"
+    guest, group, home = scopes/"dm-22", scopes/"group--33", scopes/"acp-owner"
+    for path in [vault, scopes, guest, group, home, vault/"cards"]:
+        path.mkdir(mode=0o700)
+    note = vault/"cards/note.md"
+    note.write_text("fixture")
+    verify(root)
+    def deny():
+        try:
+            verify(root)
+        except SystemExit:
+            return
+        raise AssertionError("unsafe memory admitted")
+    for path in [vault/"daily", guest/"cards", group/"other"]:
+        path.symlink_to(state)
+        deny()
+        path.unlink()
+    os.link(note, state/"alias")
+    deny()
+    (state/"alias").unlink()
+    os.mkfifo(group/"daily")
+    deny()
+    (group/"daily").unlink()
+    (vault/".git").write_text("gitdir: ../elsewhere")
+    deny()
+    (vault/".git").unlink()
+    home.chmod(0o755)
+    deny()
+    home.chmod(0o700)
+    verify(root)
+`,
+      script,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+});
+
 void test("owner credentials are optional, parent-only and separate from public search", () => {
   const script = artifact("provision-nonroot-hilbert.sh");
   assert.ok(
@@ -364,6 +415,8 @@ void test("owner credentials are optional, parent-only and separate from public 
   const wrapper = artifact("poll-bin/agy");
   assert.ok(wrapper.includes("exec /usr/bin/env -i "));
   assert.ok(wrapper.includes("landlock-exec.py"));
+  assert.ok(wrapper.includes("--acp-vault /var/lib/hilbert/vault"));
+  assert.doesNotMatch(wrapper, /--rw|HOME=|TMPDIR=/u);
   assert.ok(!wrapper.includes("TOKEN"));
   for (const [interpreter, file] of [
     ["bash", "provision-nonroot-hilbert.sh"],

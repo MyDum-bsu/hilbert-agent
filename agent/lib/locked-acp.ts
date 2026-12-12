@@ -105,7 +105,7 @@ export function lockedAcpVault(
     env.CREDENTIALS_DIRECTORY,
     options.dataDir,
     ...Object.entries(env)
-      .filter(([k]) => k.endsWith("_TOKEN_FILE"))
+      .filter(([k]) => k.endsWith("_FILE"))
       .map(([, v]) => v),
   ]) {
     if (path && isAbsolute(path) && resolve(path) !== sep)
@@ -115,13 +115,15 @@ export function lockedAcpVault(
     if (statSync(path, { throwIfNoEntry: false }))
       protectedPaths.push(realpathSync(path));
   }
-  for (const vault of [owner, cwd]) {
+  const home = join(dirname(owner), "scopes", "acp-" + id);
+  for (const vault of [owner, cwd, home]) {
     if (
       dirname(vault) === sep ||
       within(root, vault) ||
       (within(vault, root) &&
         vault !== join(root, "vault") &&
-        vault !== join(root, "scopes", id)) ||
+        vault !== join(root, "scopes", id) &&
+        vault !== join(root, "scopes", "acp-" + id)) ||
       /^\/(?:home|root|usr|etc|run|boot|proc|sys|dev|bin|sbin|lib|lib64)(?:\/|$)/u.test(
         vault,
       ) ||
@@ -142,6 +144,8 @@ export function lockedAcpLaunch(
   // checkout, even if the current vault itself is safe.
   if (process.cwd() !== RELEASE || (env.IVA_ROOT && env.IVA_ROOT !== RELEASE))
     throw new Error("Confined ACP requires the installed Hilbert release");
+  if (env.ASSISTANT_VAULT_DIR !== "/var/lib/hilbert/vault")
+    throw new Error("Confined ACP requires the installed vault layout");
   const cwd = lockedAcpVault(options, env);
   const cli = runtime(
     "agy",
@@ -156,7 +160,7 @@ export function lockedAcpLaunch(
       "-I",
       "-S",
       wrapper,
-      "--rw",
+      "--acp-vault",
       cwd,
       ...grants.flatMap((file) => ["--ro", file]),
       "--",
@@ -167,12 +171,8 @@ export function lockedAcpLaunch(
       "--include-default-customizations=false",
     ],
     cwd,
-    env: {
-      PATH: "/usr/bin:/usr/local/bin",
-      HOME: cwd,
-      TMPDIR: cwd,
-      ASSISTANT_VAULT_DIR: cwd,
-    },
+    // The launcher pins the vault and its disjoint, scope-specific HOME.
+    env: { PATH: "/usr/bin:/usr/local/bin" },
     mcpServers,
   };
 }

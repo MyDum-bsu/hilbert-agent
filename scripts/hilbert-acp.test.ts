@@ -36,6 +36,15 @@ void test("Landlock rejects cross-scope and ambient code grants before spawn", (
   };
   const scope = { role: "guest_dm", id: "dm-22", vault: guest } as const;
   assert.equal(lockedAcpVault({ scope }, env, root), guest);
+  for (const key of ["HILBERT_PORTFOLIO_FILE", "SECOND_BRAIN_MCP_TOKEN_FILE"]) {
+    assert.throws(() =>
+      lockedAcpVault(
+        { scope },
+        { ...env, [key]: join(root, "scopes", "acp-dm-22", "private") },
+        root,
+      ),
+    );
+  }
   assert.throws(() => lockedAcpVault({ scope, cwd: owner }, env, root));
   assert.throws(() =>
     lockedAcpVault({ scope: { ...scope, role: "owner" } }, env, root),
@@ -126,6 +135,7 @@ void test(
     t.after(() => rmSync(root, { recursive: true, force: true }));
     mkdirSync(join(root, "scripts"));
     mkdirSync(join(root, "vault"));
+    mkdirSync(join(root, "scopes"), { mode: 0o700 });
     const path = "scripts/iva-broker-stdio.ts";
     copyFileSync(path, join(root, path));
     const token = "x".repeat(32);
@@ -190,7 +200,7 @@ void test(
         "-I",
         "-S",
         "scripts/landlock-exec.py",
-        "--rw",
+        "--acp-vault",
         join(root, "vault"),
         "--ro",
         join(root, path),

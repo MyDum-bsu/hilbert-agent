@@ -3,6 +3,7 @@
 
 import ctypes as c
 import os
+import re
 import stat
 import sys
 
@@ -91,13 +92,44 @@ def pin(path, directory=False):
         raise
 
 
+def acp_home(vault):
+    # The parent may run Git and open card indexes in the vault. Only the
+    # broker may mutate it. Keep provider login and temp files in a sibling
+    # outside every memory tree, with the same scope key as the turn.
+    parent, name = os.path.split(vault)
+    if name == "vault":
+        parent, key = os.path.join(parent, "scopes"), "owner"
+    elif (os.path.basename(parent) == "scopes"
+          and re.fullmatch(r"(dm-|group--)[1-9][0-9]*", name)):
+        key = name
+    else:
+        raise ValueError("invalid installed vault layout")
+    name = "acp-" + key
+    home = os.path.join(parent, name)
+    check_grant(home, True)
+    scopes, _ = pin(parent, directory=True)
+    try:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=scopes)
+        except FileExistsError:
+            pass
+        fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=scopes)
+    finally:
+        os.close(scopes)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("unsafe scope home")
+    os.environ.update(HOME=home, TMPDIR=home, ASSISTANT_VAULT_DIR=vault)
+    return home, fd
+
+
 def main(argv):
     split = argv.index("--")
-    if (split < 2 or split % 2 or argv[0] != "--rw" or split + 1 >= len(argv)
+    if (split < 2 or split % 2 or argv[0] not in ("--rw", "--acp-vault") or split + 1 >= len(argv)
             or any(flag != "--ro" for flag in argv[2:split:2])):
-        raise ValueError("expected --rw dir [--ro path ...] -- command [arg ...]")
-    rw, ro, command = argv[1], argv[3:split:2], argv[split + 1:]
-    check_grant(rw, True)
+        raise ValueError("expected (--rw | --acp-vault) dir [--ro path ...] -- command [arg ...]")
+    cwd, ro, command = argv[1], argv[3:split:2], argv[split + 1:]
+    check_grant(cwd, True)
     if sys.platform != "linux" or c.sizeof(c.c_void_p) != 8:
         raise ValueError("unsupported syscall table")
     multiarch, loader = LOADERS[os.uname().machine]
@@ -119,15 +151,23 @@ def main(argv):
     def add(fd, access):
         checked(libc.syscall(ADD_RULE, rules, 1, c.byref(PathRule(access, fd)), 0))
 
-    vault, _ = pin(rw, directory=True)
-    # No need for MAKE_CHAR, MAKE_BLOCK or device ioctls, even in the vault.
-    add(vault, fs & ~((1 << 6) | (1 << 11) | (1 << 15)))
+    vault, _ = pin(cwd, directory=True)
+    rw, writable = cwd, vault
+    if argv[0] == "--acp-vault":
+        rw, writable = acp_home(cwd)
+        add(vault, READ_DIR | READ_FILE)
+    # No need for MAKE_CHAR, MAKE_BLOCK or device ioctls.
+    add(writable, fs & ~((1 << 6) | (1 << 11) | (1 << 15)))
+    if writable != vault:
+        os.close(writable)
     for path in ro:
         file_only = check_grant(path, False)
-        # Landlock unions matching rules: a child RO rule cannot subtract RW.
-        if os.path.commonpath((path, rw)) in (path, rw):
-            raise ValueError("read-only grant overlaps the writable scope")
+        # Landlock unions matching rules. Keep runtime permissions disjoint.
+        if any(os.path.commonpath((path, root)) in (path, root) for root in (rw, cwd)):
+            raise ValueError("runtime grant overlaps a scope")
         fd, mode = pin(path)
+        if stat.S_ISREG(mode) and os.fstat(fd).st_nlink != 1:
+            raise ValueError("linked runtime grant")
         if file_only and not stat.S_ISREG(mode):
             raise ValueError("credential grant must be a regular file")
         access = READ_FILE

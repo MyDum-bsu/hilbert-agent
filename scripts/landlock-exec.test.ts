@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
+  linkSync,
+  symlinkSync,
   mkdtempSync,
   rmSync,
   existsSync,
@@ -296,4 +299,115 @@ for operation in (lambda: open(canary).close(), lambda: os.unlink(canary), lambd
     assert.equal(readFileSync(marker, "utf8"), "ok");
   }
   assert.equal(readFileSync(canary, "utf8"), "private");
+});
+
+await test("ACP keeps every model home outside its read-only memory tree", () => {
+  const root = tempDir("landlock-acp-");
+  const parent = join(root, "scopes");
+  mkdirSync(parent, { mode: 0o700 });
+  const ids = ["owner", "dm-22", "group--33"];
+  const vault = (id: string) =>
+    id === "owner" ? join(root, "vault") : join(parent, id);
+  const home = (id: string) => join(parent, "acp-" + id);
+  for (const id of ids) {
+    const dir = vault(id);
+    mkdirSync(dir, { mode: 0o700 });
+    mkdirSync(join(dir, ".git"));
+    writeFileSync(join(dir, ".git/config"), "fixture");
+    writeFileSync(join(dir, "note.md"), id);
+  }
+  const check = `
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const [id, vault, home, other] = process.argv.slice(1);
+    assert.equal(process.cwd(), vault);
+    assert.equal(process.env.ASSISTANT_VAULT_DIR, vault);
+    assert.equal(process.env.HOME, home);
+    assert.equal(process.env.TMPDIR, home);
+    assert.equal(fs.readFileSync("note.md","utf8"), id);
+    fs.writeFileSync(home + "/cache", id);
+    assert.equal(fs.readFileSync(home + "/cache","utf8"), id);
+    for(const operation of [
+      () => fs.readFileSync(other + "/note.md"),
+      () => fs.writeFileSync(".git/config","changed"),
+      () => fs.writeFileSync("new.md","changed"),
+      () => fs.unlinkSync("note.md"),
+      () => fs.symlinkSync(other, "cards"),
+    ]) assert.throws(operation, {code: "EACCES"});
+    // A cross-tree hard link would grant write access in the home.
+    assert.throws(() => fs.linkSync("note.md", home + "/alias"), {code: "EXDEV"});
+    for(const sibling of process.argv.slice(5))
+      assert.throws(() => fs.readFileSync(sibling + "/cache"), {code:"EACCES"});
+  `;
+  for (const [i, id] of [...ids, "owner"].entries()) {
+    const result = run(
+      python,
+      [
+        ...isolated,
+        wrapper,
+        "--acp-vault",
+        vault(id),
+        "--",
+        "/usr/bin/node",
+        "-e",
+        check,
+        id,
+        vault(id),
+        home(id),
+        vault(id === "owner" ? "dm-22" : "owner"),
+        ...ids
+          .slice(0, i)
+          .filter((other) => other !== id)
+          .map(home),
+      ],
+      root,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      readFileSync(join(vault(id), ".git/config"), "utf8"),
+      "fixture",
+    );
+    assert.equal(readFileSync(join(home(id), "cache"), "utf8"), id);
+  }
+});
+
+await test("ACP refuses linked or shared homes, linked runtime files and unexpected scopes", () => {
+  const root = tempDir("landlock-acp-unsafe-");
+  const scopes = join(root, "scopes");
+  mkdirSync(scopes, { mode: 0o700 });
+  const vault = join(root, "vault");
+  mkdirSync(vault);
+  const dir = join(scopes, "acp-owner");
+  const fail = (scope: string, ...args: string[]) => {
+    const result = run(
+      python,
+      [
+        ...isolated,
+        wrapper,
+        "--acp-vault",
+        scope,
+        ...args,
+        "--",
+        "/usr/bin/env",
+      ],
+      root,
+    );
+    assert.equal(result.status, 126, result.stderr);
+    assert.equal(result.stdout, "");
+  };
+  symlinkSync(vault, dir);
+  fail(vault);
+  unlinkSync(dir);
+  mkdirSync(dir, { mode: 0o700 });
+  chmodSync(dir, 0o750);
+  fail(vault);
+  chmodSync(dir, 0o700);
+  fail(scopes);
+  fail(dir);
+  fail(vault, "--ro", vault);
+  const source = join(root, "file");
+  const alias = join(root, "alias");
+  writeFileSync(source, "fixture");
+  linkSync(source, alias);
+  fail(vault, "--ro", alias);
 });

@@ -30,7 +30,10 @@ for (const name of [
 const { asSchema } = await import("ai");
 const { toInputSchema } = await import("eve/tools");
 const schema = asSchema(
-  toInputSchema({ type: "object", properties: { enabled: { type: "boolean" } } }),
+  toInputSchema({
+    type: "object",
+    properties: { enabled: { type: "boolean" } },
+  }),
 );
 assert.equal((await schema.validate({ enabled: false })).success, true);
 assert.equal((await schema.validate({ enabled: "false" })).success, false);

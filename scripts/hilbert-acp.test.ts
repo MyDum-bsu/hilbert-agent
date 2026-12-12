@@ -57,6 +57,10 @@ void test("Landlock rejects cross-scope and ambient code grants before spawn", (
   assert.throws(() =>
     lockedAcpLaunch({ scope, command: join(guest, "agy") }, env),
   );
+  assert.throws(
+    () => lockedAcpLaunch({ scope }, { ...env, IVA_ROOT: root }),
+    /installed Hilbert release/u,
+  );
   assert.deepEqual(lockedAcpServers(), []);
   assert.ok(
     mayAllowBrokerCall({

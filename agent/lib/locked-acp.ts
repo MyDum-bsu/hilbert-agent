@@ -10,6 +10,8 @@ import { resolveScopeVaultDir } from "./access-registry.ts";
 import { dataDir, resolveDataDir } from "./data-dir.ts";
 import { resolveTrustedPython3 } from "./schedule-landlock.ts";
 
+const RELEASE = "/opt/hilbert-bot";
+
 function within(path: string, dir: string) {
   return path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 }
@@ -22,6 +24,16 @@ function checkedCode(path: string, executable = false) {
   const info = statSync(path);
   if (!info.isFile() || info.nlink !== 1 || realpathSync(path) !== path)
     throw new Error("Unsafe ACP runtime file");
+  if (executable || within(path, RELEASE)) {
+    // Service code and runtime binaries are installed by root. An immutable
+    // leaf alone is insufficient if a writable parent can replace it.
+    for (let current = path; ; current = dirname(current)) {
+      const stat = current === path ? info : statSync(current);
+      if (stat.uid !== 0 || stat.mode & 0o6022)
+        throw new Error("Mutable ACP runtime path");
+      if (current === sep) break;
+    }
+  }
   accessSync(path, executable ? constants.X_OK : constants.R_OK);
   return path;
 }
@@ -126,14 +138,16 @@ export function lockedAcpLaunch(
   options: AntigravityAcpModelOptions,
   env: NodeJS.ProcessEnv,
 ) {
+  // Never start the Python wrapper or grant broker code from an arbitrary
+  // checkout, even if the current vault itself is safe.
+  if (process.cwd() !== RELEASE || (env.IVA_ROOT && env.IVA_ROOT !== RELEASE))
+    throw new Error("Confined ACP requires the installed Hilbert release");
   const cwd = lockedAcpVault(options, env);
   const cli = runtime(
     "agy",
     options.command ?? env.ANTIGRAVITY_COMMAND ?? env.AGY_COMMAND,
   );
-  const wrapper = checkedCode(
-    join(process.cwd(), "scripts", "landlock-exec.py"),
-  );
+  const wrapper = checkedCode(join(RELEASE, "scripts", "landlock-exec.py"));
   const mcpServers = options.brokerTools ? lockedAcpServers() : [];
   const grants = [cli, ...mcpServers.flatMap((server) => server.args)];
   return {

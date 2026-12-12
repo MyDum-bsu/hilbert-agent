@@ -31,7 +31,7 @@ flock -n 9 || die 'another provisioner is running'
 absent /nonexistent || die '/nonexistent must not exist'
 for exe in /usr/bin/node /usr/local/bin/agy /usr/local/bin/tg-vault; do
   trusted "$exe"
-  [[ -f $exe && -x $exe ]] || die "missing executable: $exe"
+  [[ -f $exe && -x $exe && $(stat -c %h -- "$exe") == 1 ]] || die "missing or aliased executable: $exe"
 done
 
 # Do not traverse links or grant trust by recursively chowning a checkout.

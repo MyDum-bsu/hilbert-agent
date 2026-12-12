@@ -18,13 +18,16 @@ assert.ok(
 );
 const root = resolve(process.argv[2]);
 const load = (name) => import(pathToFileURL(join(root, "src", name)));
+// Use synthetic scopes even when the builder has a configured registry.
+// Set them before the v4 policy module reads its startup environment.
+const project = "hilbert";
+process.env.SB_PROJECTS = project + ",comparison";
 const { PROJECTS } = await load("memory/policy.mjs");
 const { openMemory } = await load("memory/store.mjs");
 const { createTools } = await load("agent/tools.mjs");
 const { serveHttp } = await load("agent/http.mjs");
 const dir = mkdtempSync(join(tmpdir(), "brain-probe-"));
 const db = join(dir, "test.sqlite");
-const project = "hilbert";
 const common = {
   layer: "semantic",
   kind: "fact",

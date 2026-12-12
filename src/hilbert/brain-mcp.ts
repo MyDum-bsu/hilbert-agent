@@ -134,6 +134,9 @@ function transportFor(
       PATH: "/usr/local/bin:/usr/bin:/bin",
       LANG: "C.UTF-8",
       HOME: env.HOME || cwd,
+      // v4 reads its project registry once at startup. Never forward an
+      // ambient registry. The server includes shared memory itself.
+      SB_PROJECTS: project,
       SB_PROJECT: project,
       ...(env.SECOND_BRAIN_MCP_DB
         ? { SB_DB: absolute(env.SECOND_BRAIN_MCP_DB) }
@@ -150,7 +153,10 @@ export async function mcpRead(
   secrets: string[],
 ): Promise<unknown> {
   const project = env.SECOND_BRAIN_MCP_PROJECT || "hilbert";
-  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(project) || project === "all")
+  if (
+    !/^[a-z][a-z0-9_-]{0,63}$/u.test(project) ||
+    /^(?:all$|peer_|private(?:_|$))/u.test(project)
+  )
     throw new Error("Invalid project");
   const client = new Client(
     { name: "hilbert", version: "3" },

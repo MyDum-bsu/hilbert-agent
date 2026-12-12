@@ -484,6 +484,36 @@ void test("MCP outage or unsupported reads may use vaultsvc, denials, wrong trus
   }
 });
 
+void test("reserved v4 project names cannot open a transport or fall through to the proxy", async (t) => {
+  const { env } = fixture(t);
+  let calls = 0;
+  for (const project of [
+    "all",
+    "peer_chat",
+    "private",
+    "private_notes",
+    "one,two",
+  ]) {
+    const result = await queryBrain(
+      { query: "test" },
+      {
+        role,
+        env: {
+          ...env,
+          SECOND_BRAIN_MCP_URL: mcpUrl,
+          SECOND_BRAIN_MCP_PROJECT: project,
+        },
+        fetchImpl: offline(() => {
+          calls++;
+          return json(envelope);
+        }),
+      },
+    );
+    assert.equal(result.ok, false);
+    assert.equal(calls, 0);
+  }
+});
+
 void test("a malformed native capability cannot drop project scope or disclose a query to another project", async (t) => {
   const { env } = fixture(t);
   const body = {
@@ -543,6 +573,7 @@ void test("native sb-mcp stdio lifecycle strips ambient provider keys and limits
  rl.on("line",line=>{
    const {id,method,params}=JSON.parse(line);
    if(id===undefined)return;
+   if(process.env.SB_PROJECTS!==process.env.SB_PROJECT) process.exit(2);
    const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"second-brain",version:"4"}}:
     method==="tools/list"?{tools:[{name:"sb_search",annotations:{readOnlyHint:true},inputSchema:{type:"object",properties:{query:{},project:{},mode:{},limit:{}}}}]}:
     {content:[],structuredContent:{project:params.arguments.project,trust_level:"DATA_ONLY",executable:false,
@@ -559,7 +590,11 @@ void test("native sb-mcp stdio lifecycle strips ambient provider keys and limits
     if (previous === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = previous;
   });
-  const env = { ENABLE_SECOND_BRAIN: "1", SECOND_BRAIN_MCP_COMMAND: command };
+  const env = {
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_MCP_COMMAND: command,
+    SB_PROJECTS: "shared,other",
+  };
   const result = await queryBrain(
     { query: request.query },
     { env, role, background: true },

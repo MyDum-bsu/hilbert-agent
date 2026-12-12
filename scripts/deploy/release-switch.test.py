@@ -144,7 +144,9 @@ class ReleaseTests(unittest.TestCase):
         self.assert_side("old")
 
     def test_candidate_clients_must_agree_on_private_memory_scope(self):
-        for left, right in (("", "foreign"), ("all", "all"), ("A", "A")):
+        for left, right in (("", "foreign"), ("all", "all"), ("A", "A"),
+                            ("peer_chat", "peer_chat"), ("private", "private"),
+                            ("private_notes", "private_notes")):
             for name, value in (("bot.env", left), ("poll.env", right)):
                 fixture(self.slot / name, self.config + f"SECOND_BRAIN_MCP_PROJECT={value}\n", 0o600)
             with self.assertRaises(ValueError):

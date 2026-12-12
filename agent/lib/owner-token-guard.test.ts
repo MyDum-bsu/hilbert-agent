@@ -105,6 +105,8 @@ void test("private provider credentials never enter a scheduled process or its w
     LOCAL_ASR_API_KEY: "test",
     LOCAL_ASR_BEARER_TOKEN: "test",
     GOOGLE_API_KEY: "test",
+    SB_PROJECT: "fixture",
+    SB_PROJECTS: "fixture,other",
     SB_MCP_TOKEN: "test",
     SB_EMBED_KEY: "test",
     SB_RERANK_KEY: "test",

@@ -131,7 +131,8 @@ def check_clients(slot):
                 result["TELEGRAM_ALLOWED_USER_IDS"] == result["OWNER_USER_ID"],
                 "Invalid owner pin")
         project = result.get("SECOND_BRAIN_MCP_PROJECT") or "hilbert"
-        require(project != "all" and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", project),
+        require(re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", project) and
+                not re.match(r"^(?:all$|peer_|private(?:_|$))", project),
                 "Invalid Second Brain project")
         require(not (result.get("SECOND_BRAIN_MCP_URL") and result.get("SECOND_BRAIN_MCP_COMMAND")),
                 "Choose one Second Brain transport")

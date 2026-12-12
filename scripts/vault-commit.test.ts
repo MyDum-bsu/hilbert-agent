@@ -1529,7 +1529,6 @@ for (const memoryOnly of [false, true])
     const trace = join(data, "trace.jsonl");
     const ready = join(data, "ready.pid");
     const release = join(data, "release");
-    const count = join(data, "add-count");
     const lock = join(vault, ".git/index.lock");
     const binA = join(data, "bin-a");
     const binB = join(data, "bin-b");
@@ -1540,10 +1539,7 @@ const fs = require("node:fs"); const cp = require("node:child_process");
 const args = process.argv.slice(2);
 const run = () => process.exit(cp.spawnSync("/usr/bin/git", args, { stdio: "inherit" }).status ?? 1);
 if (${hold} && args[0] === "add") {
-  const countFile = ${JSON.stringify(count)};
-  const n = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) : 0;
-  fs.writeFileSync(countFile, String(n + 1));
-  if (${memoryOnly} && n === 0) setInterval(() => {}, 1000);
+  if (process.env.IVA_TEST_HOLD_FIRST_ADD === "1") setInterval(() => {}, 1000);
   else {
     const lock = ${JSON.stringify(lock)};
     const fd = fs.openSync(lock, "wx"); fs.writeSync(fd, String(process.pid));
@@ -1582,8 +1578,11 @@ fs.rmSync = (file, ...args) => {
 let adds = 0;
 cp.execFile = (file, args, options, callback) => {
   note({ event: "git", args, timeout: options.timeout });
+  // The child may time out before its first instruction. Select the one
+  // hanging attempt here so the retry always exercises the live lock.
   const firstHang = ${memoryOnly && role === "A"} && args[0] === "add" && adds++ === 0;
-  return exec(file, args, { ...options, timeout: firstHang ? 200 : options.timeout }, callback);
+  const env = { ...(options.env ?? process.env), IVA_TEST_HOLD_FIRST_ADD: firstHang ? "1" : "0" };
+  return exec(file, args, { ...options, env, timeout: firstHang ? 200 : options.timeout }, callback);
 };
 syncBuiltinESMExports();`;
     writeFileSync(join(vault, "a.md"), "writer A\n");

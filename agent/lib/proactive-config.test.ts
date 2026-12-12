@@ -296,3 +296,36 @@ test(`Ceiling of the day: integers 0…100 000 000 are taken, anything else is r
     { seed: SEED, numRuns: 300 },
   );
 });
+
+test("Hilbert stays quiet on missing or malformed configuration and preserves the independent digest settings", (t) => {
+  const env = process.env;
+  t.after(() => {
+    process.env = env;
+  });
+  for (const name of ["IVA_LANDLOCK_SANDBOX", "HILBERT_ENABLED"]) {
+    process.env = { ...env, [name]: "1" };
+    for (const input of [
+      {},
+      null,
+      { proactive: { enabled: "true", briefTimes: 0 } },
+    ]) {
+      const config = parseProactive(input, () => {});
+      assert.equal(config.enabled, false);
+      assert.deepEqual(config.briefTimes, []);
+      assert.deepEqual(config.insightTimes, []);
+    }
+    const stored = {
+      proactive: {
+        ownerDigestEnabled: false,
+        ownerDigestTime: "10:00",
+        briefTimes: ["09:00"],
+      },
+    };
+    const enabled = withProactive(stored, "enabled", true);
+    assert.equal(parseProactive(enabled).enabled, true);
+    assert.deepEqual(parseProactive(enabled).briefTimes, ["09:00"]);
+    assert.deepEqual(enabled, {
+      proactive: { ...stored.proactive, enabled: true },
+    });
+  }
+});

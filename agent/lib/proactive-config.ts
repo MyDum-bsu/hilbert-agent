@@ -1,9 +1,11 @@
+import { hilbertEnabled } from "./telegram-allowlist.ts";
+
 // Настройки Watch, Brief и Insight — ключ `proactive` в data/settings.json (ADR-0020). Один файл на
 // константы, разбор и правку: тик (scripts/proactive/tick.ts), `iva proactive` и тумблер
 // «Сама пишет» в /menu → Уведомления читают и пишут через него, второй копии правил нет.
 //
-// Нет ключа или поля — значение по умолчанию: установка без `proactive` работает как
-// включённая. Мусор в поле — значение по умолчанию и строка в журнале, остальные поля живут.
+// The Hilbert profile has no routine pushes until explicitly enabled.
+// Unknown fields are preserved when individual options change.
 // Ключ digestSchedule прежних версий читать перестаём (Brief заменил дайджест), из файла не удаляем.
 
 /** Предел `list_chats` для личных чатов и для групп: `limit` прокси режет до фильтров. */
@@ -118,7 +120,10 @@ export function parseProactive(
   log: (line: string) => void = console.error,
 ): ProactiveConfig {
   const raw = rawProactive(settings);
-  const config: Record<string, unknown> = { ...PROACTIVE_DEFAULTS };
+  const config: Record<string, unknown> = {
+    ...PROACTIVE_DEFAULTS,
+    ...(hilbertEnabled() ? { enabled: false, briefTimes: [] } : {}),
+  };
   for (const key of PROACTIVE_KEYS) {
     if (!Object.hasOwn(raw, key)) continue;
     if (VALID[key](raw[key])) config[key] = raw[key];

@@ -176,19 +176,39 @@ For [native MCP rehearsal](../scripts/deploy/brain-check.mjs), set `SB_SOURCE` t
 )
 ```
 
+Install the runtime dependency set from the pinned tree in its own directory. When node-gyp builds the compression library locally, its intermediate objects and makefiles can contain absolute builder paths. Copy only the resulting binding from the build directory. Packaged prebuilt binaries stay in place.
+
 ```bash
+set -euo pipefail
 umask 022
+deps=$(mktemp -d)
 release=$(mktemp -d)
+artifacts=$(mktemp -d)
+git archive "$rev" | tar -xf - -C "$deps"
 git archive "$rev" | tar -xf - -C "$release"
-tar --hard-dereference --mode='go-w' -cf - node_modules | tar -xf - -C "$release"
+(cd "$deps" && npm ci --omit=dev --legacy-peer-deps --no-audit --no-fund)
+native=node_modules/node-liblzma
+tar --hard-dereference --mode='go-w' --exclude="$native/build" --exclude="$native/node-addon-api" \
+  -cf - -C "$deps" node_modules | tar -xf - -C "$release"
+binding="$native/build/Release/node_lzma.node"
+if test -f "$deps/$binding"; then
+  install -D -m 0644 "$deps/$binding" "$release/$binding"
+fi
 (
   cd "$release"
   npm run build
+  node -e 'require("node-liblzma")'
+  if grep -raFq -- "$HOME/" .; then
+    echo 'Unexpected builder home path in release' >&2
+    exit 1
+  else
+    test "$?" -eq 1
+  fi
   python3 -ISB scripts/deploy/shadow-check.py
   python3 -ISB -c 'from pathlib import Path; import runpy; runpy.run_path("scripts/deploy/release-switch.py")["check_stage"](Path.cwd())'
 )
-tar --hard-dereference --mode='go-w,a+rX' --owner=0 --group=0 -C "$release" -cf "hilbert-$rev.tar" .
-sha256sum "hilbert-$rev.tar"
+tar --hard-dereference --mode='go-w,a+rX' --owner=0 --group=0 -C "$release" -cf "$artifacts/hilbert-$rev.tar" .
+sha256sum "$artifacts/hilbert-$rev.tar"
 ```
 
 The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. Its [offline preload](../scripts/deploy/shadow-runtime.mjs) checks the reviewed persona, Hilbert tools, a missing Telegram identity and the local reference index. The HTTP checks cover health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/release-switch.test.py) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing.

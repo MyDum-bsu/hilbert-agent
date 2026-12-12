@@ -14,7 +14,7 @@ import {
 } from "./brain.ts";
 import { DATA_ONLY, gateEvidence } from "./data-only.ts";
 import { credentials, type IO, type Env } from "./io.ts";
-import { citationUrl } from "./search.ts";
+import { citationKey, citationUrl } from "./search.ts";
 import { fingerprint, verifyRoute, type Recipient } from "./state.ts";
 import { plainText, type Line } from "./telegram.ts";
 
@@ -240,12 +240,10 @@ export function rankDigest(
       secrets,
     );
     const caveat = scrub(matched?.caveat ?? raw.caveat, 115, secrets);
-    const alternate = safeLink(raw.alternate, secrets);
-    if (
-      !action ||
-      (verdict === "conflict" && (!alternate || alternate === url))
-    )
-      return;
+    const second = safeLink(raw.alternate, secrets);
+    const alternate =
+      second && citationKey(second) !== citationKey(url) ? second : null;
+    if (!action || (verdict === "conflict" && !alternate)) return;
     const score =
       (verdict === "apply" ? 100 : verdict === "conflict" ? 95 : 65) +
       (matched ? 15 : 0) +
@@ -353,8 +351,11 @@ export function rankDigest(
   for (const { score, ...entry } of [...selected.values()].sort(
     (a, b) => b.score - a.score || a.id.localeCompare(b.id),
   )) {
-    if (score <= 0 || used.has(entry.url)) continue;
-    used.add(entry.url);
+    // Keep producer IDs and displayed URLs byte-for-byte. Only deduplicate
+    // by the HTTPS request target shared with the research verifier.
+    const key = citationKey(entry.url);
+    if (score <= 0 || used.has(key)) continue;
+    used.add(key);
     result.push(entry);
     if (result.length === 5) break;
   }

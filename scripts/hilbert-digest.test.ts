@@ -264,6 +264,28 @@ void test("native v4 tool deltas and contradictions must name active targets and
   );
   assert.equal(items[1].alternate, b.ref);
   assert.equal(items[2].target, "demo/repo");
+  // Anchors are useful to readers but never reach the HTTP server.
+  const alias = "https://EXAMPLE.org:443/data1#results";
+  assert.deepEqual(
+    rankDigest({ conflicts: [[a, { ...b, ref: alias }]] }, date, process.env),
+    [],
+  );
+  const samePage = rankDigest(
+    { deltas: [...changes, { ...changes[0], ref: changes[0].ref + "#cache" }] },
+    date,
+    process.env,
+  );
+  assert.equal(samePage.length, 1);
+  assert.ok(
+    [changes[0].ref, changes[0].ref + "#cache"].includes(samePage[0].url),
+  );
+  const otherPage = "https://EXAMPLE.org/data1?v=2#results";
+  const independent = rankDigest(
+    { conflicts: [[a, { ...b, ref: otherPage }]] },
+    date,
+    process.env,
+  );
+  assert.equal(independent[0].alternate, otherPage);
   const rotated = {
     ...brief,
     stack_deltas: [{ ...delta, url: "https://example.org/changed-url" }],

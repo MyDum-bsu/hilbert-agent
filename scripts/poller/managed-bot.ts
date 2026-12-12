@@ -1435,6 +1435,7 @@ export async function reconcilePendingColleagueHires(
 }
 
 export interface AvatarReconcileDeps {
+  readonly readEnvImpl?: typeof readEnvValues;
   readonly settingsFile?: string;
   readonly envPath?: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -1472,7 +1473,7 @@ export async function reconcilePendingColleagueAvatars(
 
   let freshEnv: NodeJS.ProcessEnv = baseEnv;
   try {
-    const fromFile = await readEnvValues(envPath);
+    const fromFile = await (deps.readEnvImpl ?? readEnvValues)(envPath);
     if (fromFile.TELEGRAM_COLLEAGUE_BOT_TOKENS) {
       freshEnv = {
         ...baseEnv,

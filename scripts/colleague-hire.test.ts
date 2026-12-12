@@ -44,7 +44,7 @@ import {
   convertPngToJpeg640,
   jpegDimensions,
 } from "./lib/colleague-avatar.ts";
-import { parseEnvText } from "./lib/env-file.ts";
+import { parseEnvText, readEnvValues } from "./lib/env-file.ts";
 import {
   acquireFileLockSync,
   releaseFileLock,
@@ -1501,28 +1501,26 @@ test("возврат 4: concurrent avatar reconciliation shares one in-flight up
       MODEL_PROVIDER: "ollama",
     };
     let avatarCalls = 0;
-    let releaseAvatar!: () => void;
-    const avatarGate = new Promise<void>((resolve) => {
-      releaseAvatar = resolve;
-    });
+    // Both reconciliations resume on the same read. Uploads overlap without a
+    // wall-clock race or a gate that can strand another test after failure.
+    const envRead = readEnvValues(localEnvPath);
     const deps = {
+      readEnvImpl: () => envRead,
       settingsFile: localSettings,
       envPath: localEnvPath,
       env: localEnv,
       now: () => 1_700_000_000_000,
       applyAvatarImpl: () => {
         avatarCalls += 1;
-        return avatarGate.then(() => successfulAvatar);
+        return Promise.resolve(successfulAvatar);
       },
       logImpl: () => {},
     };
 
-    const first = reconcilePendingColleagueAvatars(deps);
-    const second = reconcilePendingColleagueAvatars(deps);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(avatarCalls, 1);
-    releaseAvatar();
-    await Promise.all([first, second]);
+    await Promise.all([
+      reconcilePendingColleagueAvatars(deps),
+      reconcilePendingColleagueAvatars(deps),
+    ]);
     assert.equal(avatarCalls, 1);
     assert.equal(
       colleagueAvatarPhase(

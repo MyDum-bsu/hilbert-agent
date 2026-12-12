@@ -203,6 +203,7 @@ test("the authored tree has only its explicit shared-package edges", () => {
       "agent/provider.ts -> ../packages/guards/index.ts",
       "agent/provider.ts -> ../packages/reasoning-levels/index.ts",
       "agent/provider.ts -> @iva/opencode-protocol",
+      "agent/provider.ts -> @iva/vault-dir",
       "agent/tools/memory_search.ts -> ../../packages/guards/index.ts",
       "agent/tools/memory_search.ts -> ../../packages/vault-walk/index.ts",
       "agent/tools/memory_search.ts -> @iva/vault-dir",
@@ -264,7 +265,7 @@ test("every tree the runtime imports is carried into the promoted runtime", () =
 test("the cross-tree scan reads the edges it judges", () => {
   // Both halves are pinned: a scan that stopped matching would pass the guard above
   // vacuously, and a new tree in the topology has to be seen by a human.
-  assert.deepEqual(treesTheRuntimeImports(), ["agent", "packages"]);
+  assert.deepEqual(treesTheRuntimeImports(), ["agent", "packages", "src"]);
 });
 
 // eve bundles every authored module as one chunk (`buildSingleRolldownChunk` in

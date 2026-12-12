@@ -51,7 +51,13 @@ const AUTHORED_PATHSPECS = [
 // одного дерева импортирует соседнее (`agent/lib/data-dir.ts` → `packages/data-dir`),
 // и снапшот, потерявший такое дерево, даёт [UNRESOLVED_IMPORT] на первом же старте
 // сервиса. Полноту списка держит страж в scripts/authored-tree-guard.test.ts.
-export const RUNTIME_SOURCE_TREES = ["agent", "scripts", "packages"] as const;
+export const RUNTIME_SOURCE_TREES = [
+  "agent",
+  "scripts",
+  "packages",
+  "src",
+  "prompts",
+] as const;
 
 const ConflictSchema = z.strictObject({
   localSha256: z

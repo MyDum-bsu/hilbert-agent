@@ -13,6 +13,7 @@
   },
   "include": [
     "agent/**/*.ts",
+    "src/**/*.ts",
     "packages/**/*.ts",
     "eslint.config.ts",
     "scripts/**/*.ts",

@@ -1,4 +1,4 @@
-import { readSafePublicProxyTokenFile } from "#lib/owner-token-guard.ts";
+import { queryBrain, readBrainRadar } from "../../src/hilbert/brain.ts";
 // Custom information cron runner + /crons command surface (HILBERT-07).
 //
 // Quiet by default (D-68): nothing here runs until a user explicitly creates a cron,
@@ -12,11 +12,7 @@ import { readSafePublicProxyTokenFile } from "#lib/owner-token-guard.ts";
 // There is no arbitrary shell execution: guest Second Brain queries use only the
 // public-only proxy, while the owner fallback uses a fixed binary invocation (no shell,
 // validated args).
-import { execFile as execFileCb } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { promisify } from "node:util";
 import {
   resolveScopeVaultDir,
   readAccessRegistry,
@@ -51,8 +47,6 @@ import {
   searchOpenAlex,
   type ScientificCitation,
 } from "../../src/hilbert/scientific.ts";
-
-const execFileAsync = promisify(execFileCb);
 
 export interface CronDigestItem {
   readonly id: string;
@@ -672,171 +666,6 @@ function digestItemsFromHits(
   });
 }
 
-function parseBrainSearchItems(
-  stdout: string,
-  limit: number,
-): CronDigestItem[] {
-  const trimmed = stdout.trim();
-  if (!trimmed) return [];
-  try {
-    const parsed = JSON.parse(trimmed) as {
-      hits?: Array<{
-        title?: unknown;
-        url?: unknown;
-        snippet?: unknown;
-        id?: unknown;
-      }>;
-    };
-    if (Array.isArray(parsed.hits))
-      return digestItemsFromHits(parsed.hits, limit);
-  } catch {
-    /* fall through to line parsing */
-  }
-  return trimmed
-    .split("\n")
-    .filter((line) => line.trim().length > 0)
-    .slice(0, limit)
-    .map((line) => ({
-      id: `line:${createHash("sha256").update(line).digest("hex").slice(0, 16)}`,
-      title: clip(line.trim(), 160),
-      excerpt: "",
-    }));
-}
-
-function publicBrainProxyUrl(
-  env: Readonly<Record<string, string | undefined>>,
-): URL | null {
-  try {
-    const url = new URL(env.SECOND_BRAIN_PROXY_URL ?? "");
-    if (
-      !["http:", "https:"].includes(url.protocol) ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash
-    )
-      return null;
-    if (
-      url.protocol === "http:" &&
-      url.hostname !== "localhost" &&
-      url.hostname !== "[::1]" &&
-      !/^127\.\d+\.\d+\.\d+$/u.test(url.hostname)
-    ) {
-      return null;
-    }
-    url.pathname = `${url.pathname.replace(/\/$/u, "")}/query`;
-    return url;
-  } catch {
-    return null;
-  }
-}
-
-const BRAIN_ENV_SECRET_KEYS = [
-  "TELEGRAM_BOT_TOKEN",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "KLIPY_API_KEY",
-  "TENOR_API_KEY",
-  "GIPHY_API_KEY",
-] as const;
-
-function brainOutputSecrets(
-  env: Readonly<Record<string, string | undefined>>,
-  token: string,
-): string[] {
-  return [
-    token,
-    ...BRAIN_ENV_SECRET_KEYS.flatMap((key) => {
-      const value = (env[key] ?? "").trim();
-      return value.length >= 8 ? [value] : [];
-    }),
-  ];
-}
-
-function cleanGuestBrainText(
-  text: string,
-  token: string,
-  env: Readonly<Record<string, string | undefined>>,
-): string {
-  // The proxy already redacts before truncation. This second, independent pass is
-  // defense in depth at the trust boundary: exact bearer/API material, shaped secrets,
-  // outbound-gate findings and operational internals never reach a guest digest.
-  const secretless = redact(text, brainOutputSecrets(env, token));
-  return sanitizeNonOwnerOutput(redactNotice(secretless)).text;
-}
-
-async function publicProxyBrainSearch(
-  query: string,
-  limit: number,
-  env: Readonly<Record<string, string | undefined>>,
-  fetchImpl: typeof fetch,
-): Promise<CronDigestItem[]> {
-  const url = publicBrainProxyUrl(env);
-  if (!url) return [];
-  let token: string;
-  try {
-    token =
-      readSafePublicProxyTokenFile(env.SECOND_BRAIN_PROXY_TOKEN_FILE, env) ??
-      "";
-  } catch {
-    return [];
-  }
-  if (!token || /\s/u.test(token)) return [];
-  try {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "X-Iva-Scope-Role": "guest_dm",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ query, limit, mode: "fts", kind: "post" }),
-      redirect: "error",
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok || response.redirected || !response.body) {
-      await response.body?.cancel();
-      return [];
-    }
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for await (const chunk of response.body) {
-      size += chunk.byteLength;
-      if (size > 128 * 1024) return [];
-      chunks.push(chunk);
-    }
-    const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-      ok?: unknown;
-      blocked?: unknown;
-      data?: unknown;
-      hits?: unknown;
-    };
-    if (payload.ok !== true || payload.blocked === true) return [];
-    const dataHits = isRecord(payload.data) ? payload.data.hits : undefined;
-    const structuredHits = dataHits ?? payload.hits;
-    if (Array.isArray(structuredHits)) {
-      return digestItemsFromHits(structuredHits, limit, (text) =>
-        cleanGuestBrainText(text, token, env),
-      );
-    }
-    if (typeof payload.data !== "string") return [];
-    return parseBrainSearchItems(
-      cleanGuestBrainText(payload.data, token, env),
-      limit,
-    );
-  } catch {
-    // Transport/parser errors can contain upstream text or credential material; fail closed.
-    return [];
-  }
-}
-
-/**
- * Public Second Brain posts search for brain_posts_digest. Guest scopes are hard-
- * confined to the public-only second-brain proxy: the owner-local tg-vault binary is
- * never invoked for them, even as a fallback. The owner may use the fixed local binary
- * (no shell, validated args); without it the owner also uses the public proxy.
- * Unconfigured means zero items, which D-68-quietly means no digest, not a bypass.
- */
 export async function defaultBrainSearch(
   query: string,
   limit: number,
@@ -848,57 +677,33 @@ export async function defaultBrainSearch(
   if ((env.ENABLE_SECOND_BRAIN ?? "").trim() !== "1") return [];
   const integerLimit = Number.isFinite(limit) ? Math.trunc(limit) : 1;
   const boundedLimit = Math.max(1, Math.min(integerLimit, 20));
-  if (role !== "owner")
-    return publicProxyBrainSearch(trimmedQuery, boundedLimit, env, fetchImpl);
-
-  const bin = (env.SECOND_BRAIN_BIN ?? "").trim();
-  if (!bin)
-    return publicProxyBrainSearch(trimmedQuery, boundedLimit, env, fetchImpl);
-  const out = await execFileAsync(
-    bin,
-    [
-      "search",
-      trimmedQuery,
-      "--limit",
-      String(boundedLimit),
-      "--mode",
-      "fts",
-      "--kind",
-      "post",
-    ],
-    { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+  const response = await queryBrain(
+    { query: trimmedQuery, limit: boundedLimit },
+    { role, env, fetchImpl, background: true },
   );
-  return parseBrainSearchItems(out.stdout, boundedLimit);
+  return response.ok ? digestItemsFromHits(response.data, boundedLimit) : [];
 }
 
 const RADAR_FILES = ["moc", "contests", "repos", "projects"] as const;
-const RADAR_PATHS: Record<string, string> = {
-  moc: "MOC.md",
-  contests: "radars/contests-and-opportunities.md",
-  repos: "radars/top-repos-and-tools.md",
-  projects: "radars/projects-digest.md",
-};
-
 /**
  * Owner-only radar digest: bullet lines from the mirrored public radars
  * (moc/contests/repos/projects — the same public set superbot exposes to tools).
  * Private radars (vacancies, north_star) are structurally excluded here.
  */
-export function defaultRadarDigestItems(
+export async function defaultRadarDigestItems(
   _query: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
-): CronDigestItem[] {
-  if ((env.ENABLE_SECOND_BRAIN ?? "").trim() !== "1") return [];
-  const base = (env.SECOND_BRAIN_DIR ?? "").trim();
-  if (!base) return [];
+): Promise<CronDigestItem[]> {
   const items: CronDigestItem[] = [];
-  for (const topic of RADAR_FILES) {
-    let text: string;
-    try {
-      text = readFileSync(join(base, RADAR_PATHS[topic]), "utf8");
-    } catch {
-      continue;
-    }
+  const pages = await Promise.all(
+    RADAR_FILES.map((topic) =>
+      readBrainRadar(topic, { role: "owner", env, background: true }),
+    ),
+  );
+  for (const [index, page] of pages.entries()) {
+    if (!page.ok) continue;
+    const topic = RADAR_FILES[index],
+      text = page.data;
     for (const line of text.split("\n")) {
       const trimmed = line.trim();
       if (!/^[-*]\s+/u.test(trimmed)) continue;

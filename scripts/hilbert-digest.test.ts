@@ -296,6 +296,56 @@ void test("native v4 tool deltas and contradictions must name active targets and
   );
 });
 
+void test("fragment changes cannot revive yesterday's delivery, a reserved card or hidden evidence", async (t) => {
+  const { root, route, tg } = setup(t);
+  const alias = "https://EXAMPLE.org:443/test?a=1&b=2#table";
+  const updated = { ...brief, stack_deltas: [{ ...delta, url: alias }] };
+  const original = rankDigest({ brief }, date, process.env);
+  const linked = rankDigest({ brief: updated }, date, process.env);
+  assert.notEqual(original[0].id, linked[0].id);
+  assert.equal(linked[0].url, alias);
+  const hidden = feedbackKeys(original[0]);
+  const renamed = (url: string) =>
+    rankDigest(
+      {
+        brief: {
+          ...brief,
+          stack_deltas: [{ ...delta, url, title: "Revised headline" }],
+        },
+      },
+      date,
+      process.env,
+      hidden,
+    );
+  assert.equal(renamed(alias + "2").length, 0);
+  assert.equal(renamed("https://example.org/test?a=2&b=2").length, 1);
+
+  assert.equal(
+    await publishDigest(route, "manual:request", original, tg, now),
+    1,
+  );
+  assert.equal(
+    await publishDigest(route, "manual:request", linked, tg, now),
+    0,
+  );
+  assert.equal(await tickDigest(tg, now), 1);
+  writeFileSync(join(root, "radars/action-proposals.json"), "{}");
+  writeFileSync(
+    join(root, "radars/morning-brief.json"),
+    JSON.stringify(updated),
+  );
+  const tomorrow = now + 86_400_000;
+  assert.equal(await tickDigest(tg, tomorrow), 0);
+  writeFileSync(
+    join(root, "radars/morning-brief.json"),
+    JSON.stringify({
+      ...brief,
+      stack_deltas: [{ ...delta, url: alias, verdict: "watch" }],
+    }),
+  );
+  assert.equal(await tickDigest(tg, tomorrow + 10 * 60_000), 1);
+});
+
 void test("secret material from env and token files is redacted before truncation, invalid portfolios fail closed", (t) => {
   const { root, profile } = setup(t);
   const secret = "unique-synthetic-credential";
@@ -531,7 +581,7 @@ void test("distinct changes on one watched URL can each start research exactly o
     JSON.parse(readFileSync(join(privateRoot(), "research.json"), "utf8")) as {
       topic: string;
     }[];
-  for (const [batch, version] of ["v1", "v1", "v2"].entries()) {
+  for (const [batch, version] of ["v1", "v1", "v1", "v2"].entries()) {
     const items = rankDigest(
       {
         watches: [
@@ -542,7 +592,8 @@ void test("distinct changes on one watched URL can each start research exactly o
               {
                 date,
                 summary: "Вышла версия " + version,
-                url: "https://github.com/demo/repo",
+                url:
+                  "https://github.com/demo/repo" + (batch === 2 ? "#v1" : ""),
               },
             ],
           },

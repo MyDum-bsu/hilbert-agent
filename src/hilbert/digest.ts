@@ -150,13 +150,29 @@ export function proposalId(target: string, url: string) {
     .digest("hex");
 }
 
+// Producer IDs identify the exact pair. Local receipts compare the
+// portfolio target and the HTTPS request, independent of display anchors.
+export function evidenceKey(p: Proposal) {
+  return proposalId(normalized(p.target), citationKey(p.url));
+}
+
 // A repository or issue can change many times at exactly the same URL.
 export function changeKey(p: Proposal) {
-  return fingerprint(p.id, p.title, p.summary, p.alternate ?? "");
+  return fingerprint(
+    evidenceKey(p),
+    p.title,
+    p.summary,
+    p.verdict,
+    p.alternate ? citationKey(p.alternate) : "",
+  );
 }
 
 export function feedbackKeys(p: Proposal) {
-  return [p.id, fingerprint(normalized(p.target), normalized(p.title))];
+  return [
+    p.id,
+    evidenceKey(p),
+    fingerprint(normalized(p.target), normalized(p.title)),
+  ];
 }
 
 function targetIn(haystack: string, targets: string[]) {

@@ -16,6 +16,7 @@ import {
   collectDigest,
   changeKey,
   digestLines,
+  evidenceKey,
   feedbackKeys,
   type Proposal,
 } from "./digest.ts";
@@ -213,7 +214,7 @@ export async function publishDigest(
         s.tickets.some(
           (t) =>
             t.batch === batch &&
-            t.item.id === item.id &&
+            evidenceKey(t.item) === evidenceKey(item) &&
             t.route.user === route.user,
         )
       )

@@ -1054,6 +1054,7 @@ test(
         sources: [],
         timeZone: "UTC",
         birthdays: noBirthdays,
+        send: () => Promise.resolve({ ok: true, error: "" }),
         config: () => ({ ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] }),
         statePath: join(mkdtempSync(join(ROOT, "hang-")), "proactive.json"),
         runTurn: (_prompt, _kind, signal) => hangsUntil(signal),
@@ -1109,6 +1110,7 @@ test(
           sources: [],
           timeZone: "UTC",
           birthdays: noBirthdays,
+          send: () => Promise.resolve({ ok: true, error: "" }),
           config: () => ({ ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] }),
           statePath: join(mkdtempSync(join(ROOT, "late-")), "proactive.json"),
           runTurn: (prompt, _kind, signal) =>

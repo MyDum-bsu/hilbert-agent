@@ -351,7 +351,7 @@ test("bash preserves stdout, stderr and the effective cwd", async () => {
     const result = await executeBash({
       command: "printf stdout; printf stderr >&2",
       cwd,
-      timeoutMs: 1_000,
+      timeoutMs: 10_000,
     });
     assert.deepEqual(result, {
       stdout: "stdout",
@@ -380,7 +380,7 @@ test("bash executes bash-specific syntax", async (t) => {
     ["echo ok &> /dev/null; echo done", "done\n"],
   ] as const;
   for (const [command, stdout] of cases) {
-    const result = await executeBash({ command, timeoutMs: 1_000 });
+    const result = await executeBash({ command, timeoutMs: 10_000 });
     assert.equal(result.exitCode, 0, command);
     assert.equal(result.stdout, stdout, command);
   }

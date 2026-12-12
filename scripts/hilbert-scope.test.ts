@@ -1,5 +1,9 @@
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { researchRunner } from "../src/hilbert/research-jobs.ts";
+import { offline } from "./fixtures/hilbert-http.ts";
+import { hilbertCommand } from "./poller/hilbert.ts";
 import {
   mkdirSync,
   mkdtempSync,
@@ -382,4 +386,104 @@ void test("Hilbert discovery and return paths enforce the current scope independ
     async () => await revoked.execute({}, context),
     /expired/u,
   );
+});
+
+void test("the broker releases chat while research waits and the worker drains each topic once", async (t) => {
+  const { dir } = setup(t);
+  const broker = new ToolBroker({ spillDir: dir });
+  for (const [name, tool] of Object.entries(hilbertTools()))
+    broker.registerTool(name, tool);
+  function turn(id: string, requested: boolean) {
+    const auth = identity("owner", "11", {
+      message_id: id,
+      message_thread_id: "3",
+      iva_gear: requested ? "deep" : "fast",
+      ...(requested ? { iva_research_requested: "true" } : {}),
+    });
+    const policy = hilbertTurnScope(kind, auth);
+    assert.ok(policy);
+    return broker.issueGrant({
+      sessionId: "chat",
+      turnId: id,
+      channelKind: kind,
+      auth,
+      abortController: new AbortController(),
+      skills: new Map(),
+      emit: () => {},
+      allowsTool: policy.allowsTool,
+    });
+  }
+  const deep = turn("1", true);
+  const input = { topic: "vector benchmarks" };
+  const queued = await broker.executeTool(deep, "deep_research", input);
+  assert.equal(queued.isError, false);
+  deep.abortController.abort();
+
+  // Synchronize on a real pending lookup. No latency thresholds or sleeps.
+  const gate = new EventEmitter();
+  const pending = once(gate, "pending");
+  const link = "https://github.com/example/sample";
+  const reports: unknown[] = [];
+  let queries = 0;
+  const run = researchRunner({
+    env: { HILBERT_RESEARCH_MAX_HOPS: "1" },
+    fetchImpl: offline(async (url) => {
+      if (!url.includes("api.github.com")) return new Response("<feed></feed>");
+      if (++queries === 1) {
+        gate.emit("pending");
+        await once(gate, "resume");
+      }
+      return Response.json({
+        items: [
+          {
+            private: false,
+            html_url: link,
+            full_name: "example/sample",
+            description: "Vector benchmark",
+          },
+        ],
+      });
+    }),
+    probe: () => Promise.resolve({ text: "example/sample\nVector benchmark" }),
+    tg: (method, body) => {
+      if (method === "sendMessage" && String(body.text).includes(link))
+        reports.push(body.message_thread_id);
+      return Promise.resolve({ ok: true, result: { message_id: 1 } });
+    },
+  });
+  const running = run();
+  await Promise.race([pending, running]);
+  try {
+    assert.equal(queries, 1, "expected a pending provider request");
+    const fast = turn("2", false);
+    const local = await broker.executeTool(fast, "search_knowledge_packs", {
+      query: "transformer",
+      limit: 1,
+    });
+    assert.equal(local.isError, false);
+    assert.match(JSON.stringify(local.output), /DATA_ONLY/u);
+    assert.ok((await broker.executeTool(fast, "deep_research", input)).isError);
+    fast.abortController.abort();
+    const replies: unknown[] = [];
+    await hilbertCommand(
+      {
+        chat: { id: 11, type: "private" },
+        from: { id: 11, is_bot: false },
+        message_id: 3,
+        message_thread_id: 4,
+        text: "/research embedding benchmarks",
+      },
+      (_chat, text, thread) => {
+        replies.push([thread, text.includes("Взял в работу")]);
+        return Promise.resolve();
+      },
+    );
+    assert.deepEqual(replies, [[4, true]]);
+    assert.deepEqual(reports, []);
+  } finally {
+    gate.emit("resume");
+    await running;
+  }
+  assert.deepEqual(reports, [3, 4]);
+  assert.equal(queries, 2);
 });

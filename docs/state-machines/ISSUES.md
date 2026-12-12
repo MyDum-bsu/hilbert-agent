@@ -728,6 +728,8 @@ before-состоянию.
 
 ### I-63. Пустой успех тика proactive закрывает провал по сроку — 4
 
+> **Resolved for the Hilbert v3 schedule host in `027e605a`.** The original trace below remains a negative control. See the [current replay instructions](findings/schedules.md).
+
 - **Для Сергея.** Провал зависшего proactive («killed by SIGTERM») пропадает из незакрытых: его
   не видят Brief, doctor и дневной сторож.
 - **Код.** iva-core зовёт `run()` на каждом срабатывании без слияния
@@ -742,6 +744,8 @@ before-состоянию.
 - **Источник.** schedules S2; ENGINE вход 16 (вердикт входа); **подтверждено Neon** (SM-29, NEW-10 — в т.ч. `close()` не ждёт запущенные `waitUntil`-задачи, `server.ts:1258-1275`).
 
 ### I-64. Тик напоминаний после паузы процесса — два хода на срабатывание — 2
+
+> **Resolved for the Hilbert v3 schedule host in `027e605a`.** The original trace below remains a negative control. See the [current replay instructions](findings/schedules.md).
 
 - **Для Сергея.** После сна машины дольше 30 минут ровно в окне миллисекунд одно напоминание
   может дать два хода и, редко, два текста.

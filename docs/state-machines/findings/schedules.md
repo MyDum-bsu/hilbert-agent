@@ -1,5 +1,9 @@
 # Находки: расписания (вход 16, `eve/schedules`)
 
+> **Hilbert v3 update · 027e605a** · Both overlap failures below are historical. The current [schedule callback](../../../packages/iva-core/src/schedules.ts) joins ticks for the same registration through asynchronous dispatch and all registered work. Separate registrations run independently. Child lifetime after dispatch and crash recovery still use the application locks and delivery records. The historical `core` controls in [ScheduleHost](../../../specs/README.md#schedulehost) preserve the original counterexamples.
+>
+> Run both replays with `--current` to exercise the new callback. The default replays the prior behavior. Each script asserts the actual result. The S2 replay now starts the second tick from the deadline signal handler, before the runner can reap the first child. The [listener regression](../../../scripts/iva-core-schedules.test.ts) advances a deterministic clock with two independent schedules and checks nested registrations and rejection cleanup.
+
 R280-B, задача T2341. Вопрос: держит ли iva-core обещания eve, на которые опираются четыре
 расписания Ивы (`agent/schedules/*.ts`) — срабатывание, повтор, пропуск, итог в чат.
 

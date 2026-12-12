@@ -6,6 +6,10 @@
 \*                   бронь в статусе, замок прогона proactive.lock, факт в data/jobs.json;
 \*   Lane = "tick" — секундный тик напоминаний (agent/schedules/reminders.ts:16-22):
 \*                   взятие строки, закрытие брошенного, тихий повтор, текст в чат.
+\* Host = "current" is iva-core from 027e605a. scheduleCallback in
+\* packages/iva-core/src/schedules.ts shares one promise per registration until
+\* run and all waitUntil tasks settle. Fire and TickStart require an empty
+\* in-flight set. "core" preserves the unguarded historical controls below.
 \* Host = "eve"  — eve 951deb0c + nitro 3.0.260610-beta: задача Nitro по имени не начинается,
 \*                  пока жива прошлая (node_modules/nitro/dist/runtime/internal/task.mjs:16-18,
 \*                  :37-43, вне git), а задача eve живёт, пока не уладятся все waitUntil
@@ -80,14 +84,14 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-  Host,      \* "eve" | "core"
+  Host,      \* "current" | "eve" | "core"
   Lane,      \* "job" | "tick"
   Fault,     \* "none" или сломанный вариант кода (см. NoGuard и действия)
   MaxSlot,   \* последняя граница получаса (job)
   MaxRuns,   \* запусков proactive всего (job)
   MaxTicks   \* тиков напоминаний всего (tick)
 
-ASSUME Host \in {"eve", "core"}
+ASSUME Host \in {"current", "eve", "core"}
 ASSUME Lane \in {"job", "tick"}
 \* nowait     — eve без schedule-task.ts:60-62: задача кончается, когда run() вернулся;
 \* nocoalesce — Nitro без task.mjs:16-18: живая задача не мешает новой;

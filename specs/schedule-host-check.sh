@@ -1,9 +1,6 @@
 #!/bin/sh
-# ScheduleHost.tla под TLC: хозяин расписаний (eve/Nitro против iva-core croner) под тиком
-# proactive и секундным тиком напоминаний. Каждый конфиг — с ожиданием: none — без ошибок,
-# имя инварианта — TLC обязан нарушить именно его. Находки на текущем коде (S1, S2 в
-# docs/state-machines/findings/schedules.md) ожидаются красными и печатаются как FINDING.
-# Любое несовпадение ожидания — ненулевой выход. Прогон — секунды; тяжёлых конфигов нет.
+# The current and Eve hosts must satisfy both lanes. The prior concurrent
+# host and each mutant must reproduce exactly the named counterexample.
 set -u
 cd "$(dirname "$0")" || exit 2
 . ./tlc-result.sh || exit 2
@@ -14,9 +11,8 @@ if ! java -version >/dev/null 2>&1; then
     if [ -x "$jbin/java" ]; then PATH="$jbin:$PATH"; export PATH; break; fi
   done
 fi
-# Коммит сверки и охват — как в specs/skills/iva-verify-schedules/SKILL.md. Изменение файла
-# охвата после SYNC (включая незакоммиченное) печатается DRIFT: модель надо перечитать с кодом.
-SYNC=75548b70
+# Keep the covered code list aligned with the transition model.
+SYNC=027e605a
 COVERED="packages/iva-core/src/server.ts packages/iva-core/src/schedules.ts packages/iva-core/src/definitions.ts
 agent/schedules/proactive.ts agent/schedules/reminders.ts agent/schedules/jobs-watchdog.ts agent/schedules/memory-night.ts
 agent/lib/schedule-runner.ts agent/lib/job-state.ts agent/lib/job-facts.ts agent/lib/schedule-table.ts agent/lib/fs-atomic.ts
@@ -33,7 +29,7 @@ fi
 META=$(mktemp -d) || exit 2
 trap 'rm -rf "$META"' EXIT
 ok=0; failed=0
-check() { # config expected kind: green | finding | broken | change
+check() { # config expected kind: green | prior | broken
   cfg=$1; expect=$2; kind=$3; log="$META/$cfg.log"
   "$TLC" -workers 1 -deadlock -metadir "$META/$cfg" -config "$cfg.cfg" ScheduleHost.tla >"$log" 2>&1
   code=$?
@@ -42,8 +38,7 @@ check() { # config expected kind: green | finding | broken | change
     case "$kind" in
       green)   dist=$(sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' "$log" | tail -1)
                echo "OK $cfg: no error (${dist:-?} distinct states)";;
-      finding) echo "FINDING $cfg: $got violated on current code (expected, see findings/schedules.md)";;
-      change)  echo "CHANGE $cfg: $got violated — eve promise iva-core dropped (ENGINE.md, input 16)";;
+      prior) echo "OK $cfg: $got violated on the prior host (expected)";;
       broken)  echo "OK $cfg: $got violated on the broken variant (expected)";;
     esac
   else
@@ -52,19 +47,15 @@ check() { # config expected kind: green | finding | broken | change
     failed=$((failed+1))
   fi
 }
-# Что iva-core держит сам.
 check ScheduleHost none green
 check ScheduleHost-tick none green
-# Обещание eve: модель eve держит всё.
 check ScheduleHost-eve none green
 check ScheduleHost-eve-tick none green
-# Обещание eve, которого в iva-core нет, и его следствия (находки).
-check ScheduleHost-core-inflight OneRunInFlight change
-check ScheduleHost-core-tick-inflight OneTickInFlight change
-check ScheduleHost-core-falseclose FailureClosedByWork finding
-check ScheduleHost-core-twochildren OneChildPerFiring finding
-check ScheduleHost-core-twotexts OneTextPerFiring finding
-# Сломанные варианты: каждый инвариант обязан падать.
+check ScheduleHost-core-inflight OneRunInFlight prior
+check ScheduleHost-core-tick-inflight OneTickInFlight prior
+check ScheduleHost-core-falseclose FailureClosedByWork prior
+check ScheduleHost-core-twochildren OneChildPerFiring prior
+check ScheduleHost-core-twotexts OneTextPerFiring prior
 check ScheduleHost-nolock OneWorker broken
 check ScheduleHost-splitclaim ClaimOnce broken
 check ScheduleHost-eve-nocoalesce OneRunInFlight broken

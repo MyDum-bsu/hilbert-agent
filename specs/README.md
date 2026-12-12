@@ -991,19 +991,19 @@ sh specs/delivery-auth-hooks-check.sh
 
 ## ScheduleHost
 
-`ScheduleHost.tla` models who calls `run()` of Iva's schedules (`agent/schedules/*.ts`): eve's Nitro task (an occurrence that finds a live task of the same name merges into it, and the task lives until every `waitUntil` settles) against iva-core's croner loop (`packages/iva-core/src/server.ts:1176-1193`: `run()` on every occurrence, `waitUntil` dropped). `Host` picks the engine, `Lane` the schedule: `job` is the half-hourly proactive run through `runScheduledJob` (reservation, `proactive.lock`, the fact and its after-failure policy), `tick` is the per-second reminder tick (claim, close as abandoned, silent retry, text in the chat). Bounds: three half-hour boundaries and three runs; one one-shot reminder, three ticks. What the model leaves out and the action-to-code table: `specs/skills/iva-verify-schedules/SKILL.md`. Findings S1 and S2 with real-code replays: `docs/state-machines/findings/schedules.md`.
+`ScheduleHost.tla` covers three half-hour boundaries, three proactive runs and three ticks of a one-shot reminder. The `job` lane follows the reservation, file lock and failure record. The `tick` lane follows the claim, abandonment, retry and delivery. In the current host, each schedule registration shares one active promise through `run()` and every `waitUntil`. This restores the single-dispatch rule in both lanes. Separate registrations can use the same cron expression independently. The historical `core` configurations keep the earlier failures reproducible. See the [schedule replays](../docs/state-machines/findings/schedules.md).
 
 | Config | Engine, lane, mutation | Expected |
 | --- | --- | --- |
-| `ScheduleHost` | iva-core, job | none (`OneWorker`) |
-| `ScheduleHost-tick` | iva-core, tick | none (`ClaimOnce`) |
+| `ScheduleHost` | current iva-core, job | none (all job invariants) |
+| `ScheduleHost-tick` | current iva-core, tick | none (all tick invariants) |
 | `ScheduleHost-eve` | eve, job | none (all job invariants) |
 | `ScheduleHost-eve-tick` | eve, tick | none (all tick invariants) |
-| `ScheduleHost-core-inflight` | iva-core, job: the dropped eve promise | `OneRunInFlight` |
-| `ScheduleHost-core-tick-inflight` | iva-core, tick: the dropped eve promise | `OneTickInFlight` |
-| `ScheduleHost-core-falseclose` | iva-core, job: finding S2 | `FailureClosedByWork` |
-| `ScheduleHost-core-twochildren` | iva-core, tick: finding S1 | `OneChildPerFiring` |
-| `ScheduleHost-core-twotexts` | iva-core, tick: finding S1 | `OneTextPerFiring` |
+| `ScheduleHost-core-inflight` | prior iva-core, job | `OneRunInFlight` |
+| `ScheduleHost-core-tick-inflight` | prior iva-core, tick | `OneTickInFlight` |
+| `ScheduleHost-core-falseclose` | prior iva-core, job | `FailureClosedByWork` |
+| `ScheduleHost-core-twochildren` | prior iva-core, tick | `OneChildPerFiring` |
+| `ScheduleHost-core-twotexts` | prior iva-core, tick | `OneTextPerFiring` |
 | `ScheduleHost-nolock` | the run ignores a busy `proactive.lock` | `OneWorker` |
 | `ScheduleHost-splitclaim` | `fireDue` reads and writes the row in two steps | `ClaimOnce` |
 | `ScheduleHost-eve-nocoalesce` | Nitro without the same-name guard | `OneRunInFlight` |

@@ -1,11 +1,13 @@
-// Воспроизведение находки S1 (../schedules.md) на настоящем коде Ивы: agent/lib/reminder-tick.ts
-// runReminderTick и agent/lib/reminder-store.ts. Подменены только ребёнок (fire.ts — его
-// запуск записывается, а не исполняется) и пауза тика A после взятия строки (pause-store.ts).
-//   node docs/state-machines/findings/schedules/repro-closelive.ts        — iva-core: тик B
-//     приходит, пока тик A стоит
-//   node docs/state-machines/findings/schedules/repro-closelive.ts --eve  — как в eve:
-//     тик B начинается только после возврата тика A (nitro task.mjs:16-18)
-import { mkdirSync, mkdtempSync } from "node:fs";
+// S1. Pause a reminder tick after its atomic claim. Advance past the stale
+// threshold while that tick is still active. Mock only the delivery child.
+// Default replays the original failure. --current runs the installed callback.
+// --eve retains the original experiment's serialized control.
+import assert from "node:assert/strict";
+import {
+  defineSchedule,
+  scheduleCallback,
+} from "../../../../packages/iva-core/src/schedules.ts";
+import { mkdtempSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +15,7 @@ import type { ReminderTickOptions } from "../../../../agent/lib/reminder-tick.ts
 
 type RunJob = NonNullable<ReminderTickOptions["runJob"]>;
 
+const current = process.argv.includes("--current");
 const eve = process.argv.includes("--eve");
 const repo = new URL("../../../../", import.meta.url);
 const storeUrl = new URL("agent/lib/reminder-store.ts", repo).href;
@@ -27,10 +30,8 @@ registerHooks({
   },
 });
 
-const data = join(mkdtempSync(join(tmpdir(), "iva-s1-")), "data");
-mkdirSync(data, { recursive: true });
+const data = mkdtempSync(join(tmpdir(), "iva-s1-"));
 process.env.ASSISTANT_DATA_DIR = data;
-// Импорт после хука: reminder-tick.ts должен получить pause-store.ts вместо reminder-store.ts.
 const { add, list } = await import("../../../../agent/lib/reminder-store.ts");
 const { runReminderTick } =
   await import("../../../../agent/lib/reminder-tick.ts");
@@ -45,8 +46,8 @@ const runJob: RunJob = async (options) => {
 const quiet = () => {};
 const t0 = Date.now() - 1_000;
 await add({
-  id: "mama",
-  text: "позвонить маме",
+  id: "sample",
+  text: "Check the sample",
   schedule: { kind: "at", atMs: t0 },
 });
 
@@ -56,49 +57,46 @@ Object.assign(globalThis, {
     release = resolve;
   }),
 });
-console.log(
-  `1. секунда t0 — тик A берёт строку «mama» (${eve ? "eve" : "iva-core"})`,
-);
-const a = runReminderTick({
-  dispatchOnly: true,
-  nowMs: t0,
-  runJob,
-  log: quiet,
-});
-while ((await list()).find((row) => row.id === "mama")?.firedAt !== t0)
-  await new Promise((resolve) => setTimeout(resolve, 10));
-console.log(
-  "2. процесс стоит дольше RUN_STALE_MS; тик A ещё не дошёл до запуска хода",
-);
-const late: ReminderTickOptions = {
-  dispatchOnly: true,
-  nowMs: t0 + RUN_STALE_MS + 1_000,
-  runJob,
-  log: quiet,
+let nowMs = t0;
+const run = async () => {
+  await runReminderTick({ dispatchOnly: true, nowMs, runJob, log: quiet });
 };
-if (eve) {
+const fire = current
+  ? scheduleCallback(
+      defineSchedule({
+        cron: "* * * * * *",
+        run: ({ waitUntil }) => waitUntil(run()),
+      }),
+    )
+  : run;
+try {
+  const first = fire();
+  const deadline = Date.now() + 10_000;
+  while ((await list()).find((row) => row.id === "sample")?.firedAt !== t0) {
+    assert.ok(Date.now() < deadline, "First tick did not claim the reminder");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  nowMs += RUN_STALE_MS + 1_000;
+  if (eve) {
+    release();
+    await first;
+    await fire();
+  } else {
+    const second = fire();
+    if (current) assert.equal(second, first);
+    else await second;
+    release();
+    await first;
+  }
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.deepEqual(
+    spawned.sort(),
+    current || eve
+      ? ["reminder-sample"]
+      : ["reminder-sample", "reminder-sample-retry"],
+  );
+  console.log("S1 reminder dispatches", spawned.length);
+} finally {
   release();
-  await a;
-  console.log("3. eve: тик B начинается только после возврата тика A");
-  await runReminderTick(late);
-} else {
-  console.log("3. iva-core: секундой позже приходит тик B, пока A стоит");
-  const b = await runReminderTick(late);
-  console.log("   тик B:", JSON.stringify(b));
-  release();
-  await a;
+  rmSync(data, { recursive: true, force: true });
 }
-await new Promise((resolve) => setTimeout(resolve, 400));
-const row = (await list()).find((candidate) => candidate.id === "mama");
-console.log("   запуски fire.ts:", JSON.stringify(spawned));
-console.log(
-  `   строка: firedAt=${String(row?.firedAt)} delivered=${String(row?.delivered)} error=${String(row?.error)}`,
-);
-const both =
-  spawned.includes("reminder-mama") && spawned.includes("reminder-mama-retry");
-console.log(
-  both
-    ? "РЕЗУЛЬТАТ: на одно срабатывание запущены обычный ход и ход повтора — два хода (S1)"
-    : "РЕЗУЛЬТАТ: на срабатывание один ход, как в eve",
-);
-process.exit(both === !eve ? 0 : 1);

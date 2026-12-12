@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, read } from "node:fs";
 import { promisify } from "node:util";
 import { credentialFileValues } from "../lib/owner-token-guard.ts";
 import { hilbertEnabled } from "../lib/telegram-allowlist.ts";
+import type { ToolActor } from "../lib/tool-scope.ts";
 import { currentTelegramScope } from "../lib/telegram-scope.ts";
 import {
   childPath,
@@ -220,6 +221,7 @@ type Delivery = {
   readonly chat: ReminderChat;
   readonly caption: string | undefined;
   readonly file: File;
+  readonly recheck?: () => void;
   readonly signal: AbortSignal | undefined;
   readonly asDocument: boolean;
 };
@@ -271,6 +273,7 @@ async function postToTelegram(
 
   const apiMethod = field === "photo" ? "sendPhoto" : "sendDocument";
   const url = `https://api.telegram.org/bot${token}/${apiMethod}`;
+  delivery.recheck?.();
   const response = await fetch(url, {
     method: "POST",
     redirect: "error",
@@ -325,7 +328,9 @@ export async function sendFile(
     maxBytes = MAX_BYTES,
     signal,
     botId,
+    actor,
   }: {
+    readonly actor?: ToolActor | null;
     readonly maxBytes?: number;
     readonly signal?: AbortSignal;
     readonly botId?: string | null;
@@ -333,6 +338,23 @@ export async function sendFile(
 ): Promise<SendFileAnswer> {
   const { path, caption, as } = input;
 
+  const scoped = hilbertEnabled();
+  const owner = () => {
+    const scope = currentTelegramScope(actor);
+    const thread = actor?.attributes?.message_thread_id;
+    return scope?.role === "owner" &&
+      chat?.id === scope.chatId &&
+      !chat.botId &&
+      !botId &&
+      (thread === undefined ||
+        (typeof thread === "string" && /^[1-9]\d*$/u.test(thread))) &&
+      chat.threadId === (thread ?? null)
+      ? scope
+      : null;
+  };
+  const scope = scoped ? owner() : null;
+  if (scoped && !scope)
+    return fail("Файлы доступны только в личном чате владельца.");
   const target = targetChat(chat);
   if (target === null)
     return fail(
@@ -349,13 +371,8 @@ export async function sendFile(
     return fail(
       botId ? `не найден токен бота ${botId}` : "не задан TELEGRAM_BOT_TOKEN",
     );
-  const source = hilbertEnabled()
-    ? await readScopeDeliveryFile(
-        path,
-        resolveVaultToolRoot(),
-        maxBytes,
-        signal,
-      )
+  const source = scope
+    ? await readScopeDeliveryFile(path, scope.vault, maxBytes, signal)
     : await readAllowed(path, maxBytes);
   if ("ok" in source) return source;
   const file = await checkedFile(source, signal);
@@ -365,7 +382,27 @@ export async function sendFile(
     );
 
   const asDocument = as === "document";
-  return deliver({ token, chat: target, caption, file, signal, asDocument });
+  // Authorization can change while scanning a file or after a rejected
+  // photo. Revalidate every upload, including the document fallback.
+  const recheck = scope
+    ? () => {
+        if (
+          !hilbertEnabled() ||
+          owner()?.vault !== scope.vault ||
+          process.env.TELEGRAM_BOT_TOKEN?.trim() !== token
+        )
+          throw new Error("Доступ к файлу изменился.");
+      }
+    : undefined;
+  return deliver({
+    token,
+    chat: target,
+    caption,
+    file,
+    signal,
+    asDocument,
+    recheck,
+  });
 }
 
 const readAt = promisify(read);
@@ -387,7 +424,10 @@ export async function readScopeDeliveryFile(
     );
     try {
       const before = fstatSync(fd, { bigint: true });
-      if (before.size > Math.min(MAX_BYTES, maxBytes))
+      if (
+        !Number.isSafeInteger(maxBytes) ||
+        before.size > Math.min(MAX_BYTES, maxBytes)
+      )
         throw new Error("Oversize file");
       const data = Buffer.allocUnsafeSlow(Number(before.size));
       for (let offset = 0; offset < data.length;) {
@@ -443,12 +483,8 @@ export default defineTool({
   }),
   async execute(input, ctx): Promise<SendFileAnswer> {
     try {
-      if (
-        hilbertEnabled() &&
-        currentTelegramScope(ctx.session.auth.current)?.role !== "owner"
-      )
-        return fail("Файлы доступны только в личном чате владельца.");
       return await sendFile(input, chatOfTurn(ctx), {
+        actor: ctx.session?.auth?.current,
         signal: ctx.abortSignal,
         botId: botIdOfTurn(ctx),
       });

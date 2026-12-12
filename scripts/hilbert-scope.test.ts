@@ -135,6 +135,39 @@ void test("a forged identity, ambient service or forwarded bot never becomes the
   assert.equal(hilbertTurnScope(kind, guest), null);
 });
 
+void test("a private file stays pinned to the current topic, including after a photo refusal", async (t) => {
+  const { dir } = setup(t);
+  const { sendFile } = await import("../agent/tools/send_file.ts");
+  process.env.TELEGRAM_BOT_TOKEN = "11:fixture";
+  mkdirSync(join(dir, "vault"), { recursive: true });
+  writeFileSync(join(dir, "vault", "chart.jpg"), "synthetic chart");
+  const input = { path: "chart.jpg" };
+  const actor = identity("owner", "11", { message_thread_id: "7" }).current;
+  const chat = { id: "11", threadId: "7" };
+  const sent: string[] = [];
+  t.mock.method(globalThis, "fetch", (url: string, init: RequestInit) => {
+    sent.push(new URL(url).pathname.split("/").at(-1)!);
+    const form = init.body as FormData;
+    assert.equal(form.get("chat_id"), "11");
+    assert.equal(form.get("message_thread_id"), "7");
+    forgetScope("owner");
+    return Promise.resolve(Response.json({ ok: false }, { status: 400 }));
+  });
+  for (const target of [
+    null,
+    { ...chat, id: "22" },
+    { ...chat, threadId: null },
+    { ...chat, botId: "22" },
+  ])
+    assert.equal((await sendFile(input, target, { actor })).ok, false);
+  assert.equal((await sendFile(input, chat)).ok, false);
+  assert.deepEqual(sent, []);
+  assert.equal((await sendFile(input, chat, { actor })).ok, false);
+  assert.deepEqual(sent, ["sendPhoto"]);
+  assert.equal((await sendFile(input, chat, { actor })).ok, false);
+  assert.deepEqual(sent, ["sendPhoto"]);
+});
+
 void test("a durable answer binds the owner, topic and exact posted question", (t) => {
   setup(t);
   const policy = hilbertTurnScope(kind, identity("owner", "11"))!;

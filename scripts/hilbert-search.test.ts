@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { offline, requestBody } from "./fixtures/hilbert-http.ts";
+import { htmlChunks } from "../src/hilbert/telegram.ts";
 import { DATA_ONLY } from "../src/hilbert/data-only.ts";
 import {
   unifiedSearch,
@@ -278,4 +279,67 @@ void test("query, credential, URL, cancellation and call budget gates run before
     "https://example.org/\u202ehidden",
   ])
     assert.equal(citationUrl(invalid), null);
+});
+
+void test("private queries and aliases never leave the parent process", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "credentials-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const token = "owner-fixture-value";
+  writeFileSync(join(dir, "owner.token"), token, { mode: 0o400 });
+  const env = {
+    CREDENTIALS_DIRECTORY: dir,
+    BRAVE_API_KEY: "public-fixture",
+    HILBERT_PRIVATE_TERMS: "private-needle",
+  };
+  let calls = 0;
+  for (const query of [
+    token,
+    "owner-<i>fixture</i>-value",
+    "pr%69vate-needle",
+    "pr%2569vate-needle",
+    "docs at http://localhost/admin",
+    "https://domain.internal/a",
+    "https://127.1/a",
+    "%2Fhome%2Faccount",
+    "https://t.me/c/123/1",
+    "https://example.org/?signature=abc",
+    "peer%5Fprivate",
+    "&#x70;eer_private",
+    "https://user:pass@example.org/",
+  ]) {
+    const result = await unifiedSearch(
+      { query, sources: ["web"] },
+      {
+        role: "owner",
+        env,
+        fetchImpl: offline(() => {
+          calls++;
+          return Response.json({});
+        }),
+      },
+    );
+    assert.equal(result.ok, false, query);
+  }
+  assert.equal(calls, 0);
+  for (const query of [
+    "C++ ABI",
+    "arXiv:2501.12345",
+    "https://github.com/acme/memory",
+    "BERT vs GPT",
+    "сравни p95",
+  ])
+    assert.equal(publicQuery(query, env), true, query);
+});
+
+void test("escaped HTML length cannot break an unrelated Telegram card", () => {
+  const veryLong = "https://example.org/?" + "a&".repeat(780);
+  assert.equal(citationUrl(veryLong), null);
+  assert.deepEqual(
+    htmlChunks([
+      { text: "&lt;i&gt;Модель&lt;/i&gt; &amp; тест", url: veryLong },
+      { text: "&#60;i&#62;Версия&#60;/i&#62;" },
+      { text: "&amp;lt;i&amp;gt;Итог&amp;lt;/i&amp;gt;" },
+    ]),
+    ["Модель &amp; тест\nВерсия\nИтог"],
+  );
 });

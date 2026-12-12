@@ -1,3 +1,4 @@
+import { withoutMarkup } from "./source-text.ts";
 import { escHtml } from "../../agent/lib/telegram-format.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redactNotice } from "../../agent/lib/outbox.ts";
@@ -19,22 +20,7 @@ function escapeHtml(text: string) {
 }
 
 export function plainText(text: string) {
-  return redactNotice(text)
-    .replace(/<\/?(?:b|i|em|strong|code|pre|u|s|a|span)(?:\s+[^>]*)?>/giu, "")
-    .replace(
-      /&(?:amp|lt|gt|quot|apos|#39);/gu,
-      (entity) =>
-        ({
-          "&amp;": "&",
-          "&lt;": "<",
-          "&gt;": ">",
-          "&quot;": '"',
-          "&apos;": "'",
-          "&#39;": "'",
-        })[entity] ?? entity,
-    )
-    .replace(/[\p{Cf}\p{Cc}]/gu, (c) => (c === "\n" ? "\n" : " "))
-    .trim();
+  return redactNotice(withoutMarkup(text)).trim();
 }
 
 export function htmlChunks(lines: readonly Line[], limit = 3900): string[] {

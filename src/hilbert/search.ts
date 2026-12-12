@@ -5,7 +5,12 @@ import { scanAndRedactInboundSecrets } from "../../agent/lib/inbound-secret-filt
 import { queryBrain, type BrainOptions } from "./brain.ts";
 import { DATA_ONLY, gateEvidence } from "./data-only.ts";
 import { credentials, deadline, readJson, type Env } from "./io.ts";
-import { assertPublicHttpUrl, searchArxiv } from "./scientific.ts";
+import { withoutMarkup } from "./source-text.ts";
+import {
+  assertPublicHttpUrl,
+  searchArxiv,
+  isPrivateOrLocalHost,
+} from "./scientific.ts";
 
 export const SOURCES = ["brain", "web", "arxiv", "github"] as const;
 export type SearchSource = (typeof SOURCES)[number];
@@ -35,6 +40,8 @@ export function citationUrl(value: unknown): string | null {
   if (
     typeof value !== "string" ||
     value.length > 1800 ||
+    // Reserve room for a label after escaping ampersands in an HTML href.
+    value.replaceAll("&", "&amp;").length > 3000 ||
     !value.startsWith("https://") ||
     /[\p{Cc}\p{Cf}\s<>"`\\]/u.test(value)
   )
@@ -43,6 +50,10 @@ export function citationUrl(value: unknown): string | null {
     const url = assertPublicHttpUrl(value);
     if (
       !url.hostname.includes(".") ||
+      !!url.port ||
+      url.hostname.endsWith(".") ||
+      (/^(?:www\.)?(?:t\.me|telegram\.me)$/iu.test(url.hostname) &&
+        /^\/(?:c\/|\+|joinchat\/)/iu.test(url.pathname)) ||
       /(?:\.local|\.lan|\.home|\.corp)\.?$/iu.test(url.hostname) ||
       [...url.searchParams.keys()].some((k) =>
         /^(?:access_token|token|api[_-]?key|password|sig|signature|x-amz-signature)$/iu.test(
@@ -61,6 +72,7 @@ export function publicQuery(
   value: unknown,
   env: Env,
   max = 300,
+  secrets = credentials(env),
 ): value is string {
   if (
     typeof value !== "string" ||
@@ -70,18 +82,48 @@ export function publicQuery(
     value.trimStart().startsWith("-") ||
     scanAndRedactInboundSecrets(value).detected ||
     !gateEvidence(value, max) ||
-    redact(value, credentials(env)) !== value
+    redact(value, secrets) !== value
+  )
+    return false;
+  // Never export private locators or a secret hidden in markup/encoding.
+  const normalized = withoutMarkup(value.normalize("NFKC"));
+  let unwrapped = normalized;
+  for (let i = 0; i < 3 && /%[a-f0-9]{2}/iu.test(unwrapped); i++) {
+    try {
+      unwrapped = decodeURIComponent(unwrapped);
+    } catch {
+      return false;
+    }
+  }
+  if (
+    unwrapped !== value &&
+    (redact(unwrapped, secrets) !== unwrapped ||
+      scanAndRedactInboundSecrets(unwrapped).detected ||
+      !gateEvidence(unwrapped, max))
   )
     return false;
   if (
     env.HILBERT_PRIVATE_TERMS?.split(",").some(
-      (t) => t.trim() && value.toLowerCase().includes(t.trim().toLowerCase()),
+      (t) =>
+        t.trim() && unwrapped.toLowerCase().includes(t.trim().toLowerCase()),
     )
   )
     return false;
-  return !/(?:^|\s)(?:file:|\/(?:home|etc|var|srv|run|opt|Users)\/)|\bpeer_[a-z0-9_]+/iu.test(
-    value,
-  );
+  if (
+    /(?:^|[^\p{L}\p{N}])(?:file:|\/(?:home|etc|var|srv|run|opt|Users)\/)|\bpeer_[a-z0-9_]+|\b(?:localhost|[\w.-]+\.(?:local|lan|internal|home|corp))\b|%[a-f0-9]{2}/iu.test(
+      unwrapped,
+    )
+  )
+    return false;
+  for (const [url] of unwrapped.matchAll(/https?:\/\/[^\s<>"']+/giu)) {
+    if (!citationUrl(url.replace(/^http:/iu, "https:"))) return false;
+  }
+  for (const [ip] of unwrapped.matchAll(
+    /\b\d{1,3}(?:\.\d{1,3}){3}\b|\[[a-f0-9:]+\]/giu,
+  )) {
+    if (isPrivateOrLocalHost(ip)) return false;
+  }
+  return true;
 }
 
 function cleanEvidence(
@@ -102,8 +144,14 @@ function cleanEvidence(
   };
   const url = citationUrl(raw.url);
   if (!url || url !== clean(url, 1800)) return [];
-  const title = clean(raw.title, 240);
-  const excerpt = clean(raw.excerpt, 850);
+  const title = clean(
+    typeof raw.title === "string" ? withoutMarkup(raw.title) : raw.title,
+    240,
+  );
+  const excerpt = clean(
+    typeof raw.excerpt === "string" ? withoutMarkup(raw.excerpt) : raw.excerpt,
+    850,
+  );
   if (
     !title ||
     title.includes("BLOCKED_UNTRUSTED_SNIPPET") ||

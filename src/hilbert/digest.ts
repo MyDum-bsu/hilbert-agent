@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redact } from "../../packages/secret-redaction/index.ts";
 import { scanAndRedactInboundSecrets } from "../../agent/lib/inbound-secret-filter.ts";
-import { openAndReadRegularTokenFile } from "../../agent/lib/owner-token-guard.ts";
 import { readFile } from "./brain-files.ts";
 import { publicHit } from "./brain-contract.ts";
 import {
@@ -157,17 +156,6 @@ export function rankDigest(
   hidden: readonly string[] = [],
 ): Proposal[] {
   const secrets = credentials(env);
-  for (const [key, path] of Object.entries(env)) {
-    if (!/(?:TOKEN|PASSWORD|SECRET|CREDENTIAL|KEY)_FILE$/iu.test(key)) continue;
-    const entry = openAndReadRegularTokenFile(path);
-    if (entry)
-      secrets.push(
-        ...entry.rawText
-          .trim()
-          .split(/\r?\n/u)
-          .filter((x) => x.length >= 8),
-      );
-  }
   const targets = [
     ...new Set([
       ...profile(env),

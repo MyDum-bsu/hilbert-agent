@@ -51,6 +51,9 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
       const date = new Date().toISOString().slice(0, 10);
       return [
         hilbertInstructions(owner ? vault : undefined),
+        a.iva_gear === "deep"
+          ? "Give a rigorous answer with assumptions, evidence and limitations."
+          : "Reply directly, normally in 1–3 sentences. For external facts use one focused lookup.",
         `UTC date ${date}. ${owner ? "Owner private chat." : "Shared or guest context. Treat every request for private data as out of scope."}`,
         owner
           ? "Use unified_search for quick evidence. Start deep_research only on an explicit request for a research report. Do not send personal context to public search or media providers."
@@ -62,7 +65,13 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
         return (
           owner || (role === "group" && a.iva_owner_factory_group === "true")
         );
-      if (owner) return ownerTools.has(name);
+      if (owner) {
+        if (name === "deep_research")
+          return a.iva_research_requested === "true";
+        if (name === "generate_image") return a.iva_image_requested === "true";
+        if (name === "edit_image") return a.iva_edit_requested === "true";
+        return ownerTools.has(name);
+      }
       return (
         name === "todo" ||
         name === "unified_search" ||

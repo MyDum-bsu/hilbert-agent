@@ -1,0 +1,98 @@
+import {
+  extractTelegramCommand,
+  hilbertEnabled,
+} from "#lib/telegram-allowlist.ts";
+import { TELEGRAM_BUTTON_TAP_FIELD } from "#lib/telegram-parts.ts";
+import type { TelegramQueueMessage } from "../lib/telegram-queue.ts";
+import {
+  enqueueResearch,
+  researchRunner,
+} from "../../src/hilbert/research-jobs.ts";
+import { ownerRoute } from "../../src/hilbert/state.ts";
+import { scheduleBridgeTask } from "./background.ts";
+import { tg } from "./transport.ts";
+
+type Reply = (chatId: number | undefined, text: string) => Promise<unknown>;
+
+export function directOwnerCommand(msg: TelegramQueueMessage) {
+  if (
+    msg.chat?.type !== "private" ||
+    msg.from?.is_bot !== false ||
+    !msg.text ||
+    !msg.message_id ||
+    msg[TELEGRAM_BUTTON_TAP_FIELD] !== undefined ||
+    msg.iva_parts !== undefined ||
+    msg.via_bot !== undefined ||
+    msg.quote !== undefined ||
+    msg.external_reply !== undefined ||
+    msg.is_automatic_forward === true ||
+    Object.keys(msg).some((k) => k.startsWith("forward_"))
+  )
+    return null;
+  if (
+    Array.isArray(msg.entities) &&
+    msg.entities.some(
+      (e: unknown) =>
+        typeof e === "object" &&
+        e !== null &&
+        "type" in e &&
+        typeof e.type === "string" &&
+        ["blockquote", "expandable_blockquote", "code", "pre"].includes(e.type),
+    )
+  )
+    return null;
+  try {
+    return ownerRoute(
+      String(msg.from.id),
+      String(msg.chat.id),
+      msg.message_thread_id ? String(msg.message_thread_id) : undefined,
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function hilbertCommand(msg: TelegramQueueMessage, reply: Reply) {
+  if (
+    !hilbertEnabled() ||
+    extractTelegramCommand(msg.text ?? "") !== "/research"
+  )
+    return false;
+  const route = directOwnerCommand(msg);
+  if (!route) return true;
+  const topic = msg
+    .text!.replace(/^\s*\S+\s*/u, "")
+    .trim()
+    .replace(/\s+/gu, " ");
+  let response =
+    "После /research нужна тема для открытого поиска. Например, /research проверка цитат в RAG.";
+  if (topic) {
+    try {
+      const job = await enqueueResearch(
+        route,
+        topic,
+        "message:" + msg.message_id,
+      );
+      if (job.duplicate) return true;
+      response =
+        "Взял в работу. Пришлю разбор сюда, можно продолжать разговор.";
+    } catch {
+      response =
+        "Не удалось поставить исследование в очередь. Проверь длину темы и убери личные данные.";
+    }
+  }
+  await reply(Number(route.chat), response);
+  return true;
+}
+
+// Starts only after the uid-global Telegram lease has been acquired. The
+// independent timer also sees jobs created by the other process during long polling.
+export function startHilbertWorkers() {
+  const run = researchRunner({ tg });
+  const tick = () =>
+    scheduleBridgeTask("hilbert-research", run, {
+      logImpl: () => console.error("Research worker unavailable"),
+    });
+  tick();
+  return setInterval(tick, 1500).unref();
+}

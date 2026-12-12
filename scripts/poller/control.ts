@@ -1,3 +1,4 @@
+import { hilbertCommand } from "./hilbert.ts";
 import { secretInUpdate } from "../lib/telegram-queue.ts";
 import { inboundSecretWarningNotice } from "#lib/inbound-secret-filter.ts";
 import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
@@ -1172,6 +1173,7 @@ async function handleMessage(
     (await handleOwnerAccessCommand(update.update_id, senderId(msg.from), text))
   )
     return true;
+  if (await hilbertCommand(msg, io.replyImpl)) return true;
   if (hilbertEnabled() && extractTelegramCommand(text) === "/crons") {
     const handled = await handleCronsInControl(msg, text, io);
     if (handled) return true;

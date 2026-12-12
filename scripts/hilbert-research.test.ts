@@ -1,0 +1,328 @@
+import assert from "node:assert/strict";
+import {
+  readFileSync,
+  statSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { offline, requestBody } from "./fixtures/hilbert-http.ts";
+import { classifyTurn, directText, gearEnv } from "#lib/hilbert-gear.ts";
+import { forgetScope } from "#lib/telegram-scope.ts";
+import {
+  enqueueResearch,
+  runNextResearch,
+  researchRunner,
+} from "../src/hilbert/research-jobs.ts";
+import {
+  research,
+  checkedFindings,
+  STATUS,
+  reportLines,
+  type Stage,
+} from "../src/hilbert/research.ts";
+import { ownerRoute, privateRoot } from "../src/hilbert/state.ts";
+import {
+  htmlChunks,
+  post,
+  type TelegramCall,
+} from "../src/hilbert/telegram.ts";
+import {
+  verifyEvidence,
+  publicAddress,
+  type Verified,
+} from "../src/hilbert/verify.ts";
+
+function setup(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "hilbert-queue-"));
+  const previous = process.env;
+  process.env = {
+    ...previous,
+    ASSISTANT_DATA_DIR: dir,
+    TELEGRAM_ALLOWED_USER_IDS: "11",
+    OWNER_USER_ID: "11",
+    HILBERT_ENABLED: "1",
+  };
+  t.after(() => {
+    process.env = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return ownerRoute("11", "11", "12");
+}
+
+const link = "https://github.com/sample/verified";
+const proof: Verified = {
+  title: "sample/verified",
+  source: "github",
+  url: link,
+  excerpt: "Latency drops on small queries.",
+  verifiedBy: "https",
+};
+const raw = {
+  html_url: proof.url,
+  description: proof.excerpt,
+  private: false,
+  full_name: proof.title,
+};
+const finding = {
+  id: 1,
+  claim: "Small queries are faster.",
+  quote: "Latency drops on small queries.",
+};
+const text = JSON.stringify({ findings: [finding] });
+const search = offline((url) =>
+  url.includes("api.github.com")
+    ? Response.json({ items: [raw] })
+    : new Response("<feed></feed>"),
+);
+const probe = () => Promise.resolve(true);
+const limits = { HILBERT_RESEARCH_MAX_HOPS: "1" };
+const topic = "embedding benchmarks";
+
+void test("everyday speech uses fast effort, explicit research and proofs use deep, forwards grant no action", () => {
+  assert.equal(classifyTurn("Привет").gear, "fast");
+  assert.equal(classifyTurn("Докажи теорему Пифагора").gear, "deep");
+  assert.ok(classifyTurn("Проведи исследование моделей").research);
+  assert.equal(classifyTurn("Кто проводил исследование?").research, false);
+  assert.equal(gearEnv("fast", {}).THINKING_EFFORT, "low");
+  assert.equal(gearEnv("deep", {}).THINKING_EFFORT, "high");
+  const text = "Проведи исследование моделей";
+  const msg = {
+    text,
+    attachments: [],
+    caption: "",
+    messageId: "1",
+    chat: { id: "11", type: "private" },
+  };
+  assert.equal(directText({ ...msg, raw: { text } }, "tap"), text);
+  for (const injected of [
+    { forward_origin: {} },
+    { tap: true },
+    { via_bot: {} },
+    { quote: {} },
+    { entities: [{ type: "code" }] },
+  ])
+    assert.equal(directText({ ...msg, raw: { text, ...injected } }, "tap"), "");
+});
+
+void test("mixed links and long Cyrillic reports stay inside HTML and UTF-16 boundaries", () => {
+  const url = "https://example.org/a?one=1&two=2";
+  const result = htmlChunks([
+    { text: "<i>Тест</i> &amp; <скобки>" },
+    { bold: true, text: "я🦊&".repeat(6000) },
+    { text: "Источник", url },
+    { text: "invalid", url: "http://localhost/" },
+  ]);
+  assert.ok(result.length > 3);
+  for (const part of result) {
+    assert.ok(part.length <= 3900);
+    assert.doesNotMatch(part, /<i>|&amp;amp;|localhost|[\ud800-\udfff]/u);
+    assert.equal(part.split("<b>").length, part.split("</b>").length);
+    assert.doesNotMatch(part, /&(?!amp;|lt;|gt;|quot;)/u);
+  }
+  assert.match(result.join(" "), /one=1&amp;two=2/u);
+  assert.throws(() =>
+    htmlChunks(
+      [{ text: "a", url: "https://example.org/" + "x".repeat(200) }],
+      64,
+    ),
+  );
+});
+
+void test("verification skips private index egress, rejects unreachable or duplicate sources and never trusts forged quotes", async () => {
+  for (const ip of [
+    "127.0.0.1",
+    "::1",
+    "::ffff:127.0.0.1",
+    "localhost",
+    "fc00::1",
+  ])
+    assert.equal(publicAddress(ip), false);
+  const lookedUp: string[] = [];
+  const evidence = await verifyEvidence(
+    [
+      proof,
+      proof,
+      { ...proof, source: "brain", url: "https://example.org/note" },
+      { ...proof, url: "https://example.org/missing" },
+    ],
+    (url) => {
+      lookedUp.push(url);
+      return Promise.resolve(url === link);
+    },
+    new AbortController().signal,
+    () => true,
+  );
+  assert.equal(evidence.length, 2);
+  assert.deepEqual(lookedUp, [link, "https://example.org/missing"]);
+  assert.deepEqual(checkedFindings(text, evidence, {}), [finding]);
+  for (const forged of [
+    { id: 2 },
+    { id: 99 },
+    { quote: "invented quote" },
+    { claim: "read https://example.org/bad" },
+  ]) {
+    assert.deepEqual(
+      checkedFindings(
+        JSON.stringify({ findings: [{ ...finding, ...forged }] }),
+        evidence,
+        {},
+      ),
+      [],
+    );
+  }
+  assert.doesNotMatch(JSON.stringify(reportLines(topic, [], [])), /https:/u);
+});
+
+void test("provider adapters use bounded public evidence and validate every returned quotation", async () => {
+  for (const provider of ["gemini", "openai", "anthropic"]) {
+    const stages: Stage[] = [];
+    const requests: string[] = [];
+    const env = {
+      ...limits,
+      HILBERT_RESEARCH_BACKEND: provider,
+      HILBERT_RESEARCH_API_KEY: "synthetic-backend",
+    };
+    const result = await research(topic, {
+      env,
+      probe,
+      progress: (stage) => {
+        stages.push(stage);
+        return Promise.resolve();
+      },
+      wait: () => Promise.resolve(),
+      fetchImpl: offline((url, init) => {
+        requests.push(url);
+        if (url.includes("api.github.com") || url.includes("arxiv.org"))
+          return search(url, init);
+        assert.equal(init.redirect, "error");
+        if (provider === "openai") {
+          assert.equal(requestBody(init).store, false);
+          return Response.json({
+            output: [
+              { type: "message", content: [{ type: "output_text", text }] },
+            ],
+          });
+        }
+        if (provider === "anthropic")
+          return Response.json({ content: [{ type: "text", text }] });
+        if (init.method === "POST") {
+          assert.equal(requestBody(init).background, true);
+          return Response.json({ id: "research_a", status: "in_progress" });
+        }
+        return Response.json({
+          id: "research_a",
+          status: "completed",
+          steps: [{ type: "model_output", content: [{ type: "text", text }] }],
+        });
+      }),
+    });
+    assert.deepEqual(result.findings, [finding], provider);
+    assert.deepEqual(stages, Object.keys(STATUS));
+    assert.equal(result.used.calls, requests.length + 1);
+    assert.equal(result.used.cents, 60);
+    assert.ok(result.lines.some((l) => l.url === link));
+  }
+});
+
+void test("hard caps and cancellation stop outbound work and missing keys still deliver verified excerpts", async () => {
+  let count = 0;
+  const fetchImpl = offline((url, init) => {
+    count++;
+    return search(url, init);
+  });
+  const env = {
+    HILBERT_RESEARCH_MAX_CENTS: "0",
+    HILBERT_RESEARCH_MAX_HOPS: "1",
+    HILBERT_RESEARCH_MAX_CALLS: "3",
+    GEMINI_API_KEY: "fake",
+    HILBERT_RESEARCH_BACKEND: "gemini",
+  };
+  const result = await research(topic, { env, fetchImpl, probe });
+  assert.deepEqual(result.used, { calls: 3, hops: 1, cents: 0 });
+  assert.equal(result.evidence.length, 1);
+  assert.equal(count, 2);
+  await assert.rejects(
+    research(topic, { env, fetchImpl, signal: AbortSignal.abort() }),
+  );
+  const empty = await research(topic, {
+    env: { ...env, HILBERT_RESEARCH_MAX_CALLS: "0" },
+    fetchImpl,
+  });
+  assert.equal(empty.evidence.length, 0);
+  assert.equal(count, 2);
+});
+
+void test("duplicate jobs, concurrent claims, progress edits and the final report use a single pinned chat", async (t) => {
+  const route = setup(t);
+  const jobs = await Promise.all(
+    [1, 2].map(() => enqueueResearch(route, topic, "same")),
+  );
+  assert.equal(jobs.filter((j) => j.duplicate).length, 1);
+  const path = join(privateRoot(), "research.json");
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  const tg: TelegramCall = (method, body) => {
+    calls.push({ method, body });
+    return Promise.resolve({ ok: true, result: { message_id: calls.length } });
+  };
+  const options = { tg, env: limits, probe, fetchImpl: search };
+  const done = await Promise.all([
+    runNextResearch(options),
+    runNextResearch(options),
+  ]);
+  assert.deepEqual(done.sort(), [false, true]);
+  assert.equal(calls.filter((c) => c.method === "sendMessage").length, 2);
+  assert.ok(
+    calls.every(
+      (c) =>
+        c.body.chat_id === "11" &&
+        (c.method === "editMessageText"
+          ? c.body.message_id === 1
+          : c.body.message_thread_id === 12),
+    ),
+  );
+  assert.ok(JSON.stringify(calls).includes(link));
+  assert.equal(readFileSync(path, "utf8").includes(topic), false);
+  await researchRunner(options)();
+  assert.equal(calls.length, 6);
+});
+
+void test("forget or owner revocation invalidates queued work, reports and replay", async (t) => {
+  const route = setup(t);
+  await enqueueResearch(route, topic, "job");
+  forgetScope("owner");
+  const tg: TelegramCall = () => {
+    assert.fail("unexpected Telegram call");
+  };
+  let calls = 0;
+  await runNextResearch({
+    tg,
+    fetchImpl: offline(() => {
+      calls++;
+      return new Response();
+    }),
+  });
+  assert.equal(calls, 0);
+  await assert.rejects(post(tg, route, "discard"));
+  assert.throws(() => ownerRoute("11", "12"));
+  const now = ownerRoute("11", "11");
+  process.env.OWNER_USER_ID = "12";
+  await assert.rejects(enqueueResearch(now, topic, "second"));
+});
+
+void test("corrupt job stores and symlink replacements fail closed", async (t) => {
+  const route = setup(t);
+  await enqueueResearch(route, topic, "job");
+  const file = join(privateRoot(), "research.json");
+  writeFileSync(file, "invalid json");
+  await assert.rejects(enqueueResearch(route, topic, "job2"));
+  assert.equal(readFileSync(file, "utf8"), "invalid json");
+  rmSync(file);
+  symlinkSync("elsewhere", file);
+  await assert.rejects(enqueueResearch(route, topic, "job3"));
+});

@@ -1,3 +1,4 @@
+import { gearEnv } from "./lib/hilbert-gear.ts";
 import {
   claudeContextWindow,
   providerContextWindow,
@@ -110,6 +111,13 @@ export default defineAgent({
             makeTextModel({
               ...choice,
               scope,
+              ...(scope
+                ? {
+                    env: gearEnv(
+                      ctx.session.auth?.current?.attributes.iva_gear,
+                    ),
+                  }
+                : {}),
               chatModelSeesImages: choice.seesImages,
               usage: stepUsageLabel(event, choice.sessionId),
             }),

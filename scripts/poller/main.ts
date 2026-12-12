@@ -1,3 +1,4 @@
+import { startHilbertWorkers } from "./hilbert.ts";
 import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { reconcileDeferred } from "../lib/deferred-command.ts";
 import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
@@ -850,6 +851,7 @@ export async function main({
 
   let consecutiveConflicts = 0;
   let consecutiveNetworkErrors = 0;
+  if (hilbertEnabled()) startHilbertWorkers();
   for (;;) {
     assertTelegramProcessLease(processLease);
     if (fatalBotState.error !== null) throw fatalBotState.error;

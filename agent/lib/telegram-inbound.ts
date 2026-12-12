@@ -1,3 +1,4 @@
+import { classifyTurn, directText } from "./hilbert-gear.ts";
 // Inbound-пайплайн Telegram: из сырого апдейта получается ход модели или ничего.
 // Один вход (runTelegramInbound) и один набор эффектов — всё остальное внутри:
 // allowlist, решение о диспатче, запись в Vault, медиа со зрением и транскрипцией,
@@ -404,37 +405,6 @@ function digestRequest(msg: TelegramInboundMessage): string {
       );
 }
 
-// Воспроизводит дефолтный auth-контекст eve для Telegram-актора.
-function directReminderRequest(msg: TelegramInboundMessage): boolean {
-  const { raw, text } = msg;
-  if (
-    !text ||
-    raw.text !== text ||
-    raw.iva_parts !== undefined ||
-    raw.iva_buffered !== undefined ||
-    raw[TELEGRAM_BUTTON_TAP_FIELD] !== undefined ||
-    raw.via_bot !== undefined ||
-    raw.quote !== undefined ||
-    raw.external_reply !== undefined ||
-    raw.is_automatic_forward === true ||
-    Object.keys(raw).some((k) => k.startsWith("forward_"))
-  )
-    return false;
-  // Quoted/code entities can start at offset zero without any visible quote mark.
-  if (
-    Array.isArray(raw.entities) &&
-    raw.entities.some((e) =>
-      ["blockquote", "expandable_blockquote", "pre", "code"].includes(
-        String(asRecord(e)?.type),
-      ),
-    )
-  )
-    return false;
-  return /^(?:(?:hilbert|гильберт),\s*)?(?:(?:please|пожалуйста)[,\s]+)?(?:remind me\s+|напомни(?:те)?\s+(?:мне\s+)?)(?=\S)/iu.test(
-    text.trim(),
-  );
-}
-
 function buildAuth(
   msg: TelegramInboundMessage,
   botId?: string,
@@ -460,7 +430,19 @@ function buildAuth(
     attributes.iva_scope_vault = scope.vault;
     attributes.iva_scope_epoch = scopeEpoch(scope.id);
     if (factoryGroup) attributes.iva_owner_factory_group = "true";
-    if (scope.role === "guest_dm" && directReminderRequest(msg))
+    const text = directText(msg, TELEGRAM_BUTTON_TAP_FIELD);
+    const turn = classifyTurn(text);
+    attributes.iva_gear = turn.gear;
+    if (scope.role === "owner") {
+      if (turn.research) attributes.iva_research_requested = "true";
+      if (turn.image) attributes.iva_image_requested = "true";
+      if (turn.edit) attributes.iva_edit_requested = "true";
+    }
+    if (
+      scope.role === "guest_dm" &&
+      msg.text &&
+      /^(?:remind me\s+|напомни(?:те)?\s+(?:мне\s+)?)(?=\S)/iu.test(text)
+    )
       attributes.iva_reminder_requested = "true";
   }
   if (botId !== undefined && botId.length > 0) attributes.bot_id = botId;

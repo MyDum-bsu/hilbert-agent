@@ -166,3 +166,34 @@ test("group /crons gets the explicit hard denial in the group", async () => {
   assert.equal(h.replies[0].chatId, -99);
   assert.match(h.replies[0].text, /not available in groups/iu);
 });
+
+test("research returns after enqueue, deduplicates Telegram redelivery and never grants a forwarded command", async () => {
+  const h = harness();
+  const request = dmUpdate(42, "/research citation reliability");
+  assert.equal(
+    await accessIngress(dmUpdate(555, "/research unauthorized")),
+    "consumed",
+  );
+  assert.equal(
+    await accessIngress(groupUpdate(42, "/research group")),
+    "consumed",
+  );
+  const forwarded = dmUpdate(42, "/research forwarded");
+  Object.assign(forwarded.message as object, {
+    forward_origin: { type: "channel" },
+    message_id: 2,
+  });
+  assert.equal(await control.handleControl(forwarded, h.deps), true);
+  assert.equal(h.replies.length, 0);
+  assert.equal(await control.handleControl(request, h.deps), true);
+  assert.equal(await control.handleControl(request, h.deps), true);
+  assert.equal(h.replies.length, 1);
+  assert.match(h.replies[0].text, /Взял в работу/u);
+  const ledger = readFileSync(
+    join(dataDir, "hilbert-v3", "research.json"),
+    "utf8",
+  );
+  assert.match(ledger, /citation reliability/u);
+  assert.match(ledger, /"phase":"queued"/u);
+  assert.doesNotMatch(ledger, /forwarded|unauthorized/u);
+});

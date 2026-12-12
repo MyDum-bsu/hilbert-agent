@@ -87,6 +87,7 @@ export function parseBrainQuery(
     !query.trim() ||
     query.length > 300 ||
     query.trim().startsWith("-") ||
+    containsPeer(query) ||
     /[\p{Cc}\p{Cf}]/u.test(query)
   )
     return null;
@@ -160,13 +161,34 @@ export function publicHit(value: unknown, depth = 0): boolean {
   if (depth > 8) return false;
   return Object.entries(value).every(([key, item]) => {
     if (
-      /^(?:source|source[_-]?slug|slug|source[_-]?id|channel|peer|id)$/iu.test(
+      (["private", "is_private", "blocked", "executable"].includes(key) &&
+        item !== false) ||
+      (key === "peer_id" && item !== null) ||
+      (key === "trust_level" && item !== "DATA_ONLY") ||
+      (key === "visibility" && item !== "public")
+    )
+      return false;
+    if (
+      /^(?:source|source[_-]?slug|slug|source[_-]?id|channel|peer|id|ref|permalink|url)$/iu.test(
         key,
       ) &&
       typeof item === "string" &&
-      /(?:^|[/:])peer_/iu.test(item.trim())
+      containsPeer(item)
     )
       return false;
     return publicHit(item, depth + 1);
   });
+}
+
+// Normalize encoded source identifiers at every transport boundary.
+export function containsPeer(input: string) {
+  let text = input.normalize("NFKC").replace(/[\p{Cc}\p{Cf}]/gu, "");
+  for (let i = 0; i < 3 && /%[a-f0-9]{2}/iu.test(text); i++) {
+    try {
+      text = decodeURIComponent(text).normalize("NFKC");
+    } catch {
+      return true;
+    }
+  }
+  return /(?:^|[^a-z0-9])peer_|%[a-f0-9]{2}/iu.test(text);
 }

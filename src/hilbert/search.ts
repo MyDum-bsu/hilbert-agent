@@ -210,8 +210,8 @@ async function requestRows(
       );
       if (!reply.ok) throw new Error("Second Brain unavailable");
       return reply.data.map((h) => ({
-        title: h.title ?? h.source_slug ?? h.id,
-        url: h.url ?? h.link ?? h.source_url ?? h.tg_url,
+        title: h.title || h.source_slug || h.source || h.id,
+        url: h.url ?? h.link ?? h.source_url ?? h.tg_url ?? h.ref,
         excerpt: h.snippet ?? h.text ?? h.excerpt,
       }));
     }

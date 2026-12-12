@@ -20,7 +20,12 @@ import {
 } from "./brain-contract.ts";
 import { absolute, readFile, trustedPath } from "./brain-files.ts";
 import { mcpRead, BrainUnavailable } from "./brain-mcp.ts";
-import { DATA_ONLY, ensureData, extractHits } from "./data-only.ts";
+import {
+  DATA_ONLY,
+  ensureData,
+  extractHits,
+  boundedSearchHits,
+} from "./data-only.ts";
 import {
   credentials,
   deadline,
@@ -205,7 +210,16 @@ export async function queryBrain(
   try {
     const secrets = credentials(env);
     const { value, source } = await read(request, options, env, secrets);
-    const data = extractHits(value, request, secrets);
+    const native =
+      source === "second-brain" &&
+      isRecord(value) &&
+      value.project !== undefined;
+    const data = extractHits(
+      value,
+      request,
+      secrets,
+      native && isRecord(input) && input.kind === undefined,
+    );
     options.signal?.throwIfAborted();
     return { ...DATA_ONLY, ok: true, source, data };
   } catch {
@@ -248,5 +262,37 @@ export async function readBrainRadar(
     return { ...DATA_ONLY, ok: true, source, data };
   } catch {
     return { ...DATA_ONLY, ok: false, reason: "unavailable" };
+  }
+}
+
+export async function brainContradictions(
+  options: BrainOptions,
+): Promise<BrainHit[][]> {
+  const env = options.env ?? process.env;
+  if (
+    options.role !== "owner" ||
+    !enabled(env, options.role) ||
+    !(env.SECOND_BRAIN_MCP_COMMAND || env.SECOND_BRAIN_MCP_URL)
+  )
+    return [];
+  const secrets = credentials(env);
+  try {
+    const value = ensureData(
+      await mcpRead(
+        { contradictions: true },
+        env,
+        options.fetchImpl ?? fetch,
+        deadline(6000, options.signal),
+        secrets,
+      ),
+    );
+    if (!Array.isArray(value.clusters)) return [];
+    return value.clusters.slice(0, 5).flatMap((cluster: unknown) => {
+      if (!isRecord(cluster) || !Array.isArray(cluster.items)) return [];
+      const rows = boundedSearchHits(cluster.items, 4, secrets);
+      return rows.length >= 2 ? [rows] : [];
+    });
+  } catch {
+    return [];
   }
 }

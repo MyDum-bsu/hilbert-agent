@@ -118,6 +118,7 @@ export function extractHits(
   raw: unknown,
   query: Pick<BrainQuery, "limit" | "kind" | "source" | "corpus">,
   secrets: string[],
+  includeNativeKinds = false,
 ) {
   const value = Array.isArray(raw) ? { hits: raw } : ensureData(raw);
   const body = isRecord(value.data) ? ensureData(value.data) : value;
@@ -136,7 +137,9 @@ export function extractHits(
     hits.filter(
       (hit) =>
         isRecord(hit) &&
-        (hit.kind === undefined || hit.kind === query.kind) &&
+        (includeNativeKinds ||
+          hit.kind === undefined ||
+          hit.kind === query.kind) &&
         (hit.doc_kind === undefined || hit.doc_kind === query.kind) &&
         (!query.source ||
           !(hit.source_slug ?? hit.source) ||

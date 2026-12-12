@@ -1,3 +1,4 @@
+import { brainContradictions } from "../src/hilbert/brain.ts";
 import { offline, requestBody } from "./fixtures/hilbert-http.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -343,7 +344,19 @@ function rpcServer(
           ? {
               tools: tools.map((name) => ({
                 name,
-                inputSchema: { type: "object" },
+                inputSchema: {
+                  type: "object",
+                  ...(name.startsWith("sb_")
+                    ? {
+                        properties: {
+                          query: {},
+                          project: {},
+                          mode: {},
+                          limit: {},
+                        },
+                      }
+                    : {}),
+                },
                 annotations: { readOnlyHint: true },
               })),
             }
@@ -467,4 +480,89 @@ void test("native sb-mcp stdio lifecycle strips ambient provider keys and limits
     JSON.stringify(result),
   );
   assert.equal(result.data[0]?.title, hit.source_slug);
+});
+
+void test("native v4 maps FTS and hybrid to fast and deep, pins project and treats conflicts as data only", async (t) => {
+  const { env } = fixture(t);
+  const options = {
+    env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
+    role,
+  } as const;
+  const item = {
+    project: "hilbert",
+    kind: "fact",
+    title: "Fact",
+    ref: "https://example.org/paper",
+    text: "Observed.",
+  };
+  const response = { ...DATA_ONLY, project: "hilbert", hits: [item] };
+  for (const mode of ["fts", "hybrid"]) {
+    const server = rpcServer({ content: [], structuredContent: response }, [
+      "sb_search",
+      "sb_record_note",
+    ]);
+    const reply = await queryBrain(
+      { query: "fact", mode },
+      { ...options, fetchImpl: server.fetchImpl },
+    );
+    assert.ok(reply.ok);
+    assert.deepEqual(reply.data, [item]);
+    assert.deepEqual(server.calls, [
+      {
+        name: "sb_search",
+        arguments: {
+          query: "fact",
+          project: "hilbert",
+          limit: 8,
+          mode: mode === "fts" ? "fast" : "deep",
+        },
+      },
+    ]);
+  }
+  const second = { ...item, project: "shared", title: "Other fact" };
+  const conflicts = rpcServer(
+    {
+      content: [],
+      structuredContent: {
+        ...DATA_ONLY,
+        project: "hilbert",
+        clusters: [{ items: [item, second] }],
+      },
+    },
+    ["sb_contradictions"],
+  );
+  assert.deepEqual(
+    await brainContradictions({ ...options, fetchImpl: conflicts.fetchImpl }),
+    [[item, second]],
+  );
+  assert.equal(conflicts.calls[0].name, "sb_contradictions");
+  assert.deepEqual(
+    await brainContradictions({
+      ...options,
+      role: "guest_dm",
+      fetchImpl: conflicts.fetchImpl,
+    }),
+    [],
+  );
+  for (const malformed of [
+    { ...response, project: "all" },
+    { ...response, hits: [{ ...item, project: "foreign" }] },
+    { ...response, executable: true },
+  ]) {
+    const server = rpcServer({ content: [], structuredContent: malformed }, [
+      "sb_search",
+    ]);
+    assert.equal(
+      (
+        await queryBrain(
+          { query: "fact" },
+          { ...options, fetchImpl: server.fetchImpl },
+        )
+      ).ok,
+      false,
+    );
+  }
+  for (const q of ["peer_1", "nested/peer_name", "%2570eer_private"]) {
+    assert.equal(parseQueryArgs({ query: q }), null);
+  }
 });

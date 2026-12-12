@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { isRecord } from "../../packages/guards/index.ts";
 import { openAndReadRegularTokenFile } from "../../agent/lib/owner-token-guard.ts";
 import type { BrainQuery, RadarTopic } from "./brain-contract.ts";
-import { trustedPath } from "./brain-files.ts";
+import { absolute, trustedPath } from "./brain-files.ts";
 import { serviceUrl, type Env } from "./io.ts";
 
 const MAX_BYTES = 640 * 1024;
@@ -115,11 +115,16 @@ function transportFor(
     );
   }
   const command = trustedPath(env.SECOND_BRAIN_MCP_COMMAND);
+  const project = env.SECOND_BRAIN_MCP_PROJECT || "hilbert";
+  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(project) || project === "all")
+    throw new Error("Invalid project");
   const cwd = env.SECOND_BRAIN_DIR
     ? trustedPath(env.SECOND_BRAIN_DIR, true)
     : "/";
   return new StdioClientTransport({
-    command,
+    ...(/\.[cm]?js$/u.test(command)
+      ? { command: process.execPath, args: [command] }
+      : { command }),
     cwd,
     stderr: "ignore",
     maxBufferSize: MAX_BYTES,
@@ -127,13 +132,16 @@ function transportFor(
       PATH: "/usr/local/bin:/usr/bin:/bin",
       LANG: "C.UTF-8",
       HOME: env.HOME || cwd,
-      ...(env.SECOND_BRAIN_DIR ? { SECOND_BRAIN_DIR: cwd } : {}),
+      SB_PROJECT: project,
+      ...(env.SECOND_BRAIN_MCP_DB
+        ? { SB_DB: absolute(env.SECOND_BRAIN_MCP_DB) }
+        : {}),
     },
   });
 }
 
 export async function mcpRead(
-  request: BrainQuery | RadarTopic,
+  request: BrainQuery | RadarTopic | { contradictions: true },
   env: Env,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
@@ -155,7 +163,14 @@ export async function mcpRead(
     const names =
       typeof request === "string"
         ? ["read_second_brain_radar", "sb_radar", "read_radar"]
-        : ["query_second_brain", "sb_search", "second_brain_search", "search"];
+        : "contradictions" in request
+          ? ["sb_contradictions"]
+          : [
+              "query_second_brain",
+              "sb_search",
+              "second_brain_search",
+              "search",
+            ];
     const tool = names.flatMap((name) =>
       catalog.tools.filter((t) => t.name === name),
     )[0];
@@ -166,9 +181,25 @@ export async function mcpRead(
     )
       throw new Error("Unsafe MCP operation");
     const args: Record<string, unknown> =
-      typeof request === "string" ? { topic: request } : { ...request };
+      typeof request === "string"
+        ? { topic: request }
+        : "contradictions" in request
+          ? { limit: 5 }
+          : { ...request };
     // Do not silently drop an unsupported filter and broaden a query.
     const props = tool.inputSchema.properties;
+    const native =
+      tool.name.startsWith("sb_") && props && Object.hasOwn(props, "project");
+    if (native) {
+      // v4 is capability-scoped. Never inherit an "all" server default or
+      // accept a project in a model-provided argument.
+      const project = env.SECOND_BRAIN_MCP_PROJECT || "hilbert";
+      if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(project) || project === "all")
+        throw new Error("Invalid project");
+      args.project = project;
+      if (tool.name === "sb_search")
+        args.mode = args.mode === "hybrid" ? "deep" : "fast";
+    }
     if (props && Object.keys(props).length) {
       for (const key of Object.keys(args)) {
         if (Object.hasOwn(props, key)) continue;
@@ -186,6 +217,40 @@ export async function mcpRead(
       options,
     );
     if (reply.isError) throw new Error("MCP read denied");
+    if (native) {
+      const data = reply.structuredContent;
+      if (
+        !isRecord(data) ||
+        data.project !== args.project ||
+        data.trust_level !== "DATA_ONLY" ||
+        data.executable !== false
+      )
+        throw new Error("Mismatched MCP result");
+      if (
+        Array.isArray(data.hits) &&
+        data.hits.some(
+          (h: unknown) =>
+            !isRecord(h) ||
+            (h.project !== args.project && h.project !== "shared"),
+        )
+      )
+        throw new Error("Out-of-scope record");
+      if (
+        Array.isArray(data.clusters) &&
+        data.clusters.some(
+          (c: unknown) =>
+            !isRecord(c) ||
+            !Array.isArray(c.items) ||
+            c.items.some(
+              (h: unknown) =>
+                !isRecord(h) ||
+                (h.project !== args.project && h.project !== "shared"),
+            ),
+        )
+      )
+        throw new Error("Out-of-scope conflict");
+      return data;
+    }
     if (reply.structuredContent) return reply.structuredContent;
     const content: unknown[] = Array.isArray(reply.content)
       ? reply.content

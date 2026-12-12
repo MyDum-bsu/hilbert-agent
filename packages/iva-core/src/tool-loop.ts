@@ -658,7 +658,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
 
     // Last allowed step: no tools, and a call-only note asks for the summary that names the ceiling.
     const lastStep = stepIndex + 1 >= maxSteps;
-    const toolSpecs = lastStep ? [] : await broker.listTools({ compact: false });
+    const toolSpecs = lastStep ? [] : await broker.listTools({ grant, compact: false });
     const aiTools = buildAiSdkToolSet(broker, grant, toolSpecs);
     const callMessages: ModelMessage[] = lastStep
       ? [...messages, { role: "user", content: stepLimitNote(stepIndex + 1) }]
@@ -858,7 +858,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
 
     finishReason = stepFinishReason;
     const inputCalls =
-      stepFinishReason === "tool-calls" ? extractAskQuestionCalls(responseMessages, stepIndex) : [];
+      stepFinishReason === "tool-calls" && broker.allows(grant, "ask_question") ? extractAskQuestionCalls(responseMessages, stepIndex) : [];
     if (inputCalls.length > 0) {
       return { messages, finalText, steps, finishReason, cancelled: false, inputCalls };
     }

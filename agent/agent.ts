@@ -6,6 +6,7 @@ import { colleagueBotIdOfTurn, usesHelperModel } from "./lib/eve-auth.ts";
 import { readColleague, type ColleagueEntry } from "./lib/colleagues.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
 import { defineAgent, defineDynamic } from "eve";
+import { hilbertTurnScope } from "./lib/hilbert-turn.ts";
 // Провайдер и его модели — единый источник в provider.ts (тот же конфиг у agent/vision.ts
 // и the selected helper model).
 // codex = подписка ChatGPT (Responses API + OAuth); ollama/opencode = OpenAI-совместимый chat.
@@ -81,6 +82,7 @@ export function stepModelChoice(
 }
 
 export default defineAgent({
+  turnScope: hilbertTurnScope,
   // Модель строится на каждом шаге хода, а не при сборке: OpenCode Go требует ID диалога в
   // заголовке каждого запроса, а sessionId известен только здесь. Для остальных провайдеров
   // это та же модель, что раньше была статической (см. provider.ts, providerRequestHeaders).

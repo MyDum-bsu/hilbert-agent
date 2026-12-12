@@ -1,0 +1,294 @@
+import "./lib/ts-esm-hooks.ts";
+import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { startIvaServer } from "eve/core/server";
+import { ToolBroker } from "eve/core/tool-broker";
+import { telegramCallbackInputResponse } from "eve/channels/telegram";
+import { setGuestStatus } from "#lib/access-registry.ts";
+import { hilbertTurnScope } from "#lib/hilbert-turn.ts";
+import {
+  forgetScope,
+  scopeEpoch,
+  telegramScope,
+  type TelegramRole,
+} from "#lib/telegram-scope.ts";
+
+const kind = "channel:telegram";
+function setup(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "scope-"));
+  const before = process.env;
+  const data = join(dir, "data");
+  process.env = {
+    ...before,
+    ASSISTANT_DATA_DIR: data,
+    ASSISTANT_VAULT_DIR: join(dir, "vault"),
+    TELEGRAM_ALLOWED_USER_IDS: "11",
+    OWNER_USER_ID: "11",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-33",
+    IVA_LANDLOCK_SANDBOX: "1",
+  };
+  t.after(() => {
+    process.env = before;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, data };
+}
+
+function identity(
+  role: TelegramRole,
+  uid: string,
+  extra: Record<string, string> = {},
+) {
+  const chatId = role === "group" ? "-33" : uid;
+  const s = telegramScope(role, uid, chatId);
+  const actor = {
+    authenticator: "telegram-webhook",
+    principalType: "user",
+    principalId: "telegram:" + uid,
+    attributes: {
+      user_id: uid,
+      chat_id: chatId,
+      chat_type: role === "group" ? "supergroup" : "private",
+      message_id: "8",
+      iva_role: role,
+      iva_scope_id: s.id,
+      iva_scope_vault: s.vault,
+      iva_scope_epoch: scopeEpoch(s.id),
+      ...extra,
+    },
+  };
+  return { current: actor, initiator: actor };
+}
+
+void test("a forged identity, ambient service or forwarded bot never becomes the owner", async (t) => {
+  const { data } = setup(t);
+  await setGuestStatus(data, "22", "approved");
+  const owner = identity("owner", "11");
+  const guest = identity("guest_dm", "22");
+  for (const auth of [
+    null,
+    { initiator: owner.initiator, current: null },
+    identity("owner", "22"),
+    identity("owner", "11", { chat_id: "22" }),
+    identity("guest_dm", "22", {
+      iva_scope_vault: owner.current.attributes.iva_scope_vault,
+    }),
+    identity("owner", "11", { bot_id: "peer" }),
+    identity("group", "22", { iva_role: "owner" }),
+  ]) {
+    assert.equal(hilbertTurnScope(kind, auth), null);
+  }
+  const group = hilbertTurnScope(kind, identity("group", "11"));
+  assert.ok(group);
+  assert.ok(group.allowsTool("unified_search"));
+  assert.ok(!group.allowsTool("memory_search"));
+  const restricted = hilbertTurnScope(kind, {
+    ...guest,
+    initiator: owner.initiator,
+  });
+  assert.ok(restricted);
+  for (const name of [
+    "bash",
+    "load_skill",
+    "connection_search",
+    "memory_search",
+    "remind",
+    "deep_research",
+    "generate_image",
+    "send_file",
+    "ask_question",
+    "schedule",
+  ]) {
+    assert.equal(restricted.allowsTool(name), false, name);
+  }
+  assert.ok(
+    hilbertTurnScope(
+      kind,
+      identity("guest_dm", "22", { iva_reminder_requested: "true" }),
+    )?.allowsTool("remind"),
+  );
+  const policy = hilbertTurnScope(kind, owner);
+  assert.ok(policy);
+  assert.ok(policy.allowsTool("ask_question"));
+  assert.ok(!policy.allowsTool("bash"));
+  assert.notEqual(
+    policy.key,
+    hilbertTurnScope(kind, identity("owner", "11", { message_thread_id: "1" }))
+      ?.key,
+  );
+  await setGuestStatus(data, "22", "revoked");
+  assert.equal(hilbertTurnScope(kind, guest), null);
+});
+
+void test("a durable answer binds the owner, topic and exact posted question", (t) => {
+  setup(t);
+  const policy = hilbertTurnScope(kind, identity("owner", "11"))!;
+  const answer = [telegramCallbackInputResponse("eve:0")];
+  const posted = {
+    hitlCallbacks: { "eve:0": { requestId: "q1", optionId: "yes" } },
+    questionPreviews: { q1: { messageId: 50 } },
+  };
+  const state = {
+    chatType: "private",
+    chatId: "11",
+    triggeringUserId: "11",
+    callbackIsBot: false,
+    callbackMessageId: "50",
+  };
+  assert.ok(policy.acceptsInput(posted, answer, { state }));
+  for (const changes of [
+    { triggeringUserId: "12" },
+    { callbackMessageId: "49" },
+    { callbackIsBot: true },
+    { chatType: "group" },
+    { messageThreadId: 17 },
+  ]) {
+    assert.ok(
+      !policy.acceptsInput(posted, answer, { state: { ...state, ...changes } }),
+    );
+  }
+  assert.ok(!policy.acceptsInput({}, answer, { state }));
+});
+
+void test("restricted grants skip remote discovery and deny direct dispatch before logging input", async (t) => {
+  const { dir } = setup(t);
+  const broker = new ToolBroker({ spillDir: dir });
+  broker.registerMcpServer({
+    definition: {
+      __eveKind: "mcp-connection",
+      url: "https://example.invalid/",
+    },
+    name: "hidden",
+    listTools: () => {
+      throw new Error("ambient catalog queried");
+    },
+    callTool: () => {
+      throw new Error("ambient tool called");
+    },
+  });
+  const events: unknown[] = [];
+  let revoked = false;
+  const grant = broker.issueGrant({
+    sessionId: "s",
+    turnId: "t",
+    channelKind: kind,
+    auth: null,
+    abortController: new AbortController(),
+    skills: new Map(),
+    emit: (event) => events.push(event),
+    allowsTool: (name) =>
+      !revoked &&
+      ["todo", "connection_search", "connection__hidden__read"].includes(name),
+  });
+  assert.deepEqual(
+    (await broker.listTools({ grant })).map((s) => s.name),
+    ["todo"],
+  );
+  for (const name of [
+    "bash",
+    "connection__hidden__read",
+    "connection_search",
+    "load_skill",
+    "ask_question",
+  ]) {
+    assert.ok(
+      (await broker.executeTool(grant, name, { value: "private" })).isError,
+    );
+  }
+  assert.equal(events.length, 0);
+  assert.ok(!(await broker.executeTool(grant, "todo", {})).isError);
+  revoked = true;
+  assert.deepEqual(await broker.listTools({ grant }), []);
+  assert.ok((await broker.executeTool(grant, "todo", {})).isError);
+  grant.abortController.abort();
+  assert.equal(broker.verifyGrant(grant.token), null);
+});
+
+void test("the live core replaces ambient instructions, tools and pre-erasure history", async (t) => {
+  const { dir, data } = setup(t);
+  await setGuestStatus(data, "22", "approved");
+  const agent = join(dir, "agent");
+  mkdirSync(join(agent, "channels"), { recursive: true });
+  symlinkSync(join(process.cwd(), "node_modules"), join(dir, "node_modules"));
+  const g = globalThis as Record<string, unknown>;
+  const observations: unknown[] = [];
+  g.scopeTest = { observations, hilbertTurnScope };
+  writeFileSync(
+    join(agent, "agent.ts"),
+    `
+    const {observations,hilbertTurnScope:turnScope}=globalThis.scopeTest;
+    export default {turnScope,model:{
+      specificationVersion:"v3",provider:"test",modelId:"no-network",supportedUrls:{},
+      async doStream({prompt,tools}){
+        observations.push({prompt,tools});
+        return {stream:new ReadableStream({start(c){
+          c.enqueue({type:"text-start",id:"t"});
+          c.enqueue({type:"text-delta",id:"t",delta:"ok"});
+          c.enqueue({type:"text-end",id:"t"});
+          c.enqueue({type:"finish",finishReason:{unified:"stop",raw:"stop"},usage:{inputTokens:{total:1},outputTokens:{total:1}}});
+          c.close();
+        }})};
+      }
+    }};
+  `,
+  );
+  writeFileSync(
+    join(agent, "instructions.ts"),
+    'export default "ambient-owner-material";',
+  );
+  writeFileSync(
+    join(agent, "channels/telegram.ts"),
+    `
+    import {defineChannel} from "eve/channels";
+    export default defineChannel({adapter:{createAdapterContext:({state})=>({state})},
+      routes:[{method:"POST",path:"/test",async handler(req,args){
+        const {msg,auth}=await req.json();
+        const session=await args.from("same-chat").send(msg,{auth});
+        return Response.json(session.id);
+      }}],events:{}});
+  `,
+  );
+  const srv = await startIvaServer({
+    rootDir: dir,
+    host: "127.0.0.1",
+    port: 0,
+  });
+  const send = async (msg: string) => {
+    const res = await fetch("http://127.0.0.1:" + String(srv.port) + "/test", {
+      method: "POST",
+      body: JSON.stringify({ msg, auth: identity("guest_dm", "22") }),
+    });
+    assert.ok(res.ok);
+    return await res.text();
+  };
+  try {
+    const before = await send("old-history");
+    for (let i = 0; i < 100 && observations.length < 1; i++) await delay(10);
+    assert.equal(observations.length, 1);
+    forgetScope("dm-22");
+    const after = await send("fresh-start");
+    assert.notEqual(before, after);
+    for (let i = 0; i < 100 && observations.length < 2; i++) await delay(10);
+    assert.equal(observations.length, 2);
+    const wire = JSON.stringify(observations[1]);
+    assert.match(wire, /fresh-start/u);
+    assert.match(wire, /Гильберт/u);
+    assert.doesNotMatch(
+      wire,
+      /old-history|ambient-owner-material|ask_question|load_skill/u,
+    );
+  } finally {
+    await srv.close();
+    delete g.scopeTest;
+  }
+});

@@ -414,6 +414,17 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   let actualPort = port;
   const brokerUrl = () => `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${actualPort}`;
 
+  const authOf = (auth: SessionSendOptions["auth"]): SessionAuthContext | null =>
+    auth == null ? null : "initiator" in auth ? auth : { initiator: auth, current: auth };
+  const scopeOf = (record: StoredSessionRecord, auth = record.auth) =>
+    app.agentConfig.turnScope?.(record.channelKind, auth);
+  const canContinue = (record: StoredSessionRecord, auth = record.auth) => {
+    const previous = scopeOf(record);
+    if (record.status === "reset" && previous !== undefined) return false;
+    const incoming = auth === record.auth ? previous : scopeOf(record, auth);
+    return previous !== null && incoming !== null && previous?.key === incoming?.key;
+  };
+
   const dispatchHooks = async (event: MessageStreamEvent, ctx: HookContext): Promise<void> => {
     for (const hook of app.hooks) {
       for (const key of [event.type, "*"]) {
@@ -484,6 +495,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       : "";
     const tail = (deliveries.get(record.id) ?? Promise.resolve())
       .then(async () => {
+        if (!canContinue(record, hookCtx.session.auth ?? null)) return;
         if (channelName) await dispatchChannelEvent(channelName, record, event, turnId);
         await dispatchHooks(event, hookCtx);
       })
@@ -853,6 +865,10 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     continuation = false,
     inputBatchId?: string,
   ): Promise<{ readonly sessionId: string; readonly turnId: string }> => {
+    if (!canContinue(record, opts.auth === undefined ? record.auth : authOf(opts.auth))) {
+      if (pendingTurnId) sessions.removePendingTurn(record, pendingTurnId);
+      throw new Error("Session authority expired");
+    }
     if (opts.auth) {
       record.auth =
         "initiator" in opts.auth
@@ -936,8 +952,10 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     await deliveries.get(record.id);
 
     // Resolve dynamic skills on turn.started
-    const skills = new Map(app.staticSkills);
-    for (const dyn of app.dynamicSkills) {
+    const scope = scopeOf(record);
+    if (scope === null) throw new Error("Session authority expired");
+    const skills = new Map(scope ? [] : app.staticSkills);
+    for (const dyn of scope ? [] : app.dynamicSkills) {
       const fn = dyn.events["turn.started"];
       if (!fn) continue;
       const added = await Promise.resolve(fn(startEvent, hookCtx)).catch(() => null);
@@ -951,7 +969,9 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
     // Resolve dynamic instructions on turn.started
     const { systemParts: instructionParts, userMessages: instructionUserMessages } =
-      await resolveTurnInstructions(app, startEvent, hookCtx);
+      scope
+        ? { systemParts: [scope.instructions()], userMessages: [] }
+        : await resolveTurnInstructions(app, startEvent, hookCtx);
     if (!continuation && instructionUserMessages.length > 0) {
       record.messages.splice(msgInsertIndex, 0, ...instructionUserMessages);
       sessions.save(record);
@@ -966,6 +986,9 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     const systemPrompt = instructionParts.join("\n\n");
 
     const grant = broker.issueGrant({
+      ...(scope && {
+        allowsTool: (name: string) => scope.allowsTool(name) && canContinue(record, hookCtx.session.auth ?? null),
+      }),
       sessionId: record.id,
       turnId,
       auth: record.auth,
@@ -1244,6 +1267,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     userMessage: string | ModelMessage,
     opts: SessionSendOptions = {},
   ): void => {
+    if (!canContinue(record, authOf(opts.auth))) throw new Error("Session scope mismatch");
     const freeformAnswer = freeformAnswerForMessage(record, userMessage);
     if (freeformAnswer !== null && acceptInputResponses(record, [freeformAnswer])) {
       return;
@@ -1269,6 +1293,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
   const resumePendingTurns = (): void => {
     for (const record of sessions.listPendingSessions()) {
+      if (!canContinue(record)) continue;
       const pending = [...(record.pendingTurns ?? [])];
       if (pending.length === 0) continue;
       console.log(
@@ -1291,6 +1316,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
   const resumePendingInputs = (): void => {
     for (const record of sessions.listPendingInputSessions()) {
+      if (!canContinue(record)) continue;
       const batches = new Map<string, PendingInputRequest[]>();
       for (const item of record.pendingInputs ?? []) {
         batches.set(item.batchId, [...(batches.get(item.batchId) ?? []), item]);
@@ -1324,7 +1350,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
     return enqueueSessionOp(sessionId, async (): Promise<CompactSessionResult> => {
       const record = sessions.get(sessionId);
-      if (!record || record.status === "reset") {
+      if (!record || !canContinue(record)) {
         return { status: "no_active_session" };
       }
 
@@ -1484,7 +1510,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       const rec = sessions.get(sessionId);
       if (!rec) return Promise.resolve({ status: "no_active_session" });
       return Promise.resolve(
-        acceptInputResponses(rec, responses)
+        scopeOf(rec) === undefined && acceptInputResponses(rec, responses)
           ? { status: "accepted" as const, sessionId: rec.id }
           : { status: "ignored" as const, sessionId: rec.id },
       );
@@ -1502,12 +1528,13 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   const makeRouteArgs = (channelName: string): RouteHandlerArgs => ({
     from: (token) => ({
       send: (msg, opts) => {
-        const normalizedAuth: SessionAuthContext | null =
-          opts?.auth == null
-            ? null
-            : "initiator" in opts.auth
-              ? opts.auth
-              : { initiator: opts.auth, current: opts.auth };
+        const normalizedAuth = authOf(opts?.auth);
+        const kind = `channel:${channelName}`;
+        if (app.agentConfig.turnScope?.(kind, normalizedAuth) === null) throw new Error("Invalid channel identity");
+        const previous = sessions.resolveByToken(token);
+        if (previous && (previous.channelKind !== kind || !canContinue(previous, normalizedAuth))) {
+          sessions.reset(previous.id);
+        }
         const rec =
           sessions.resolveByToken(token) ??
           sessions.create({
@@ -1519,7 +1546,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         enqueueSessionTurn(rec, msg as string | ModelMessage, opts);
         return Promise.resolve(makeSessionApi(rec.id));
       },
-      respond: (responses) => {
+      respond: (responses, opts) => {
         const existing = sessions.resolveByToken(token);
         if (!existing) {
           return Promise.resolve({
@@ -1527,7 +1554,10 @@ export async function startIvaServer(options: StartServerOptions = {}) {
             status: "no_active_session",
           });
         }
-        const accepted = acceptInputResponses(existing, responses);
+        const scope = scopeOf(existing);
+        const accepted = scope !== null &&
+          (!scope || scope.acceptsInput(existing.channelState, responses, opts)) &&
+          acceptInputResponses(existing, responses);
         return Promise.resolve({
           ...makeSessionApi(existing.id),
           status: accepted ? "accepted" : "ignored",
@@ -1601,6 +1631,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         const maxToolNameLength =
           typeof body.maxToolNameLength === "number" ? body.maxToolNameLength : undefined;
         const tools = await broker.listTools({
+          grant,
           compact: body.compact ?? true,
           excludeNativeHostTools: body.excludeNativeHostTools ?? true,
           excludeConnections,

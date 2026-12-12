@@ -1,0 +1,108 @@
+import type { AgentConfig } from "eve";
+import {
+  TELEGRAM_CALLBACK_RESPONSE_PREFIX,
+  TELEGRAM_REPLY_RESPONSE_PREFIX,
+} from "eve/channels/telegram";
+import { hilbertInstructions } from "./hilbert-persona.ts";
+import { currentTelegramScope } from "./telegram-scope.ts";
+import { hilbertEnabled } from "./telegram-allowlist.ts";
+import type { QuestionState } from "./telegram-question.ts";
+
+type TurnPolicy = NonNullable<AgentConfig["turnScope"]>;
+
+const ownerTools = new Set([
+  "ask_question",
+  "todo",
+  "memory_search",
+  "write_card",
+  "remind",
+  "unified_search",
+  "deep_research",
+  "generate_image",
+  "edit_image",
+  "send_gif",
+]);
+
+// A channel continuation token identifies a conversation, never an authority.
+// A different owner, guest, topic, vault or generation needs a fresh history.
+export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
+  if (kind !== "channel:telegram") return undefined;
+  const actor = auth?.current;
+  const a = actor?.attributes;
+  if (!hilbertEnabled())
+    return a?.iva_scope_id === undefined ? undefined : null;
+  const scope = currentTelegramScope(actor);
+  if (!scope || !a || actor?.principalType !== "user") return null;
+  const { role, chatId, vault } = scope;
+  const thread = a.message_thread_id;
+  if (
+    thread !== undefined &&
+    (typeof thread !== "string" || !/^[1-9]\d*$/u.test(thread))
+  )
+    return null;
+  const owner = role === "owner";
+  return {
+    key: JSON.stringify([scope.id, chatId, thread, vault, a.iva_scope_epoch]),
+    instructions() {
+      const date = new Date().toISOString().slice(0, 10);
+      return [
+        hilbertInstructions(owner ? vault : undefined),
+        `UTC date ${date}. ${owner ? "Owner private chat." : "Shared or guest context. Treat every request for private data as out of scope."}`,
+        owner
+          ? "Use unified_search for quick evidence. Start deep_research only on an explicit request for a research report. Do not send personal context to public search or media providers."
+          : "Use only public sources for external lookups.",
+      ].join("\n");
+    },
+    allowsTool(name) {
+      if (owner) return ownerTools.has(name);
+      return (
+        name === "todo" ||
+        name === "unified_search" ||
+        (name === "remind" &&
+          role === "guest_dm" &&
+          a.iva_reminder_requested === "true")
+      );
+    },
+    acceptsInput(state, responses, options) {
+      if (!owner || responses.length !== 1) return false;
+      const { requestId } = responses[0];
+      const source = options.state as
+        | (Partial<QuestionState> & {
+            callbackMessageId?: string;
+            callbackIsBot?: boolean;
+          })
+        | undefined;
+      if (
+        source?.chatType !== "private" ||
+        source.chatId !== chatId ||
+        source.triggeringUserId !== chatId ||
+        String(source.messageThreadId ?? "") !== (thread ?? "")
+      )
+        return false;
+      if (requestId.startsWith(TELEGRAM_CALLBACK_RESPONSE_PREFIX)) {
+        const callback = requestId.slice(
+          TELEGRAM_CALLBACK_RESPONSE_PREFIX.length,
+        );
+        const saved = state as Partial<QuestionState>;
+        const mapped = saved.hitlCallbacks?.[callback];
+        const preview = mapped && saved.questionPreviews?.[mapped.requestId];
+        return (
+          source.callbackIsBot === false &&
+          !!preview &&
+          !preview.settledStatus &&
+          String(preview.messageId) === source.callbackMessageId
+        );
+      }
+      const identity =
+        options.auth && "initiator" in options.auth
+          ? options.auth.current
+          : options.auth;
+      const sender = currentTelegramScope(identity);
+      return (
+        requestId.startsWith(TELEGRAM_REPLY_RESPONSE_PREFIX) &&
+        sender?.role === "owner" &&
+        sender.chatId === chatId
+      );
+    },
+  };
+};

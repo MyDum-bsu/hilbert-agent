@@ -53,6 +53,8 @@ export interface BrokerProgressEvent {
 }
 
 export interface TurnBrokerGrant {
+  /** A restricted grant exposes only explicitly allowed local tools. */
+  readonly allowsTool?: (name: string) => boolean;
   readonly token: string;
   readonly sessionId: string;
   readonly turnId: string;
@@ -337,8 +339,8 @@ export class ToolBroker {
     if (!token) return null;
     const now = Date.now();
     for (const [key, grant] of this.grants.entries()) {
-      if (grant.expiresAt < now) {
-        this.grants.delete(key);
+      if (grant.expiresAt <= now || grant.abortController.signal.aborted) {
+        this.revokeGrant(key);
         continue;
       }
       const a = Buffer.from(key);
@@ -350,8 +352,17 @@ export class ToolBroker {
     return null;
   }
 
+  allows(grant: TurnBrokerGrant, name: string): boolean {
+    if (grant.abortController.signal.aborted || grant.expiresAt <= Date.now() || this.grants.get(grant.token) !== grant) {
+      return false;
+    }
+    if (!grant.allowsTool) return true;
+    return !name.startsWith("connection__") && name !== "connection_search" && grant.allowsTool(name);
+  }
+
   async listTools(
     options: {
+      readonly grant?: TurnBrokerGrant;
       readonly compact?: boolean;
       readonly excludeNativeHostTools?: boolean;
       readonly excludeConnections?: readonly string[];
@@ -372,7 +383,8 @@ export class ToolBroker {
         ? Math.floor(options.maxToolNameLength)
         : undefined;
     const fitsNameLimit = (name: string): boolean =>
-      maxNameLen === undefined || name.length <= maxNameLen;
+      (maxNameLen === undefined || name.length <= maxNameLen) &&
+      (!options.grant || this.allows(options.grant, name));
     const specs: CompactToolSpec[] = [];
 
     for (const [name, tool] of this.tools.entries()) {
@@ -451,6 +463,8 @@ export class ToolBroker {
       if (fitsNameLimit(spec.name)) specs.push(spec);
     }
 
+    if (options.grant?.allowsTool) return specs;
+
     // Connected MCP tools (telegram-userbot, remote HTTP plugins, etc.).
     // Connections already declared directly to ACP (`excludeConnections`) are omitted
     // to prevent duplicate tool catalogs and eviction of core Iva tools.
@@ -478,6 +492,9 @@ export class ToolBroker {
   ): Promise<{ readonly output: unknown; readonly isError: boolean }> {
     if (grant.abortController.signal.aborted) {
       return { output: { error: "Turn was cancelled" }, isError: true };
+    }
+    if (!this.allows(grant, toolName)) {
+      return { output: { error: "Tool unavailable in this turn" }, isError: true };
     }
     grant.executedToolCalls += 1;
 
@@ -669,6 +686,7 @@ export class ToolBroker {
     const tool = this.tools.get(toolName);
     if (!tool) throw new Error(`Unknown tool: ${toolName}`);
     const validated = await validateToolInput(tool.inputSchema, rawArgs);
+    if (!this.allows(grant, toolName)) throw new Error("Tool grant expired");
     const ctx: ToolContext = {
       abortSignal: grant.abortController.signal,
       callId,

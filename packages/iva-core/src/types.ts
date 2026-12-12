@@ -592,7 +592,21 @@ export interface DynamicResolver<TResult = unknown> {
   >;
 }
 
+/** A channel can replace the ambient prompt and catalog with capabilities for this turn.
+ * Returning null denies a stale or unrecognized identity. Undefined preserves the normal channel. */
+export interface TurnScope {
+  readonly key: string;
+  readonly instructions: () => string;
+  readonly allowsTool: (name: string) => boolean;
+  readonly acceptsInput: (
+    state: Readonly<Record<string, unknown>>,
+    responses: readonly InputResponse[],
+    options: SessionRespondOptions,
+  ) => boolean;
+}
+
 export interface AgentConfig {
+  readonly turnScope?: (kind: string, auth: SessionAuthContext | null) => TurnScope | null | undefined;
   readonly model: LanguageModel | DynamicResolver<unknown>;
   readonly reasoning?: string | boolean;
   readonly compaction?: {

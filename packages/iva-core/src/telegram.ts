@@ -144,6 +144,8 @@ export interface TelegramChannelState extends TelegramHitlState {
   conversationId: string | null;
   messageThreadId: number | null;
   triggeringUserId?: string | null;
+  callbackMessageId?: string;
+  callbackIsBot?: boolean;
   pendingAuthMessageIds?: Record<string, string>;
 }
 
@@ -1004,7 +1006,13 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 messageThreadId: state.messageThreadId ?? undefined,
               });
               await tg.answerCallbackQuery({ callbackQueryId: query.id }).catch(() => undefined);
-              await from(token).respond([telegramCallbackInputResponse(query.data)], { state });
+              await from(token).respond([telegramCallbackInputResponse(query.data)], {
+                state: {
+                  ...state,
+                  callbackMessageId: query.message?.messageId,
+                  callbackIsBot: query.from.isBot,
+                },
+              });
               return;
             }
             if (config.onCallbackQuery) {

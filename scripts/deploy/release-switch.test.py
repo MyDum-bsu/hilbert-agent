@@ -58,8 +58,10 @@ class ReleaseTests(unittest.TestCase):
                        + "".join(key + "=" + secrets.token_hex(24) + "\n" for key in
                                  ("TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET_TOKEN",
                                   "ASSISTANT_BEARER")))
+        self.old_config = self.config.replace("OWNER_USER_ID=11\n", "")
         for name in ("bot.env", "poll.env"):
             fixture(self.slot / name, self.config, 0o600)
+            fixture(self.root / "etc/hilbert" / name, self.old_config, 0o600)
         self.events = []
 
     def fake(self, *args):
@@ -69,8 +71,9 @@ class ReleaseTests(unittest.TestCase):
         for live, standby, is_dir, _ in self.pairs:
             if is_dir:
                 live, standby = live / "profile.conf", standby / "profile.conf"
-            want = (self.config if expected == "new" and
-                    live.name in ("bot.env", "poll.env") else expected)
+            want = expected
+            if live.name in ("bot.env", "poll.env"):
+                want = self.config if expected == "new" else self.old_config
             self.assertEqual(live.read_text(), want)
             self.assertNotEqual(standby.read_text(), want)
 
@@ -141,6 +144,20 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare(self.root)
             self.assertFalse((self.slot / "switch.json").exists())
+
+    def test_different_bot_or_owner_cannot_inherit_the_cursor_and_vault(self):
+        for name in ("bot.env", "poll.env"):
+            active = self.root / "etc/hilbert" / name
+            for bad in (self.old_config.replace("TOKEN=", "TOKEN=changed"),
+                        self.old_config.replace("IDS=11", "IDS=22"),
+                        self.old_config.replace("IDS=11", "IDS=11,22"),
+                        self.old_config + "OWNER_USER_ID=22\n"):
+                fixture(active, bad, 0o600)
+                with self.assertRaises(ValueError):
+                    prepare(self.root)
+                self.assertFalse((self.slot / "switch.json").exists())
+            fixture(active, self.old_config, 0o600)
+        self.assertFalse(self.events)
 
     def test_unsafe_staging_input(self):
         path = self.stage / "external"

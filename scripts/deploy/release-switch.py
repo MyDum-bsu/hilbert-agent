@@ -108,14 +108,30 @@ def check_clients(slot):
                 value = value[1:-1]
             require(not any(c in value for c in "\0'\""), "Unsupported quoting")
             result[key] = value
+        return result
+
+    def candidate(path):
+        result = fields(path)
         require(all(result.get(k) for k in required), "Incomplete candidate identity")
         require(len({result[k] for k in required[2:]}) == 3, "Reused client credentials")
         require(re.fullmatch(r"[1-9][0-9]{0,18}", result["OWNER_USER_ID"]) and
                 result["TELEGRAM_ALLOWED_USER_IDS"] == result["OWNER_USER_ID"],
                 "Invalid owner pin")
-        return [result.get(k) for k in (*required, "HILBERT_PRIVATE_TERMS")]
-    require(fields(slot / "bot.env") == fields(slot / "poll.env"),
+        return {k: result.get(k) for k in (*required, "HILBERT_PRIVATE_TERMS")}
+
+    current = candidate(slot / "bot.env")
+    require(current == candidate(slot / "poll.env"),
             "Inconsistent client identity or privacy settings")
+    # The Telegram cursor, queued messages and owner vault stay in place.
+    # A legacy single-user allowlist can supply a missing explicit owner pin.
+    for name in ("bot.env", "poll.env"):
+        active = fields(slot.parent / "hilbert" / name)
+        allowed = active.get("TELEGRAM_ALLOWED_USER_IDS", "")
+        owner = active.get("OWNER_USER_ID") or allowed
+        require(owner == current["OWNER_USER_ID"] and
+                (not allowed or owner in re.split(r"[,\s]+", allowed)) and
+                active.get("TELEGRAM_BOT_TOKEN") == current["TELEGRAM_BOT_TOKEN"],
+                "Active and candidate bot or owner differ")
 
 
 def cursor(root):

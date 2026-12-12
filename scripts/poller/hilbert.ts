@@ -27,6 +27,7 @@ export function directOwnerCommand(msg: TelegramQueueMessage) {
     !msg.message_id ||
     msg[TELEGRAM_BUTTON_TAP_FIELD] !== undefined ||
     msg.iva_parts !== undefined ||
+    msg.iva_buffered !== undefined ||
     msg.via_bot !== undefined ||
     msg.quote !== undefined ||
     msg.external_reply !== undefined ||

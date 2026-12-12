@@ -10,6 +10,10 @@ export function hilbertEnabled(
   return env.IVA_LANDLOCK_SANDBOX === "1" || env.HILBERT_ENABLED === "1";
 }
 
+export function addressesBotByName(text: string): boolean {
+  return /^\s*(?:Hilbert|Гильберт),/iu.test(text);
+}
+
 function parseIdSet(raw: string | undefined): ReadonlySet<string> {
   return new Set(
     (raw ?? "")

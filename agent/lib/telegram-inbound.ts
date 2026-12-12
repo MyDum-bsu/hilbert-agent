@@ -25,6 +25,7 @@ import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import { checkExternalUserRateLimit } from "./user-rate-limit.ts";
 import {
   hilbertEnabled,
+  addressesBotByName,
   allowedTelegramGroups,
   allowedTelegramGuests,
   allowedTelegramUsers,
@@ -263,10 +264,6 @@ function mentionsBot(text: string, bot?: string): boolean {
     `(?:^|[^A-Za-z0-9_])@${escaped}(?=$|[^A-Za-z0-9_])`,
     "iu",
   ).test(text);
-}
-
-export function addressesBotByName(text: string): boolean {
-  return /^\s*(?:Hilbert|Гильберт),/iu.test(text);
 }
 
 function ownBotId(): string | undefined {

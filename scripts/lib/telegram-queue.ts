@@ -13,8 +13,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 
 import { isOwnTelegramBotReply } from "#lib/telegram-reply-context.ts";
-import { addressesBotByName } from "#lib/telegram-inbound.ts";
 import {
+  addressesBotByName,
   allowedTelegramUsers,
   allowedTelegramGuests,
   allowedTelegramGroups,

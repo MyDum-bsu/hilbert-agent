@@ -45,10 +45,6 @@ import {
   ROOT,
 } from "./config.ts";
 import { groupMentionUsername, resolveBotUsername, tg } from "./transport.ts";
-import {
-  decideFactoryHandoff,
-  decideFactoryOperatorAction,
-} from "#lib/factory-preview.ts";
 
 type Kind = "guests" | "groups";
 type Row = { label: string; status: AccessStatus };
@@ -406,9 +402,13 @@ export async function accessIngress(
         if (factoryTap) preview = { chatId, messageId };
       }
       if (!preview) return "consumed";
-      const text = await decideFactoryHandoff(DATA_DIR, cb.data, preview).catch(
-        () => undefined,
-      ); // stale, expired, wrong card, or store unavailable
+      const previewTools = await import("#lib/factory-preview.ts").catch(
+        () => null,
+      );
+      if (!previewTools) return "consumed";
+      const text = await previewTools
+        .decideFactoryHandoff(DATA_DIR, cb.data, preview)
+        .catch(() => undefined); // stale, expired, wrong card, or store unavailable
       if (text) {
         await tg("editMessageText", {
           chat_id: preview.chatId,
@@ -452,11 +452,13 @@ export async function accessIngress(
         if (factoryTap) preview = { chatId, messageId };
       }
       if (!preview) return "consumed";
-      const text = await decideFactoryOperatorAction(
-        DATA_DIR,
-        cb.data,
-        preview,
-      ).catch(() => undefined); // stale, expired, wrong card, or store unavailable
+      const previewTools = await import("#lib/factory-preview.ts").catch(
+        () => null,
+      );
+      if (!previewTools) return "consumed";
+      const text = await previewTools
+        .decideFactoryOperatorAction(DATA_DIR, cb.data, preview)
+        .catch(() => undefined); // stale, expired, wrong card, or store unavailable
       if (text) {
         await tg("editMessageText", {
           chat_id: preview.chatId,

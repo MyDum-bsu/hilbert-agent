@@ -40,10 +40,6 @@ const BLIND_SPOT: ReadonlyArray<{
     why: "прицеп plugin-store/reader; листинг в их тестах",
   },
   {
-    path: "agent/lib/telegram-allowlist.ts",
-    why: "прицеп инбаунда; allowlist гоняют его тесты",
-  },
-  {
     path: "agent/lib/telegram-private-chat.ts",
     why: "прицеп канала; приватный чат в тестах канала",
   },
@@ -101,6 +97,7 @@ function productionTypeScriptFiles(): string[] {
   }
 
   visit("agent");
+  visit("src");
   visit("scripts");
   return files.sort();
 }
@@ -120,6 +117,7 @@ function testFiles(): string[] {
   }
 
   visit("agent");
+  visit("src");
   visit("scripts");
   visit("services");
   return files.sort();
@@ -183,7 +181,11 @@ function toProductionPath(absolute: string): string | null {
     : null;
   if (
     relative === null ||
-    !(relative.startsWith("agent/") || relative.startsWith("scripts/"))
+    !(
+      relative.startsWith("agent/") ||
+      relative.startsWith("scripts/") ||
+      relative.startsWith("src/")
+    )
   )
     return null;
   const candidates = [relative];

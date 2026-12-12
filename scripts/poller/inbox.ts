@@ -31,10 +31,6 @@ import {
   isTelegramAccessAllowed,
   ownerFactoryGroupId,
 } from "#lib/telegram-allowlist.ts";
-import {
-  isGroupPassiveLogEnabled,
-  logPassiveGroupMessage,
-} from "#lib/telegram-group-passive.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
 import { isColleaguesEnabled } from "#lib/colleagues.ts";
 import {
@@ -217,14 +213,14 @@ function admissionPolicy(
   return { action: "own", key };
 }
 
-function scopedAdmission(
+async function scopedAdmission(
   update: TelegramQueueUpdate,
   allowedUserIds: ReadonlySet<string>,
   allowedGroupIds: ReadonlySet<string>,
   allowedGuestIds: ReadonlySet<string>,
   botUsername: unknown,
   logImpl: (...parts: unknown[]) => void,
-): { action: "own"; key: string } | { action: "terminal-drop" | "unownable" } {
+): Promise<ReturnType<typeof admissionPolicy>> {
   const hasMessage = update.message !== undefined;
   const hasCallback = update.callback_query !== undefined;
   if (hasMessage === hasCallback) return { action: "unownable" };
@@ -300,19 +296,22 @@ function scopedAdmission(
       botUsername,
     })
   ) {
-    if (access.isAllowedGroup && rawText && isGroupPassiveLogEnabled()) {
+    if (access.isAllowedGroup && rawText) {
       try {
-        logPassiveGroupMessage({
-          chatType: message?.chat?.type,
-          chatId: message?.chat?.id,
-          from: sender,
-          text: rawText,
-          allowedGroups: allowedGroupIds,
-          vaultDir: resolveScopeVaultDir(
-            resolveVaultDir(ROOT),
-            `group-${message?.chat?.id}`,
-          ),
-        });
+        const { isGroupPassiveLogEnabled, logPassiveGroupMessage } =
+          await import("#lib/telegram-group-passive.ts");
+        if (isGroupPassiveLogEnabled())
+          logPassiveGroupMessage({
+            chatType: message?.chat?.type,
+            chatId: message?.chat?.id,
+            from: sender,
+            text: rawText,
+            allowedGroups: allowedGroupIds,
+            vaultDir: resolveScopeVaultDir(
+              resolveVaultDir(ROOT),
+              `group-${message?.chat?.id}`,
+            ),
+          });
       } catch (error) {
         logImpl(
           `passive group log failed for update ${update.update_id}:`,
@@ -444,7 +443,7 @@ export async function admitTelegramUpdate(
   const groups =
     allowedGroupIds ?? (hilbertEnabled() ? currentGroups() : new Set<string>());
   const decision = hilbertEnabled()
-    ? scopedAdmission(
+    ? await scopedAdmission(
         tagged,
         allowedUserIds,
         groups,

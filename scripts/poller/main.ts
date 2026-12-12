@@ -1,4 +1,3 @@
-import { startHilbertWorkers } from "./hilbert.ts";
 import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { reconcileDeferred } from "../lib/deferred-command.ts";
 import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
@@ -65,12 +64,6 @@ import * as queue from "./queue.ts";
 import * as routing from "./routing.ts";
 import * as updateFlow from "./update-flow.ts";
 import * as control from "./control.ts";
-import {
-  defaultBrainSearch,
-  defaultRadarDigestItems,
-  runDueCronsOnce,
-  shouldRunCronTick,
-} from "./cron-runner.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
 import * as wizards from "./wizards.ts";
 
@@ -851,7 +844,21 @@ export async function main({
 
   let consecutiveConflicts = 0;
   let consecutiveNetworkErrors = 0;
-  if (hilbertEnabled()) startHilbertWorkers();
+  // A broken content gate disables gated output and automation. Keep the
+  // lease, access controls and recovery commands available to the operator.
+  const crons = hilbertEnabled()
+    ? await import("./cron-runner.ts").catch(() => {
+        log("Hilbert subscriptions unavailable");
+        return null;
+      })
+    : null;
+  if (hilbertEnabled()) {
+    try {
+      (await import("./hilbert.ts")).startHilbertWorkers();
+    } catch {
+      log("Hilbert research and digest unavailable");
+    }
+  }
   for (;;) {
     assertTelegramProcessLease(processLease);
     if (fatalBotState.error !== null) throw fatalBotState.error;
@@ -877,18 +884,17 @@ export async function main({
     // anywhere this pass is two small reads per scope per minute. The bridge task
     // slot serializes overlapping ticks; the minute throttle keeps long-poll
     // cycles from re-entering execution.
-    if (hilbertEnabled() && shouldRunCronTick()) {
+    if (hilbertEnabled() && crons?.shouldRunCronTick()) {
       scheduleBridgeTask("custom-crons", async () => {
-        const summary = await runDueCronsOnce({
+        const summary = await crons.runDueCronsOnce({
           dataDir: DATA_DIR,
           ownerVaultDir: resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR),
           ownerChatId: notificationChat(),
           timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
           deliver: async (chatId, text) => Boolean(await reply(chatId, text)),
           brainSearch: (query, limit, brainRole) =>
-            defaultBrainSearch(query, limit, process.env, brainRole),
-          radarDigestItems: (query) =>
-            Promise.resolve(defaultRadarDigestItems(query)),
+            crons.defaultBrainSearch(query, limit, process.env, brainRole),
+          radarDigestItems: (query) => crons.defaultRadarDigestItems(query),
           logImpl: log,
         });
         if (summary.errors > 0)

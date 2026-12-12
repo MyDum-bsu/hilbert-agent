@@ -1,5 +1,3 @@
-import { digestCallback } from "../../src/hilbert/digest-actions.ts";
-import { hilbertCommand } from "./hilbert.ts";
 import { secretInUpdate } from "../lib/telegram-queue.ts";
 import { inboundSecretWarningNotice } from "#lib/inbound-secret-filter.ts";
 import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
@@ -109,12 +107,6 @@ import {
   handleManagedBotUpdate,
   type ManagedBotOutcome,
 } from "./managed-bot.ts";
-import {
-  cronsRoleFor,
-  defaultBrainSearch,
-  defaultRadarDigestItems,
-  handleCronsCommand,
-} from "./cron-runner.ts";
 import { resolveScopeVaultDir } from "#lib/access-registry.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
 import { extractTelegramCommand } from "#lib/telegram-allowlist.ts";
@@ -760,6 +752,8 @@ async function handleControl(
   }
   if (hilbertEnabled() && update.callback_query?.data?.startsWith("hd:")) {
     if (update.callback_query.inline_message_id !== undefined) return true;
+    const { digestCallback } =
+      await import("../../src/hilbert/digest-actions.ts");
     return digestCallback(update.callback_query, tg);
   }
   const claimed = await handleCallback(update, io);
@@ -1178,7 +1172,13 @@ async function handleMessage(
     (await handleOwnerAccessCommand(update.update_id, senderId(msg.from), text))
   )
     return true;
-  if (await hilbertCommand(msg, io.replyImpl)) return true;
+  if (
+    hilbertEnabled() &&
+    ["/research", "/digest"].includes(extractTelegramCommand(text) ?? "")
+  ) {
+    const { hilbertCommand } = await import("./hilbert.ts");
+    if (await hilbertCommand(msg, io.replyImpl)) return true;
+  }
   if (hilbertEnabled() && extractTelegramCommand(text) === "/crons") {
     const handled = await handleCronsInControl(msg, text, io);
     if (handled) return true;
@@ -1199,6 +1199,12 @@ async function handleCronsInControl(
   const userId = senderId(msg.from);
   const chatId = chatIdOf(msg);
   if (!/^[1-9]\d*$/u.test(userId) || chatId === undefined) return false;
+  const {
+    cronsRoleFor,
+    defaultBrainSearch,
+    defaultRadarDigestItems,
+    handleCronsCommand,
+  } = await import("./cron-runner.ts");
   const role = cronsRoleFor({
     chatType: msg.chat?.type,
     userId,

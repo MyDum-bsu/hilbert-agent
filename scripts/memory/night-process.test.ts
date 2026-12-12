@@ -1818,9 +1818,13 @@ void test("поздняя выжимка дня пересобирает нед�
   assert.equal(fx.model.prompts.length, 6, second.stderr);
 });
 
+// One crash point launches three real processes (crash, recovery, replay).
+// Give the sequential parent room for the reference run and all 12 points.
+// These are test watchdogs only. The runtime deadlines stay in effect.
+const crashPointTimeout = 30_000;
 void test(
   "night clean: SIGKILL matrix for week, month and year publication",
-  { timeout: 60_000 },
+  { timeout: 13 * crashPointTimeout },
   async (t) => {
     const env = pinned("2027-01-06T12:00:00.000Z");
     const files = [
@@ -1860,7 +1864,7 @@ void test(
     const expected = files.map((file) => read(join(reference.vault, file)));
     const outcomes: string[] = [];
     for (const point of points)
-      await t.test(point, { timeout: 10_000 }, async (part) => {
+      await t.test(point, { timeout: crashPointTimeout }, async (part) => {
         const fx = await setup(part);
         const run = spawnNight(fx, null, {
           ...env,
@@ -3759,7 +3763,7 @@ void test(
     const expected = files.map((file) => read(join(reference.vault, file)));
     const outcomes: Array<{ point: string; calls: number }> = [];
     for (const point of points)
-      await t.test(point, { timeout: 15_000 }, async (part) => {
+      await t.test(point, { timeout: crashPointTimeout }, async (part) => {
         const fx = await setup(part);
         const run = spawnNight(fx, DATE, { IVA_TEST_NIGHT_CRASH: point });
         part.after(() => run.child.kill("SIGKILL"));

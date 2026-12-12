@@ -24,6 +24,7 @@ function temporaryDirectory(t: TestContext): string {
 function probe(options: {
   readonly cwd: string;
   readonly dataDir?: string;
+  readonly lockDir?: string;
   readonly job?: "night";
 }): unknown {
   const env: NodeJS.ProcessEnv = {
@@ -31,9 +32,13 @@ function probe(options: {
     SCHEDULE_PATHS_URL: MODULE_URL,
   };
   delete env.ASSISTANT_DATA_DIR;
+  delete env.IVA_LOCK_DIR;
   delete env.SCHEDULE_PATHS_JOB;
   if (options.dataDir !== undefined) {
     env.ASSISTANT_DATA_DIR = options.dataDir;
+  }
+  if (options.lockDir !== undefined) {
+    env.IVA_LOCK_DIR = options.lockDir;
   }
   if (options.job !== undefined) {
     env.SCHEDULE_PATHS_JOB = options.job;
@@ -100,4 +105,17 @@ await test("memoryNightJob returns the exact command contract", (t) => {
       wake: false,
     },
   );
+});
+
+await test("resolvePaths honors IVA_LOCK_DIR when set (read-only installation root)", (t) => {
+  const root = temporaryDirectory(t);
+  const lockDir = temporaryDirectory(t);
+
+  assert.deepEqual(probe({ cwd: root, lockDir }), {
+    root,
+    dataDir: join(root, "data"),
+    statusPath: join(root, "data", "rollup-status.json"),
+    memoryLockPath: join(lockDir, ".memory.lock"),
+    factsPath: join(root, "data", "jobs.json"),
+  });
 });

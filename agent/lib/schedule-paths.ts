@@ -16,8 +16,13 @@ export interface SchedulePaths {
 }
 
 /** Замок ночной памяти установки: его держат раннер, прямой запуск ночи и `iva jobs skip`. */
-export const memoryLockPath = (root: string): string =>
-  join(root, ".memory.lock");
+export const memoryLockPath = (
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string => {
+  const lockDir = env.IVA_LOCK_DIR?.trim();
+  return join(lockDir && lockDir.length > 0 ? lockDir : root, ".memory.lock");
+};
 
 export function resolvePaths(): SchedulePaths {
   const root = process.cwd();

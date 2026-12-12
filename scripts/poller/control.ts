@@ -155,6 +155,7 @@ export type ControlDeps = {
   replyImpl?: (
     chatId: number | undefined,
     text: string,
+    threadId?: number,
   ) => Promise<SentMessage | null>;
   ackImpl?: (callbackQueryId: string, text?: string) => Promise<unknown>;
   cancelImpl?: CancelImpl;
@@ -239,8 +240,8 @@ export function isTelegramFlowState(
   return FLOW_STATE_FIELDS.every((field) => field(value));
 }
 
-const replyTo = (chatId: number | undefined, text: string) =>
-  reply(chatId as number, text) as Promise<SentMessage | null>;
+const replyTo = (chatId: number | undefined, text: string, threadId?: number) =>
+  reply(chatId as number, text, { threadId }) as Promise<SentMessage | null>;
 
 const editMessage = (
   chatId: number | undefined,

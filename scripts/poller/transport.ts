@@ -152,7 +152,11 @@ async function downloadTelegramFile(
 async function reply(
   chatId: number | string,
   text: string,
-  { silent = false, token }: { silent?: boolean; token?: string } = {},
+  {
+    silent = false,
+    token,
+    threadId,
+  }: { silent?: boolean; token?: string; threadId?: number } = {},
 ) {
   try {
     const data = (await tg(
@@ -160,6 +164,7 @@ async function reply(
       {
         chat_id: chatId,
         text,
+        ...(threadId === undefined ? {} : { message_thread_id: threadId }),
         ...(silent ? { disable_notification: true } : {}),
       },
       { token },

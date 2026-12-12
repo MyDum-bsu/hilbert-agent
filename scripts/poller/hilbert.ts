@@ -13,11 +13,15 @@ import {
   enqueueResearch,
   researchRunner,
 } from "../../src/hilbert/research-jobs.ts";
-import { ownerRoute } from "../../src/hilbert/state.ts";
+import { ownerRoute, verifyRoute } from "../../src/hilbert/state.ts";
 import { scheduleBridgeTask } from "./background.ts";
 import { tg } from "./transport.ts";
 
-type Reply = (chatId: number | undefined, text: string) => Promise<unknown>;
+type Reply = (
+  chatId: number | undefined,
+  text: string,
+  threadId?: number,
+) => Promise<unknown>;
 
 export function directOwnerCommand(msg: TelegramQueueMessage) {
   if (
@@ -25,6 +29,11 @@ export function directOwnerCommand(msg: TelegramQueueMessage) {
     msg.from?.is_bot !== false ||
     !msg.text ||
     !msg.message_id ||
+    !Number.isSafeInteger(msg.message_id) ||
+    msg.message_id < 1 ||
+    (msg.message_thread_id !== undefined &&
+      (!Number.isSafeInteger(msg.message_thread_id) ||
+        msg.message_thread_id < 1)) ||
     msg[TELEGRAM_BUTTON_TAP_FIELD] !== undefined ||
     msg.iva_parts !== undefined ||
     msg.iva_buffered !== undefined ||
@@ -64,22 +73,26 @@ export async function hilbertCommand(msg: TelegramQueueMessage, reply: Reply) {
     return false;
   const route = directOwnerCommand(msg);
   if (!route) return true;
+  const respond = (text: string) => {
+    verifyRoute(route);
+    return reply(
+      Number(route.chat),
+      text,
+      route.thread ? Number(route.thread) : undefined,
+    );
+  };
   if (command === "/digest") {
     const batch = "manual:" + route.user + ":" + msg.message_id;
     scheduleBridgeTask(batch, async () => {
       try {
         const { items } = await previewDigest(route);
         if (!items.length) {
-          await reply(
-            Number(route.chat),
-            "По твоему стеку пока нет подтверждённых изменений.",
-          );
+          await respond("По твоему стеку пока нет подтверждённых изменений.");
           return;
         }
         await publishDigest(route, batch, items, tg);
       } catch {
-        await reply(
-          Number(route.chat),
+        await respond(
           "Не удалось собрать радар. Проверь доступ к Second Brain.",
         );
       }
@@ -107,7 +120,7 @@ export async function hilbertCommand(msg: TelegramQueueMessage, reply: Reply) {
         "Не удалось поставить исследование в очередь. Проверь длину темы и убери личные данные.";
     }
   }
-  await reply(Number(route.chat), response);
+  await respond(response);
   return true;
 }
 

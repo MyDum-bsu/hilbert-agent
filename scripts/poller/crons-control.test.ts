@@ -75,12 +75,20 @@ function groupUpdate(userId: number, text: string): Update {
 }
 
 function harness() {
-  const replies: Array<{ chatId: number | undefined; text: string }> = [];
+  const replies: Array<{
+    chatId: number | undefined;
+    text: string;
+    threadId?: number;
+  }> = [];
   return {
     replies,
     deps: {
-      replyImpl: async (chatId: number | undefined, text: string) => {
-        replies.push({ chatId, text });
+      replyImpl: async (
+        chatId: number | undefined,
+        text: string,
+        threadId?: number,
+      ) => {
+        replies.push({ chatId, text, threadId });
         return { message_id: 1 };
       },
     },
@@ -171,6 +179,7 @@ test("group /crons gets the explicit hard denial in the group", async () => {
 test("research returns after enqueue, deduplicates Telegram redelivery and never grants a forwarded command", async () => {
   const h = harness();
   const request = dmUpdate(42, "/research citation reliability");
+  Object.assign(request.message as object, { message_thread_id: 17 });
   assert.equal(
     await accessIngress(dmUpdate(555, "/research unauthorized")),
     "consumed",
@@ -190,11 +199,13 @@ test("research returns after enqueue, deduplicates Telegram redelivery and never
   assert.equal(await control.handleControl(request, h.deps), true);
   assert.equal(h.replies.length, 1);
   assert.match(h.replies[0].text, /Взял в работу/u);
+  assert.equal(h.replies[0].threadId, 17);
   const ledger = readFileSync(
     join(dataDir, "hilbert-v3", "research.json"),
     "utf8",
   );
   assert.match(ledger, /citation reliability/u);
+  assert.match(ledger, /"thread":"17"/u);
   assert.match(ledger, /"phase":"queued"/u);
   assert.doesNotMatch(ledger, /forwarded|unauthorized/u);
 });

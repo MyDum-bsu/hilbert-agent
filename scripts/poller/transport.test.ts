@@ -6,7 +6,11 @@ import test from "node:test";
 type Transport = {
   readCappedStream: (body: unknown, maxBytes: number) => Promise<string | null>;
   tg: (method: string, body: unknown) => Promise<unknown>;
-  reply: (chatId: number | string, text: string) => Promise<unknown>;
+  reply: (
+    chatId: number | string,
+    text: string,
+    options?: { threadId?: number },
+  ) => Promise<unknown>;
   edit: (
     chatId: number | string,
     messageId: number,
@@ -92,7 +96,7 @@ test("every Bot API call the bridge makes leaves with its text gated", async (t)
     text: `⚠️ Есть проблемы · 00:03\n\ndoctor: ${PLANTED}\nexit 1`,
   });
   await tg("sendPhoto", { chat_id: 1, caption: `snapshot ${PLANTED}` });
-  await reply(1, `reply ${PLANTED}`);
+  await reply(1, `reply ${PLANTED}`, { threadId: 17 });
   await edit(1, 2, `edit ${PLANTED}`);
 
   const wire = JSON.stringify(bodies);
@@ -104,6 +108,7 @@ test("every Bot API call the bridge makes leaves with its text gated", async (t)
   );
   assert.equal(bodies[1].caption, "snapshot [REDACTED]");
   assert.equal(bodies[2].text, "reply [REDACTED]");
+  assert.equal(bodies[2].message_thread_id, 17);
   // Правка моста — rich: текст едет в rich_message.markdown и гейтится там же.
   assert.deepEqual(bodies[3].rich_message, { markdown: "edit [REDACTED]" });
 });

@@ -60,6 +60,8 @@ void test("a local identity cannot inherit Telegram routing and topic tools requ
   assert.equal(directOwnerCommand(msg)?.thread, "5");
   for (const change of [
     { from: { id: 22, is_bot: false } },
+    { message_thread_id: 0 },
+    { message_id: -4 },
     { forward_origin: {} },
     { via_bot: {} },
     { entities: [{ type: "pre" }] },

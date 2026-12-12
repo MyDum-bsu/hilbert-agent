@@ -14,7 +14,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { startIvaServer } from "eve/core/server";
 import { ToolBroker } from "eve/core/tool-broker";
 import { telegramCallbackInputResponse } from "eve/channels/telegram";
@@ -264,7 +263,20 @@ void test("the live core replaces ambient instructions, tools and pre-erasure hi
   symlinkSync(join(process.cwd(), "node_modules"), join(dir, "node_modules"));
   const g = globalThis as Record<string, unknown>;
   const observations: unknown[] = [];
-  g.scopeTest = { observations, hilbertTurnScope };
+  const events = new EventEmitter();
+  let broken = true;
+  const turnScope: typeof hilbertTurnScope = (...args) => {
+    const scope = hilbertTurnScope(...args);
+    if (broken && scope)
+      return {
+        ...scope,
+        instructions() {
+          throw new Error("private-prompt-fixture");
+        },
+      };
+    return scope;
+  };
+  g.scopeTest = { observations, hilbertTurnScope: turnScope, events };
   writeFileSync(
     join(agent, "agent.ts"),
     `
@@ -284,10 +296,7 @@ void test("the live core replaces ambient instructions, tools and pre-erasure hi
     }};
   `,
   );
-  writeFileSync(
-    join(agent, "instructions.ts"),
-    'export default "ambient-owner-material";',
-  );
+  writeFileSync(join(agent, "instructions.md"), "ambient-owner-material");
   writeFileSync(
     join(agent, "channels/telegram.ts"),
     `
@@ -297,7 +306,10 @@ void test("the live core replaces ambient instructions, tools and pre-erasure hi
         const {msg,auth}=await req.json();
         const session=await args.from("same-chat").send(msg,{auth});
         return Response.json(session.id);
-      }}],events:{}});
+      }}],events:{
+        "turn.failed": data => globalThis.scopeTest.events.emit("failed",data),
+        "session.waiting": data => globalThis.scopeTest.events.emit("waiting",data)
+      }});
   `,
   );
   const srv = await startIvaServer({
@@ -307,6 +319,7 @@ void test("the live core replaces ambient instructions, tools and pre-erasure hi
   });
   const send = async (msg: string) => {
     const res = await fetch("http://127.0.0.1:" + String(srv.port) + "/test", {
+      signal: AbortSignal.timeout(10_000),
       method: "POST",
       body: JSON.stringify({ msg, auth: identity("guest_dm", "22") }),
     });
@@ -314,13 +327,36 @@ void test("the live core replaces ambient instructions, tools and pre-erasure hi
     return await res.text();
   };
   try {
-    const before = await send("old-history");
-    for (let i = 0; i < 100 && observations.length < 1; i++) await delay(10);
+    const boundary = (name: "failed" | "waiting") =>
+      once(events, name, { signal: AbortSignal.timeout(10_000) }) as Promise<
+        [{ turnId: string; code?: string }]
+      >;
+    const [[error], [end], initial] = await Promise.all([
+      boundary("failed"),
+      boundary("waiting"),
+      send("missing persona"),
+    ]);
+    assert.equal(error.code, "TURN_SETUP_FAILED");
+    assert.equal(error.turnId, end.turnId);
+    assert.doesNotMatch(
+      JSON.stringify({ error, end }),
+      /private-prompt-fixture/u,
+    );
+    assert.equal(observations.length, 0);
+    broken = false;
+    const [, before] = await Promise.all([
+      boundary("waiting"),
+      send("old-history"),
+    ]);
+    assert.equal(before, initial);
     assert.equal(observations.length, 1);
+    assert.doesNotMatch(JSON.stringify(observations[0]), /missing persona/u);
     forgetScope("dm-22");
-    const after = await send("fresh-start");
+    const [, after] = await Promise.all([
+      boundary("waiting"),
+      send("fresh-start"),
+    ]);
     assert.notEqual(before, after);
-    for (let i = 0; i < 100 && observations.length < 2; i++) await delay(10);
     assert.equal(observations.length, 2);
     const wire = JSON.stringify(observations[1]);
     assert.match(wire, /fresh-start/u);

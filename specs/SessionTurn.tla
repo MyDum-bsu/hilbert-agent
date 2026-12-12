@@ -248,7 +248,8 @@ PrepDone(t) ==
 PrepThrow(t) ==
   /\ StartThrows /\ phase[t] = "prep"
   /\ IF "tryCoversStart" \in Fix
-       THEN IF aborted[t] THEN EndCancelled(t) ELSE EndFailed(t, "fatal")
+       THEN IF aborted[t] THEN EndCancelled(t)
+            ELSE EndFailed(t, IF "terminalFailed" \in Fix THEN "fatal" ELSE "recoverable")
        ELSE /\ phase' = [phase EXCEPT ![t] = "stuck"]
             /\ running' = running \ {t}
             /\ queue' = queue

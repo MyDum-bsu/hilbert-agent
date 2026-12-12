@@ -1,17 +1,13 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
-// Воспроизведение находок specs/SessionTurn.tla на настоящем iva-core (T2337).
-// Каждый тест проходит, пока находка есть в коде: он проверяет поведение iva-core,
-// которое расходится с обещанием eve. Когда находку исправят, тест упадёт — это знак
-// перевести её в «исправлено» в session-turn.md и сдвинуть коммит сверки скилла.
-// Запуск из корня репозитория:
-//   node --test docs/state-machines/findings/session-turn.repro.test.ts
+// Replay SessionTurn.tla findings against the real core. F11 and F12 are
+// regression tests. The other tests document remaining differences from Eve.
+// Run with node --test docs/state-machines/findings/session-turn.repro.test.ts
 import "../../../scripts/lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -25,11 +21,11 @@ import { startIvaServer } from "eve/core/server";
 type FixtureOptions = {
   mode: "stop" | "fatal" | "slow";
   maxSteps?: number;
-  throwingInstruction?: boolean;
+  throwingInstruction?: "throw" | "reject";
 };
 type Ev = { type: string; data?: Record<string, unknown> };
 
-// Поднимает iva-core с тестовой моделью.
+// Start the local server with an in-process test model.
 async function startFixture(opts: FixtureOptions) {
   const appDir = mkdtempSync(join(tmpdir(), "iva-session-turn-repro-"));
   for (const dir of ["channels", "tools", "instructions"]) {
@@ -53,7 +49,8 @@ export default defineTool({
   );
   writeFileSync(
     join(appDir, "agent", "agent.ts"),
-    `const mode = ${JSON.stringify(opts.mode)};
+    `import { writeFileSync } from "node:fs";
+const mode = ${JSON.stringify(opts.mode)};
 const usage = {
   inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
   outputTokens: { total: 5, text: 5, reasoning: 0 },
@@ -80,22 +77,26 @@ const model = {
   async doGenerate() { throw new Error("not used"); },
   async doStream(o) {
     const n = calls++;
-    // Терминальный провал (400): восстановимый с T2387 паркует сессию (F2 исправлена).
+    // F2 uses a terminal error. Recoverable failures now park the session.
     if (mode === "fatal") {
       await sleep(20, o?.abortSignal);
       throw Object.assign(new Error("invalid prompt"), { statusCode: 400 });
     }
-    if (mode === "slow") await sleep(400, o?.abortSignal);
+    if (mode === "slow") {
+      writeFileSync(${JSON.stringify(join(appDir, "data", "started"))}, "1");
+      await sleep(15_000, o?.abortSignal);
+    }
     return { stream: textStream("answer " + n) };
   },
 };
 export default { model, limits: { maxStepsPerTurn: ${String(opts.maxSteps ?? 10)} } };
 `,
   );
-  // Канал как у Telegram: свой роут приёма и сброса, обработчик session.waiting.
+  // Mirror the Telegram channel with send, reset and a session.waiting handler.
   writeFileSync(
     join(appDir, "agent", "channels", "chat.ts"),
-    `import { defineChannel } from "eve/channels";
+    `import { writeFileSync } from "node:fs";
+import { defineChannel } from "eve/channels";
 export default defineChannel({
   adapter: { createAdapterContext: ({ state, session }) => ({ state, session }) },
   routes: [
@@ -107,18 +108,24 @@ export default defineChannel({
         return Response.json(await args.from("chat-1").reset());
     } },
   ],
-  events: { "session.waiting": () => {} },
+  events: { "session.waiting": () => {
+    setImmediate(() => writeFileSync(${JSON.stringify(join(appDir, "data", "settled"))}, "1"));
+  } },
 });
 `,
   );
   if (opts.throwingInstruction) {
-    // Синхронный бросок резолвера turn.started: server.ts:155 ловит только отказ промиса.
+    // Fail exactly once before there is a model or a broker grant.
     writeFileSync(
       join(appDir, "agent", "instructions", "boom.ts"),
       `import { defineDynamic } from "eve/instructions";
 let calls = 0;
 export default defineDynamic({ events: { "turn.started": () => {
-  if (calls++ === 0) throw new Error("boom");
+  if (calls++ === 0) {
+    const err = new Error("sensitive-setup-fixture");
+    if (${JSON.stringify(opts.throwingInstruction)} === "reject") return Promise.reject(err);
+    throw err;
+  }
   return null;
 } } });
 `,
@@ -160,7 +167,13 @@ export default eveChannel({
   };
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function waitForMarker(fx: Fixture, name: string) {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(join(fx.dataDir, name))) {
+    assert.ok(Date.now() < deadline, `missing ${name} marker`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 async function drain(stream: AsyncIterable<Ev>): Promise<Ev[]> {
   const out: Ev[] = [];
@@ -175,6 +188,7 @@ async function snapshot(
   sessionId: string,
 ): Promise<{ events: Ev[]; status: string }> {
   const res = await fetch(`${fx.base}/eve/v1/session/${sessionId}/snapshot`, {
+    signal: AbortSignal.timeout(10_000),
     headers: { authorization: `Bearer ${fx.bearer}` },
   });
   return (await res.json()) as { events: Ev[]; status: string };
@@ -188,13 +202,13 @@ test("F1 F3: terminal model failure gives turn.failed + session.failed without s
   try {
     const created = await fx.client.sessions.create({ message: "turn 1" });
     const first = await drain(created.response);
-    // F1: eve emission.ts:140-160 шлёт step.failed перед turn.failed; iva-core server.ts:656-683 — нет.
+    // F1. The old event stream included step.failed before turn.failed.
     assert.ok(
       !types(first).includes("step.failed"),
       JSON.stringify(types(first)),
     );
     assert.deepEqual(types(first).slice(-2), ["turn.failed", "session.failed"]);
-    // F3: после session.failed та же сессия принимает и исполняет следующий ход.
+    // F3. The session accepts and executes a turn after session.failed.
     const again = await created.session.send("turn 2");
     const second = await drain(again);
     const failedAt = types(second).indexOf("session.failed");
@@ -218,7 +232,7 @@ test("F6 F7 F8: no session.started, no message.received, turn_0 carries sequence
     assert.ok(!types(evs).includes("message.received")); // F7
     const started = evs[0];
     assert.equal(data(started).turnId, "turn_0"); // F8
-    assert.equal(data(started).sequence, 1); // F8: eve emission.ts:83 — turn_<sequence>
+    assert.equal(data(started).sequence, 1); // F8
   } finally {
     await fx.close();
   }
@@ -243,11 +257,12 @@ test("F10: cancel of a live turn answers cancelling, not accepted", async () => 
   const fx = await startFixture({ mode: "slow" });
   try {
     const created = await fx.client.sessions.create({ message: "slow" });
-    await sleep(100);
+    await waitForMarker(fx, "started");
     const res = await fetch(
       `${fx.base}/eve/v1/session/${created.response.sessionId}/cancel`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(10_000),
         headers: {
           authorization: `Bearer ${fx.bearer}`,
           "content-type": "application/json",
@@ -256,7 +271,7 @@ test("F10: cancel of a live turn answers cancelling, not accepted", async () => 
       },
     );
     const body = (await res.json()) as { status: string };
-    // helper-tick.ts:131-133 и telegram-cancel-client.ts:48-54 принимают только accepted | no_active_turn.
+    // F10 records the public cancellation response.
     assert.equal(body.status, "cancelling");
     await drain(created.response);
   } finally {
@@ -264,68 +279,74 @@ test("F10: cancel of a live turn answers cancelling, not accepted", async () => 
   }
 });
 
-test("F11: a synchronous throw on turn.started leaves the turn without an end, status running, the stream open until the next turn closes it", async () => {
-  const fx = await startFixture({ mode: "stop", throwingInstruction: true });
-  try {
-    const created = await fx.client.sessions.create({ message: "hi" });
-    const sessionId = created.response.sessionId;
-    await sleep(300);
-    const snap = await snapshot(fx, sessionId);
-    assert.deepEqual(types(snap.events), ["turn.started"]);
-    assert.equal(snap.status, "running");
-    // Поток ждёт границу, которой не будет: status running (server.ts:1070-1077, :1094-1106).
-    const seen: Ev[] = [];
-    const reading = (async () => {
-      for await (const ev of created.response) seen.push(ev);
-      return "closed";
-    })();
-    const raced = await Promise.race([
-      reading,
-      sleep(1_000).then(() => "still open"),
-    ]);
-    assert.equal(raced, "still open");
-    // Контрпример 3: второй ход той же сессии закрывает поток первого своей границей.
-    await created.session.send("turn 2");
-    assert.equal(await reading, "closed");
-    const last = seen.at(-1);
-    assert.equal(last?.type, "session.waiting");
-    assert.equal(data(last).turnId, "turn_1");
-    assert.ok(
-      !seen.some(
-        (e) =>
-          e.type.startsWith("turn.") &&
-          e.type !== "turn.started" &&
-          data(e).turnId === "turn_0",
-      ),
-    );
-  } finally {
-    await fx.close();
-  }
-});
+for (const throwingInstruction of ["throw", "reject"] as const) {
+  test(
+    `F11: setup ${throwingInstruction} closes its own turn and keeps the next turn usable`,
+    { timeout: 20_000 },
+    async (t) => {
+      const logs: string[] = [];
+      t.mock.method(console, "error", (...args: unknown[]) =>
+        logs.push(args.map(String).join(" ")),
+      );
+      const fx = await startFixture({ mode: "stop", throwingInstruction });
+      try {
+        const created = await fx.client.sessions.create({ message: "hi" });
+        const first = await drain(created.response);
+        const snap = await snapshot(fx, created.response.sessionId);
+        assert.deepEqual(types(first), [
+          "turn.started",
+          "turn.failed",
+          "session.waiting",
+        ]);
+        assert.ok(first.every((event) => data(event).turnId === "turn_0"));
+        assert.equal(data(first[1]).code, "TURN_SETUP_FAILED");
+        assert.equal(data(first[1]).recoverable, true);
+        assert.equal(snap.status, "idle");
+        assert.deepEqual(types(snap.events), types(first));
+        assert.doesNotMatch(
+          JSON.stringify({ first, snap, logs }),
+          /sensitive-setup-fixture/u,
+        );
+        const next = (await drain(await created.session.send("turn 2"))).filter(
+          (event) => data(event).turnId === "turn_1",
+        );
+        assert.equal(next[0]?.type, "turn.started");
+        assert.deepEqual(types(next).slice(-2), [
+          "turn.completed",
+          "session.waiting",
+        ]);
+        assert.equal(data(next.at(-2)).output, "answer 0");
+      } finally {
+        await fx.close();
+      }
+    },
+  );
+}
 
-test("F12: reset in the middle of a channel turn leaves a session file with status reset", async () => {
+test("F12: reset during a model call keeps the file deleted after the channel epilogue", async () => {
   const fx = await startFixture({ mode: "slow" });
   try {
     const post = (path: string, body: object) =>
       fetch(`${fx.base}${path}`, {
         method: "POST",
+        signal: AbortSignal.timeout(10_000),
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       }).then(
         (r) => r.json() as Promise<{ sessionId: string; status: string }>,
       );
     const { sessionId } = await post("/repro/send", { message: "slow" });
-    await sleep(100);
-    // sessions.ts:243-259 удаляет файл сразу; отменённый ход кончается turn.cancelled +
-    // session.waiting, и обработчик канала сохраняет запись снова (server.ts:408).
-    assert.equal((await post("/repro/reset", {})).status, "reset");
+    await waitForMarker(fx, "started");
     const file = join(fx.dataDir, "sessions", `${sessionId}.json`);
-    await sleep(300);
-    assert.ok(existsSync(file), "ghost file expected");
-    const stored = JSON.parse(readFileSync(file, "utf8")) as {
-      status: string;
-    };
-    assert.equal(stored.status, "reset");
+    assert.ok(existsSync(file), "the running turn has a durable session");
+    assert.equal((await post("/repro/reset", {})).status, "reset");
+    assert.equal(existsSync(file), false);
+    await waitForMarker(fx, "settled");
+    assert.equal(
+      existsSync(file),
+      false,
+      "a late save must never resurrect a reset session",
+    );
   } finally {
     await fx.close();
   }

@@ -13,6 +13,24 @@
 
 Оценка — 1–10: насколько вероятно и насколько больно Иве сейчас.
 
+## Hilbert v3 regression checks
+
+The historical findings below describe the original model. F11 and F12 now run as
+positive regression checks against the current core. Keep the original negative
+controls to show which invariants fail without each fix.
+
+- **F11**. Upstream `875db57f` restored idle status and stream cleanup. A resolver
+  exception still left `turn.started` without a matching result. The Hilbert core
+  now handles thrown and rejected setup errors before calling the model. It emits
+  a sanitized `turn.failed` and `session.waiting` for that turn. A request rejected
+  during setup stays out of the next model prompt. Cancellation keeps its own
+  terminal event. An admission write failure leaves no active turn.
+  `SessionTurn.cfg` enables `StartThrows` with `tryCoversStart`. The three original
+  `SessionTurn-find-F11-*` configurations model the unfixed path.
+- **F12**. The existing reset guard in `sessions.save` already fixes this finding.
+  The replay waits for the model call, resets it and checks that the session file
+  remains absent after delivery of the final channel event.
+
 ## Сводка
 
 | #   | Обещание eve                                          | Инвариант                                                                 | Оценка | Конфиг                                                              |

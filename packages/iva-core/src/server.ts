@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -194,7 +195,7 @@ export async function resolveTurnInstructions(
   for (const dyn of app.dynamicInstructions) {
     const fn = dyn.events["turn.started"] ?? dyn.events["step.started"];
     if (!fn) continue;
-    const piece = await Promise.resolve(fn(startEvent, hookCtx)).catch(() => null);
+    const piece = await fn(startEvent, hookCtx);
     const normalized = normalizeInstructionPiece(piece);
     if (!normalized) continue;
     if (normalized.role === "user") {
@@ -917,25 +918,6 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   ): Promise<{ readonly sessionId: string; readonly turnId: string }> => {
     const turnSequence = record.turnSeq;
 
-    const msgInsertIndex = record.messages.length;
-    if (userMessage !== null) {
-      const msgObj: ModelMessage =
-        typeof userMessage === "string"
-          ? {
-              role: "user",
-              content: [
-                ...(opts.context ?? []),
-                userMessage,
-              ]
-                .filter(Boolean)
-                .join("\n\n"),
-            }
-          : userMessage;
-      record.messages.push(msgObj);
-    }
-    if (pendingTurnId) sessions.removePendingTurn(record, pendingTurnId);
-    sessions.save(record);
-
     const hookCtx: HookContext = {
       session: { id: record.id, turn: { id: turnId }, auth: record.auth ?? undefined },
       channel: { kind: record.channelKind },
@@ -943,108 +925,6 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     };
 
     const emit = (event: MessageStreamEvent) => deliverEvent(record, event, hookCtx, turnId);
-
-    const startEvent: MessageStreamEvent = {
-      type: "turn.started",
-      timestamp: new Date().toISOString(),
-      data: { turnId, sequence: turnSequence, sessionId: record.id },
-    };
-    emit(startEvent);
-    // The turn goes on once the previous turn's events and its own turn.started were handled.
-    await deliveries.get(record.id);
-
-    // Resolve dynamic skills on turn.started
-    const scope = scopeOf(record);
-    if (scope === null) throw new Error("Session authority expired");
-    const skills = new Map(scope ? [] : app.staticSkills);
-    for (const dyn of scope ? [] : app.dynamicSkills) {
-      const fn = dyn.events["turn.started"];
-      if (!fn) continue;
-      const added = await Promise.resolve(fn(startEvent, hookCtx)).catch(() => null);
-      if (added && typeof added === "object") {
-        for (const [k, v] of Object.entries(added as Record<string, unknown>)) {
-          const skill = normalizeSkillDefinition(k, v);
-          if (skill) skills.set(k, skill);
-        }
-      }
-    }
-
-    // Resolve dynamic instructions on turn.started
-    const { systemParts: instructionParts, userMessages: instructionUserMessages } =
-      scope
-        ? { systemParts: [scope.instructions()], userMessages: [] }
-        : await resolveTurnInstructions(app, startEvent, hookCtx);
-    if (!continuation && instructionUserMessages.length > 0) {
-      record.messages.splice(msgInsertIndex, 0, ...instructionUserMessages);
-      sessions.save(record);
-    }
-    if (skills.size > 0) {
-      const catalog = [...skills.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([name, s]) => `- ${name}: ${s.description}`)
-        .join("\n");
-      instructionParts.push(`## Available skills (call load_skill before applying)\n${catalog}`);
-    }
-    const systemPrompt = instructionParts.join("\n\n");
-
-    const grant = broker.issueGrant({
-      ...(scope && {
-        allowsTool: (name: string) => scope.allowsTool(name) && canContinue(record, hookCtx.session.auth ?? null),
-      }),
-      sessionId: record.id,
-      turnId,
-      auth: record.auth,
-      channelKind: record.channelKind,
-      abortController,
-      skills,
-      emit,
-      onAskQuestion: async ({ prompt, options, input, callId }) => {
-        registerPendingInputCalls(record, turnId, [
-          {
-            requestId: `q_${callId}`,
-            callId,
-            toolName: "ask_question",
-            prompt,
-            ...(options !== undefined ? { options } : {}),
-            input,
-            stepIndex: 0,
-          },
-        ]);
-        // ACP runs its own inner agent loop around MCP tools. The only safe way to
-        // stop that loop at the question is to end this model call; the parked
-        // record above carries the question and the continuation reconstructs the
-        // tool call when the owner answers. User cancellation uses the same signal,
-        // so the parked record — not the abort reason — is the discriminator below.
-        abortController.abort(new Error("the turn is parked for owner input"));
-        const abortReason = (): Error => {
-          const reason: unknown = abortController.signal.reason;
-          return reason instanceof Error
-            ? reason
-            : new Error(typeof reason === "string" ? reason : "the turn was aborted");
-        };
-        await new Promise<never>((_, reject) => {
-          if (abortController.signal.aborted) {
-            reject(abortReason());
-            return;
-          }
-          abortController.signal.addEventListener(
-            "abort",
-            () => reject(abortReason()),
-            { once: true },
-          );
-        });
-      },
-    });
-    setBrokerToken(grant.token);
-
-    const maxStepsAttr = Number(record.auth?.current?.attributes?.iva_max_steps ?? record.auth?.initiator?.attributes?.iva_max_steps ?? 0);
-    const maxSteps =
-      Number.isFinite(maxStepsAttr) && maxStepsAttr > 0
-        ? maxStepsAttr
-        : (app.agentConfig.limits?.maxStepsPerTurn ?? 60);
-
-    const resolveStepModel = (stepIndex: number): Promise<ToolLoopStepModel> =>
-      resolveModelForSession(turnId, stepIndex, hookCtx);
 
     const hasParkedInput = (): boolean =>
       (record.pendingInputs ?? []).some(
@@ -1071,7 +951,130 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       });
     };
 
+    const msgInsertIndex = record.messages.length;
+    let prepared = false;
     try {
+      if (userMessage !== null) {
+        const msgObj: ModelMessage =
+          typeof userMessage === "string"
+            ? {
+                role: "user",
+                content: [
+                  ...(opts.context ?? []),
+                  userMessage,
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+              }
+            : userMessage;
+        record.messages.push(msgObj);
+      }
+      if (pendingTurnId) sessions.removePendingTurn(record, pendingTurnId);
+      sessions.save(record);
+
+      const startEvent: MessageStreamEvent = {
+        type: "turn.started",
+        timestamp: new Date().toISOString(),
+        data: { turnId, sequence: turnSequence, sessionId: record.id },
+      };
+      emit(startEvent);
+      // The turn goes on once the previous turn's events and its own turn.started were handled.
+      await deliveries.get(record.id);
+
+      // Resolve dynamic skills on turn.started
+      const scope = scopeOf(record);
+      if (scope === null) throw new Error("Session authority expired");
+      const skills = new Map(scope ? [] : app.staticSkills);
+      for (const dyn of scope ? [] : app.dynamicSkills) {
+        const fn = dyn.events["turn.started"];
+        if (!fn) continue;
+        const added = await fn(startEvent, hookCtx);
+        if (added && typeof added === "object") {
+          for (const [k, v] of Object.entries(added as Record<string, unknown>)) {
+            const skill = normalizeSkillDefinition(k, v);
+            if (skill) skills.set(k, skill);
+          }
+        }
+      }
+
+      // Resolve dynamic instructions on turn.started
+      const { systemParts: instructionParts, userMessages: instructionUserMessages } =
+        scope
+          ? { systemParts: [scope.instructions()], userMessages: [] }
+          : await resolveTurnInstructions(app, startEvent, hookCtx);
+      if (!continuation && instructionUserMessages.length > 0) {
+        record.messages.splice(msgInsertIndex, 0, ...instructionUserMessages);
+        sessions.save(record);
+      }
+      if (skills.size > 0) {
+        const catalog = [...skills.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([name, s]) => `- ${name}: ${s.description}`)
+          .join("\n");
+        instructionParts.push(`## Available skills (call load_skill before applying)\n${catalog}`);
+      }
+      const systemPrompt = instructionParts.join("\n\n");
+
+      const grant = broker.issueGrant({
+        ...(scope && {
+          allowsTool: (name: string) => scope.allowsTool(name) && canContinue(record, hookCtx.session.auth ?? null),
+        }),
+        sessionId: record.id,
+        turnId,
+        auth: record.auth,
+        channelKind: record.channelKind,
+        abortController,
+        skills,
+        emit,
+        onAskQuestion: async ({ prompt, options, input, callId }) => {
+          registerPendingInputCalls(record, turnId, [
+            {
+              requestId: `q_${callId}`,
+              callId,
+              toolName: "ask_question",
+              prompt,
+              ...(options !== undefined ? { options } : {}),
+              input,
+              stepIndex: 0,
+            },
+          ]);
+          // ACP runs its own inner agent loop around MCP tools. The only safe way to
+          // stop that loop at the question is to end this model call; the parked
+          // record above carries the question and the continuation reconstructs the
+          // tool call when the owner answers. User cancellation uses the same signal,
+          // so the parked record — not the abort reason — is the discriminator below.
+          abortController.abort(new Error("the turn is parked for owner input"));
+          const abortReason = (): Error => {
+            const reason: unknown = abortController.signal.reason;
+            return reason instanceof Error
+              ? reason
+              : new Error(typeof reason === "string" ? reason : "the turn was aborted");
+          };
+          await new Promise<never>((_, reject) => {
+            if (abortController.signal.aborted) {
+              reject(abortReason());
+              return;
+            }
+            abortController.signal.addEventListener(
+              "abort",
+              () => reject(abortReason()),
+              { once: true },
+            );
+          });
+        },
+      });
+      setBrokerToken(grant.token);
+
+      const maxStepsAttr = Number(record.auth?.current?.attributes?.iva_max_steps ?? record.auth?.initiator?.attributes?.iva_max_steps ?? 0);
+      const maxSteps =
+        Number.isFinite(maxStepsAttr) && maxStepsAttr > 0
+          ? maxStepsAttr
+          : (app.agentConfig.limits?.maxStepsPerTurn ?? 60);
+
+      const resolveStepModel = (stepIndex: number): Promise<ToolLoopStepModel> =>
+        resolveModelForSession(turnId, stepIndex, hookCtx);
+
+      prepared = true;
       const result = await runToolLoop({
         sessionId: record.id,
         turnId,
@@ -1141,7 +1144,12 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           data: { sessionId: record.id, turnId },
         });
       }
-    } catch (error) {
+    } catch (cause) {
+      // Never replay a request that failed before the model was allowed to see it.
+      if (!prepared) record.messages.splice(msgInsertIndex);
+      // A resolver can throw private prompt material or a local path. Close this
+      // turn without exposing the exception to the stream, disk or channel.
+      const error = prepared ? cause : new Error("Turn setup failed");
       const cancelled = abortController.signal.aborted;
       const errMsg = error instanceof Error ? error.message : String(error);
       if (cancelled && hasParkedInput()) {
@@ -1164,7 +1172,14 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           data: { sessionId: record.id, turnId },
         });
       } else {
-        const failure = buildModelFailurePayload(error);
+        const failure = prepared
+          ? buildModelFailurePayload(error)
+          : {
+              code: "TURN_SETUP_FAILED",
+              message: errMsg,
+              error: errMsg,
+              details: { errorId: randomUUID() },
+            };
         const verdict = classifyModelCallError(error);
         const errorId = typeof failure.details.errorId === "string" ? failure.details.errorId : "";
         console.error(
@@ -1258,8 +1273,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         deliverEvent(record, { type: "session.completed", timestamp: new Date().toISOString(), data }, hookCtx, "");
         return Promise.resolve();
       }
-      return runSessionTurn(record, userMessage, opts, pendingTurnId, continuation, inputBatchId).catch((err) => {
-        console.error(`[iva-core] background turn failed for ${record.id}:`, err);
+      return runSessionTurn(record, userMessage, opts, pendingTurnId, continuation, inputBatchId).catch(() => {
+        console.error(`[iva-core] background turn failed for ${record.id}`);
       });
     });
   };

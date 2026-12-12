@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { asSchema } from "ai";
 import { Client } from "eve/client";
+import { SessionManager } from "../packages/iva-core/src/sessions.ts";
 import { toInputSchema } from "eve/tools";
 import {
   loadAgentApp,
@@ -29,6 +30,22 @@ const { default: colleagueTool } = await import("../agent/tools/colleague.ts");
 const { default: helperInstruction } = await import("../agent/instructions/00-helper.ts");
 const pluginMenu = await import("../agent/lib/plugin-menu.ts");
 const liveTurnPath = "../scripts/live-turn.ts";
+
+test("iva-core: failed admission leaves no active turn and consumes no sequence number", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "iva-admit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionManager(root);
+  const record = store.create({ channelKind: "channel:telegram" });
+  const abort = new AbortController();
+  const failure = t.mock.method(store, "save", () => { throw new Error("write rejected"); });
+  assert.throws(() => store.beginTurn(record.id, abort), /write rejected/u);
+  failure.mock.restore();
+  assert.equal(record.status, "idle");
+  assert.equal(store.cancelTurn(record.id).status, "no_active_turn");
+  assert.equal(abort.signal.aborted, false);
+  assert.equal(store.beginTurn(record.id, abort), "turn_0");
+  store.endTurn(record.id, "turn_0");
+});
 
 test("iva-core: write_card Standard Schema survives toInputSchema + AI SDK asSchema validation", async () => {
   const schema = asSchema(toInputSchema(writeCardTool.inputSchema));

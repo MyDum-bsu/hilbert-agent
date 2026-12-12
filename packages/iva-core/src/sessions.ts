@@ -241,10 +241,17 @@ export class SessionManager {
   ): string {
     const rec = this.get(sessionId);
     if (!rec) throw new Error(`Session ${sessionId} not found`);
+    const previous = rec.status;
     const turnId = `turn_${rec.turnSeq++}`;
     rec.status = "running";
+    try {
+      this.save(rec);
+    } catch (error) {
+      rec.status = previous;
+      rec.turnSeq--;
+      throw error;
+    }
     this.activeTurns.set(sessionId, { turnId, abortController, revokeBrokerToken });
-    this.save(rec);
     return turnId;
   }
 

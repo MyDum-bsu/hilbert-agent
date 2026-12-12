@@ -56,6 +56,7 @@ check SessionTurn-find-F7-message-received MessageReceivedAfterStart
 check SessionTurn-find-F8-turn-id TurnIdIsSequence
 check SessionTurn-find-F9-stream-replay StreamOnlyItsTurn
 check SessionTurn-find-F10-cancel-answer CancelAnswerUnderstood
+# Historical F11 controls exercise the old setup path without tryCoversStart.
 check SessionTurn-find-F11-start-throws BoundaryEndsEveryTurn
 check SessionTurn-find-F11-start-throws-hang NoHangAfterBoundary
 check SessionTurn-find-F11-start-throws-stream StreamEndsAtOwnBoundary

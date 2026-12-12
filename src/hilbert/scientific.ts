@@ -360,16 +360,27 @@ export async function searchArxiv(
   const dateClause = yearFrom
     ? `+AND+submittedDate:[${yearFrom}01010000+TO+999912312359]`
     : "";
-  const url =
-    `https://export.arxiv.org/api/query?search_query=all:%22${encodeURIComponent(query)}%22${dateClause}` +
-    `&start=0&max_results=${Math.max(1, Math.min(limit, 50))}&sortBy=relevance&sortOrder=descending`;
+  const article =
+    /^(?:(?:https?:\/\/)?arxiv\.org\/(?:abs|pdf)\/|arxiv:\s*)?(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?$/iu.exec(
+      query,
+    );
+  const url = article
+    ? "https://export.arxiv.org/api/query?id_list=" + article[1]
+    : `https://export.arxiv.org/api/query?search_query=all:%22${encodeURIComponent(query)}%22${dateClause}` +
+      `&start=0&max_results=${Math.max(1, Math.min(limit, 50))}&sortBy=relevance&sortOrder=descending`;
   const response = await guardedFetch(fetchImpl, url, timeoutMs);
   const xml = await boundedResponseText(response);
   const citations: ScientificCitation[] = [];
   for (const entryMatch of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gu)) {
     const entry = entryMatch[1];
     const rawId = xmlTag(entry, "id") ?? "";
-    const arxivMatch = /arxiv\.org\/abs\/([^\s<]+)/u.exec(rawId);
+    const arxivMatch = /^https?:\/\/arxiv\.org\/abs\/([^\s<]+)$/u.exec(rawId);
+    if (
+      article &&
+      arxivMatch?.[1] !== article[1] &&
+      arxivMatch?.[1].replace(/v\d+$/u, "") !== article[1]
+    )
+      continue;
     const titleRaw = xmlTag(entry, "title") ?? "";
     const published = xmlTag(entry, "published") ?? "";
     const authors = xmlTagAll(entry, "author")

@@ -19,6 +19,8 @@ const ownerTools = new Set([
   "remind",
   "send_file",
   "unified_search",
+  "query_second_brain",
+  "read_second_brain_radar",
   "deep_research",
   "generate_image",
   "edit_image",
@@ -64,6 +66,7 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
       return (
         name === "todo" ||
         name === "unified_search" ||
+        name === "query_second_brain" ||
         (name === "remind" && role === "guest_dm")
       );
     },

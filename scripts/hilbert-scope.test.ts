@@ -15,6 +15,8 @@ import { startIvaServer } from "eve/core/server";
 import { ToolBroker } from "eve/core/tool-broker";
 import { telegramCallbackInputResponse } from "eve/channels/telegram";
 import { setGuestStatus } from "#lib/access-registry.ts";
+import { hilbertTools, scopedTool } from "../src/hilbert/tools.ts";
+import { z } from "zod";
 import { hilbertTurnScope } from "#lib/hilbert-turn.ts";
 import {
   forgetScope,
@@ -294,4 +296,57 @@ void test("the live core replaces ambient instructions, tools and pre-erasure hi
     await srv.close();
     delete g.scopeTest;
   }
+});
+
+void test("Hilbert discovery and return paths enforce the current scope independently of the initiator", async (t) => {
+  const { data } = setup(t);
+  await setGuestStatus(data, "22", "approved");
+  delete process.env.ENABLE_SECOND_BRAIN;
+  assert.ok(!hilbertTools().query_second_brain);
+  process.env.ENABLE_SECOND_BRAIN = "1";
+  const tools = hilbertTools();
+  assert.ok(
+    tools.query_second_brain &&
+      tools.unified_search &&
+      tools.read_second_brain_radar,
+  );
+  const owner = identity("owner", "11");
+  const auth = { ...identity("guest_dm", "22"), initiator: owner.initiator };
+  const context = {
+    session: { id: "s", turn: { id: "t" }, auth },
+    abortSignal: new AbortController().signal,
+  };
+  const policy = hilbertTurnScope(kind, auth);
+  assert.ok(policy?.allowsTool("query_second_brain"));
+  assert.equal(policy?.allowsTool("read_second_brain_radar"), false);
+  await assert.rejects(
+    async () =>
+      await tools.read_second_brain_radar.execute({ topic: "moc" }, context),
+    /unavailable/u,
+  );
+  assert.deepEqual(
+    await tools.query_second_brain.execute(
+      { query: "test", source: "handbook/ml" },
+      context,
+    ),
+    {
+      trust_level: "DATA_ONLY",
+      executable: false,
+      ok: false,
+      reason: "invalid",
+    },
+  );
+  const revoked = scopedTool(
+    "Test",
+    z.strictObject({}),
+    async () => {
+      await setGuestStatus(data, "22", "revoked");
+      return "do not return this";
+    },
+    false,
+  );
+  await assert.rejects(
+    async () => await revoked.execute({}, context),
+    /expired/u,
+  );
 });

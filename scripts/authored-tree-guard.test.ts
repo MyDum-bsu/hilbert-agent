@@ -141,11 +141,12 @@ function escapes(): string[] {
 // OpenCode has two runtime consumers of the same protocol resolver: model-provider
 // selects reasoning controls, and provider selects the transport factory. Sharing the
 // validated vocabulary with setup prevents the UI and runtime accepting different values.
-test("the authored tree has only its explicit shared-package edges", () => {
+test("the authored tree has only its explicit package and Hilbert registry edges", () => {
   assert.deepEqual(
     escapes(),
     [
       "agent/agent.ts -> ../packages/context-window/index.ts",
+      "agent/agent.ts -> ../src/hilbert/tools.ts",
       "agent/channels/telegram.ts -> ../../packages/telegram-bots/index.ts",
       "agent/hooks/trace.ts -> ../../packages/guards/index.ts",
       "agent/hooks/trace.ts -> ../../packages/secret-redaction/index.ts",
@@ -214,7 +215,7 @@ test("the authored tree has only its explicit shared-package edges", () => {
       "agent/tools/write_card.ts -> @iva/vault-dir",
       "agent/tools/write_file.ts -> @iva/vault-dir",
     ],
-    "agent/ may leave its tree only for packages/, the home both trees share (by package name or by relative path): data-dir, vault-dir, timezone, context-window, opencode-protocol, notification-chat, reasoning-levels, guards, vault-walk and codex-auth (the token file both the login and the runtime write), plus the one rule that cuts secrets for both `iva diagnose` and the schedule log tail the agent reads (a second copy of that rule is how a token inside `bot<token>` stayed in data/jobs.json), and the one rule that finds the claude CLI for both the runtime and `iva doctor` (two copies let the doctor pass a command the runtime could not start)",
+    "agent/ may import the Hilbert registry and packages/, the home both trees share (by package name or by relative path): data-dir, vault-dir, timezone, context-window, opencode-protocol, notification-chat, reasoning-levels, guards, vault-walk and codex-auth (the token file both the login and the runtime write), plus the one rule that cuts secrets for both `iva diagnose` and the schedule log tail the agent reads (a second copy of that rule is how a token inside `bot<token>` stayed in data/jobs.json), and the one rule that finds the claude CLI for both the runtime and `iva doctor` (two copies let the doctor pass a command the runtime could not start)",
   );
 });
 

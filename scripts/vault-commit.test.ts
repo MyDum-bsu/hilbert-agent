@@ -1284,6 +1284,78 @@ test("force tracked add не выходит из vault через символи
   assert.equal(fingerprint(foreign), before);
 });
 
+test("a previously valid vault cannot fall through to an enclosing Git repository", async (t) => {
+  const parent = foreignRepo(t);
+  const vault = join(parent, "vault");
+  const file = join(vault, "note.md");
+  mkdirSync(vault);
+  sh(["init", "-q", "-b", "main"], vault);
+  writeFileSync(file, "first");
+  const result = await tool.seam.commitVaultWrite("first", [file], vault);
+  assert.deepEqual(result, { ok: true, committed: true });
+  rmSync(join(vault, ".git"), { recursive: true });
+  writeFileSync(file, "second");
+  const before = fingerprint(parent);
+  await journal(() => tool.seam.commitVaultWrite("second", [file], vault));
+  assert.equal(fingerprint(parent), before);
+  assert.deepEqual(subjects(parent), ["foreign base"]);
+});
+
+test("losing the vault repository between discovery and git add leaves its parent alone", async (t) => {
+  const parent = foreignRepo(t);
+  const vault = join(parent, "vault");
+  const file = join(vault, "note.md");
+  mkdirSync(vault);
+  sh(["init", "-q", "-b", "main"], vault);
+  writeFileSync(file, "test");
+  const shim = join(parent, "git");
+  const path = process.env.PATH;
+  writeFileSync(
+    shim,
+    '#!/bin/sh\nif [ "$1" = add ]; then mv .git ../detached; fi\n' +
+      'exec /usr/bin/git "$@"\n',
+    { mode: 0o700 },
+  );
+  process.env.PATH = `${parent}:${path ?? ""}`;
+  t.after(() => {
+    process.env.PATH = path;
+  });
+  const before = sh(["rev-parse", "HEAD"], parent);
+  const { value } = await journal(() =>
+    tool.seam.commitVaultWrite("test", [file], vault),
+  );
+  assert.ok(existsSync(join(parent, "detached")));
+  assert.ok(!value.ok || !value.committed);
+  assert.equal(sh(["rev-parse", "HEAD"], parent), before);
+  assert.equal(sh(["ls-files", "-s", "--", "vault"], parent), "");
+});
+
+test("confined backups refuse linked or redirected Git metadata", async (t) => {
+  const parent = foreignRepo(t);
+  const previous = process.env.IVA_LANDLOCK_SANDBOX;
+  process.env.IVA_LANDLOCK_SANDBOX = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.IVA_LANDLOCK_SANDBOX;
+    else process.env.IVA_LANDLOCK_SANDBOX = previous;
+  });
+  for (const link of ["symlink", "gitfile"]) {
+    const vault = join(parent, link);
+    const file = join(vault, "note.md");
+    mkdirSync(vault);
+    if (link === "symlink")
+      symlinkSync(join(parent, ".git"), join(vault, ".git"), "dir");
+    else writeFileSync(join(vault, ".git"), "gitdir: ../.git\n");
+    writeFileSync(file, "test");
+    const before = fingerprint(parent);
+    const { value } = await journal(() =>
+      tool.seam.commitVaultWrite("note", [file], vault),
+    );
+    assert.ok(!value.ok || !value.committed);
+    assert.equal((await tool.seam.commitVaultSweep("night", vault)).ok, false);
+    assert.equal(fingerprint(parent), before);
+  }
+});
+
 test("vault подкаталог своего репозитория: причина называет корень выше", async (t) => {
   const parent = foreignRepo(t);
   const vault = join(parent, "vault");

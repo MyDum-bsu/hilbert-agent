@@ -154,6 +154,29 @@ function gitOnce(
   program = "git",
 ): Promise<GitRun> {
   const env = gitEnv();
+  const gitDir = join(cwd, ".git");
+  // Only the read-only root check may discover a parent. Pin every other
+  // command, including status and hooks, if the repository vanishes mid-write.
+  if (args[0] !== "rev-parse" || args[1] !== "--show-toplevel") {
+    env.GIT_DIR = gitDir;
+    env.GIT_WORK_TREE = cwd;
+  }
+  if (
+    process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+    process.env.HILBERT_ENABLED === "1"
+  ) {
+    try {
+      // A gitfile can redirect Git to a different scope just like a symlink.
+      if (!lstatSync(gitDir).isDirectory()) throw new Error();
+    } catch {
+      return Promise.resolve({
+        code: 1,
+        err: "Vault requires a local .git directory",
+        out: "",
+        timeout: false,
+      });
+    }
+  }
   if (index !== undefined) env.GIT_INDEX_FILE = index;
   return new Promise((done) => {
     const child = execFile(
@@ -541,24 +564,15 @@ function vaultPath(vault: string, path: string): string | null {
 type RepoCheck =
   { readonly kind: "own" } | { readonly kind: "skip"; readonly reason: string };
 
-/** Положительный ответ про свой репозиторий не меняется: он уже есть вокруг vault. Кэш снимает
- * спавн `rev-parse` с каждой записи. Отрицательный ответ не кэшируется - репозиторий вокруг
- * каталога может появиться позже (`git init` в vault, `init-vault`). */
-const ownRepositories = new Set<string>();
-
 /** Свой ли это репозиторий: шов коммитит только в vault, иначе память легла бы в историю
  * репозитория кода, который двигает обновлятор. Отказ git называет себя сам, а найденный
  * корень выше vault называем как есть: он не обязательно чужой, но коммитить в него нельзя. */
 async function checkRepository(vault: string): Promise<RepoCheck> {
-  if (ownRepositories.has(vault)) return { kind: "own" };
   const run = await git(["rev-parse", "--show-toplevel"], vault);
   if (run.code !== 0) return { kind: "skip", reason: reasonOf(run) };
   const root = run.out.trim();
   const owner = realOf(root) ?? root;
-  if (owner === vault) {
-    ownRepositories.add(vault);
-    return { kind: "own" };
-  }
+  if (owner === vault) return { kind: "own" };
   return { kind: "skip", reason: `репозиторий выше vault: ${owner}` };
 }
 

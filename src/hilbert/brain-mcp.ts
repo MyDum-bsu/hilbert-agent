@@ -106,6 +106,7 @@ function transportFor(
   env: Env,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
+  project: string,
   secrets: string[],
 ) {
   if (env.SECOND_BRAIN_MCP_URL) {
@@ -119,9 +120,6 @@ function transportFor(
     );
   }
   const command = trustedPath(env.SECOND_BRAIN_MCP_COMMAND);
-  const project = env.SECOND_BRAIN_MCP_PROJECT || "hilbert";
-  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(project) || project === "all")
-    throw new Error("Invalid project");
   const cwd = env.SECOND_BRAIN_DIR
     ? trustedPath(env.SECOND_BRAIN_DIR, true)
     : "/";
@@ -151,135 +149,110 @@ export async function mcpRead(
   signal: AbortSignal,
   secrets: string[],
 ): Promise<unknown> {
+  const project = env.SECOND_BRAIN_MCP_PROJECT || "hilbert";
+  if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(project) || project === "all")
+    throw new Error("Invalid project");
   const client = new Client(
     { name: "hilbert", version: "3" },
     { capabilities: {} },
   );
   let transport;
   try {
-    transport = transportFor(env, fetchImpl, signal, secrets);
+    transport = transportFor(env, fetchImpl, signal, project, secrets);
     const options = { signal };
     await client.connect(transport, options);
     const server = client.getServerVersion()?.name;
     if (server !== "second-brain" && server !== "sb-mcp")
       throw new Error("Unexpected MCP server");
     const catalog = await client.listTools({}, options);
-    const names =
+    const name =
       typeof request === "string"
-        ? ["read_second_brain_radar", "sb_radar", "read_radar"]
+        ? "sb_radar"
         : "contradictions" in request
-          ? ["sb_contradictions"]
-          : [
-              "query_second_brain",
-              "sb_search",
-              "second_brain_search",
-              "search",
-            ];
-    const tool = names.flatMap((name) =>
-      catalog.tools.filter((t) => t.name === name),
-    )[0];
-    if (!tool) throw new BrainUnavailable();
+          ? "sb_contradictions"
+          : "sb_search";
+    const matches = catalog.tools.filter((tool) => tool.name === name);
+    if (!matches.length) throw new BrainUnavailable();
+    const [tool] = matches;
+    const props = tool.inputSchema.properties;
+    // Only a missing capability can fall back. A claimed native read without
+    // project isolation is a policy failure, even on a pinned stdio child.
+    const scope = props?.project;
     if (
-      tool.annotations?.readOnlyHint === false ||
-      tool.annotations?.destructiveHint === true
+      matches.length !== 1 ||
+      tool.annotations?.readOnlyHint !== true ||
+      tool.annotations.destructiveHint === true ||
+      !props ||
+      !Object.hasOwn(props, "project") ||
+      !isRecord(scope) ||
+      (scope.type !== undefined && scope.type !== "string") ||
+      (scope.const !== undefined && scope.const !== project) ||
+      (scope.enum !== undefined &&
+        (!Array.isArray(scope.enum) || !scope.enum.includes(project)))
     )
-      throw new Error("Unsafe MCP operation");
+      throw new Error("Unsafe MCP capability");
     const args: Record<string, unknown> =
       typeof request === "string"
-        ? { topic: request }
+        ? { project, topic: request }
         : "contradictions" in request
-          ? { limit: 5 }
-          : { ...request };
-    // Do not silently drop an unsupported filter and broaden a query.
-    const props = tool.inputSchema.properties;
-    const native =
-      tool.name.startsWith("sb_") && props && Object.hasOwn(props, "project");
-    if (native) {
-      // v4 is capability-scoped. Never inherit an "all" server default or
-      // accept a project in a model-provided argument.
-      const project = env.SECOND_BRAIN_MCP_PROJECT || "hilbert";
-      if (!/^[a-z][a-z0-9_-]{0,63}$/u.test(project) || project === "all")
-        throw new Error("Invalid project");
-      args.project = project;
-      if (tool.name === "sb_search")
-        args.mode = args.mode === "hybrid" ? "deep" : "fast";
-    }
-    if (props && Object.keys(props).length) {
-      for (const key of Object.keys(args)) {
-        if (Object.hasOwn(props, key)) continue;
-        if (
-          (key === "kind" && args.kind === "post") ||
-          (key === "mode" && args.mode === "fts")
-        )
-          delete args[key];
-        else throw new BrainUnavailable();
-      }
+          ? { project, limit: 5 }
+          : {
+              ...request,
+              project,
+              mode: request.mode === "hybrid" ? "deep" : "fast",
+            };
+    // v4 searches all permitted record kinds. Explicit post filtering also
+    // runs on the result. Unsupported filters must reach the proxy intact.
+    for (const key of Object.keys(args)) {
+      if (Object.hasOwn(props, key)) continue;
+      if (key === "kind" && args.kind === "post") delete args.kind;
+      else throw new BrainUnavailable();
     }
     const reply = await client.callTool(
-      { name: tool.name, arguments: args },
+      { name, arguments: args },
       undefined,
       options,
     );
     if (reply.isError) throw new Error("MCP read denied");
-    if (native) {
-      const data = reply.structuredContent;
-      if (
-        !isRecord(data) ||
-        data.project !== args.project ||
-        data.trust_level !== "DATA_ONLY" ||
-        data.executable !== false
-      )
-        throw new Error("Mismatched MCP result");
-      // The legacy reader supports several envelopes. Never let it prefer a
-      // second, unscoped array over the native records checked below.
-      if (
-        tool.name === "sb_search" &&
-        (!Array.isArray(data.hits) ||
-          Object.hasOwn(data, "data") ||
-          Object.hasOwn(data, "results"))
-      )
-        throw new Error("Invalid native retrieval envelope");
-      if (
-        Array.isArray(data.hits) &&
-        data.hits.some(
-          (h: unknown) =>
-            !isRecord(h) ||
-            (h.project !== args.project && h.project !== "shared"),
-        )
-      )
-        throw new Error("Out-of-scope record");
-      if (
-        Array.isArray(data.clusters) &&
-        data.clusters.some(
-          (c: unknown) =>
-            !isRecord(c) ||
-            !Array.isArray(c.items) ||
-            c.items.some(
-              (h: unknown) =>
-                !isRecord(h) ||
-                (h.project !== args.project && h.project !== "shared"),
-            ),
-        )
-      )
-        throw new Error("Out-of-scope conflict");
-      return data;
-    }
-    if (reply.structuredContent) return reply.structuredContent;
-    const content: unknown[] = Array.isArray(reply.content)
-      ? reply.content
-      : [];
-    const item = content[0];
+    const data = reply.structuredContent;
     if (
-      content.length !== 1 ||
-      !isRecord(item) ||
-      item.type !== "text" ||
-      typeof item.text !== "string"
+      !isRecord(data) ||
+      data.project !== project ||
+      data.trust_level !== "DATA_ONLY" ||
+      data.executable !== false
     )
-      throw new Error("Invalid MCP data");
-    const text = item.text;
-    if (typeof request === "string" && !/^\s*[[{]/u.test(text))
-      return { content: text };
-    return JSON.parse(text) as unknown;
+      throw new Error("Mismatched MCP result");
+    // The legacy reader supports several envelopes. Never let it prefer a
+    // second, unscoped array over the native records checked below.
+    if (
+      name === "sb_search" &&
+      (!Array.isArray(data.hits) ||
+        Object.hasOwn(data, "data") ||
+        Object.hasOwn(data, "results"))
+    )
+      throw new Error("Invalid native retrieval envelope");
+    if (
+      Array.isArray(data.hits) &&
+      data.hits.some(
+        (h: unknown) =>
+          !isRecord(h) || (h.project !== project && h.project !== "shared"),
+      )
+    )
+      throw new Error("Out-of-scope record");
+    if (
+      Array.isArray(data.clusters) &&
+      data.clusters.some(
+        (c: unknown) =>
+          !isRecord(c) ||
+          !Array.isArray(c.items) ||
+          c.items.some(
+            (h: unknown) =>
+              !isRecord(h) || (h.project !== project && h.project !== "shared"),
+          ),
+      )
+    )
+      throw new Error("Out-of-scope conflict");
+    return data;
   } catch (error) {
     if (signal.aborted || networkFailure(error)) throw new BrainUnavailable();
     throw error;

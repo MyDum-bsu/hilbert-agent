@@ -321,7 +321,9 @@ void test("owner mirror reads reject hard links, parent symlinks and injected pa
 
 function rpcServer(
   callResult: unknown,
-  tools = ["query_second_brain", "read_second_brain_radar"],
+  tools = ["sb_search", "sb_radar"],
+  projects: readonly string[] | null = ["hilbert", "shared"],
+  annotations: Record<string, boolean> = { readOnlyHint: true },
 ) {
   const calls: Record<string, unknown>[] = [];
   const fetchImpl: typeof fetch = offline((url, init) => {
@@ -350,18 +352,16 @@ function rpcServer(
                 name,
                 inputSchema: {
                   type: "object",
-                  ...(name.startsWith("sb_")
-                    ? {
-                        properties: {
-                          query: {},
-                          project: {},
-                          mode: {},
-                          limit: {},
-                        },
-                      }
-                    : {}),
+                  properties: {
+                    ...(projects && {
+                      project: { type: "string", enum: projects },
+                    }),
+                    ...(name === "sb_radar"
+                      ? { topic: {} }
+                      : { query: {}, mode: {}, limit: {} }),
+                  },
                 },
-                annotations: { readOnlyHint: true },
+                annotations,
               })),
             }
           : callResult;
@@ -379,8 +379,8 @@ void test("real Streamable HTTP lifecycle uses only declared reads and ignores s
     content: [],
     structuredContent: {
       ...DATA_ONLY,
-      source: "tg-vault/search",
-      data: envelope.data,
+      project: "hilbert",
+      hits: [{ ...hit, project: "shared" }],
     },
   });
   const options = {
@@ -394,20 +394,30 @@ void test("real Streamable HTTP lifecycle uses only declared reads and ignores s
       return server.fetchImpl(url, init);
     }) as typeof fetch,
   } as const;
-  const result = await queryBrain(request, options);
+  const result = await queryBrain({ query: request.query }, options);
   assert.ok(
     result.ok && result.source === "second-brain",
     JSON.stringify(result),
   );
-  assert.deepEqual(result.data, [hit]);
+  assert.deepEqual(result.data, [{ ...hit, project: "shared" }]);
   assert.deepEqual(server.calls, [
     {
-      name: "query_second_brain",
-      arguments: { ...request, kind: "post", limit: 8 },
+      name: "sb_search",
+      arguments: {
+        query: request.query,
+        project: "hilbert",
+        mode: "fast",
+        limit: 8,
+      },
     },
   ]);
   const radar = rpcServer({
-    content: [{ type: "text", text: "Consensus RLVR" }],
+    content: [],
+    structuredContent: {
+      ...DATA_ONLY,
+      project: "hilbert",
+      content: "Consensus RLVR",
+    },
   });
   const page = await readBrainRadar("consensus_rlvr", {
     ...options,
@@ -415,7 +425,10 @@ void test("real Streamable HTTP lifecycle uses only declared reads and ignores s
   });
   assert.ok(page.ok && page.data === "Consensus RLVR");
   assert.deepEqual(radar.calls, [
-    { name: "read_second_brain_radar", arguments: { topic: "consensus_rlvr" } },
+    {
+      name: "sb_radar",
+      arguments: { topic: "consensus_rlvr", project: "hilbert" },
+    },
   ]);
 });
 
@@ -426,7 +439,11 @@ void test("MCP outage or unsupported reads may use vaultsvc, denials, wrong trus
     () => new Response(null, { status: 403 }),
   );
   const malformed: typeof fetch = offline(() => json({ unrelated: 1 }));
-  const unavailable = [down, rpcServer({}, ["unsafe_delete"]).fetchImpl];
+  const unavailable = [
+    down,
+    rpcServer({}, ["unsafe_delete", "search", "query_second_brain"]).fetchImpl,
+    rpcServer({}).fetchImpl,
+  ];
   const denied = [
     forbidden,
     malformed,
@@ -437,23 +454,81 @@ void test("MCP outage or unsupported reads may use vaultsvc, denials, wrong trus
     }).fetchImpl,
   ];
   for (const transport of [...unavailable, ...denied]) {
+    const requests: RequestInit[] = [];
+    const result = await queryBrain(
+      unavailable.includes(transport) ? request : { query: request.query },
+      {
+        role,
+        env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
+        fetchImpl: offline((url, init) => {
+          if (url === mcpUrl) return transport(url, init);
+          requests.push(init);
+          return json(envelope);
+        }),
+      },
+    );
+    assert.equal(result.ok, unavailable.includes(transport));
+    assert.equal(requests.length, result.ok ? 1 : 0);
+    if (result.ok) {
+      assert.equal(result.source, "vaultsvc");
+      assert.equal(
+        new Headers(requests[0].headers).get("Authorization"),
+        "Bearer " + owner,
+      );
+      assert.deepEqual(requestBody(requests[0]), {
+        ...request,
+        limit: 8,
+        kind: "post",
+      });
+    }
+  }
+});
+
+void test("a malformed native capability cannot drop project scope or disclose a query to another project", async (t) => {
+  const { env } = fixture(t);
+  const body = {
+    content: [],
+    structuredContent: {
+      ...DATA_ONLY,
+      project: "hilbert",
+      hits: [{ ...hit, project: "shared" }],
+    },
+  };
+  for (const server of [
+    rpcServer(body, ["sb_search"], null),
+    rpcServer(body, ["sb_search"], ["foreign"]),
+    rpcServer(body, ["sb_search", "sb_search"]),
+    rpcServer(body, ["sb_search"], ["hilbert"], {}),
+    rpcServer(body, ["sb_search"], ["hilbert"], {
+      readOnlyHint: true,
+      destructiveHint: true,
+    }),
+  ]) {
     let proxy = 0;
-    const result = await queryBrain(request, {
+    const options = {
       role,
       env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
       fetchImpl: offline((url, init) => {
-        if (url === mcpUrl) return transport(url, init);
-        assert.equal(
-          new Headers(init?.headers).get("Authorization"),
-          "Bearer " + owner,
-        );
+        if (url === mcpUrl) return server.fetchImpl(url, init);
         proxy++;
         return json(envelope);
       }),
-    });
-    assert.equal(result.ok, unavailable.includes(transport));
-    assert.equal(proxy, result.ok ? 1 : 0);
+    } as const;
+    const result = await queryBrain({ query: "test" }, options);
+    assert.equal(result.ok, false);
+    assert.equal(proxy, 0);
+    assert.deepEqual(server.calls, []);
   }
+  const missing = rpcServer(body, ["sb_contradictions"], null);
+  assert.deepEqual(
+    await brainContradictions({
+      role,
+      env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
+      fetchImpl: missing.fetchImpl,
+    }),
+    [],
+  );
+  assert.deepEqual(missing.calls, []);
 });
 
 void test("native sb-mcp stdio lifecycle strips ambient provider keys and limits the operation", async (t) => {
@@ -469,21 +544,32 @@ void test("native sb-mcp stdio lifecycle strips ambient provider keys and limits
    const {id,method,params}=JSON.parse(line);
    if(id===undefined)return;
    const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"second-brain",version:"4"}}:
-    method==="tools/list"?{tools:[{name:"sb_search",inputSchema:{type:"object"}}]}:
-    {content:[{type:"text",text:JSON.stringify({hits:[{title:process.env.GEMINI_API_KEY||params.arguments.source}]})}]};
+    method==="tools/list"?{tools:[{name:"sb_search",annotations:{readOnlyHint:true},inputSchema:{type:"object",properties:{query:{},project:{},mode:{},limit:{}}}}]}:
+    {content:[],structuredContent:{project:params.arguments.project,trust_level:"DATA_ONLY",executable:false,
+      hits:[{project:process.env.SB_PROJECT,title:process.env.GEMINI_API_KEY||params.arguments.query}]}};
    console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
  });
  `,
     { mode: 0o700 },
   );
   chmodSync(command, 0o700);
+  const previous = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "synthetic-ambient-fixture";
+  t.after(() => {
+    if (previous === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previous;
+  });
   const env = { ENABLE_SECOND_BRAIN: "1", SECOND_BRAIN_MCP_COMMAND: command };
-  const result = await queryBrain(request, { env, role, background: true });
+  const result = await queryBrain(
+    { query: request.query },
+    { env, role, background: true },
+  );
   assert.ok(
     result.ok && result.source === "second-brain",
     JSON.stringify(result),
   );
-  assert.equal(result.data[0]?.title, hit.source_slug);
+  assert.equal(result.data[0]?.title, request.query);
+  assert.equal(result.data[0]?.project, "hilbert");
 });
 
 void test("native v4 maps FTS and hybrid to fast and deep, pins project and treats conflicts as data only", async (t) => {
@@ -731,8 +817,8 @@ void test("a completed lookup releases its HTTP session without delaying chat or
     content: [],
     structuredContent: {
       ...DATA_ONLY,
-      source: "tg-vault/search",
-      data: envelope.data,
+      project: "hilbert",
+      hits: [{ ...hit, project: "shared" }],
     },
   });
   const outer = new AbortController();
@@ -742,16 +828,19 @@ void test("a completed lookup releases its HTTP session without delaying chat or
     finish = resolve;
   });
   try {
-    const result = await queryBrain(request, {
-      env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
-      role,
-      signal: outer.signal,
-      fetchImpl: offline((url, init) => {
-        if (init.method !== "DELETE") return server.fetchImpl(url, init);
-        ending = init;
-        return pending;
-      }),
-    });
+    const result = await queryBrain(
+      { query: request.query },
+      {
+        env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
+        role,
+        signal: outer.signal,
+        fetchImpl: offline((url, init) => {
+          if (init.method !== "DELETE") return server.fetchImpl(url, init);
+          ending = init;
+          return pending;
+        }),
+      },
+    );
     outer.abort();
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(result.ok, true);

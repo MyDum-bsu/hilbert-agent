@@ -1,4 +1,5 @@
 import type { McpConnectionDefinition } from "./types.ts";
+import { validateJsonValue } from "./tool-schema.ts";
 
 export interface McpToolMetadata {
   readonly connectionName: string;
@@ -272,6 +273,11 @@ export function createMcpConnectionClient(
       if (!definition.url) throw new Error(`MCP connection ${name} has no URL`);
       const unconfigured = await definition.unconfiguredReason?.();
       if (unconfigured) throw new Error(`MCP connection "${name}": ${unconfigured}`);
+      // Validate the full advertised contract even if discovery sent the
+      // model a compact projection of the schema.
+      const tool = cachedTools?.find((item) => item.toolName === toolName);
+      if (tool) await validateJsonValue(tool.inputSchema, args);
+      signal?.throwIfAborted();
       return request(definition.url, "tools/call", { name: toolName, arguments: args }, signal);
     },
   };

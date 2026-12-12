@@ -3,6 +3,7 @@ import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs
 import { join } from "node:path";
 import type { ConnectedMcpServer, McpToolMetadata } from "./mcp-client.ts";
 import { rankConnectionTools } from "./mcp-client.ts";
+import { validateJsonValue } from "./tool-schema.ts";
 import type {
   MessageStreamEvent,
   SessionAuthContext,
@@ -156,14 +157,14 @@ export function extractJsonSchema(schema: unknown, compact = false): Record<stri
       raw = (std.jsonSchema.input as (opts: { target: string }) => Record<string, unknown>)({
         target: "draft-2020-12",
       });
-    } else if (typeof schema.type === "string" || isRecord(schema.properties)) {
+    } else if (!isRecord(std)) {
       raw = schema;
     }
   }
   return compact ? (compactSchemaNode(raw) as Record<string, unknown>) : raw;
 }
 
-async function validateToolInput(schema: unknown, input: unknown): Promise<unknown> {
+export async function validateToolInput(schema: unknown, input: unknown): Promise<unknown> {
   if (isRecord(schema)) {
     const std = schema["~standard"];
     if (isRecord(std) && typeof std.validate === "function") {
@@ -175,6 +176,9 @@ async function validateToolInput(schema: unknown, input: unknown): Promise<unkno
       }
       return res.value;
     }
+    await validateJsonValue(schema, input);
+  } else if (schema === false) {
+    throw new Error("Tool schema forbids all values");
   }
   return input;
 }
@@ -676,9 +680,10 @@ export class ToolBroker {
     // Connected MCP tool: connection__<server>__<tool>
     const mcpTarget = await this.resolveMcpTool(toolName);
     if (mcpTarget) {
+      if (!isRecord(rawArgs)) throw new Error("MCP tool arguments must be an object");
       return mcpTarget.server.callTool(
         mcpTarget.remoteTool,
-        isRecord(rawArgs) ? rawArgs : {},
+        rawArgs,
         grant.abortController.signal,
       );
     }

@@ -242,6 +242,35 @@ test("connection_search finds the tools of a connection behind a session-mode MC
   }
 });
 
+test("invalid arguments to a discovered tool stop before tools/call", async (t) => {
+  const fake = await startProxyLike(t);
+  const definition = await builtPluginConnection(t, fake.url);
+  const client = createMcpConnectionClient(
+    "mcp-magnific--magnific",
+    definition,
+  );
+  await client.listTools();
+  const broker = new ToolBroker({
+    spillDir: join(tmpdir(), "iva-mcp-handshake-spill"),
+  });
+  broker.registerMcpServer(client);
+  const malformed = await broker.executeTool(
+    grantFor(broker),
+    "connection__mcp-magnific--magnific__images_generate",
+    "invalid",
+  );
+  assert.equal(malformed.isError, true);
+  const countCalls = () =>
+    fake.seen.filter((s) => s.method === "tools/call").length;
+  await assert.rejects(
+    client.callTool("images_generate", { prompt: 123 }),
+    /does not match/u,
+  );
+  assert.equal(countCalls(), 0);
+  await client.callTool("images_generate", { prompt: "cat" });
+  assert.equal(countCalls(), 1);
+});
+
 test("tools/call runs in the session and opens a new one once the server drops it", async (t) => {
   const fake = await startProxyLike(t);
   const definition = await builtPluginConnection(t, fake.url);

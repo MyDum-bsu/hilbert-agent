@@ -45,6 +45,32 @@ function lastActionResult(events: readonly EmittedEvent[]) {
   return ev.data;
 }
 
+void test("the broker validates a local raw schema before running the tool", async (t) => {
+  const broker = makeBroker(t);
+  const { grant } = makeGrant(broker);
+  let calls = 0;
+  broker.registerTool(
+    "bounded",
+    defineTool({
+      description: "check a bounded input",
+      inputSchema: {
+        type: "object",
+        properties: { count: { type: "integer", maximum: 5 } },
+        required: ["count"],
+      },
+      execute: () => ++calls,
+    }),
+  );
+  for (const count of [6, "1", null]) {
+    const result = await broker.executeTool(grant, "bounded", { count });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(calls, 0);
+  const result = await broker.executeTool(grant, "bounded", { count: 5 });
+  assert.equal(result.isError, false);
+  assert.equal(calls, 1);
+});
+
 void test("I-73: tool returning { isError: true } without throw emits failed action.result with isError: true", async (t) => {
   const broker = makeBroker(t);
   broker.registerTool(

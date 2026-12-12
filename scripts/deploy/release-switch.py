@@ -1,0 +1,205 @@
+"""D-109, run manually from an audited root-owned copy outside both releases."""
+import ctypes
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+SERVER = "hilbert.service"
+POLL = "hilbert-poll.service"
+PROXY = "hilbert-second-brain-proxy.service"
+UNITS = (SERVER, POLL, PROXY)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def inspect(path, directory, mode=None):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    require(kind(info.st_mode) and info.st_uid == os.geteuid() and
+            not info.st_mode & 0o6022 and (directory or info.st_nlink == 1),
+            f"Unsafe release input {path}")
+    if mode is not None:
+        require(stat.S_IMODE(info.st_mode) == mode, f"Unexpected mode on {path}")
+    return [info.st_dev, info.st_ino, info.st_mtime_ns]
+
+
+def layout(root):
+    """No runtime data, poll offsets, receipts or bearer files participate."""
+    etc = root / "etc"
+    slot = etc / "hilbert-standby"
+    units = etc / "systemd/system"
+    for directory in (root, root / "opt", etc, etc / "systemd", units,
+                      etc / "hilbert", etc / "hilbert-proxy"):
+        inspect(directory, True)
+    inspect(slot, True, 0o700)
+    pairs = [(root / "opt/hilbert-bot", root / "opt/hilbert-standby", True, None)]
+    for name in UNITS:
+        pairs.append((units / name, slot / name, False, 0o644))
+        pairs.append((units / (name + ".d"), slot / (name + ".d"), True, 0o755))
+    for name in ("bot.env", "poll.env", "proxy.env"):
+        directory = "hilbert-proxy" if name == "proxy.env" else "hilbert"
+        pairs.append((etc / directory / name, slot / name, False, 0o600))
+    return pairs, slot / "switch.json"
+
+
+def identity(pair):
+    a, b, directory, mode = pair
+    result = []
+    for path in (a, b):
+        values = inspect(path, directory, mode)
+        if directory and mode:
+            for p in sorted(path.iterdir()):
+                values.extend(inspect(p, False, 0o644))
+        result.append(values)
+    require(result[0][0] == result[1][0] and result[0] != result[1],
+            "Release pair must be distinct on one filesystem")
+    return result
+
+
+def check_stage(stage):
+    for name in (".env", "data", "vault", "scopes", ".eve/.workflow-data"):
+        require(not os.path.lexists(stage / name), "Private state in release")
+    for p in stage.rglob("*"):
+        require(p.name not in (".git", ".ssh", ".env") and
+                (not p.name.startswith(".env.") or p.name == ".env.example"),
+                "Private input in release")
+        if p.is_symlink():
+            target = os.readlink(p)
+            require(p.lstat().st_uid == os.geteuid() and not os.path.isabs(target) and
+                    os.path.normpath(target) == target and
+                    Path(os.path.normpath(p.parent / target)).is_relative_to(stage) and
+                    p.resolve(strict=True).is_relative_to(stage), "Unsafe release link")
+        else:
+            inspect(p, p.is_dir())
+    wrapper = stage / "scripts/deploy/poll-bin/agy"
+    require(not wrapper.is_symlink() and wrapper.stat().st_mode & 0o001,
+            "Missing executable ACP wrapper")
+
+
+def prepare(root):
+    pairs, receipt = layout(root)
+    proposed = [identity(pair) for pair in pairs]
+    stage = pairs[0][1]
+    check_stage(stage)
+    for entry in ("scripts/deploy/preflight.py", "scripts/iva-broker-stdio.ts",
+                  "agent/lib/schedule-landlock.py", ".output/server/index.mjs",
+                  "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts"):
+        inspect(stage / entry, False)
+    for name in UNITS:
+        require((stage / "scripts/deploy" / name).read_bytes() ==
+                (receipt.parent / name).read_bytes(), "Staged unit mismatch")
+    # Open exclusively. Re-running prepare must never redefine the old slot.
+    with receipt.open("x", encoding="ascii") as out:
+        os.fchmod(out.fileno(), 0o600)
+        json.dump(proposed, out)
+        out.flush()
+        os.fsync(out.fileno())
+    sync_dir(receipt.parent)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def exchange(a, b):
+    # Linux renameat2(RENAME_EXCHANGE) preserves the old entry at the other
+    # name. The inode receipt makes recovery after a partial swap idempotent.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2):
+        raise OSError(ctypes.get_errno(), "Release exchange failed")
+    for directory in {a.parent, b.parent}:
+        sync_dir(directory)
+
+
+def plan(root, forward):
+    pairs, receipt = layout(root)
+    inspect(receipt, False, 0o600)
+    old = json.loads(receipt.read_text(encoding="ascii"))
+    require(len(old) == len(pairs), "Invalid switch receipt")
+    changes = []
+    for pair, original in zip(pairs, old):
+        live = identity(pair)
+        require(live in (original, original[::-1]), "Unexpected release drift")
+        if (live == original) == forward:
+            changes.append(pair[:2])
+    return changes
+
+
+def manager(*args):
+    subprocess.run(["/usr/bin/systemctl", "--no-ask-password", *args],
+                   check=True, timeout=120, env={"PATH": "/usr/bin:/usr/sbin"})
+
+
+def status(port, path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", path)
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def ready(forward):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        try:
+            # The legacy listener has a different liveness route.
+            if status(8739, "/health") == 401:
+                if forward:
+                    if (status(8723, "/eve/v1/health") == 200 and
+                            status(8723, "/eve/v1/session") == 401):
+                        return
+                elif status(8723, "/") < 500:
+                    return
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(0.5)
+    raise TimeoutError("Listener check failed")
+
+
+def switch(root, forward, run, check):
+    plan(root, forward)  # detect drift before stopping anything
+    run("stop", POLL, SERVER, PROXY)
+    try:
+        for a, b in plan(root, forward):
+            exchange(a, b)
+        require(not plan(root, forward), "Incomplete release")
+        run("daemon-reload")
+        run("start", PROXY, SERVER)
+        check(forward)
+        run("start", POLL)
+        for unit in UNITS:
+            run("is-active", "--quiet", unit)
+    except BaseException:
+        if forward:
+            # In particular, never hand getUpdates to a candidate that failed
+            # the readiness checks. Rollback also works as a separate command.
+            switch(root, False, run, check)
+        raise
+
+
+if __name__ == "__main__":
+    require(os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site,
+            "Use a trusted root session and /usr/bin/python3 -ISB")
+    require(len(sys.argv) == 2 and sys.argv[1] in ("prepare", "activate", "rollback"),
+            "Expected prepare, activate or rollback")
+    os.umask(0o077)
+    lock = os.open("/etc", os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if sys.argv[1] == "prepare":
+        prepare(Path("/"))
+    else:
+        switch(Path("/"), sys.argv[1] == "activate", manager, ready)

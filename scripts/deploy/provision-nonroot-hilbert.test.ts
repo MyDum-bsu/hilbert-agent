@@ -377,3 +377,18 @@ void test("owner credentials are optional, parent-only and separate from public 
     assert.equal(result.status, 0, result.stderr);
   }
 });
+
+void test(
+  "release switch recovers after interruption and launches polling only after readiness",
+  { skip: process.platform !== "linux" },
+  () => {
+    const fixture = fileURLToPath(
+      new URL("release-switch.test.py", import.meta.url),
+    );
+    const result = spawnSync("python3", ["-ISB", fixture], {
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+  },
+);

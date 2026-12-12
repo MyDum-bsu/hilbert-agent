@@ -331,3 +331,88 @@ void test("only photos within Telegram dimensions and without embedded credentia
   }
   assert.equal(delivered, 1);
 });
+
+void test("a diagram uses legible labels and a change-only edit keeps the master geometry", async (t) => {
+  const { turn } = mediaSetup(t);
+  const requests: ReturnType<typeof requestBody>[] = [];
+  const io = {
+    env,
+    fetchImpl: offline((url, init) => {
+      if (url.endsWith("/sendPhoto"))
+        return Response.json({ ok: true, result: { message_id: 81 } });
+      requests.push(requestBody(init));
+      return reply();
+    }),
+  };
+  const label = '"Вход  А"';
+  const sketch = {
+    prompt: "Draw one queue marked " + label,
+    style: "sketchnote",
+  } as const;
+  assert.ok(imageInput.safeParse({ ...sketch, aspect: "3:2" }).success);
+  assert.ok((await createImage(false, sketch, turn(70, generate), io)).sent);
+  assert.ok(
+    (
+      await createImage(
+        true,
+        { prompt: "Change the queue border to ochre" },
+        turn(71, edit),
+        io,
+      )
+    ).sent,
+  );
+  const diagram = requests[0];
+  assert.deepEqual(diagram.generation_config, { thinking_level: "high" });
+  assert.deepEqual(diagram.response_format, {
+    type: "image",
+    mime_type: "image/jpeg",
+    image_size: "2K",
+    aspect_ratio: "3:2",
+  });
+  const instruction = (request: typeof diagram) => {
+    const parts = request.input;
+    assert.ok(Array.isArray(parts));
+    return String((parts[0] as { text: string }).text);
+  };
+  assert.ok(instruction(diagram).includes(label));
+  assert.match(instruction(diagram), /#F7F3E8/u);
+  assert.match(instruction(diagram), /Cyrillic/u);
+  assert.match(instruction(diagram), /dashed/u);
+  assert.match(instruction(requests[1]), /Change nothing else\.$/u);
+  assert.equal(
+    "aspect_ratio" in (requests[1].response_format as object),
+    false,
+  );
+  assert.ok(
+    (
+      await createImage(
+        false,
+        { prompt: "Two linked gears", style: "infographic", aspect: "16:9" },
+        turn(72, generate),
+        io,
+      )
+    ).sent,
+  );
+  assert.deepEqual(requests[2].generation_config, { thinking_level: "high" });
+  assert.match(instruction(requests[2]), /units/u);
+  assert.ok(
+    (
+      await createImage(
+        false,
+        { prompt: "Two linked gears", style: "photo" },
+        turn(73, generate),
+        io,
+      )
+    ).sent,
+  );
+  assert.equal(requests[3].generation_config, undefined);
+  assert.match(instruction(requests[3]), /shadow/u);
+  await assert.rejects(
+    createImage(false, sketch, turn(74, generate), {
+      ...io,
+      env: { ...env, HILBERT_PRIVATE_TERMS: "Вход А" },
+    }),
+    /unsafe/iu,
+  );
+  assert.equal(requests.length, 4);
+});

@@ -606,6 +606,7 @@ export interface TurnScope {
 }
 
 export interface AgentConfig {
+  readonly tools?: Readonly<Record<string, ToolDefinition>>;
   readonly turnScope?: (kind: string, auth: SessionAuthContext | null) => TurnScope | null | undefined;
   readonly model: LanguageModel | DynamicResolver<unknown>;
   readonly reasoning?: string | boolean;

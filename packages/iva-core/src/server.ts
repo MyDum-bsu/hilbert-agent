@@ -233,11 +233,13 @@ export async function loadAgentApp(rootDir: string): Promise<LoadedAgentApp> {
     }
   }
 
-  const tools = new Map<string, ToolDefinition>();
+  const tools = new Map<string, ToolDefinition>(Object.entries(agentConfig.tools ?? {}));
   for (const file of listCodeFiles(join(agentDir, "tools"))) {
     const val = await importDefault(file);
     if (val && typeof val === "object" && (val as { __eveKind?: string }).__eveKind === "tool") {
-      tools.set(basename(file, extname(file)), val as ToolDefinition);
+      const name = basename(file, extname(file));
+      if (tools.has(name)) throw new Error(`Duplicate tool ${name}`);
+      tools.set(name, val as ToolDefinition);
     }
   }
 

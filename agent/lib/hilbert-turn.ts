@@ -1,3 +1,4 @@
+import { OWNER_FACTORY_TOOL_NAMES } from "./factory-handoff.ts";
 import type { AgentConfig } from "eve";
 import {
   TELEGRAM_CALLBACK_RESPONSE_PREFIX,
@@ -54,6 +55,10 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
       ].join("\n");
     },
     allowsTool(name) {
+      if (OWNER_FACTORY_TOOL_NAMES.some((tool) => tool === name))
+        return (
+          owner || (role === "group" && a.iva_owner_factory_group === "true")
+        );
       if (owner) return ownerTools.has(name);
       return (
         name === "todo" ||

@@ -335,25 +335,26 @@ void test(
   },
 );
 
+// The runner calls onSpawn synchronously before arming its real deadline.
+// Wait for the child to install its handler, including on overloaded CI. On a
+// failed launch, let the runner reap the child and report a missing marker.
+function waitForSignalHandler(root: string) {
+  const ready = join(root, "signal-ready");
+  const until = Date.now() + 10_000;
+  const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+  while (!existsSync(ready) && Date.now() < until)
+    Atomics.wait(waitBuffer, 0, 0, 10);
+}
+
 void test("timeout: SIGTERM first, escalates to SIGKILL after the grace window", async () => {
   const root = scaffold();
   const sigtermMarker = join(root, "got-sigterm");
-  // Ignores SIGTERM and spins forever — forces the SIGKILL escalation. Writes a marker
-  // file the INSTANT it receives SIGTERM: that's the real proof the process was still
-  // alive and actively ignoring the signal, as opposed to dying from the *default*
-  // (unhandled) SIGTERM action because process.on('SIGTERM', ...) hadn't finished
-  // registering yet — a genuine race for a freshly-spawned node process under heavy CPU
-  // contention (the full suite running many workers at once), where a too-tight
-  // timeoutMs can fire before the child has even finished starting up. That race, not
-  // "grace-window drift", is what made this test flaky in the full suite while passing
-  // reliably in isolation: on an unlucky schedule the child died from the FIRST SIGTERM
-  // (code=null, signal="SIGTERM") instead of ever needing the SIGKILL escalation this
-  // test exists to exercise.
   await writeFile(
-    join(root, "stubborn.ts"),
+    join(root, "stubborn.mjs"),
     [
       "import { writeFileSync } from 'node:fs';",
       `process.on('SIGTERM', () => { writeFileSync(${JSON.stringify(sigtermMarker)}, 'x'); });`,
+      "writeFileSync('signal-ready', '1');",
       "setInterval(() => {}, 1000);",
     ].join("\n"),
   );
@@ -361,13 +362,10 @@ void test("timeout: SIGTERM first, escalates to SIGKILL after the grace window",
   const marker = `iva-schedule-runner-sigkill-test-${randomBytes(6).toString("hex")}`;
 
   const { log, lines } = collectLogs();
-  // Generous on purpose (was 150/150): under load, spawning and starting up a fresh node
-  // process can itself take longer than that, well before the timeout/grace logic even
-  // becomes relevant. Production uses 3600_000/10_000 by default, so this is still a
-  // tiny fraction of that — plenty of margin without meaningfully slowing the suite.
   const result = await runScheduledJob({
     name: "memory-daily",
-    argv: ["stubborn.ts", marker],
+    argv: ["stubborn.mjs", marker],
+    onSpawn: () => waitForSignalHandler(root),
     root,
     nodeBin: process.execPath,
     statusPath,
@@ -689,20 +687,21 @@ void test("no lockPath: a clean exit right after SIGTERM cancels the pending har
   // be canceled — left dangling, it would risk firing later against a since-reused pid.
   const root = scaffold();
   await writeFile(
-    join(root, "graceful.ts"),
-    "process.on('SIGTERM', () => { process.exit(0); });\nsetInterval(() => {}, 1000);\n",
+    join(root, "graceful.mjs"),
+    [
+      "import { writeFileSync } from 'node:fs';",
+      "process.on('SIGTERM', () => { process.exit(0); });",
+      "writeFileSync('signal-ready', '1');",
+      "setInterval(() => {}, 1000);",
+    ].join("\n"),
   );
   const statusPath = join(root, "data/rollup-status.json");
   const signals: NodeJS.Signals[] = [];
 
-  // Generous margins for the same reason as the SIGTERM/SIGKILL escalation test above
-  // (was 100/150): too tight a timeoutMs risks the first SIGTERM arriving before a
-  // freshly-spawned node process has even finished registering its handler under load,
-  // which would make it die from the *default* SIGTERM action (code=null, signal=
-  // "SIGTERM") instead of the handler's process.exit(0) this test actually checks for.
   const result = await runScheduledJob({
     name: "digest",
-    argv: ["graceful.ts"],
+    argv: ["graceful.mjs"],
+    onSpawn: () => waitForSignalHandler(root),
     root,
     nodeBin: process.execPath,
     statusPath,

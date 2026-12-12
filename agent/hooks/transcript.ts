@@ -3,6 +3,8 @@ import {
   colleagueBotIdOfTurn,
   isHelperTurn,
 } from "../lib/eve-auth.ts";
+import { currentTelegramScope } from "../lib/telegram-scope.ts";
+import { hilbertEnabled } from "../lib/telegram-allowlist.ts";
 import { defineHook } from "eve/hooks";
 // Двусторонний транскрипт: финальный ответ Iva дозаписывается в ТОТ ЖЕ дневной файл
 // vault, что и реплики юзера (agent/lib/telegram-inbound.ts).
@@ -40,6 +42,11 @@ export default defineHook({
       // и в дневной файл не пишется (ADR-0020).
       if (!text || text === "QUIET") return;
       // Код виджета памяти не нужен: в дневной файл идёт его подпись.
+      if (hilbertEnabled() && ctx.channel.kind === "channel:telegram") {
+        const scope = currentTelegramScope(ctx.session.auth?.current);
+        if (scope) appendDaily("[iva]", withoutWidgetCode(text), scope.vault);
+        return;
+      }
       appendDaily("[iva]", withoutWidgetCode(text));
     },
   },

@@ -42,6 +42,7 @@ function ensureTsResolveHook(): void {
   });
 }
 import { Cron } from "croner";
+import { scheduleCallback } from "./schedules.ts";
 import type { LanguageModel, ModelMessage } from "ai";
 import { extractBearerToken, routeAuth } from "./auth.ts";
 import {
@@ -1870,18 +1871,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   const jobs: Cron[] = [];
   if (!process.env.IVA_HEALTH_PROBE) {
     for (const sched of app.schedules) {
-      const job = new Cron(sched.cron, () => {
-        try {
-          void sched.run({
-            waitUntil: (p) => {
-              void p.catch((e) => console.error("[iva-core] schedule waitUntil error:", e));
-            },
-          });
-        } catch (err) {
-          console.error("[iva-core] schedule run error:", err);
-        }
-      });
-      jobs.push(job);
+      jobs.push(new Cron(sched.cron, scheduleCallback(sched)));
     }
   }
 

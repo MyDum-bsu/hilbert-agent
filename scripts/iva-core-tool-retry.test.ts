@@ -285,6 +285,15 @@ test("P1 (agy ACP broker): a prompt timeout after /iva/v1/broker/tools/call does
 import { appendFileSync } from "node:fs";
 import readline from "node:readline";
 const [attemptsFile, brokerUrl, token] = process.argv.slice(2);
+// Establish the loopback connection before the 150 ms prompt window.
+// The broker must reject this unauthenticated request without running the tool.
+const endpoint = brokerUrl + "/iva/v1/broker/tools/call";
+const ready = await fetch(endpoint, {
+  method: "POST",
+  signal: AbortSignal.timeout(5000),
+});
+await ready.text();
+if (ready.status !== 401) throw new Error("Unexpected broker admission");
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
@@ -298,8 +307,9 @@ rl.on("line", async (line) => {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     appendFileSync(attemptsFile, "prompt\\n");
-    await fetch(brokerUrl + "/iva/v1/broker/tools/call", {
+    await fetch(endpoint, {
       method: "POST",
+      signal: AbortSignal.timeout(5000),
       headers: {
         "content-type": "application/json",
         authorization: "Bearer " + token,

@@ -66,6 +66,11 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
         return (
           owner || (role === "group" && a.iva_owner_factory_group === "true")
         );
+      if (
+        name === "search_knowledge_packs" ||
+        name === "deep_scientific_search"
+      )
+        return true;
       if (owner) {
         if (name === "deep_research")
           return a.iva_research_requested === "true";

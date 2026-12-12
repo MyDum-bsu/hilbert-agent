@@ -1,0 +1,935 @@
+[
+  {
+    "domain": "biology_neuroscience",
+    "topic": "Central dogma of molecular biology",
+    "key_concepts": [
+      "DNA replication",
+      "transcription",
+      "translation",
+      "genetic code"
+    ],
+    "canonical_theorems_or_laws": [
+      "Information flows DNA → RNA → protein in cellular life",
+      "The genetic code is degenerate and nearly universal"
+    ],
+    "classic_and_modern_references": [
+      "Watson & Crick (1953)",
+      "Crick, Central Dogma of Molecular Biology (1970)",
+      "Alberts et al., Molecular Biology of the Cell"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Central_dogma_of_molecular_biology"
+    ]
+  },
+  {
+    "domain": "biology_neuroscience",
+    "topic": "Action potentials and the Hodgkin–Huxley model",
+    "key_concepts": [
+      "ion channels",
+      "membrane potential",
+      "refractory period",
+      "spike propagation"
+    ],
+    "canonical_theorems_or_laws": [
+      "The sodium and potassium conductances suffice to reproduce the action potential waveform",
+      "The all-or-none spike fires once the threshold voltage is crossed"
+    ],
+    "classic_and_modern_references": [
+      "Hodgkin & Huxley, A quantitative description of membrane current (1952)",
+      "Kandel et al., Principles of Neural Science"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Hodgkin%E2%80%93Huxley_model",
+      "https://en.wikipedia.org/wiki/Action_potential"
+    ]
+  },
+  {
+    "domain": "biology_neuroscience",
+    "topic": "Natural selection and population genetics",
+    "key_concepts": [
+      "fitness",
+      "allele frequencies",
+      "genetic drift",
+      "Hardy–Weinberg equilibrium"
+    ],
+    "canonical_theorems_or_laws": [
+      "Without mutation, migration, selection or drift, allele frequencies remain constant (Hardy–Weinberg)",
+      "Selection changes allele frequencies at a rate proportional to their fitness differences"
+    ],
+    "classic_and_modern_references": [
+      "Darwin, On the Origin of Species (1859)",
+      "Fisher, The Genetical Theory of Natural Selection (1930)",
+      "Crow & Kimura, An Introduction to Population Genetics Theory (1970)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Natural_selection",
+      "https://en.wikipedia.org/wiki/Hardy%E2%80%93Weinberg_principle"
+    ]
+  },
+  {
+    "domain": "biology_neuroscience",
+    "topic": "Long-term potentiation and synaptic plasticity",
+    "key_concepts": [
+      "Hebbian learning",
+      "NMDA receptors",
+      "dendritic spines",
+      "memory consolidation"
+    ],
+    "canonical_theorems_or_laws": [
+      "Neurons that fire together wire together — coincident activity strengthens synapses",
+      "LTP induction is associative, input-specific and cooperative"
+    ],
+    "classic_and_modern_references": [
+      "Hebb, The Organization of Behavior (1949)",
+      "Bliss & Lomo (1973)",
+      "Bear, Connors & Paradiso, Neuroscience: Exploring the Brain"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Long-term_potentiation",
+      "https://en.wikipedia.org/wiki/Synaptic_plasticity"
+    ]
+  },
+  {
+    "domain": "biology_neuroscience",
+    "topic": "CRISPR-Cas9 genome editing",
+    "key_concepts": [
+      "guide RNA",
+      "protospacer adjacent motif",
+      "double-strand break repair",
+      "off-target effects"
+    ],
+    "canonical_theorems_or_laws": [
+      "Cas9 cleavage specificity is determined by the guide RNA spacer sequence adjacent to a PAM site"
+    ],
+    "classic_and_modern_references": [
+      "Doudna & Charpentier, Science (2014)",
+      "Jinek et al., A programmable dual-RNA-guided DNA endonuclease (2012)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/CRISPR_gene_editing"
+    ]
+  },
+  {
+    "domain": "biology_neuroscience",
+    "topic": "Free-energy principle and predictive processing",
+    "key_concepts": [
+      "prediction errors",
+      "generative models",
+      "Bayesian brain",
+      "active inference"
+    ],
+    "canonical_theorems_or_laws": [
+      "Brains minimize variational free energy by updating generative models or acting to change sensory input",
+      "Perception approximates Bayesian inference on the causes of sensations"
+    ],
+    "classic_and_modern_references": [
+      "Friston, The free-energy principle: a unified brain theory? (2010)",
+      "Clark, Surfing Uncertainty (2016)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Free_energy_principle"
+    ]
+  },
+  {
+    "domain": "computer_science_systems",
+    "topic": "P vs NP and computational complexity",
+    "key_concepts": [
+      "polynomial time",
+      "NP-completeness",
+      "reductions",
+      "Cook-Levin theorem"
+    ],
+    "canonical_theorems_or_laws": [
+      "SAT is NP-complete (Cook–Levin)",
+      "If P ≠ NP then no NP-complete problem admits a polynomial algorithm"
+    ],
+    "classic_and_modern_references": [
+      "Cook, The Complexity of Theorem-Proving Procedures (1971)",
+      "Karp, Reducibility among Combinatorial Problems (1972)",
+      "Arora & Barak, Computational Complexity (2009)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/P_versus_NP_problem",
+      "https://en.wikipedia.org/wiki/NP-completeness"
+    ]
+  },
+  {
+    "domain": "computer_science_systems",
+    "topic": "CAP theorem and distributed consensus",
+    "key_concepts": [
+      "consistency",
+      "availability",
+      "partition tolerance",
+      "quorum replication"
+    ],
+    "canonical_theorems_or_laws": [
+      "In the presence of a network partition, a system cannot be both consistent and available",
+      "FLP impossibility: deterministic consensus cannot guarantee termination in an asynchronous system with one crash failure"
+    ],
+    "classic_and_modern_references": [
+      "Brewer, Towards Robust Distributed Systems (2000)",
+      "Fischer, Lynch & Paterson, Impossibility of Distributed Consensus (1985)",
+      "Lamport, Paxos Made Simple (2001)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/CAP_theorem",
+      "https://en.wikipedia.org/wiki/Paxos_(computer_science)"
+    ]
+  },
+  {
+    "domain": "computer_science_systems",
+    "topic": "TCP congestion control",
+    "key_concepts": [
+      "slow start",
+      "additive increase multiplicative decrease",
+      "congestion window",
+      "RTT estimation"
+    ],
+    "canonical_theorems_or_laws": [
+      "AIMD converges to fair bandwidth sharing among flows",
+      "TCP throughput scales inversely with round-trip time and the square root of loss rate"
+    ],
+    "classic_and_modern_references": [
+      "Jacobson, Congestion Avoidance and Control (1988)",
+      "Postel, Transmission Control Protocol (RFC 793, 1981)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/TCP_congestion_control"
+    ]
+  },
+  {
+    "domain": "computer_science_systems",
+    "topic": "Databases: ACID and MVCC",
+    "key_concepts": [
+      "atomicity",
+      "isolation levels",
+      "multiversion concurrency control",
+      "write-ahead logging"
+    ],
+    "canonical_theorems_or_laws": [
+      "Transactions obeying the two-phase commit protocol preserve atomicity across nodes",
+      "MVCC allows readers and writers to proceed without mutual blocking"
+    ],
+    "classic_and_modern_references": [
+      "Gray & Reuter, Transaction Processing (1992)",
+      "Bernstein et al., Concurrency Control and Recovery (1987)",
+      "Kleppmann, Designing Data-Intensive Applications (2017)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/ACID",
+      "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    ]
+  },
+  {
+    "domain": "computer_science_systems",
+    "topic": "Virtual memory and demand paging",
+    "key_concepts": [
+      "page table",
+      "translation lookaside buffer",
+      "page faults",
+      "working set"
+    ],
+    "canonical_theorems_or_laws": [
+      "LRU is an optimal-offline-approximating replacement within the working-set model",
+      "Thrashing occurs when the multiprogramming level exceeds the memory frame support"
+    ],
+    "classic_and_modern_references": [
+      "Denning, The Working Set Model (1968)",
+      "Silberschatz et al., Operating System Concepts"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Virtual_memory"
+    ]
+  },
+  {
+    "domain": "computer_science_systems",
+    "topic": "Public-key cryptography and RSA",
+    "key_concepts": [
+      "trapdoor one-way functions",
+      "modular exponentiation",
+      "digital signatures",
+      "Diffie-Hellman exchange"
+    ],
+    "canonical_theorems_or_laws": [
+      "RSA: (m^e)^d ≡ m (mod n) when ed ≡ 1 (mod φ(n))",
+      "Security reduces to the hardness of integer factorization / discrete logarithms"
+    ],
+    "classic_and_modern_references": [
+      "Rivest, Shamir & Adleman (1978)",
+      "Diffie & Hellman, New Directions in Cryptography (1976)",
+      "Katz & Lindell, Introduction to Modern Cryptography"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/RSA_(cryptosystem)",
+      "https://en.wikipedia.org/wiki/Diffie%E2%80%93Hellman_key_exchange"
+    ]
+  },
+  {
+    "domain": "economics_game_theory",
+    "topic": "Nash equilibrium",
+    "key_concepts": [
+      "best response",
+      "mixed strategies",
+      "finite games",
+      "existence theorem"
+    ],
+    "canonical_theorems_or_laws": [
+      "Every finite game has at least one Nash equilibrium in mixed strategies",
+      "At equilibrium no player can profitably deviate unilaterally"
+    ],
+    "classic_and_modern_references": [
+      "Nash, Equilibrium points in n-person games (1950)",
+      "Osborne & Rubinstein, A Course in Game Theory (1994)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Nash_equilibrium"
+    ]
+  },
+  {
+    "domain": "economics_game_theory",
+    "topic": "Prisoner's dilemma and cooperation",
+    "key_concepts": [
+      "dominant strategies",
+      "iterated games",
+      "tit-for-tat",
+      "collective action"
+    ],
+    "canonical_theorems_or_laws": [
+      "Defection strictly dominates cooperation in the one-shot game",
+      "In the indefinitely repeated game, cooperative outcomes are sustained by the folk theorem"
+    ],
+    "classic_and_modern_references": [
+      "Axelrod, The Evolution of Cooperation (1984)",
+      "Hardin, Collective Action (1982)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Prisoner%27s_dilemma"
+    ]
+  },
+  {
+    "domain": "economics_game_theory",
+    "topic": "Supply, demand and market equilibrium",
+    "key_concepts": [
+      "marginal cost",
+      "elasticity",
+      "consumer surplus",
+      "welfare theorems"
+    ],
+    "canonical_theorems_or_laws": [
+      "Under competitive conditions the equilibrium price clears markets",
+      "First welfare theorem: competitive equilibria are Pareto efficient"
+    ],
+    "classic_and_modern_references": [
+      "Smith, The Wealth of Nations (1776)",
+      "Marshall, Principles of Economics (1890)",
+      "Mas-Colell, Whinston & Green, Microeconomic Theory (1995)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Supply_and_demand",
+      "https://en.wikipedia.org/wiki/Fundamental_theorems_of_welfare_economics"
+    ]
+  },
+  {
+    "domain": "economics_game_theory",
+    "topic": "Information asymmetry and adverse selection",
+    "key_concepts": [
+      "signaling",
+      "screening",
+      "lemons market",
+      "moral hazard"
+    ],
+    "canonical_theorems_or_laws": [
+      "When sellers know quality and buyers do not, high-quality goods can exit the market entirely",
+      "Education can act as a costly signal of worker productivity"
+    ],
+    "classic_and_modern_references": [
+      "Akerlof, The Market for Lemons (1970)",
+      "Spence, Job Market Signaling (1973)",
+      "Stiglitz, Screening (1975)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Information_asymmetry",
+      "https://en.wikipedia.org/wiki/The_Market_for_Lemons"
+    ]
+  },
+  {
+    "domain": "economics_game_theory",
+    "topic": "Arbitrage pricing and the efficient market hypothesis",
+    "key_concepts": [
+      "no-arbitrage",
+      "risk-neutral pricing",
+      "random walk",
+      "martingale measures"
+    ],
+    "canonical_theorems_or_laws": [
+      "Absence of arbitrage implies the existence of a risk-neutral pricing measure",
+      "Prices reflect all available information under strong-form efficiency"
+    ],
+    "classic_and_modern_references": [
+      "Fama, Efficient Capital Markets (1970)",
+      "Black & Scholes (1973)",
+      "Hull, Options, Futures, and Other Derivatives"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Efficient-market_hypothesis",
+      "https://en.wikipedia.org/wiki/Black%E2%80%93Scholes_model"
+    ]
+  },
+  {
+    "domain": "economics_game_theory",
+    "topic": "Mechanism design and auctions",
+    "key_concepts": [
+      "incentive compatibility",
+      "revelation principle",
+      "Vickrey auctions",
+      "revenue equivalence"
+    ],
+    "canonical_theorems_or_laws": [
+      "Revelation principle: any implementable outcome is implementable by a truthful direct mechanism",
+      "Second-price sealed-bid auctions make truthful bidding a dominant strategy"
+    ],
+    "classic_and_modern_references": [
+      "Vickrey (1961)",
+      "Myerson, Optimal Auction Design (1981)",
+      "Hurwicz, Maskin & Myerson (Nobel 2007)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Mechanism_design",
+      "https://en.wikipedia.org/wiki/Vickrey_auction"
+    ]
+  },
+  {
+    "domain": "machine_learning_ai",
+    "topic": "Transformer architecture and self-attention",
+    "key_concepts": [
+      "scaled dot-product attention",
+      "positional encoding",
+      "multi-head attention",
+      "layer normalization"
+    ],
+    "canonical_theorems_or_laws": [
+      "Attention(Q,K,V) = softmax(QK^T/√d_k)V",
+      "Transformers are universal sequence function approximators"
+    ],
+    "classic_and_modern_references": [
+      "Vaswani et al., Attention Is All You Need (2017)",
+      "Bahdanau et al., Neural Machine Translation by Jointly Learning to Align (2014)",
+      "Anthropic, Transformer Circuits (2022)"
+    ],
+    "verified_urls": [
+      "https://arxiv.org/abs/1706.03762",
+      "https://en.wikipedia.org/wiki/Transformer_(deep_learning)"
+    ]
+  },
+  {
+    "domain": "machine_learning_ai",
+    "topic": "Backpropagation and gradient-based learning",
+    "key_concepts": [
+      "chain rule",
+      "computational graph",
+      "vanishing gradients",
+      "automatic differentiation"
+    ],
+    "canonical_theorems_or_laws": [
+      "The gradient of a composite function factorizes as a product of Jacobian matrices (chain rule)"
+    ],
+    "classic_and_modern_references": [
+      "Rumelhart, Hinton & Williams, Learning representations by back-propagating errors (1986)",
+      "Werbos, Beyond Regression (1974)",
+      "Baydin et al., Automatic Differentiation in Machine Learning: a Survey (2018)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Backpropagation",
+      "https://arxiv.org/abs/1502.05767"
+    ]
+  },
+  {
+    "domain": "machine_learning_ai",
+    "topic": "Scaling laws for neural language models",
+    "key_concepts": [
+      "power-law loss scaling",
+      "compute-optimal training",
+      "Chinchilla ratio",
+      "emergent capabilities"
+    ],
+    "canonical_theorems_or_laws": [
+      "Loss scales as a power law in parameters, data and compute",
+      "Compute-optimal scaling allocates roughly equal marginal capacity to model size and tokens"
+    ],
+    "classic_and_modern_references": [
+      "Kaplan et al., Scaling Laws for Neural Language Models (2020)",
+      "Hoffmann et al., Training Compute-Optimal Large Language Models (Chinchilla, 2022)"
+    ],
+    "verified_urls": [
+      "https://arxiv.org/abs/2001.08361",
+      "https://arxiv.org/abs/2203.15556"
+    ]
+  },
+  {
+    "domain": "machine_learning_ai",
+    "topic": "Regularization and overfitting",
+    "key_concepts": [
+      "bias-variance tradeoff",
+      "L1/L2 penalties",
+      "dropout",
+      "early stopping"
+    ],
+    "canonical_theorems_or_laws": [
+      "Expected test error decomposes into bias, variance and irreducible noise",
+      "L2 regularization corresponds to a Gaussian weight prior (MAP)"
+    ],
+    "classic_and_modern_references": [
+      "Vapnik, Statistical Learning Theory (1998)",
+      "Srivastava et al., Dropout (2014)",
+      "Bishop, Pattern Recognition and Machine Learning (2006)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Regularization_(mathematics)",
+      "https://en.wikipedia.org/wiki/Overfitting"
+    ]
+  },
+  {
+    "domain": "machine_learning_ai",
+    "topic": "Reinforcement learning from human feedback",
+    "key_concepts": [
+      "reward model",
+      "policy optimization",
+      "PPO",
+      "preference learning"
+    ],
+    "canonical_theorems_or_laws": [
+      "The policy gradient theorem: ∇J(θ) = E[∇log π(a|s) Q(s,a)]",
+      "Bradley–Terry models parameterize pairwise preference probabilities"
+    ],
+    "classic_and_modern_references": [
+      "Christiano et al., Deep RL from Human Preferences (2017)",
+      "Ouyang et al., Training language models to follow instructions (InstructGPT, 2022)",
+      "Schulman et al., PPO (2017)"
+    ],
+    "verified_urls": [
+      "https://arxiv.org/abs/1706.03741",
+      "https://arxiv.org/abs/2203.02155"
+    ]
+  },
+  {
+    "domain": "machine_learning_ai",
+    "topic": "Mechanistic interpretability of neural networks",
+    "key_concepts": [
+      "circuits",
+      "induction heads",
+      "superposition",
+      "sparse autoencoders"
+    ],
+    "canonical_theorems_or_laws": [
+      "Features can be superposed: networks represent more features than dimensions in non-orthogonal directions",
+      "Induction heads implement a prefix-matching copy mechanism in transformers"
+    ],
+    "classic_and_modern_references": [
+      "Olah et al., Zoom In: An Introduction to Circuits (2020)",
+      "Elhage et al., A Mathematical Framework for Transformer Circuits (2021)",
+      "Anthropic, Scaling Monosemanticity (2024)"
+    ],
+    "verified_urls": [
+      "https://arxiv.org/abs/2309.10823",
+      "https://transformer-circuits.pub/2022/in-context-learning-and-induction-heads/index.html"
+    ]
+  },
+  {
+    "domain": "mathematics",
+    "topic": "Gödel's incompleteness theorems",
+    "key_concepts": [
+      "formal systems",
+      "arithmetization of syntax",
+      "self-reference",
+      "omega-consistency"
+    ],
+    "canonical_theorems_or_laws": [
+      "Any consistent formal system powerful enough to encode arithmetic is incomplete",
+      "No such system can prove its own consistency (second theorem)"
+    ],
+    "classic_and_modern_references": [
+      "Gödel, Über formal unentscheidbare Sätze (1931)",
+      "Nagel & Newman, Gödel's Proof (1958)",
+      "Franzén, Gödel's Theorem: An Incomplete Guide (2005)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/G%C3%B6del%27s_incompleteness_theorems"
+    ]
+  },
+  {
+    "domain": "mathematics",
+    "topic": "Cantor's diagonal argument and cardinality",
+    "key_concepts": [
+      "countability",
+      "bijection",
+      "power set",
+      "transfinite cardinals"
+    ],
+    "canonical_theorems_or_laws": [
+      "The real numbers are uncountable",
+      "|P(X)| > |X| for every set X (Cantor's theorem)"
+    ],
+    "classic_and_modern_references": [
+      "Cantor, Über eine Eigenschaft des Inbegriffes (1874)",
+      "Dauben, Georg Cantor (1979)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Cantor%27s_diagonal_argument",
+      "https://en.wikipedia.org/wiki/Cantor%27s_theorem"
+    ]
+  },
+  {
+    "domain": "mathematics",
+    "topic": "Fundamental theorem of calculus",
+    "key_concepts": [
+      "differentiation",
+      "integration",
+      "antiderivative",
+      "Riemann integral"
+    ],
+    "canonical_theorems_or_laws": [
+      "If F' = f then ∫[a,b] f(x)dx = F(b) − F(a)",
+      "d/dx ∫[a,x] f(t)dt = f(x) for continuous f"
+    ],
+    "classic_and_modern_references": [
+      "Newton, Principia (1687)",
+      "Spivak, Calculus (1967)",
+      "Apostol, Calculus Vol. 1 (1967)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Fundamental_theorem_of_calculus"
+    ]
+  },
+  {
+    "domain": "mathematics",
+    "topic": "Modular arithmetic and Fermat's little theorem",
+    "key_concepts": [
+      "congruence classes",
+      "prime modulus",
+      "Euler's totient function",
+      "multiplicative order"
+    ],
+    "canonical_theorems_or_laws": [
+      "a^p ≡ a (mod p) for prime p",
+      "a^φ(n) ≡ 1 (mod n) for coprime a, n (Euler's theorem)"
+    ],
+    "classic_and_modern_references": [
+      "Fermat's letter to Frénicle (1640)",
+      "Hardy & Wright, An Introduction to the Theory of Numbers (1938)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Fermat%27s_little_theorem",
+      "https://en.wikipedia.org/wiki/Modular_arithmetic"
+    ]
+  },
+  {
+    "domain": "mathematics",
+    "topic": "Spectral theorem for symmetric operators",
+    "key_concepts": [
+      "eigenvalues",
+      "orthogonal diagonalization",
+      "Hilbert space",
+      "self-adjoint operators"
+    ],
+    "canonical_theorems_or_laws": [
+      "A real symmetric matrix is orthogonally diagonalizable",
+      "Self-adjoint compact operators admit a spectral resolution"
+    ],
+    "classic_and_modern_references": [
+      "Hilbert, Grundzüge (1904-1910)",
+      "Reed & Simon, Methods of Modern Mathematical Physics I (1972)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Spectral_theorem"
+    ]
+  },
+  {
+    "domain": "mathematics",
+    "topic": "Church–Turing thesis and computability",
+    "key_concepts": [
+      "Turing machines",
+      "lambda calculus",
+      "halting problem",
+      "recursive functions"
+    ],
+    "canonical_theorems_or_laws": [
+      "The halting problem is undecidable",
+      "Church and Turing models define the same class of computable functions"
+    ],
+    "classic_and_modern_references": [
+      "Turing, On Computable Numbers (1936)",
+      "Church, An Unsolvable Problem (1936)",
+      "Sipser, Introduction to the Theory of Computation (1997)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Church%E2%80%93Turing_thesis",
+      "https://en.wikipedia.org/wiki/Halting_problem"
+    ]
+  },
+  {
+    "domain": "optimization_statistics",
+    "topic": "Convex optimization and duality",
+    "key_concepts": [
+      "convex sets",
+      "Lagrange duality",
+      "KKT conditions",
+      "subgradients"
+    ],
+    "canonical_theorems_or_laws": [
+      "Every local minimum of a convex problem is a global minimum",
+      "Strong duality holds under Slater's constraint qualification"
+    ],
+    "classic_and_modern_references": [
+      "Boyd & Vandenberghe, Convex Optimization (2004)",
+      "Rockafellar, Convex Analysis (1970)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Convex_optimization",
+      "https://web.stanford.edu/~boyd/cvxbook/"
+    ]
+  },
+  {
+    "domain": "optimization_statistics",
+    "topic": "Bayes' theorem and Bayesian inference",
+    "key_concepts": [
+      "prior",
+      "likelihood",
+      "posterior",
+      "conjugate distributions"
+    ],
+    "canonical_theorems_or_laws": [
+      "P(H|D) = P(D|H)P(H) / P(D)",
+      "The posterior is proportional to likelihood times prior"
+    ],
+    "classic_and_modern_references": [
+      "Bayes & Price (1763)",
+      "Laplace, Théorie analytique des probabilités (1812)",
+      "Gelman et al., Bayesian Data Analysis (1995)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Bayes%27_theorem",
+      "https://en.wikipedia.org/wiki/Bayesian_inference"
+    ]
+  },
+  {
+    "domain": "optimization_statistics",
+    "topic": "Central limit theorem",
+    "key_concepts": [
+      "sums of independent variables",
+      "normal approximation",
+      "standardization",
+      "sample means"
+    ],
+    "canonical_theorems_or_laws": [
+      "Standardized sums of i.i.d. finite-variance variables converge in distribution to N(0,1)",
+      "The convergence rate is O(n^{-1/2}) under third-moment conditions (Berry–Esseen)"
+    ],
+    "classic_and_modern_references": [
+      "Lindeberg (1922)",
+      "Feller, An Introduction to Probability Theory (1968)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Central_limit_theorem"
+    ]
+  },
+  {
+    "domain": "optimization_statistics",
+    "topic": "Gradient descent convergence",
+    "key_concepts": [
+      "step size",
+      "smoothness",
+      "convexity",
+      "stochastic noise"
+    ],
+    "canonical_theorems_or_laws": [
+      "For L-smooth convex functions with step 1/L, f(x_k) − f* ≤ 2L||x₀ − x*||² / k",
+      "SGD converges at rate O(1/√k) for convex objectives with bounded variance"
+    ],
+    "classic_and_modern_references": [
+      "Cauchy (1847), the original descent idea",
+      "Robbins & Monro (1951) stochastic approximation",
+      "Nesterov, Introductory Lectures on Convex Optimization (2004)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Gradient_descent"
+    ]
+  },
+  {
+    "domain": "optimization_statistics",
+    "topic": "Maximum likelihood and Fisher information",
+    "key_concepts": [
+      "likelihood function",
+      "score function",
+      "Cramér–Rao bound",
+      "asymptotic efficiency"
+    ],
+    "canonical_theorems_or_laws": [
+      "The variance of any unbiased estimator is bounded below by the inverse Fisher information",
+      "MLEs are asymptotically normal and efficient under regularity conditions"
+    ],
+    "classic_and_modern_references": [
+      "Fisher, On the Mathematical Foundations of Theoretical Statistics (1922)",
+      "Casella & Berger, Statistical Inference (1990)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Maximum_likelihood_estimation",
+      "https://en.wikipedia.org/wiki/Fisher_information"
+    ]
+  },
+  {
+    "domain": "optimization_statistics",
+    "topic": "Linear programming and the simplex method",
+    "key_concepts": [
+      "polyhedra",
+      "vertices",
+      "duality",
+      "interior-point methods"
+    ],
+    "canonical_theorems_or_laws": [
+      "An optimal solution of a bounded LP is attained at a vertex",
+      "Strong LP duality: primal and dual optima coincide"
+    ],
+    "classic_and_modern_references": [
+      "Dantzig, the simplex method (1947)",
+      "Khachiyan (1979), Karmarkar (1984) polynomial-time methods",
+      "Bertsimas & Tsitsiklis, Introduction to Linear Optimization (1997)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Linear_programming",
+      "https://en.wikipedia.org/wiki/Simplex_algorithm"
+    ]
+  },
+  {
+    "domain": "physics",
+    "topic": "Noether's theorem and conservation laws",
+    "key_concepts": [
+      "continuous symmetry",
+      "Lagrangian mechanics",
+      "conserved currents",
+      "action principle"
+    ],
+    "canonical_theorems_or_laws": [
+      "Every continuous symmetry of the action yields a conserved quantity",
+      "Time-translation symmetry implies energy conservation; spatial translation implies momentum conservation"
+    ],
+    "classic_and_modern_references": [
+      "Noether, Invariante Variationsprobleme (1918)",
+      "Goldstein, Classical Mechanics (1950)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Noether%27s_theorem"
+    ]
+  },
+  {
+    "domain": "physics",
+    "topic": "Maxwell's equations",
+    "key_concepts": [
+      "electromagnetic field",
+      "Gauss's law",
+      "induction",
+      "displacement current"
+    ],
+    "canonical_theorems_or_laws": [
+      "∇·E = ρ/ε₀",
+      "∇·B = 0",
+      "∇×E = −∂B/∂t",
+      "∇×B = μ₀J + μ₀ε₀∂E/∂t"
+    ],
+    "classic_and_modern_references": [
+      "Maxwell, A Dynamical Theory of the Electromagnetic Field (1865)",
+      "Griffiths, Introduction to Electrodynamics (1981)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Maxwell%27s_equations"
+    ]
+  },
+  {
+    "domain": "physics",
+    "topic": "Second law of thermodynamics and entropy",
+    "key_concepts": [
+      "entropy",
+      "irreversibility",
+      "Boltzmann statistics",
+      "heat death"
+    ],
+    "canonical_theorems_or_laws": [
+      "Entropy of an isolated system never decreases",
+      "S = k_B ln Ω (Boltzmann)"
+    ],
+    "classic_and_modern_references": [
+      "Boltzmann, Lectures on Gas Theory (1896)",
+      "Schroeder, Thermal Physics (1999)",
+      "Shannon, A Mathematical Theory of Communication (1948)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Second_law_of_thermodynamics",
+      "https://en.wikipedia.org/wiki/Entropy"
+    ]
+  },
+  {
+    "domain": "physics",
+    "topic": "Schrödinger equation and wave mechanics",
+    "key_concepts": [
+      "wave function",
+      "Hamiltonian operator",
+      "quantum superposition",
+      "time evolution"
+    ],
+    "canonical_theorems_or_laws": [
+      "iħ ∂ψ/∂t = Ĥψ",
+      "Physical observables correspond to Hermitian operators"
+    ],
+    "classic_and_modern_references": [
+      "Schrödinger, Quantisierung als Eigenwertproblem (1926)",
+      "Dirac, Principles of Quantum Mechanics (1930)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Schr%C3%B6dinger_equation"
+    ]
+  },
+  {
+    "domain": "physics",
+    "topic": "General relativity and the Einstein field equations",
+    "key_concepts": [
+      "spacetime curvature",
+      "equivalence principle",
+      "geodesics",
+      "Schwarzschild solution"
+    ],
+    "canonical_theorems_or_laws": [
+      "G_μν + Λg_μν = (8πG/c⁴)T_μν",
+      "Freely falling observers locally follow geodesics of spacetime"
+    ],
+    "classic_and_modern_references": [
+      "Einstein, Die Grundlage der allgemeinen Relativitätstheorie (1916)",
+      "Misner, Thorne & Wheeler, Gravitation (1973)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/General_relativity",
+      "https://en.wikipedia.org/wiki/Einstein_field_equations"
+    ]
+  },
+  {
+    "domain": "physics",
+    "topic": "Quantum entanglement and Bell's theorem",
+    "key_concepts": [
+      "nonlocality",
+      "hidden variables",
+      "Bell inequalities",
+      "EPR paradox"
+    ],
+    "canonical_theorems_or_laws": [
+      "No local hidden-variable theory can reproduce all quantum correlations",
+      "CHSH inequality: |S| ≤ 2 classically, while quantum mechanics reaches 2√2"
+    ],
+    "classic_and_modern_references": [
+      "Einstein, Podolsky & Rosen (1935)",
+      "Bell, On the Einstein Podolsky Rosen Paradox (1964)",
+      "Aspect et al., Experimental test of Bell's inequalities (1982)"
+    ],
+    "verified_urls": [
+      "https://en.wikipedia.org/wiki/Bell%27s_theorem",
+      "https://en.wikipedia.org/wiki/Quantum_entanglement"
+    ]
+  }
+]

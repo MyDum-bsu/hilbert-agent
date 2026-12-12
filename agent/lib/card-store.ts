@@ -1390,6 +1390,10 @@ function cardAction(
 
 const LOCK_STALE_MS = 15_000;
 
+// Queue local writers per vault so a burst cannot exhaust every caller's
+// file-lock deadline while earlier commits are still making progress.
+const cardWriters = new Map<string, Promise<void>>();
+
 /** Лок карточки — каталог `<карточка>.lock` рядом с ней. Занятая карточка это внятная
  * ошибка для модели, а не тихая перезапись чужой правки. Ждём, отпуская event loop: под
  * этим локом идёт ещё и коммит правки, а синхронное ожидание заморозило бы его. */
@@ -1400,11 +1404,27 @@ export async function withCardLock<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   mkdirSync(join(vault, "cards"), { recursive: true });
-  const release = await acquireLock(join(vault, "cards", ".write_card"));
+  const file = join(vault, "cards", ".write_card");
+  const previous = cardWriters.get(file) ?? Promise.resolve();
+  const result = previous.then(async () => {
+    // The on-disk lock, heartbeat and foreign-writer timeout still apply to
+    // every read, compare, write and commit transaction.
+    const release = await acquireLock(file);
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  });
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  cardWriters.set(file, tail);
   try {
-    return await work();
+    return await result;
   } finally {
-    release();
+    if (cardWriters.get(file) === tail) cardWriters.delete(file);
   }
 }
 

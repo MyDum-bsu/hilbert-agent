@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { asSchema } from "ai";
 import { toInputSchema } from "eve/tools";
+import { withCardLock } from "#lib/card-store.ts";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const SCHEMA = join(REPO, "vault-template", "schema.json");
@@ -261,6 +262,33 @@ test("чужая незакоммиченная правка переживае�
   assert.deepEqual(touched(vault), ["cards/notes/вторая.md"]);
   assert.match(porcelain(vault), /^\?\? cards\/notes\/чужая\.md$/mu);
   assert.deepEqual(subjects(vault), ["card вторая: fact", "card первая: fact"]);
+});
+
+test("a failed local writer releases its place and other vaults remain independent", async (t) => {
+  const a = makeVault(t);
+  const b = makeVault(t);
+  const order: number[] = [];
+  const first = withCardLock(a, async () => {
+    assert.ok(existsSync(join(a, "cards", ".write_card.lock")));
+    order.push(1);
+    await withCardLock(b, () => {
+      order.push(2);
+      return Promise.resolve();
+    });
+    throw new Error("first failed");
+  });
+  const next = [3, 4].map((n) =>
+    withCardLock(a, () => {
+      assert.ok(existsSync(join(a, "cards", ".write_card.lock")));
+      order.push(n);
+      return Promise.resolve();
+    }),
+  );
+  await assert.rejects(first, /first failed/u);
+  await Promise.all(next);
+  assert.deepEqual(order, [1, 2, 3, 4]);
+  for (const vault of [a, b])
+    assert.equal(existsSync(join(vault, "cards", ".write_card.lock")), false);
 });
 
 test("двадцать параллельных правок разных карточек дают двадцать коммитов", async (t) => {

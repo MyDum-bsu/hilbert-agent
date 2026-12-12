@@ -10,11 +10,8 @@ import { basename, join } from "node:path";
 
 // Shared with scoped instruction reads. O_NONBLOCK keeps a FIFO from hanging
 // the server before fstat; a multiply linked file can belong to another vault.
-export function withRegularFile<T>(
-  path: string,
-  flags: number,
-  use: (fd: number) => T,
-): T {
+// The caller takes ownership of the validated fd, including across awaits.
+export function openRegularFile(path: string, flags: number): number {
   const fd = openSync(
     path,
     flags | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -24,6 +21,20 @@ export function withRegularFile<T>(
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1)
       throw new Error("Not a plain vault file");
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+export function withRegularFile<T>(
+  path: string,
+  flags: number,
+  use: (fd: number) => T,
+): T {
+  const fd = openRegularFile(path, flags);
+  try {
     return use(fd);
   } finally {
     closeSync(fd);

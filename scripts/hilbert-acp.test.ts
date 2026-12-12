@@ -246,9 +246,24 @@ void test("file delivery cannot leave a private vault via a link or an absolute 
     "alias",
     ".env",
   ]) {
-    const out = readScopeDeliveryFile(path, vault, 100);
+    const out = await readScopeDeliveryFile(path, vault, 100);
     assert.ok("ok" in out && !out.ok);
   }
-  const result = readScopeDeliveryFile("report.txt", vault, 100);
+  const result = await readScopeDeliveryFile("report.txt", vault, 100);
   assert.ok("data" in result && result.data.toString() === "public");
+  const file = join(vault, "changing.bin");
+  const size = 1024 * 1024;
+  writeFileSync(file, Buffer.alloc(size, 42));
+  const inFlight = readScopeDeliveryFile("changing.bin", vault, size);
+  // The descriptor was pinned before the first asynchronous read.
+  writeFileSync(file, "different");
+  const changed = await inFlight;
+  assert.ok("ok" in changed && !changed.ok);
+  const abort = await readScopeDeliveryFile(
+    "changing.bin",
+    vault,
+    size,
+    AbortSignal.abort(),
+  );
+  assert.ok("ok" in abort && !abort.ok);
 });

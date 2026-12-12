@@ -1,9 +1,10 @@
-import { constants, fstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, read } from "node:fs";
+import { promisify } from "node:util";
 import { hilbertEnabled } from "../lib/telegram-allowlist.ts";
 import { currentTelegramScope } from "../lib/telegram-scope.ts";
 import {
   childPath,
-  withRegularFile,
+  openRegularFile,
   withVaultDirectory,
 } from "../lib/scoped-vault-files.ts";
 import type { Stats } from "node:fs";
@@ -78,10 +79,10 @@ function carriesSecret(file: string): boolean {
 
 // Exact installation values in either byte encoding, regardless of the file's encoding or suffix.
 // Overlap retains a value crossing a chunk boundary; each chunk yields to cancellation and the loop.
-async function secretInFile(
-  data: Buffer,
+async function checkedFile(
+  { name: filename, data }: Readable,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<string | File> {
   const liveEnv = liveTelegramEnv(process.env);
   const entries = [
     ...secretEntriesFromEnv(liveEnv, secretKeyInventory),
@@ -96,6 +97,9 @@ async function secretInFile(
     })),
   );
   const overlap = Math.max(0, ...needles.map(({ bytes }) => bytes.length - 1));
+  // Snapshot each scanned range into an immutable Blob. Constructing one
+  // File directly from a 50 MiB Buffer synchronously copies it on the chat loop.
+  const parts: Blob[] = [];
   const chunkBytes = 64 * 1024;
   for (let start = 0; start < data.length; start += chunkBytes) {
     if (signal?.aborted) throw new Error("отправка отменена");
@@ -105,9 +109,11 @@ async function secretInFile(
     );
     for (const { name, bytes } of needles)
       if (chunk.includes(bytes)) return name;
+    parts.push(new Blob([data.subarray(start, start + chunkBytes)]));
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  return null;
+  if (signal?.aborted) throw new Error("отправка отменена");
+  return new File(parts, filename);
 }
 
 function inside(root: string, file: string): boolean {
@@ -206,7 +212,7 @@ type Delivery = {
   readonly token: string;
   readonly chat: ReminderChat;
   readonly caption: string | undefined;
-  readonly file: Readable;
+  readonly file: File;
   readonly signal: AbortSignal | undefined;
   readonly asDocument: boolean;
 };
@@ -237,8 +243,8 @@ async function deliver(delivery: Delivery): Promise<SendFileAnswer> {
   }
 }
 
-function fitsSendPhoto(file: Readable): boolean {
-  return PHOTO_EXT.test(file.name) && file.data.byteLength <= PHOTO_MAX_BYTES;
+function fitsSendPhoto(file: File): boolean {
+  return PHOTO_EXT.test(file.name) && file.size <= PHOTO_MAX_BYTES;
 }
 
 async function postToTelegram(
@@ -254,7 +260,7 @@ async function postToTelegram(
   // Подпись - текст модели наружу: тот же гейт, что у Outbox.
   if (caption) form.append("caption", redactNotice(caption));
 
-  form.append(field, new File([file.data], file.name));
+  form.append(field, file);
 
   const apiMethod = field === "photo" ? "sendPhoto" : "sendDocument";
   const url = `https://api.telegram.org/bot${token}/${apiMethod}`;
@@ -276,11 +282,11 @@ async function postToTelegram(
   };
 }
 
-function sent(file: Readable, body: unknown): SendFileSent {
+function sent(file: File, body: unknown): SendFileSent {
   return {
     ok: true,
     name: file.name,
-    bytes: file.data.byteLength,
+    bytes: file.size,
     message_id: messageId(body),
   };
 }
@@ -336,39 +342,70 @@ export async function sendFile(
     return fail(
       botId ? `не найден токен бота ${botId}` : "не задан TELEGRAM_BOT_TOKEN",
     );
-  const file = hilbertEnabled()
-    ? readScopeDeliveryFile(path, resolveVaultToolRoot(), maxBytes)
+  const source = hilbertEnabled()
+    ? await readScopeDeliveryFile(
+        path,
+        resolveVaultToolRoot(),
+        maxBytes,
+        signal,
+      )
     : await readAllowed(path, maxBytes);
-  if ("ok" in file) return file;
-  const name = await secretInFile(file.data, signal);
-  if (name !== null)
+  if ("ok" in source) return source;
+  const file = await checkedFile(source, signal);
+  if (typeof file === "string")
     return fail(
-      `файл содержит секрет ${name}: удали значение из копии и вызови send_file ещё раз`,
+      `файл содержит секрет ${file}: удали значение из копии и вызови send_file ещё раз`,
     );
 
   const asDocument = as === "document";
   return deliver({ token, chat: target, caption, file, signal, asDocument });
 }
 
-export function readScopeDeliveryFile(
+const readAt = promisify(read);
+
+export async function readScopeDeliveryFile(
   path: string,
   vault: string,
   maxBytes: number,
-) {
+  signal?: AbortSignal,
+): Promise<Readable | SendFileFailure> {
   try {
     const full = resolve(vault, path);
     const parts = relative(vault, full).split(sep);
     const leaf = parts.pop()!;
     if (!leaf || [...parts, leaf].some((p) => p.startsWith(".") || !p))
       throw new Error("Invalid delivery path");
-    return withVaultDirectory(vault, parts, false, (dir) =>
-      withRegularFile(childPath(dir, leaf), constants.O_RDONLY, (fd) => {
-        if (fstatSync(fd).size > maxBytes) throw new Error("Oversize file");
-        const data = readFileSync(fd);
-        if (data.byteLength > maxBytes) throw new Error("Oversize file");
-        return { name: leaf, data };
-      }),
+    const fd = withVaultDirectory(vault, parts, false, (dir) =>
+      openRegularFile(childPath(dir, leaf), constants.O_RDONLY),
     );
+    try {
+      const before = fstatSync(fd, { bigint: true });
+      if (before.size > Math.min(MAX_BYTES, maxBytes))
+        throw new Error("Oversize file");
+      const data = Buffer.allocUnsafeSlow(Number(before.size));
+      for (let offset = 0; offset < data.length;) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await readAt(
+          fd,
+          data,
+          offset,
+          Math.min(256 * 1024, data.length - offset),
+          offset,
+        );
+        if (!bytesRead) throw new Error("Short read");
+        offset += bytesRead;
+      }
+      const after = fstatSync(fd, { bigint: true });
+      if (
+        before.ctimeNs !== after.ctimeNs ||
+        before.size !== after.size ||
+        after.nlink !== 1n
+      )
+        throw new Error("File changed during delivery");
+      return { name: leaf, data };
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return fail("Файл недоступен в этом чате или превышает лимит.");
   }

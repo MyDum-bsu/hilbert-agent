@@ -122,6 +122,50 @@ void test("fast fan-out keeps exact URLs, provider attribution and only the cite
   );
 });
 
+void test("Gemini grounding uses complete UTF-8 byte ranges and never spills an uncited Russian sentence", async () => {
+  const prefix = "☕ Уточнение. ";
+  const quote = "Задержка упала на 15% 🚀";
+  const text = prefix + quote + " Лишняя фраза.";
+  const start_index = Buffer.byteLength(prefix);
+  const end_index = start_index + Buffer.byteLength(quote);
+  const note = { type: "url_citation", url: link, start_index, end_index };
+  const result = {
+    status: "completed",
+    steps: [
+      {
+        type: "model_output",
+        content: [
+          {
+            type: "text",
+            text,
+            annotations: [
+              { ...note, start_index: start_index + 1 },
+              { ...note, end_index: end_index - 1 },
+              { ...note, end_index: Buffer.byteLength(text) + 1 },
+              note,
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(groundedPassages(result), [
+    { title: "example.org", url: link, excerpt: quote },
+  ]);
+  assert.deepEqual(groundedPassages({ ...result, status: "failed" }), []);
+  const response = await unifiedSearch(
+    { query: "задержка", sources: ["web"] },
+    {
+      role,
+      env: { GEMINI_API_KEY: key },
+      fetchImpl: offline(() => Response.json(result)),
+    },
+  );
+  assert.equal(response.hits.length, 1);
+  assert.equal(response.hits[0].excerpt, quote);
+  assert.equal(response.hits[0].url, link);
+});
+
 void test("a direct arXiv link selects the requested version without searching other providers", async () => {
   const result = await unifiedSearch(
     { query: "https://arxiv.org/pdf/2501.12345v3.pdf" },

@@ -225,34 +225,53 @@ export function webProvider(env: Env): Provider | undefined {
 
 // Only take annotated passages. Never emit model-supplied URLs from the prose.
 export function groundedPassages(response: unknown) {
-  if (!isRecord(response)) return [];
+  if (
+    !isRecord(response) ||
+    (response.status !== undefined && response.status !== "completed")
+  )
+    return [];
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return records(response.steps)
     .filter((step) => step.type === "model_output")
     .flatMap((step) =>
       records(step.content).flatMap((part) => {
         const text = part.text;
-        if (part.type !== "text" || typeof text !== "string") return [];
-        return records(part.annotations).flatMap((note) => {
-          const { start_index: start, end_index: end } = note;
-          if (
-            note.type !== "url_citation" ||
-            typeof start !== "number" ||
-            typeof end !== "number" ||
-            !Number.isInteger(start) ||
-            !Number.isInteger(end) ||
-            start < 0 ||
-            end <= start ||
-            end > text.length
-          )
-            return [];
-          return [
-            {
-              title: note.title,
-              url: note.url,
-              excerpt: text.slice(start, end),
-            },
-          ];
-        });
+        if (
+          part.type !== "text" ||
+          typeof text !== "string" ||
+          /\p{Cs}/u.test(text)
+        )
+          return [];
+        // Interactions returns UTF-8 byte ranges, including for Cyrillic and
+        // emoji. Discard annotations cutting through a code point.
+        const bytes = Buffer.from(text, "utf8");
+        return records(part.annotations)
+          .slice(0, 48)
+          .flatMap((note) => {
+            const { start_index: start, end_index: end } = note;
+            if (
+              note.type !== "url_citation" ||
+              typeof start !== "number" ||
+              typeof end !== "number" ||
+              !Number.isInteger(start) ||
+              !Number.isInteger(end) ||
+              start < 0 ||
+              end <= start ||
+              end > bytes.length ||
+              end - start > 8192
+            )
+              return [];
+            const url = citationUrl(note.url);
+            if (!url) return [];
+            try {
+              const excerpt = decoder.decode(bytes.subarray(start, end));
+              return [
+                { title: note.title ?? new URL(url).hostname, url, excerpt },
+              ];
+            } catch {
+              return [];
+            }
+          });
       }),
     );
 }

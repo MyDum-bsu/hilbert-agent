@@ -49,7 +49,8 @@ class ReleaseTests(unittest.TestCase):
             fixture(self.stage / "scripts/deploy" / unit, "new")
         for name in ("scripts/deploy/preflight.py", "scripts/iva-broker-stdio.ts",
                      "agent/lib/schedule-landlock.py", ".output/server/index.mjs",
-                     "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts"):
+                     "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts",
+                     "prompts/hilbert-soul.md", "src/hilbert/knowledge-packs.json"):
             fixture(self.stage / name, "sample")
         fixture(self.stage / "scripts/deploy/poll-bin/agy", "sample", 0o755)
         self.offset = directory(self.root / "var/lib/hilbert/data", 0o700) / "telegram-offset.json"
@@ -104,6 +105,52 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.events.count(("start", POLL)), 1)
         self.assertLess(self.events.index((False,)), self.events.index(("start", POLL)))
 
+    def test_interrupted_stop_restores_the_previous_stack(self):
+        prepare(self.root)
+
+        def partial(*args):
+            self.fake(*args)
+            if len(self.events) == 1:
+                raise TimeoutError("poller stopped before the other units")
+
+        with self.assertRaises(TimeoutError):
+            switch(self.root, True, partial, self.fake)
+        self.assert_side("old")
+        self.assertNotIn((True,), self.events)
+        self.assertIn((False,), self.events)
+        self.assertIn(("start", POLL), self.events)
+        self.assertLess(self.events.index((False,)), self.events.index(("start", POLL)))
+
+    def test_missing_persona_cannot_be_prepared(self):
+        (self.stage / "prompts/hilbert-soul.md").unlink()
+        with self.assertRaises((OSError, ValueError)):
+            prepare(self.root)
+        self.assertFalse((self.slot / "switch.json").exists())
+
+    def test_nested_change_after_prepare_prevents_stop_but_never_prevents_rollback(self):
+        prepare(self.root)
+        name = "prompts/hilbert-soul.md"
+        file = self.stage / name
+        original = file.stat()
+        file.write_text("edited")
+        os.utime(file, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with self.assertRaises(ValueError):
+            switch(self.root, True, self.fake, self.fake)
+        self.assertFalse(self.events)
+        file.write_text("sample")
+        switch(self.root, True, self.fake, self.fake)
+        (self.live / name).write_text("edited")
+        switch(self.root, False, self.fake, self.fake)
+        self.assert_side("old")
+
+    def test_candidate_clients_must_agree_on_private_memory_scope(self):
+        for left, right in (("", "foreign"), ("all", "all"), ("A", "A")):
+            for name, value in (("bot.env", left), ("poll.env", right)):
+                fixture(self.slot / name, self.config + f"SECOND_BRAIN_MCP_PROJECT={value}\n", 0o600)
+            with self.assertRaises(ValueError):
+                prepare(self.root)
+            self.assertFalse((self.slot / "switch.json").exists())
+
     def test_undo_interruption_and_detect_drift(self):
         prepare(self.root)
         for pair in self.pairs[:4]:
@@ -136,6 +183,14 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(OSError):
             switch(self.root, True, self.fake, self.fake)
         self.assertFalse(self.events)
+
+    def test_ambiguous_mcp_transport_is_rejected_on_both_clients(self):
+        for name in ("bot.env", "poll.env"):
+            fixture(self.slot / name, self.config + "SECOND_BRAIN_MCP_URL=https://example.org/mcp\n"
+                    "SECOND_BRAIN_MCP_COMMAND=/usr/local/bin/sb-mcp\n", 0o600)
+        with self.assertRaises(ValueError):
+            prepare(self.root)
+        self.assertFalse((self.slot / "switch.json").exists())
 
     def test_client_mismatch_fails_before_receipt(self):
         for bad in ("", self.config.replace("11", "12"), self.config +

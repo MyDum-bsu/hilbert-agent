@@ -1,6 +1,7 @@
 """D-109, run manually from an audited root-owned copy outside both releases."""
 import ctypes
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -70,21 +71,33 @@ def identity(pair):
 def check_stage(stage):
     for name in (".env", "data", "vault", "scopes", ".eve/.workflow-data"):
         require(not os.path.lexists(stage / name), "Private state in release")
-    for p in stage.rglob("*"):
+    # Bind the receipt to the complete candidate, including nested code,
+    # launch modes and relative link targets. Run this before stopping units.
+    digest = hashlib.sha256()
+    for p in sorted(stage.rglob("*")):
         require(p.name not in (".git", ".ssh", ".env") and
                 (not p.name.startswith(".env.") or p.name == ".env.example"),
                 "Private input in release")
-        if p.is_symlink():
+        meta = p.lstat()
+        digest.update(json.dumps([str(p.relative_to(stage)), meta.st_mode]).encode("ascii"))
+        if stat.S_ISLNK(meta.st_mode):
             target = os.readlink(p)
+            digest.update(json.dumps(target).encode("ascii"))
             require(p.lstat().st_uid == os.geteuid() and not os.path.isabs(target) and
                     os.path.normpath(target) == target and
                     Path(os.path.normpath(p.parent / target)).is_relative_to(stage) and
                     p.resolve(strict=True).is_relative_to(stage), "Unsafe release link")
         else:
-            inspect(p, p.is_dir())
+            inspect(p, stat.S_ISDIR(meta.st_mode))
+            if stat.S_ISREG(meta.st_mode):
+                digest.update(meta.st_size.to_bytes(8, "big"))
+                with p.open("rb") as handle:
+                    for block in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(block)
     wrapper = stage / "scripts/deploy/poll-bin/agy"
     require(not wrapper.is_symlink() and wrapper.stat().st_mode & 0o001,
             "Missing executable ACP wrapper")
+    return digest.hexdigest()
 
 
 def check_clients(slot):
@@ -117,7 +130,13 @@ def check_clients(slot):
         require(re.fullmatch(r"[1-9][0-9]{0,18}", result["OWNER_USER_ID"]) and
                 result["TELEGRAM_ALLOWED_USER_IDS"] == result["OWNER_USER_ID"],
                 "Invalid owner pin")
-        return {k: result.get(k) for k in (*required, "HILBERT_PRIVATE_TERMS")}
+        project = result.get("SECOND_BRAIN_MCP_PROJECT") or "hilbert"
+        require(project != "all" and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", project),
+                "Invalid Second Brain project")
+        require(not (result.get("SECOND_BRAIN_MCP_URL") and result.get("SECOND_BRAIN_MCP_COMMAND")),
+                "Choose one Second Brain transport")
+        result["SECOND_BRAIN_MCP_PROJECT"] = project
+        return {k: result.get(k) for k in (*required, "HILBERT_PRIVATE_TERMS", "SECOND_BRAIN_MCP_PROJECT")}
 
     current = candidate(slot / "bot.env")
     require(current == candidate(slot / "poll.env"),
@@ -167,18 +186,20 @@ def prepare(root):
     stage = pairs[0][1]
     check_clients(receipt.parent)
     cursor(root)
-    check_stage(stage)
+    digest = check_stage(stage)
     for entry in ("scripts/deploy/preflight.py", "scripts/iva-broker-stdio.ts",
                   "agent/lib/schedule-landlock.py", ".output/server/index.mjs",
-                  "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts"):
+                  "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts",
+                  "prompts/hilbert-soul.md", "src/hilbert/knowledge-packs.json"):
         inspect(stage / entry, False)
+        require((stage / entry).stat().st_size > 0, "Empty runtime input")
     for name in UNITS:
         require((stage / "scripts/deploy" / name).read_bytes() ==
                 (receipt.parent / name).read_bytes(), "Staged unit mismatch")
     # Open exclusively. Re-running prepare must never redefine the old slot.
     with receipt.open("x", encoding="ascii") as out:
         os.fchmod(out.fileno(), 0o600)
-        json.dump(proposed, out)
+        json.dump({"pairs": proposed, "candidate": digest}, out)
         out.flush()
         os.fsync(out.fileno())
     sync_dir(receipt.parent)
@@ -202,15 +223,19 @@ def exchange(a, b):
         sync_dir(directory)
 
 
-def plan(root, forward):
+def plan(root, forward, *, preflight=False):
     pairs, receipt = layout(root)
     inspect(receipt, False, 0o600)
-    old = json.loads(receipt.read_text(encoding="ascii"))
+    saved = json.loads(receipt.read_text(encoding="ascii"))
+    old = saved["pairs"]
     require(len(old) == len(pairs), "Invalid switch receipt")
     changes = []
-    for pair, original in zip(pairs, old):
+    for index, (pair, original) in enumerate(zip(pairs, old)):
         live = identity(pair)
         require(live in (original, original[::-1]), "Unexpected release drift")
+        if preflight and forward and index == 0:
+            stage = pair[1] if live == original else pair[0]
+            require(check_stage(stage) == saved["candidate"], "Candidate changed after preparation")
         if (live == original) == forward:
             changes.append(pair[:2])
     return changes
@@ -249,10 +274,10 @@ def ready(forward):
 
 
 def switch(root, forward, run, check):
-    plan(root, forward)  # detect drift before stopping anything
+    plan(root, forward, preflight=True)
     cursor(root)
-    run("stop", POLL, SERVER, PROXY)
     try:
+        run("stop", POLL, SERVER, PROXY)
         offset = cursor(root)
         for a, b in plan(root, forward):
             exchange(a, b)

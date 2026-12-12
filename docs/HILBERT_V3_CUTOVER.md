@@ -120,12 +120,28 @@ rev=$(git rev-parse HEAD)
 npm ci --legacy-peer-deps
 npm run typecheck
 node_modules/.bin/tsc --noEmit
+node_modules/.bin/tsc --noEmit -p docs/state-machines
 npm run lint
 npm test
+node --test docs/state-machines/findings/session-turn.repro.test.ts
 python3 -ISB scripts/deploy/release-switch.test.py
 systemd-analyze verify scripts/deploy/*.service
 bash -n scripts/deploy/provision-nonroot-hilbert.sh
 sh -n scripts/deploy/poll-bin/agy
+```
+
+On a busy builder, the equivalent serial suite is `node --test --test-concurrency=1 "agent/**/*.test.ts" "scripts/**/*.test.ts" "services/**/*.test.ts"`. Keep the deadline assertions enabled. With a local TLC executable, run `WORKERS=1 sh specs/session-turn-check.sh`. The session model must satisfy its invariants, and each negative control must give its named counterexample. The extra session replays exercise setup failure, stream closure and reset against the real listener.
+
+Reproduce the size comparison from Git objects. The file count includes every tracked blob. The line count includes comments, tests, documentation, generated text and any unterminated final line. Binary data contributes to the file count only.
+
+```bash
+for ref in 94fcb5e2 84e3dd3e "$rev"
+do
+  printf '%s ' "$ref"
+  git ls-tree -r "$ref" | awk '$2=="blob" {n++} END {printf "%d files ", n}'
+  git grep --threads 1 -I -c -e '^' "$ref" -- | awk -F: '{n+=$NF} END {print n,"lines"}'
+done
+git diff --shortstat 94fcb5e2 "$rev"
 ```
 
 Repeat the proxy tests with a writable noexec scratch directory. Confirm `noexec` with `findmnt -no OPTIONS -T "$TMPDIR"` and run `IVA_TEST_NOEXEC_TMP=1 node --test scripts/second-brain-proxy.test.ts`. Use synthetic records and a dummy bot throughout rehearsal. Avoid all live Telegram, model, factory, schedule and subscription traffic.
@@ -168,8 +184,8 @@ The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener 
 1. Record the approved SHA, trusted artifact digest, active release, identities, service paths, enabled state, credential sources, ACLs, owner pin, language, provider and timezone. Check the active service names and ports against the table. Verify the old server answers on port 8723 and the old proxy rejects unauthenticated `/health` on 8739 with 401. Take a private, restorable snapshot of settings, units, drop-ins, cursor, queues, state and vaults. Do not print credential contents or user records.
 2. Audit the candidate archive and verify its digest against a trusted copy. Extract into an empty root-owned `/opt/hilbert-standby`. Ensure the directory and its parents are traversable by the service accounts. Check real paths and native libraries under the destination kernel. Test scoped ACP, file permissions, no cross-scope reads or writes, wake confinement and proxy denials with throwaway users on an equivalent isolated host. Verify private networking and Landlock ABI before the switch.
 3. Create `/etc/hilbert-standby` root:root 0700. Put the three candidate environment files there as `bot.env`, `poll.env` and `proxy.env` (0600). Copy the three exact units from the staged `scripts/deploy` as `hilbert.service`, `hilbert-poll.service` and `hilbert-second-brain-proxy.service` (0644). For **every** unit, create a directory named after the full unit plus `.d` (0755), empty unless it holds reviewed 0644 drop-ins. Include the two owner credential mounts when applicable. Check for inherited systemd drop-ins in other locations.
-4. The active units and corresponding drop-in directories must exist under `/etc/systemd/system` with the same modes. Prepare any missing empty directories separately. The three active env files must exist at the paths above. All release and config inputs must be root-owned. Each active/standby pair must share a filesystem supporting `renameat2(RENAME_EXCHANGE)`. Tokens and runtime state stay in place. Ensure the cursor is a single 0600 file owned by the bot containing a nonnegative safe integer `offset`. Preparation compares the active and staged bot token and owner across both clients. A legacy single-ID allowlist can supply the missing pin. Rotate credentials outside the switch window. Confirm both clients refer to the trusted mirror.
-5. Install the reviewed [switch](../scripts/deploy/release-switch.py) outside both release slots. Prepare once, storing a private identity receipt at `/etc/hilbert-standby/switch.json`. The receipt detects slot changes. Freeze release contents, units and configuration until acceptance. Do not re-prepare or overwrite the receipt during recovery.
+4. The active units and corresponding drop-in directories must exist under `/etc/systemd/system` with the same modes. Prepare any missing empty directories separately. The three active env files must exist at the paths above. All release and config inputs must be root-owned. Each active/standby pair must share a filesystem supporting `renameat2(RENAME_EXCHANGE)`. Tokens and runtime state stay in place. Ensure the cursor is a single 0600 file owned by the bot containing a nonnegative safe integer `offset`. Preparation compares the active and staged bot token and owner across both clients. The two staged clients must agree on private terms and the Second Brain project. Each may select at most one MCP transport. A legacy single-ID allowlist can supply the missing pin. Rotate credentials outside the switch window. Confirm both clients refer to the trusted mirror.
+5. Install the reviewed [switch](../scripts/deploy/release-switch.py) outside both release slots. Prepare once, storing a private identity receipt at `/etc/hilbert-standby/switch.json`. The receipt binds slot identities and a SHA-256 digest of the staged files, modes and link targets. Activation verifies the candidate again before stopping any unit. Freeze release contents, units and configuration until acceptance. Do not re-prepare or overwrite the receipt during recovery.
 
 ```bash
 sudo install -o root -g root -m 0755 /opt/hilbert-standby/scripts/deploy/release-switch.py /usr/local/sbin/hilbert-switch.py
@@ -187,7 +203,7 @@ sudo /usr/bin/python3 -ISB /usr/local/sbin/hilbert-switch.py activate
 
 ## One-command rollback
 
-On failed readiness the helper attempts to restore the previous release before allowing candidate polling. For a manual rollback, including recovery from a partially completed exchange, use the external copy from a trusted operator session.
+On failed readiness or an interrupted stop the helper attempts to restore the previous release before allowing candidate polling. Rollback checks slot identities and the current cursor. It does not depend on the candidate passing its content check. For a manual rollback, including recovery from a partially completed exchange, use the external copy from a trusted operator session.
 
 ```bash
 sudo /usr/bin/python3 -ISB /usr/local/sbin/hilbert-switch.py rollback

@@ -175,7 +175,7 @@ tar --hard-dereference --mode='go-w,a+rX' --owner=0 --group=0 -C "$release" -cf 
 sha256sum "hilbert-$rev.tar"
 ```
 
-The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. It checks health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/release-switch.test.py) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing.
+The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. Its [offline preload](../scripts/deploy/shadow-runtime.mjs) checks the reviewed persona, Hilbert tools, a missing Telegram identity and the local reference index. The HTTP checks cover health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/release-switch.test.py) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing.
 
 ## Operator-only activation
 

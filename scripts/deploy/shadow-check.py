@@ -66,8 +66,8 @@ def probe(temp):
                ASSISTANT_BEARER=bearer)
     node = shutil.which("node")
     require(node and (ROOT / ENTRY).is_file(), "Build with Node 24 before probing")
-    deny = "data:text/javascript,globalThis.fetch=async()=>{throw Error('offline')}"
-    with subprocess.Popen([node, "--import", deny, ENTRY], cwd=ROOT, env=env,
+    preload = "./scripts/deploy/shadow-runtime.mjs"
+    with subprocess.Popen([node, "--import", preload, ENTRY], cwd=ROOT, env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           bufsize=0, stderr=subprocess.DEVNULL) as child:
         try:
@@ -96,4 +96,4 @@ if __name__ == "__main__":
             "Use an unprivileged account and a clean release without .env")
     with tempfile.TemporaryDirectory(prefix="hilbert-shadow-") as directory:
         probe(Path(directory))
-    print("Shadow passed. Health, session, broker, webhook and shutdown verified.")
+    print("Shadow passed. Persona, tools, index, health, session, broker, webhook and shutdown verified.")

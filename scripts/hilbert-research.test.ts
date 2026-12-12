@@ -435,3 +435,112 @@ void test("private index entries suppress probes even if a parallel source retur
   assert.equal(sources.length, 1);
   assert.equal(sources[0].verifiedBy, "index");
 });
+
+void test("a pending remote interaction reserves a bounded cancellation on exhaustion and abort", async () => {
+  for (const exit of ["budget", "abort", "no-reserve", "disabled"]) {
+    const controller = new AbortController();
+    const requests: { url: string; init: RequestInit }[] = [];
+    const result = research(topic, {
+      env: {
+        ...limits,
+        HILBERT_RESEARCH_API_KEY: "synthetic-backend",
+        HILBERT_RESEARCH_BACKEND: "gemini",
+        HILBERT_RESEARCH_MAX_CALLS: exit === "no-reserve" ? "5" : "6",
+        HILBERT_RESEARCH_MAX_SECONDS: exit === "disabled" ? "0" : "60",
+      },
+      probe,
+      signal: controller.signal,
+      wait: () => {
+        if (exit === "abort") controller.abort();
+        return Promise.resolve();
+      },
+      fetchImpl: offline((url, init) => {
+        requests.push({ url, init });
+        if (url.includes("api.github.com") || url.includes("arxiv.org"))
+          return search(url, init);
+        return Response.json({ id: "interaction_a", status: "in_progress" });
+      }),
+    });
+    if (exit === "disabled" || exit === "abort") await assert.rejects(result);
+    else {
+      const response = await result;
+      assert.equal(response.used.calls, exit === "budget" ? 6 : 3);
+      assert.equal(response.used.cents, exit === "budget" ? 60 : 0);
+      assert.deepEqual(response.findings, []);
+      assert.ok(response.lines.some((line) => line.url === link));
+    }
+    if (exit === "disabled" || exit === "no-reserve") {
+      assert.equal(requests.length, exit === "disabled" ? 0 : 2);
+      continue;
+    }
+    const remote = requests.slice(2);
+    assert.deepEqual(
+      remote.map((r) => r.init.method),
+      exit === "budget" ? ["POST", "GET", "POST"] : ["POST", "POST"],
+    );
+    const last = remote.at(-1);
+    assert.equal(
+      last?.url,
+      "https://generativelanguage.googleapis.com/v1beta/interactions/interaction_a/cancel",
+    );
+    assert.equal(last?.init.redirect, "error");
+    assert.equal(last?.init.body, undefined);
+    assert.equal(last?.init.signal?.aborted, false);
+  }
+});
+
+void test("after restart an unchanged queue retires ambiguous jobs without replaying or blocking later work", async (t) => {
+  const route = setup(t);
+  const file = join(privateRoot(), "research.json");
+  let stamp = 1_000_000;
+  const read = () =>
+    JSON.parse(readFileSync(file, "utf8")) as {
+      phase: string;
+      topic: string;
+    }[];
+  for (let i = 0; i < 6; i++)
+    await enqueueResearch(route, topic, String(i), stamp);
+  const rows = read();
+  rows[0].phase = "sending";
+  writeFileSync(file, JSON.stringify(rows));
+  await assert.rejects(
+    enqueueResearch(route, topic, "new", stamp),
+    /queue full/u,
+  );
+  let reports = 0;
+  const drain = researchRunner({
+    now: () => stamp,
+    env: { HILBERT_RESEARCH_MAX_CALLS: "0" },
+    tg: (method, body) => {
+      if (method === "sendMessage" && String(body.text).includes(topic))
+        reports++;
+      return Promise.resolve({ ok: true, result: { message_id: 1 } });
+    },
+  });
+  await drain();
+  stamp += 11 * 60_000;
+  await drain();
+  assert.equal(reports, 0);
+  stamp += 60_000;
+  await drain();
+  assert.equal(reports, 5);
+  assert.deepEqual(
+    read().map((r) => r.phase),
+    ["failed", "done", "done", "done", "done", "done"],
+  );
+  assert.ok(read().every((r) => r.topic === ""));
+  assert.equal(
+    (await enqueueResearch(route, topic, "0", stamp)).duplicate,
+    true,
+  );
+  for (let i = 0; i < 6; i++)
+    await enqueueResearch(route, topic, "old" + i, stamp);
+  stamp += 24 * 3600_000;
+  await enqueueResearch(route, topic, "fresh", stamp);
+  assert.ok(
+    read()
+      .slice(-7, -1)
+      .every((r) => r.phase === "failed" && r.topic === ""),
+  );
+  assert.equal(read().at(-1)?.phase, "queued");
+});

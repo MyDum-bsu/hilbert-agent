@@ -30,6 +30,22 @@ type Job = z.infer<typeof jobs>[number];
 const ledger = <T>(fn: (rows: Job[]) => T) =>
   transact("research", jobs, () => [], fn);
 
+// A crash after a provider request or delivery is ambiguous. Retire the
+// reservation without replaying it, including on an otherwise idle restart.
+function retireExpired(rows: Job[], now: number) {
+  for (const row of rows) {
+    const active = row.phase === "running" || row.phase === "sending";
+    if (
+      (row.phase === "queued" && now - row.created >= 24 * 3600_000) ||
+      (active && now - row.updated >= 12 * 60_000)
+    ) {
+      row.phase = "failed";
+      row.topic = "";
+      row.updated = now;
+    }
+  }
+}
+
 export async function enqueueResearch(
   route: Recipient,
   topic: string,
@@ -49,6 +65,7 @@ export async function enqueueResearch(
   );
   return ledger((rows) => {
     verifyRoute(route);
+    retireExpired(rows, now);
     const old = rows.find((row) => row.id === id);
     if (old) return { id, duplicate: true };
     const pending = rows.filter((row) =>
@@ -76,21 +93,14 @@ export async function enqueueResearch(
 
 async function take(now: number) {
   return ledger((rows) => {
-    for (const row of rows) {
-      if (row.phase === "done" || row.phase === "failed") continue;
-      if (row.phase === "queued" && now - row.created < 24 * 3600_000) {
-        row.phase = "running";
-        row.updated = now;
-        return { ...row };
-      }
-      if (row.phase === "queued" || now - row.updated > 12 * 60_000) {
-        // A crash at a paid or external side effect is ambiguous. Never
-        // silently submit the same operation a second time.
-        row.phase = "failed";
-        row.topic = "";
-        row.updated = now;
-      }
-    }
+    retireExpired(rows, now);
+    if (rows.some((r) => r.phase === "running" || r.phase === "sending"))
+      return;
+    const row = rows.find((r) => r.phase === "queued");
+    if (!row) return;
+    row.phase = "running";
+    row.updated = now;
+    return { ...row };
   });
 }
 
@@ -157,18 +167,21 @@ export async function runNextResearch(options: WorkerOptions) {
 // touching the disk on every idle tick when the queue has not changed.
 export function researchRunner(options: WorkerOptions) {
   let last: string | undefined;
+  let nextSweep = 0;
   return async () => {
     const info = await stat(join(privateRoot(), "research.json")).catch(
       () => undefined,
     );
     if (!info) return;
     const version = info.ino + ":" + info.mtimeMs;
-    if (last === version) return;
+    const now = options.now?.() ?? Date.now();
+    if (last === version && now < nextSweep) return;
     // The version is from before draining. An enqueue between take() and
     // this assignment therefore cannot be lost.
     while (await runNextResearch(options)) {
       /* Serialize paid work across turns. */
     }
     last = version;
+    nextSweep = now + 60_000;
   };
 }

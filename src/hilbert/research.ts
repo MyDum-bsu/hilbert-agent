@@ -75,7 +75,14 @@ export function researchBudget(env: Env, signal: AbortSignal) {
     used.hops++;
     return true;
   }
-  return { used, limits, charge, hop };
+  // Keep one terminal operation available after the request deadline, only
+  // to stop a remote background interaction that was already submitted.
+  function cancel() {
+    if (used.calls >= limits.calls) return false;
+    used.calls++;
+    return true;
+  }
+  return { used, limits, charge, hop, cancel };
 }
 
 type Budget = ReturnType<typeof researchBudget>;
@@ -233,7 +240,8 @@ async function synthesize(
     const endpoint =
       "https://generativelanguage.googleapis.com/v1beta/interactions";
     const headers = { "x-goog-api-key": key, "Api-Revision": "2026-05-20" };
-    if (budget.used.calls + 2 > budget.limits.calls) return [];
+    // Reserve the start, at least one poll, and a possible cancellation.
+    if (budget.used.calls + 3 > budget.limits.calls) return [];
     reply = await send(endpoint, headers, {
       agent: model || "deep-research-preview-04-2026",
       background: true,
@@ -245,18 +253,42 @@ async function synthesize(
       !/^[a-zA-Z0-9_-]{1,256}$/u.test(reply.id)
     )
       return [];
+    const handle = endpoint + "/" + reply.id;
     const id = reply.id;
-    while (
-      isRecord(reply) &&
-      ["in_progress", "queued", "running"].includes(String(reply.status)) &&
-      budget.used.calls < budget.limits.calls
-    ) {
-      if (options.wait) await options.wait(8000, signal);
-      else await delay(8000, undefined, { signal });
-      reply = await send(endpoint + "/" + id, headers);
-      if (!isRecord(reply) || reply.id !== id) return [];
+    let pending = true;
+    try {
+      while (
+        isRecord(reply) &&
+        ["in_progress", "queued", "running"].includes(String(reply.status))
+      ) {
+        if (budget.used.calls + 1 >= budget.limits.calls) return [];
+        if (options.wait) await options.wait(8000, signal);
+        else await delay(8000, undefined, { signal });
+        reply = await send(handle, headers);
+        if (!isRecord(reply) || reply.id !== id) return [];
+      }
+      pending =
+        !isRecord(reply) ||
+        !["completed", "failed", "cancelled", "incomplete"].includes(
+          String(reply.status),
+        );
+      if (!isRecord(reply) || reply.status !== "completed") return [];
+    } finally {
+      if (pending && budget.cancel()) {
+        // No question, evidence or user context in a best-effort cancellation.
+        try {
+          const result = await fetchImpl(handle + "/cancel", {
+            method: "POST",
+            headers,
+            signal: deadline(2000),
+            redirect: "error",
+          });
+          await result.body?.cancel();
+        } catch {
+          /* The provider may have finished between poll and cancellation. */
+        }
+      }
     }
-    if (!isRecord(reply) || reply.status !== "completed") return [];
   }
   return checkedFindings(textOutput(reply, provider), evidence, env);
 }
@@ -302,7 +334,10 @@ export function reportLines(
 export async function research(topic: string, options: ResearchOptions) {
   const env = options.env ?? process.env;
   if (!publicQuery(topic, env)) throw new Error("Invalid research topic");
-  const signal = deadline(researchLimits(env).ms, options.signal);
+  const duration = researchLimits(env).ms;
+  const signal = duration
+    ? deadline(duration, options.signal)
+    : AbortSignal.abort();
   const budget = researchBudget(env, signal);
   const stage = async (name: Stage) => {
     signal.throwIfAborted();

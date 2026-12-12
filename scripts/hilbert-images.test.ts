@@ -414,5 +414,17 @@ void test("a diagram uses legible labels and a change-only edit keeps the master
     }),
     /unsafe/iu,
   );
+  await assert.rejects(
+    createImage(
+      false,
+      { prompt: "Two gears", caption: "Project\u00a0 Zeta" },
+      turn(75, generate),
+      {
+        ...io,
+        env: { ...env, HILBERT_PRIVATE_TERMS: "Project Zeta" },
+      },
+    ),
+    /unsafe/iu,
+  );
   assert.equal(requests.length, 4);
 });

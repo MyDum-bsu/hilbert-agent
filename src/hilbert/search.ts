@@ -6,7 +6,11 @@ import { queryBrain, type BrainOptions } from "./brain.ts";
 import { containsPeer } from "./brain-contract.ts";
 import { DATA_ONLY, gateEvidence } from "./data-only.ts";
 import { credentials, deadline, readJson, type Env } from "./io.ts";
-import { decodeEntities, withoutMarkup } from "./source-text.ts";
+import {
+  hasPrivateTerm,
+  textAliases,
+  withoutMarkup,
+} from "../../packages/secret-redaction/source-text.ts";
 import {
   assertPublicHttpUrl,
   searchArxiv,
@@ -99,35 +103,14 @@ export function publicQuery(
 ): value is string {
   if (typeof value !== "string" || !value.trim() || value.length > max)
     return false;
-  const terms = env.HILBERT_PRIVATE_TERMS?.split(",").map((word) =>
-    word.normalize("NFKC").trim().toLowerCase(),
-  );
-  // The provider receives the original string. Check attributes as well as
-  // visible text, including mixed entity, Unicode and percent encodings.
-  const variants = new Set([value]);
-  let raw = value.normalize("NFKC");
-  for (let i = 0; i < 4; i++) {
-    const text = decodeEntities(raw).normalize("NFKC");
-    variants.add(text);
-    variants.add(withoutMarkup(text).normalize("NFKC"));
-    if (/%[a-f0-9]{2}/iu.test(text)) {
-      if (i === 3) return false;
-      try {
-        raw = decodeURIComponent(text).normalize("NFKC");
-      } catch {
-        return false;
-      }
-    } else if (raw !== text) {
-      if (i === 3) return false;
-      raw = text;
-    } else break;
-  }
+  const variants = textAliases(value, "query");
+  if (!variants || hasPrivateTerm(variants, env.HILBERT_PRIVATE_TERMS))
+    return false;
   for (const candidate of variants) {
     if (
       !candidate.trim() ||
       candidate.trimStart().startsWith("-") ||
       /[\p{Cc}\p{Cf}]/u.test(candidate) ||
-      terms?.some((term) => term && candidate.toLowerCase().includes(term)) ||
       !safePublicText(candidate, max, secrets)
     )
       return false;

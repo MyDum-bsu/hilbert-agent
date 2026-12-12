@@ -6,7 +6,7 @@ import {
   publicQuery,
   type Evidence,
 } from "./search.ts";
-import { decodeEntities } from "./source-text.ts";
+import { decodeEntities } from "../../packages/secret-redaction/source-text.ts";
 import type { Probe } from "./citation-http.ts";
 export { probeCitation, publicAddress, type Probe } from "./citation-http.ts";
 

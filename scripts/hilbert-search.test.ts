@@ -337,13 +337,24 @@ void test("private queries and aliases never leave the parent process", async (t
   const env = {
     CREDENTIALS_DIRECTORY: dir,
     BRAVE_API_KEY: "public-fixture",
-    HILBERT_PRIVATE_TERMS: "private-needle",
+    HILBERT_PRIVATE_TERMS:
+      "private-needle, Project Zeta , Тест  Сигма, C++ Orion",
   };
   let calls = 0;
   for (const query of [
     token,
     "owner-<i>fixture</i>-value",
     "pr%69vate-needle",
+    "Project   Zeta",
+    "project&amp;nbsp;  ZETA",
+    "Project%20%20Zeta",
+    "Project++Zeta",
+    "Project%2520%2520Zeta",
+    "Ｔｅｓｔ Project   <b>Zeta</b>",
+    "Тест Сигма",
+    "Тест&#160;&nbsp;Сигма",
+    "https://example.org/?q=Project+Zeta",
+    "https://example.org/?q=C%2B%2B+Orion",
     '<a href="https://example.org/private-needle">public text</a>',
     '<span title="pr%69vate-needle">ordinary text</span>',
     "p%26%23114%3Bivate-needle",

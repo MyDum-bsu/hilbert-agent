@@ -1,3 +1,7 @@
+import {
+  hasPrivateTerm,
+  textAliases,
+} from "../../packages/secret-redaction/source-text.ts";
 import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import type { LanguageModelMiddleware } from "ai";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
@@ -67,7 +71,8 @@ export function sanitizeNonOwnerOutput(input: string): OutputPrivacyResult {
   const sanitized = scanAndRedactInboundSecrets(withoutInvisible(input));
   let text = sanitized.redactedText;
   const findings = new Set<string>(sanitized.detected ? ["credential"] : []);
-  for (const term of (process.env.HILBERT_PRIVATE_TERMS ?? "")
+  const configured = process.env.HILBERT_PRIVATE_TERMS;
+  for (const term of (configured ?? "")
     .split(",")
     .map((t) => t.trim())
     .filter(Boolean)) {
@@ -75,6 +80,14 @@ export function sanitizeNonOwnerOutput(input: string): OutputPrivacyResult {
       findings.add("private-term");
       return REDACTED;
     });
+  }
+  if (configured) {
+    // An encoded match has no reliable byte span in the original message.
+    const aliases = textAliases(text, "reply");
+    if (!aliases || hasPrivateTerm(aliases, configured)) {
+      findings.add("private-term");
+      text = REDACTED;
+    }
   }
   promptFragmentPattern ??= promptGuard();
   for (const [kind, pattern] of [

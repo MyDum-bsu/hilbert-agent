@@ -1,4 +1,4 @@
-import { withoutMarkup } from "./source-text.ts";
+import { withoutMarkup } from "../../packages/secret-redaction/source-text.ts";
 
 // Transport-independent policy. The unprivileged proxy imports this file
 // directly with Node and must not pull in the agent or its environment.

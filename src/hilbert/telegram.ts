@@ -1,4 +1,4 @@
-import { withoutMarkup } from "./source-text.ts";
+import { withoutMarkup } from "../../packages/secret-redaction/source-text.ts";
 import { escHtml } from "../../agent/lib/telegram-format.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { redactNotice } from "../../agent/lib/outbox.ts";

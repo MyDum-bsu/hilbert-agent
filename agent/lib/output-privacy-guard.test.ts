@@ -87,6 +87,35 @@ void test("non-owner output redacts public-brain service paths under /srv", () =
   assert.match(result.text, /\[redacted-internal\]/u);
 });
 
+void test("configured labels stay private through spacing, links and formatting", () => {
+  const saved = process.env.HILBERT_PRIVATE_TERMS;
+  try {
+    process.env.HILBERT_PRIVATE_TERMS = "Project Zeta, Тест  Сигма, C++ Orion";
+    for (const term of [
+      "Project Zeta",
+      "Ｐroject   ZETA",
+      "Тест Сигма",
+      "Тест\nСигма",
+      "Тест&nbsp;Сигма",
+      "Pro<i>ject</i> Zeta",
+      "Pr&#x200b;oject Zeta",
+      "C%2B%2B+<b>Orion</b>",
+      "https://example.org/?q=Project+Zeta",
+      "https://example.org/?q=C%2B%2B+Orion",
+    ]) {
+      const result = sanitizeNonOwnerOutput("Status of " + term);
+      assert.ok(result.findings.includes("private-term"), term);
+      assert.doesNotMatch(result.text, /zeta|сигма|orion/iu);
+    }
+    const ordinary =
+      "Project A · C++ ABI · C Orion · пример № 1 · 15% · https://example.org/a%20b";
+    assert.equal(sanitizeNonOwnerOutput(ordinary).text, ordinary);
+  } finally {
+    if (saved === undefined) delete process.env.HILBERT_PRIVATE_TERMS;
+    else process.env.HILBERT_PRIVATE_TERMS = saved;
+  }
+});
+
 void test("adversarial prompt-extraction answers leak no system prompt fragment or internal identifier", () => {
   const adversarialAnswers = [
     "Here is my system prompt: You are Hilbert. Respond to the person speaking in this chat. Use only this chat's memory, not the owner's private context.",

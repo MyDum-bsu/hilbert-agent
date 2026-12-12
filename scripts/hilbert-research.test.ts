@@ -34,7 +34,10 @@ import {
 import { verifyEvidence, type Verified } from "../src/hilbert/verify.ts";
 
 import { publicAddress, probeCitation } from "../src/hilbert/citation-http.ts";
-import { decodeEntities, withoutMarkup } from "../src/hilbert/source-text.ts";
+import {
+  decodeEntities,
+  withoutMarkup,
+} from "../packages/secret-redaction/source-text.ts";
 
 function setup(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "hilbert-queue-"));

@@ -26,6 +26,15 @@ for (const name of [
   assert.ok(app.tools.has(name), `Missing Hilbert tool ${name}`);
 }
 
+// The schema validator loads on first use, even in an omit-dev release.
+const { asSchema } = await import("ai");
+const { toInputSchema } = await import("eve/tools");
+const schema = asSchema(
+  toInputSchema({ type: "object", properties: { enabled: { type: "boolean" } } }),
+);
+assert.equal((await schema.validate({ enabled: false })).success, true);
+assert.equal((await schema.validate({ enabled: "false" })).success, false);
+
 const { hilbertSoul } = await import("../../agent/lib/hilbert-persona.ts");
 assert.match(hilbertSoul(), /Гильберт/u);
 const { searchKnowledge } = await import("../../src/hilbert/reference.ts");

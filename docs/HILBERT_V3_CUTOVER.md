@@ -128,6 +128,23 @@ The reader accepts up to 64 KiB and 48 entries per category. It adds configured 
 
 Use a clean, unprivileged Linux builder with no production credentials or personal state. Require a reviewed lockfile, trusted package sources and an isolated test HOME. Install with Node 24 and an npm version compatible with the checked-in configuration. Run the suite in a disposable **Git checkout** with history and tags available. Keep the release build in a separate directory. Run as the builder from the reviewed checkout.
 
+To enable both Python-backed MCP transport contracts in the Node suite, provision a disposable Python 3.12 environment before `npm test`. The [hashed lock](../services/telegram-userbot/requirements.lock) targets Linux x86-64. Use an approved wheel cache on an offline builder. Keep this environment outside the release.
+
+```bash
+set -euo pipefail
+userbot=services/telegram-userbot
+uv venv --python 3.12 "$userbot/.venv"
+uv pip install --python "$userbot/.venv/bin/python" --require-hashes -r "$userbot/requirements.lock"
+export IVA_USERBOT_TEST_PYTHON="$PWD/$userbot/.venv/bin/python"
+(
+  cd "$userbot"
+  "$IVA_USERBOT_TEST_PYTHON" -B -m unittest discover -s . -p 'test_*.py'
+  "$IVA_USERBOT_TEST_PYTHON" -B test_guardrails.py
+)
+```
+
+Run the checkout checks in the same shell.
+
 ```bash
 set -euo pipefail
 test -z "$(git status --porcelain)"
@@ -211,7 +228,7 @@ tar --hard-dereference --mode='go-w,a+rX' --owner=0 --group=0 -C "$release" -cf 
 sha256sum "$artifacts/hilbert-$rev.tar"
 ```
 
-The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. Its [offline preload](../scripts/deploy/shadow-runtime.mjs) checks the reviewed persona, Hilbert tools, a missing Telegram identity and the local reference index. The HTTP checks cover health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/release-switch.test.py) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing.
+The [shadow check](../scripts/deploy/shadow-check.py) starts the built listener on a random loopback port with disposable state, synthetic credentials, disabled fetch and no poller. Its [offline preload](../scripts/deploy/shadow-runtime.mjs) checks the reviewed persona, Hilbert tools, a missing Telegram identity, strict JSON Schema validation and the local reference index. The HTTP checks cover health, authentication, broker isolation, webhook admission and clean shutdown. The [switch tests](../scripts/deploy/release-switch.test.py) exercise Linux exchanges and a simulated service manager. Neither test qualifies host-specific permissions, CLI login, connectivity or billing.
 
 ## Operator-only activation
 

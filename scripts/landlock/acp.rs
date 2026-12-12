@@ -186,7 +186,7 @@ mod tests {
         for name in [
             "/",
             "/var/lib",
-            "/var/lib/hilbert/home/x",
+            "/var/lib/hilbert/home/user",
             "/usr/local/bin",
             "/tmp//foo",
             "/tmp/../etc",

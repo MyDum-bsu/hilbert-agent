@@ -1,12 +1,17 @@
 import { credentials, type Env } from "./io.ts";
-import { citationUrl, publicQuery, type Evidence } from "./search.ts";
+import {
+  citationUrl,
+  indexReference,
+  publicQuery,
+  type Evidence,
+} from "./search.ts";
 import { decodeEntities } from "./source-text.ts";
 import type { Probe } from "./citation-http.ts";
 export { probeCitation, publicAddress, type Probe } from "./citation-http.ts";
 
-export interface Verified extends Evidence {
+export type Verified = Evidence & {
   verifiedBy: "https" | "index";
-}
+};
 
 const words = (s: string) =>
   new Set(s.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []);
@@ -61,7 +66,7 @@ function pageText(html: string) {
 }
 
 function supported(
-  e: Evidence,
+  e: Evidence & { url: string },
   page: string,
   destination: string,
   env: Env,
@@ -112,13 +117,23 @@ export async function verifyEvidence(
   const secrets = credentials(env);
   const seen = new Set<string>();
   const indexed = new Set(
-    candidates
-      .filter((e) => e.source === "brain" && citationUrl(e.url))
-      .map((e) => new URL(e.url).href),
+    candidates.flatMap((e) => {
+      const url = e.source === "brain" && citationUrl(e.url);
+      return url ? [new URL(url).href] : [];
+    }),
   );
   const checked = await Promise.all(
     candidates.map(async (e): Promise<Verified | null> => {
-      if (!e.title || !citationUrl(e.url) || signal.aborted) return null;
+      if (!e.title || signal.aborted) return null;
+      if (e.url === undefined) {
+        if (e.source !== "brain" || !e.excerpt || !indexReference(e.recordId))
+          return null;
+        const key = "brain:" + e.recordId;
+        if (seen.has(key)) return null;
+        seen.add(key);
+        return { ...e, verifiedBy: "index" };
+      }
+      if (!citationUrl(e.url)) return null;
       const key = new URL(e.url).href;
       if (seen.has(key) || (e.source !== "brain" && indexed.has(key)))
         return null;
@@ -139,6 +154,7 @@ export async function verifyEvidence(
             !citationUrl(result.redirect) ||
             !publicQuery(result.redirect, env, 1800, secrets) ||
             signal.aborted ||
+            indexed.has(new URL(result.redirect).href) ||
             seen.has(new URL(result.redirect).href) ||
             !allow()
           )

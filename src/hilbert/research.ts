@@ -322,8 +322,12 @@ export function reportLines(
     });
   for (const [i, e] of evidence.entries()) {
     if (cited.has(i + 1)) continue;
+    const source =
+      e.verifiedBy === "index"
+        ? ["Second Brain", e.recordId].filter(Boolean).join(" · ")
+        : e.source;
     lines.push({
-      text: `[${i + 1}] ${e.title} · ${e.verifiedBy === "index" ? "Second Brain" : e.source}`,
+      text: `[${i + 1}] ${e.title} · ${source}`,
       url: e.url,
     });
     if (e.excerpt) lines.push({ text: e.excerpt.slice(0, 480) });
@@ -387,10 +391,12 @@ export async function research(topic: string, options: ResearchOptions) {
       q,
       before ? ["web", "arxiv", "github"] : ["arxiv", "github", "web"],
     );
-    const external = candidates.filter((e) => e.source !== "brain");
+    const external = candidates.flatMap((e) =>
+      e.source === "brain" ? [] : [e.url],
+    );
     if (
-      new Set(external.map((e) => new URL(e.url).hostname)).size >= 3 ||
-      new Set(external.map((e) => e.url)).size >= 5 ||
+      new Set(external.map((url) => new URL(url).hostname)).size >= 3 ||
+      new Set(external).size >= 5 ||
       budget.limits.calls - budget.used.calls <= external.length + 2 ||
       candidates.length === before
     )

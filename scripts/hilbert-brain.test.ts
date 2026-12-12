@@ -1,3 +1,6 @@
+import { unifiedSearch } from "../src/hilbert/search.ts";
+import { verifyEvidence } from "../src/hilbert/verify.ts";
+import { research } from "../src/hilbert/research.ts";
 import { brainContradictions } from "../src/hilbert/brain.ts";
 import { offline, requestBody } from "./fixtures/hilbert-http.ts";
 import assert from "node:assert/strict";
@@ -565,4 +568,99 @@ void test("native v4 maps FTS and hybrid to fast and deep, pins project and trea
   for (const q of ["peer_1", "nested/peer_name", "%2570eer_private"]) {
     assert.equal(parseQueryArgs({ query: q }), null);
   }
+});
+
+void test("index-only v4 evidence stays local through deduplication, verification and public synthesis", async (t) => {
+  const { env } = fixture(t);
+  const record = {
+    project: "hilbert",
+    kind: "fact",
+    title: "Stored measurement",
+    text: "Local observation only.",
+    source: "sample",
+    id: "card:benchmark/42",
+    ref: "card:benchmark/42",
+  };
+  const server = rpcServer(
+    {
+      content: [],
+      structuredContent: {
+        ...DATA_ONLY,
+        project: "hilbert",
+        hits: [
+          record,
+          record,
+          { ...record, id: "card:peer_13" },
+          { ...record, id: "sample", ref: "file:///private" },
+          { ...record, id: "other", ref: "https://127.1/admin" },
+          { ...record, id: "unsafe", url: "ftp://example.org" },
+        ],
+      },
+    },
+    ["sb_search"],
+  );
+  const options = {
+    role,
+    env: { ...env, SECOND_BRAIN_MCP_URL: mcpUrl },
+    fetchImpl: server.fetchImpl,
+  } as const;
+  const question = "public benchmarks";
+  const result = await unifiedSearch(
+    { query: question, sources: ["brain"] },
+    options,
+  );
+  assert.deepEqual(result.hits, [
+    {
+      source: "brain",
+      recordId: record.id,
+      title: record.title,
+      excerpt: record.text,
+    },
+  ]);
+  const evidence = await verifyEvidence(
+    [...result.hits, ...result.hits],
+    () => assert.fail("An index ID must never reach a URL resolver"),
+    new AbortController().signal,
+    () => assert.fail("Index citations do not consume HTTP budget"),
+  );
+  assert.equal(evidence.length, 1);
+  assert.equal(evidence[0].verifiedBy, "index");
+  const outgoing: string[] = [];
+  const report = await research(question, {
+    env: {
+      ...options.env,
+      HILBERT_RESEARCH_MAX_HOPS: "1",
+      HILBERT_RESEARCH_BACKEND: "openai",
+      HILBERT_RESEARCH_API_KEY: "synthetic-test",
+    },
+    probe: () =>
+      Promise.resolve({ text: "sample/benchmark\nPublic facts only." }),
+    fetchImpl: offline((url, init) => {
+      if (url === mcpUrl) return server.fetchImpl(url, init);
+      outgoing.push(url + (typeof init.body === "string" ? init.body : ""));
+      if (url.includes("api.github.com"))
+        return Response.json({
+          items: [
+            {
+              full_name: "sample/benchmark",
+              private: false,
+              html_url: "https://github.com/sample/benchmark",
+              description: "Public facts only.",
+            },
+          ],
+        });
+      if (url.includes("arxiv.org")) return new Response("<feed></feed>");
+      return Response.json({ output: [] });
+    }),
+  });
+  assert.ok(outgoing.some((s) => s.includes("Public facts only.")));
+  assert.doesNotMatch(
+    outgoing.join(" "),
+    /card:benchmark|Stored measurement|Local observation/u,
+  );
+  assert.deepEqual(
+    server.calls.map((c) => (c.arguments as { mode: string }).mode),
+    ["fast", "deep"],
+  );
+  assert.ok(report.lines.some((l) => l.text.includes(record.id) && !l.url));
 });

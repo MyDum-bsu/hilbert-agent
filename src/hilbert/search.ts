@@ -3,6 +3,7 @@ import { redact } from "../../packages/secret-redaction/index.ts";
 import { sanitizeNonOwnerOutput } from "../../agent/lib/output-privacy-guard.ts";
 import { scanAndRedactInboundSecrets } from "../../agent/lib/inbound-secret-filter.ts";
 import { queryBrain, type BrainOptions } from "./brain.ts";
+import { containsPeer } from "./brain-contract.ts";
 import { DATA_ONLY, gateEvidence } from "./data-only.ts";
 import { credentials, deadline, readJson, type Env } from "./io.ts";
 import { withoutMarkup } from "./source-text.ts";
@@ -16,11 +17,25 @@ export const SOURCES = ["brain", "web", "arxiv", "github"] as const;
 export type SearchSource = (typeof SOURCES)[number];
 export type Provider =
   Exclude<SearchSource, "web"> | "google" | "brave" | "tavily";
-export interface Evidence {
-  source: Provider;
-  url: string;
+export type Evidence = {
   title: string;
   excerpt: string;
+} & (
+  | { source: Provider; url: string; recordId?: never }
+  | { source: "brain"; recordId: string; url?: never }
+);
+
+// sb-mcp defaults ref to an opaque record ID. These references are suitable
+// for an owner lookup, never for network resolution or provider submission.
+export function indexReference(raw: unknown): raw is string {
+  return (
+    typeof raw === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9_./:+@-]{0,255}$/u.test(raw) &&
+    !raw.includes("..") &&
+    !raw.includes("//") &&
+    !/^(?:file|https?|data|javascript|ftp|tel|mailto):/iu.test(raw) &&
+    !containsPeer(raw)
+  );
 }
 export interface SearchRequest {
   query: string;
@@ -143,7 +158,7 @@ function cleanEvidence(
     );
   };
   const url = citationUrl(raw.url);
-  if (!url || url !== clean(url, 1800)) return [];
+
   const title = clean(
     typeof raw.title === "string" ? withoutMarkup(raw.title) : raw.title,
     240,
@@ -158,6 +173,20 @@ function cleanEvidence(
     excerpt.includes("BLOCKED_UNTRUSTED_SNIPPET")
   )
     return [];
+  if (!url) {
+    const id = raw.recordId;
+    if (
+      !owner ||
+      source !== "brain" ||
+      raw.url !== undefined ||
+      !excerpt ||
+      !indexReference(id) ||
+      id !== clean(id, 256)
+    )
+      return [];
+    return [{ source, recordId: id, title, excerpt }];
+  }
+  if (url !== clean(url, 1800)) return [];
   if (
     source === "arxiv" &&
     !/^https:\/\/arxiv\.org\/abs\/(?:\d{4}\.\d{4,5}|[a-z.-]+\/\d{7})(?:v\d+)?$/iu.test(
@@ -257,13 +286,24 @@ async function requestRows(
   switch (provider) {
     case "brain": {
       const reply = await queryBrain(
-        { query, limit, mode: "fts" },
+        { query, limit, mode: options.background ? "hybrid" : "fts" },
         { ...options, signal },
       );
       if (!reply.ok) throw new Error("Second Brain unavailable");
       return reply.data.map((h) => ({
         title: h.title || h.source_slug || h.source || h.id,
-        url: h.url ?? h.link ?? h.source_url ?? h.tg_url ?? h.ref,
+        recordId:
+          reply.source === "second-brain" &&
+          (h.project === (env.SECOND_BRAIN_MCP_PROJECT || "hilbert") ||
+            h.project === "shared")
+            ? h.id
+            : undefined,
+        url:
+          h.url ??
+          h.link ??
+          h.source_url ??
+          h.tg_url ??
+          (indexReference(h.ref) ? undefined : h.ref),
         excerpt: h.snippet ?? h.text ?? h.excerpt,
       }));
     }
@@ -419,7 +459,10 @@ export async function unifiedSearch(
     for (const row of rows) {
       const item = row?.[n];
       if (!item || hits.length >= limit) continue;
-      const key = new URL(item.url).href;
+      const key =
+        item.url === undefined
+          ? "brain:" + item.recordId
+          : new URL(item.url).href;
       if (seen.has(key)) continue;
       seen.add(key);
       hits.push(item);

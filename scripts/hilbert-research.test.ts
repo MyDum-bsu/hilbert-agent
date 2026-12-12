@@ -31,11 +31,10 @@ import {
   post,
   type TelegramCall,
 } from "../src/hilbert/telegram.ts";
-import {
-  verifyEvidence,
-  publicAddress,
-  type Verified,
-} from "../src/hilbert/verify.ts";
+import { verifyEvidence, type Verified } from "../src/hilbert/verify.ts";
+
+import { publicAddress, probeCitation } from "../src/hilbert/citation-http.ts";
+import { decodeEntities, withoutMarkup } from "../src/hilbert/source-text.ts";
 
 function setup(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "hilbert-queue-"));
@@ -55,13 +54,13 @@ function setup(t: TestContext) {
 }
 
 const link = "https://github.com/sample/verified";
-const proof: Verified = {
+const proof = {
   title: "sample/verified",
   source: "github",
   url: link,
   excerpt: "Latency drops on small queries.",
   verifiedBy: "https",
-};
+} satisfies Verified;
 const raw = {
   html_url: proof.url,
   description: proof.excerpt,
@@ -543,4 +542,31 @@ void test("after restart an unchanged queue retires ambiguous jobs without repla
       .every((r) => r.phase === "failed" && r.topic === ""),
   );
   assert.equal(read().at(-1)?.phase, "queued");
+});
+
+void test("the HTTPS reader denies address literals and respects cancellation before DNS", async () => {
+  const signal = new AbortController().signal;
+  for (const url of [
+    "https://127.1/",
+    "http://example.org",
+    "https://[::1]/",
+    "file:///etc/hosts",
+  ])
+    assert.equal(await probeCitation(url, signal), null);
+  await assert.rejects(
+    probeCitation("https://example.org/page", AbortSignal.abort()),
+    { name: "AbortError" },
+  );
+});
+
+void test("source decoding removes hidden controls and nested Telegram markup before escaping", () => {
+  assert.equal(decodeEntities("&#0;&#xd800;&#x110000;&#x1f98a;&amp;"), "🦊&");
+  assert.equal(
+    decodeEntities("&laquo;A&mdash;B&raquo; &unknown;"),
+    "«A—B» &unknown;",
+  );
+  assert.equal(
+    withoutMarkup("&amp;lt;i&amp;gt;A&lt;/i&gt;&#x202E;<a href='s'>B</a>"),
+    "A B",
+  );
 });

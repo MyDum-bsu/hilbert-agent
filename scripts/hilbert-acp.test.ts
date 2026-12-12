@@ -195,11 +195,8 @@ void test(
       ),
     );
     const child = spawn(
-      "/usr/bin/python3",
+      "scripts/landlock/hilbert-landlock",
       [
-        "-I",
-        "-S",
-        "scripts/landlock-exec.py",
         "--acp-vault",
         join(root, "vault"),
         "--ro",

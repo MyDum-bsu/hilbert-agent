@@ -13,7 +13,6 @@ import test from "node:test";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 import {
   needsScheduleLandlock,
-  resolveTrustedPython3,
   wrapScheduleCommandWithLandlock,
 } from "./schedule-landlock.ts";
 
@@ -55,7 +54,7 @@ void test("schedule-landlock fails closed with exit 126 when kernel Landlock ret
     parentEnv,
     { PATH: process.env.PATH },
   );
-  const python = resolveTrustedPython3();
+  const python = "/usr/bin/python3";
   const child = spawnSync(
     python,
     [
@@ -125,7 +124,7 @@ void test("schedule-landlock grants public.token strictly read-only and blocks o
   assert.equal(needsScheduleLandlock({}), false);
 
   const probe = spawnSync(
-    resolveTrustedPython3(),
+    "/usr/bin/python3",
     [
       "-I",
       "-S",
@@ -198,7 +197,7 @@ void test("schedule-landlock blocks pre-existing owner.token hardlinks inside re
   linkSync(ownerFile, hardInSiblingDir);
 
   const probe = spawnSync(
-    resolveTrustedPython3(),
+    "/usr/bin/python3",
     [
       "-I",
       "-S",
@@ -330,7 +329,7 @@ void test("schedule-landlock blocks nested hardlinks in a denied cred dir even w
   );
 
   const probe = spawnSync(
-    resolveTrustedPython3(),
+    "/usr/bin/python3",
     [
       "-I",
       "-S",

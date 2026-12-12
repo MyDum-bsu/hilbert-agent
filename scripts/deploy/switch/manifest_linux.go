@@ -20,11 +20,11 @@ const (
 	proxyUnit = "hilbert-second-brain-proxy.service"
 	deploy    = ".output/hilbert-deploy"
 	wrapper   = "scripts/deploy/poll-bin/agy"
+	launcher  = "scripts/landlock/hilbert-landlock"
 )
 
 var units = [...]string{server, poll, proxyUnit}
-var inputs = [...]string{deploy, wrapper, "scripts/iva-broker-stdio.ts", "agent/lib/schedule-landlock.py",
-	"scripts/landlock-exec.py", ".output/server/index.mjs", "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts",
+var inputs = [...]string{deploy, wrapper, "scripts/iva-broker-stdio.ts", launcher, ".output/server/index.mjs", "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts",
 	"prompts/hilbert-soul.md", "src/hilbert/knowledge-packs.json"}
 
 func inspect(path string, dir bool, mode uint32) (*syscall.Stat_t, error) {
@@ -80,7 +80,7 @@ func fingerprint(root string, release bool) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if s.Size == 0 || ((name == wrapper || name == deploy) && s.Mode&1 == 0) {
+			if s.Size == 0 || ((name == wrapper || name == deploy || name == launcher) && s.Mode&1 == 0) {
 				return "", fmt.Errorf("missing or unusable runtime input %s", name)
 			}
 		}

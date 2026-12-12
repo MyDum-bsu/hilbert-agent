@@ -339,7 +339,9 @@ void test("owner credentials are optional, parent-only and separate from public 
   assert.doesNotMatch(script, /systemctl |chown -R/u);
   const wrapper = artifact("poll-bin/agy");
   assert.ok(wrapper.includes("exec /usr/bin/env -i "));
-  assert.ok(wrapper.includes("landlock-exec.py"));
+  assert.ok(
+    wrapper.includes("/opt/hilbert-bot/scripts/landlock/hilbert-landlock"),
+  );
   assert.ok(wrapper.includes("--acp-vault /var/lib/hilbert/vault"));
   assert.doesNotMatch(wrapper, /--rw|HOME=|TMPDIR=/u);
   assert.ok(!wrapper.includes("TOKEN"));

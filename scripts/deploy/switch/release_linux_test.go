@@ -79,7 +79,7 @@ func setup(t *testing.T, archive string) *fixture {
 	} else {
 		for _, name := range inputs {
 			mode := os.FileMode(0644)
-			if name == deploy || name == wrapper {
+			if name == deploy || name == wrapper || name == launcher {
 				mode = 0755
 			}
 			write(t, filepath.Join(f.stage, name), "sample", mode)

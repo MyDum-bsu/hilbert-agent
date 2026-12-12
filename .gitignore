@@ -72,3 +72,6 @@ docs/agents/
 docs/quality/
 docs/audits/
 docs/*-prd.md
+
+# Linux confinement helper, built from scripts/landlock/main.rs
+/scripts/landlock/hilbert-landlock

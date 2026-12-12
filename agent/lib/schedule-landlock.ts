@@ -4,14 +4,8 @@
 // /etc/hilbert-proxy, CREDENTIALS_DIRECTORY, explicit owner token paths, and any
 // hardlinks to those owner-token inodes while granting read-only access ONLY to a
 // validated public.token regular file.
-import {
-  accessSync,
-  constants,
-  lstatSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   isSafePublicProxyTokenFile,
   KNOWN_OWNER_PROXY_TOKENS,
@@ -22,16 +16,6 @@ const DEFAULT_DENY_DIRS = [
   "/etc/hilbert",
   "/etc/hilbert-proxy",
 ] as const;
-
-function isExecutableFile(candidate: string): boolean {
-  try {
-    if (!statSync(candidate).isFile()) return false;
-    accessSync(candidate, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function pathExistsOnDisk(candidate: string | undefined): boolean {
   const trimmed = candidate?.trim();
@@ -73,21 +57,6 @@ export function needsScheduleLandlock(
   );
 }
 
-export function resolveTrustedPython3(): string {
-  const python = ["/usr/bin/python3", "/usr/local/bin/python3"].find((path) => {
-    if (!isExecutableFile(path)) return false;
-    const target = realpathSync(path);
-    return (
-      dirname(target) === dirname(path) &&
-      /^python3(?:\.\d+)?$/u.test(basename(target))
-    );
-  });
-  if (!python) {
-    throw new Error("Trusted python3 not found for schedule Landlock launch");
-  }
-  return python;
-}
-
 export function wrapScheduleCommandWithLandlock(
   command: string,
   args: readonly string[],
@@ -96,7 +65,10 @@ export function wrapScheduleCommandWithLandlock(
   extraOwnerPaths: readonly string[] = [],
   extraDenyDirs: readonly string[] = [],
 ): { readonly command: string; readonly args: readonly string[] } {
-  const python = resolveTrustedPython3();
+  const launcher = resolve(
+    import.meta.dirname,
+    "../../scripts/landlock/hilbert-landlock",
+  );
 
   const denyDirs = new Set<string>(DEFAULT_DENY_DIRS);
   const denyFiles = new Set<string>(KNOWN_OWNER_PROXY_TOKENS);
@@ -137,9 +109,7 @@ export function wrapScheduleCommandWithLandlock(
   }
 
   const wrapperArgs: string[] = [
-    "-I",
-    "-S",
-    join(import.meta.dirname, "schedule-landlock.py"),
+    "--schedule",
     ...[...denyDirs].flatMap((dir) => ["--deny-dir", dir]),
     ...[...denyFiles].flatMap((file) => ["--deny-file", file]),
     ...[...allowRoFiles].flatMap((file) => ["--allow-ro", file]),
@@ -147,5 +117,5 @@ export function wrapScheduleCommandWithLandlock(
     command,
     ...args,
   ];
-  return { command: python, args: wrapperArgs };
+  return { command: launcher, args: wrapperArgs };
 }

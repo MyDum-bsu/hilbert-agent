@@ -8,7 +8,6 @@ import type {
 } from "./antigravity-acp.ts";
 import { resolveScopeVaultDir } from "./access-registry.ts";
 import { dataDir, resolveDataDir } from "./data-dir.ts";
-import { resolveTrustedPython3 } from "./schedule-landlock.ts";
 
 const RELEASE = "/opt/hilbert-bot";
 
@@ -140,7 +139,7 @@ export function lockedAcpLaunch(
   options: AntigravityAcpModelOptions,
   env: NodeJS.ProcessEnv,
 ) {
-  // Never start the Python wrapper or grant broker code from an arbitrary
+  // Never start the launcher or grant broker code from an arbitrary
   // checkout, even if the current vault itself is safe.
   if (process.cwd() !== RELEASE || (env.IVA_ROOT && env.IVA_ROOT !== RELEASE))
     throw new Error("Confined ACP requires the installed Hilbert release");
@@ -151,15 +150,15 @@ export function lockedAcpLaunch(
     "agy",
     options.command ?? env.ANTIGRAVITY_COMMAND ?? env.AGY_COMMAND,
   );
-  const wrapper = checkedCode(join(RELEASE, "scripts", "landlock-exec.py"));
+  const wrapper = checkedCode(
+    join(RELEASE, "scripts/landlock/hilbert-landlock"),
+    true,
+  );
   const mcpServers = options.brokerTools ? lockedAcpServers() : [];
   const grants = [cli, ...mcpServers.flatMap((server) => server.args)];
   return {
-    command: resolveTrustedPython3(),
+    command: wrapper,
     args: [
-      "-I",
-      "-S",
-      wrapper,
       "--acp-vault",
       cwd,
       ...grants.flatMap((file) => ["--ro", file]),

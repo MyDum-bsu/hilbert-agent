@@ -1,5 +1,5 @@
 #!/bin/sh
 # Run owner status, catalog, probes and login inside the owner ACP domain.
 exec /usr/bin/env -i PATH=/usr/bin:/usr/local/bin \
-  /usr/bin/python3 -I -S /opt/hilbert-bot/scripts/landlock-exec.py \
+  /opt/hilbert-bot/scripts/landlock/hilbert-landlock \
   --acp-vault /var/lib/hilbert/vault --ro /usr/local/bin/agy -- /usr/local/bin/agy "$@"

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  openSync,
   linkSync,
   symlinkSync,
   mkdtempSync,
@@ -28,7 +30,9 @@ after(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
-const wrapper = fileURLToPath(new URL("./landlock-exec.py", import.meta.url));
+const wrapper = fileURLToPath(
+  new URL("./landlock/hilbert-landlock", import.meta.url),
+);
 const python = "python3";
 const isolated = ["-I", "-S", "-B"];
 
@@ -101,7 +105,6 @@ await test("unsupported Landlock exits 126 without executing the command", () =>
       ...isolated,
       "-c",
       withoutLandlock,
-      python,
       wrapper,
       "--rw",
       rw,
@@ -167,8 +170,6 @@ long syscall(long number, ...) {
       "-c",
       memfdPreload,
       interposer,
-      python,
-      ...isolated,
       wrapper,
       "--rw",
       rw,
@@ -262,9 +263,8 @@ for operation in (lambda: open(canary).close(), lambda: os.unlink(canary), lambd
   assert.equal(readFileSync(marker, "utf8"), "ok");
   unlinkSync(marker);
   const child = run(
-    python,
+    wrapper,
     [
-      wrapper,
       "--rw",
       rw,
       "--ro",
@@ -341,10 +341,8 @@ await test("ACP keeps every model home outside its read-only memory tree", () =>
   `;
   for (const [i, id] of [...ids, "owner"].entries()) {
     const result = run(
-      python,
+      wrapper,
       [
-        ...isolated,
-        wrapper,
         "--acp-vault",
         vault(id),
         "--",
@@ -380,16 +378,8 @@ await test("ACP refuses linked or shared homes, linked runtime files and unexpec
   const dir = join(scopes, "acp-owner");
   const fail = (scope: string, ...args: string[]) => {
     const result = run(
-      python,
-      [
-        ...isolated,
-        wrapper,
-        "--acp-vault",
-        scope,
-        ...args,
-        "--",
-        "/usr/bin/env",
-      ],
+      wrapper,
+      ["--acp-vault", scope, ...args, "--", "/usr/bin/env"],
       root,
     );
     assert.equal(result.status, 126, result.stderr);
@@ -410,4 +400,42 @@ await test("ACP refuses linked or shared homes, linked runtime files and unexpec
   writeFileSync(source, "fixture");
   linkSync(source, alias);
   fail(vault, "--ro", alias);
+});
+
+await test("both launch modes close inherited credential descriptors before exec", () => {
+  const root = tempDir("landlock-fd-");
+  const path = join(root, "fixture");
+  const scope = join(root, "vault");
+  mkdirSync(scope);
+  mkdirSync(join(root, "scopes"));
+  writeFileSync(path, "sentinel");
+  const fd = openSync(path, "r");
+  try {
+    const node = "/usr/bin/node";
+    const check = [
+      "-e",
+      'const fs = require("node:fs"); try { const buffer = Buffer.alloc(8); fs.readSync(99,buffer,0,8,0); process.stdout.write(buffer) } catch(e) { process.stdout.write(e.code) }',
+    ];
+    const invoke = (cmd: string, args: string[]) => {
+      const padding: "ignore"[] = Array.from({ length: 96 }, () => "ignore");
+      const child = spawnSync(cmd, args, {
+        cwd: root,
+        env: { PATH: "/usr/bin" },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe", ...padding, fd],
+        timeout: 10000,
+      });
+      assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+      return child.stdout;
+    };
+    for (const args of [
+      ["--acp-vault", scope],
+      ["--schedule", "--deny-file", path],
+    ]) {
+      assert.equal(invoke(node, check), "sentinel");
+      assert.equal(invoke(wrapper, [...args, "--", node, ...check]), "EBADF");
+    }
+  } finally {
+    closeSync(fd);
+  }
 });

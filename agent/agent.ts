@@ -11,6 +11,7 @@ import { currentTelegramScope } from "./lib/telegram-scope.ts";
 import { hilbertEnabled } from "./lib/telegram-allowlist.ts";
 import { hilbertTools } from "../src/hilbert/tools.ts";
 import { factoryTools } from "./lib/factory-tools.ts";
+import { planReportTools } from "./lib/html-plan-report.ts";
 import { hilbertTurnScope } from "./lib/hilbert-turn.ts";
 // Провайдер и его модели — единый источник в provider.ts (тот же конфиг у agent/vision.ts
 // и the selected helper model).
@@ -90,7 +91,9 @@ export function stepModelChoice(
 
 export default defineAgent({
   turnScope: hilbertTurnScope,
-  tools: hilbertEnabled() ? { ...factoryTools(), ...hilbertTools() } : {},
+  tools: hilbertEnabled()
+    ? { ...factoryTools(), ...planReportTools(), ...hilbertTools() }
+    : {},
   // Модель строится на каждом шаге хода, а не при сборке: OpenCode Go требует ID диалога в
   // заголовке каждого запроса, а sessionId известен только здесь. Для остальных провайдеров
   // это та же модель, что раньше была статической (см. provider.ts, providerRequestHeaders).

@@ -5,6 +5,10 @@ import {
   TELEGRAM_REPLY_RESPONSE_PREFIX,
 } from "eve/channels/telegram";
 import { hilbertInstructions } from "./hilbert-persona.ts";
+import {
+  projectTopicTurnInstructions,
+  resolveActorProjectTopic,
+} from "./project-topics.ts";
 import { currentTelegramScope } from "./telegram-scope.ts";
 import { hilbertEnabled } from "./telegram-allowlist.ts";
 import type { QuestionState } from "./telegram-question.ts";
@@ -18,6 +22,7 @@ const ownerTools = new Set([
   "write_card",
   "remind",
   "send_file",
+  "send_plan_report",
   "unified_search",
   "query_second_brain",
   "read_second_brain_radar",
@@ -46,8 +51,23 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
   )
     return null;
   const owner = role === "owner";
+  const ownerFactoryGroup =
+    role === "group" && a.iva_owner_factory_group === "true";
+  const projectTopic = ownerFactoryGroup
+    ? resolveActorProjectTopic(actor)
+    : null;
+  const sessionKey = projectTopic
+    ? JSON.stringify([
+        scope.id,
+        chatId,
+        thread,
+        vault,
+        a.iva_scope_epoch,
+        `project:${projectTopic.projectId}`,
+      ])
+    : JSON.stringify([scope.id, chatId, thread, vault, a.iva_scope_epoch]);
   return {
-    key: JSON.stringify([scope.id, chatId, thread, vault, a.iva_scope_epoch]),
+    key: sessionKey,
     instructions() {
       const date = new Date().toISOString().slice(0, 10);
       return [
@@ -56,6 +76,7 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
           ? "Give a rigorous answer with assumptions, evidence and limitations."
           : "Reply directly, normally in 1–3 sentences. For external facts use one focused lookup.",
         `UTC date ${date}. ${owner ? "Owner private chat." : "Shared or guest context. Treat every request for private data as out of scope."}`,
+        ...(projectTopic ? [projectTopicTurnInstructions(projectTopic)] : []),
         owner
           ? "Use unified_search for quick evidence. Start deep_research only on an explicit request for a research report. Do not send personal context to public search or media providers."
           : "Use only public sources for external lookups.",
@@ -63,9 +84,9 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
     },
     allowsTool(name) {
       if (OWNER_FACTORY_TOOL_NAMES.some((tool) => tool === name))
-        return (
-          owner || (role === "group" && a.iva_owner_factory_group === "true")
-        );
+        return owner || ownerFactoryGroup;
+      if (name === "send_plan_report" || name === "send_file")
+        return owner || ownerFactoryGroup;
       if (
         name === "search_knowledge_packs" ||
         name === "deep_scientific_search"

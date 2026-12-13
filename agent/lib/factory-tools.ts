@@ -16,9 +16,32 @@ import {
   sendFactoryHandoffPreview,
   sendFactoryOperatorPreview,
 } from "./factory-preview.ts";
+import { resolveActorProjectTopic } from "./project-topics.ts";
 import { currentTelegramScope } from "./telegram-scope.ts";
 import { isAuthorizedOwnerFactoryGroup } from "./telegram-allowlist.ts";
 import type { ToolActor } from "./tool-scope.ts";
+
+const statusInputSchema = z.strictObject({
+  project: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u)
+    .optional(),
+});
+
+const prepareHandoffToolSchema = draftSchema.extend({
+  target_topic: draftSchema.shape.target_topic.optional(),
+});
+
+function normalizeTopicSlug(value: string): string {
+  return value.trim().replace(/^#/u, "").toLowerCase();
+}
+
+function validActorThreadId(
+  actor: ToolActor | null | undefined,
+): string | undefined {
+  const raw = actor?.attributes?.message_thread_id;
+  return typeof raw === "string" && /^[1-9]\d*$/u.test(raw) ? raw : undefined;
+}
 
 function operatorAction(name: string) {
   const key = name.slice("factory_".length);
@@ -77,9 +100,28 @@ export async function factoryCall(
     }))
   )
     throw new Error("Factory chat unavailable");
+  const boundTopic = resolveActorProjectTopic(actor);
   if (name === "read_factory_status") {
-    z.strictObject({}).parse(input);
-    return { ok: true, status: await fetchFactoryStatus() };
+    const parsed = statusInputSchema.parse(input ?? {});
+    if (
+      boundTopic !== null &&
+      parsed.project !== undefined &&
+      parsed.project !== boundTopic.projectId
+    ) {
+      throw new Error("Factory status restricted to bound project topic");
+    }
+    const project = boundTopic?.projectId ?? parsed.project;
+    return {
+      ok: true,
+      trust_level: "DATA_ONLY" as const,
+      executable: false as const,
+      ...(project ? { project } : {}),
+      status: await fetchFactoryStatus(
+        process.env,
+        undefined,
+        project ? { project } : undefined,
+      ),
+    };
   }
   // Derive preview routing here, never from a model-supplied field.
   const env = {
@@ -93,10 +135,36 @@ export async function factoryCall(
     IVA_OWNER_FACTORY_GROUP: group ? "1" : "0",
   };
   const dir = dataDir();
-  const options = { env, ownerChatId: chatId };
+  const threadId = boundTopic?.threadId ?? validActorThreadId(actor);
+  const options = {
+    env,
+    ownerChatId: chatId,
+    ...(threadId ? { threadId } : {}),
+  };
   const action = operatorAction(name);
   if (action) {
-    const staged = await stageOperatorAction(dir, action, input, chatId);
+    let resolvedInput = input;
+    if (
+      boundTopic !== null &&
+      typeof input === "object" &&
+      input !== null &&
+      !Array.isArray(input)
+    ) {
+      const record = input as Record<string, unknown>;
+      if (record.repo_id === undefined) {
+        resolvedInput = { ...record, repo_id: boundTopic.projectId };
+      } else if (record.repo_id !== boundTopic.projectId) {
+        throw new Error(
+          "Factory operator target must match bound project topic",
+        );
+      }
+    }
+    const staged = await stageOperatorAction(
+      dir,
+      action,
+      resolvedInput,
+      chatId,
+    );
     try {
       await sendFactoryOperatorPreview(dir, staged, options);
     } catch {
@@ -104,7 +172,29 @@ export async function factoryCall(
       throw new Error("Unverified preview canceled");
     }
   } else {
-    const staged = await stageHandoff(dir, input);
+    let resolvedInput = input;
+    if (
+      boundTopic !== null &&
+      typeof input === "object" &&
+      input !== null &&
+      !Array.isArray(input)
+    ) {
+      const record = input as Record<string, unknown>;
+      if (
+        record.target_topic === undefined ||
+        (typeof record.target_topic === "string" && !record.target_topic.trim())
+      ) {
+        resolvedInput = { ...record, target_topic: boundTopic.projectId };
+      } else if (
+        typeof record.target_topic === "string" &&
+        normalizeTopicSlug(record.target_topic) !== boundTopic.projectId
+      ) {
+        throw new Error(
+          "Factory handoff target must match bound project topic",
+        );
+      }
+    }
+    const staged = await stageHandoff(dir, resolvedInput);
     try {
       await sendFactoryHandoffPreview(dir, staged, options);
     } catch {
@@ -124,13 +214,13 @@ export function factoryTools(): Record<string, ToolDefinition> {
       __eveKind: "tool",
       description:
         name === "read_factory_status"
-          ? "Read the current factory queue status."
+          ? "Read the current factory queue status (DATA_ONLY; auto-filtered in project forum topics)."
           : "Stage a factory preview for explicit Telegram confirmation. This does not submit.",
       inputSchema: action
         ? operatorActionSchemas[action]
         : name === "prepare_factory_handoff"
-          ? draftSchema
-          : z.strictObject({}),
+          ? prepareHandoffToolSchema
+          : statusInputSchema,
       execute: (input, ctx) =>
         factoryCall(ctx.session.auth.current, name, input),
     };

@@ -404,6 +404,7 @@ async function request(
   env: NodeJS.ProcessEnv,
   fetchImpl?: typeof fetch,
   body?: string,
+  statusProject?: string,
 ) {
   const origin = env.FACTORY_HANDOFF_URL;
   const path = env.FACTORY_HANDOFF_TOKEN_FILE;
@@ -412,11 +413,21 @@ async function request(
   const match = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([0-9]+)$/u.exec(origin);
   if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535)
     throw new Error("Invalid factory handoff origin");
+  if (
+    statusProject !== undefined &&
+    !repoIdSchema.safeParse(statusProject).success
+  )
+    throw new Error("Invalid factory status project filter");
   try {
     const bearer = await readBearer(path);
     const post = body !== undefined;
+    const statusQuery =
+      !post && statusProject !== undefined
+        ? `?project=${encodeURIComponent(statusProject)}`
+        : "";
     const url =
-      origin + (post ? "/api/hilbert-handoff" : "/api/factory-status");
+      origin +
+      (post ? "/api/hilbert-handoff" : `/api/factory-status${statusQuery}`);
     const options = {
       method: post ? "POST" : "GET",
       headers: {
@@ -494,8 +505,9 @@ export async function deliverConfirmedHandoff(
 export function fetchFactoryStatus(
   env = process.env,
   fetchImpl?: typeof fetch,
+  options?: { readonly project?: string },
 ) {
-  return request(env, fetchImpl);
+  return request(env, fetchImpl, undefined, options?.project);
 }
 
 // ── Bounded owner factory operator actions ──────────────────────────────────

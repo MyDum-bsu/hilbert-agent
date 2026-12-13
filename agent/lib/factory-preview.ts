@@ -63,10 +63,12 @@ export async function sendFactoryHandoffPreview(
   {
     env,
     ownerChatId,
+    threadId,
     fetchImpl = fetch,
   }: {
     env: NodeJS.ProcessEnv;
     ownerChatId: string;
+    threadId?: string;
     fetchImpl?: typeof fetch;
   },
 ): Promise<void> {
@@ -82,8 +84,15 @@ export async function sendFactoryHandoffPreview(
   )
     throw new Error("Handoff unavailable");
 
+  const validThread =
+    ownerFactoryGroup &&
+    typeof threadId === "string" &&
+    /^[1-9]\d*$/u.test(threadId)
+      ? Number(threadId)
+      : undefined;
   const body = {
     chat_id: ownerChatId,
+    ...(validThread !== undefined ? { message_thread_id: validThread } : {}),
     text: [
       tr("Proposed factory handoff", "Передать задачу в работу?"),
       `${tr("Topic:", "Раздел ·")} #${field(draft.target_topic, 128)}`,
@@ -198,10 +207,12 @@ export async function sendFactoryOperatorPreview(
   {
     env,
     ownerChatId,
+    threadId,
     fetchImpl = fetch,
   }: {
     env: NodeJS.ProcessEnv;
     ownerChatId: string;
+    threadId?: string;
     fetchImpl?: typeof fetch;
   },
 ): Promise<void> {
@@ -218,8 +229,15 @@ export async function sendFactoryOperatorPreview(
   )
     throw new Error("Operator action unavailable");
   const [summaryLabel, summary] = operatorSummary(record);
+  const validThread =
+    ownerFactoryGroup &&
+    typeof threadId === "string" &&
+    /^[1-9]\d*$/u.test(threadId)
+      ? Number(threadId)
+      : undefined;
   const body = {
     chat_id: ownerChatId,
+    ...(validThread !== undefined ? { message_thread_id: validThread } : {}),
     text: [
       tr("Factory operator action", "Подтверди действие"),
       `${tr("Action:", "Действие ·")} ${field(record.action, 64)}`,

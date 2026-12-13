@@ -35,6 +35,7 @@ import {
   isOwnerFactoryGroupCandidate,
   isOwnerOnlyTelegramCommand,
   isTelegramAccessAllowed,
+  resolveOwnerProjectTopic,
 } from "./telegram-allowlist.ts";
 import {
   formatGroupSenderIdentity,
@@ -428,7 +429,17 @@ async function buildAuth(
     attributes.iva_scope_id = scope.id;
     attributes.iva_scope_vault = scope.vault;
     attributes.iva_scope_epoch = scopeEpoch(scope.id);
-    if (factoryGroup) attributes.iva_owner_factory_group = "true";
+    if (factoryGroup) {
+      attributes.iva_owner_factory_group = "true";
+      const topicBinding = resolveOwnerProjectTopic({
+        chatType: msg.chat.type,
+        chatId: msg.chat.id,
+        userId: u.id,
+        isBot: u.isBot,
+        messageThreadId: msg.messageThreadId,
+      });
+      if (topicBinding) attributes.iva_project_topic = topicBinding.projectId;
+    }
     const text = directText(msg, TELEGRAM_BUTTON_TAP_FIELD);
     const turn = classifyTurn(text, !!images?.length);
     attributes.iva_gear = turn.gear;

@@ -89,6 +89,131 @@ export function ownerFactoryGroupId(
   return /^-[1-9]\d*$/u.test(id) ? id : null;
 }
 
+export type ProjectTopicBinding = {
+  readonly threadId: string;
+  readonly projectId: string;
+};
+
+const MAX_PROJECT_TOPICS = 64;
+const PROJECT_TOPIC_THREAD_RE = /^[1-9]\d*$/u;
+const PROJECT_TOPIC_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const FORBIDDEN_TOPIC_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function normalizePositiveThreadId(
+  threadId: string | number | undefined,
+): string | null {
+  if (
+    typeof threadId === "number" &&
+    (!Number.isSafeInteger(threadId) || threadId <= 0)
+  )
+    return null;
+  const raw = String(threadId ?? "").trim();
+  if (!PROJECT_TOPIC_THREAD_RE.test(raw)) return null;
+  const numeric = Number(raw);
+  return Number.isSafeInteger(numeric) && String(numeric) === raw ? raw : null;
+}
+
+export function parseProjectTopicsStrict(
+  raw: string | undefined,
+): ReadonlyMap<string, string> {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return new Map();
+  const result = new Map<string, string>();
+  const addEntry = (rawThread: string, rawProject: unknown) => {
+    const key = rawThread.trim();
+    if (FORBIDDEN_TOPIC_KEYS.has(key))
+      throw new Error("Invalid HILBERT_PROJECT_TOPICS key");
+    const threadId = normalizePositiveThreadId(key);
+    if (!threadId) throw new Error("Invalid HILBERT_PROJECT_TOPICS thread ID");
+    if (typeof rawProject !== "string")
+      throw new Error("Invalid HILBERT_PROJECT_TOPICS project ID");
+    const projectId = rawProject.trim();
+    if (!PROJECT_TOPIC_ID_RE.test(projectId))
+      throw new Error("Invalid HILBERT_PROJECT_TOPICS project ID");
+    if (result.has(threadId))
+      throw new Error("Duplicate HILBERT_PROJECT_TOPICS thread ID");
+    if (result.size >= MAX_PROJECT_TOPICS)
+      throw new Error("Too many HILBERT_PROJECT_TOPICS entries");
+    result.set(threadId, projectId);
+  };
+
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error("Invalid HILBERT_PROJECT_TOPICS JSON");
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      throw new Error("HILBERT_PROJECT_TOPICS JSON must be a plain object");
+    }
+    // Reject duplicate keys in the raw JSON object before accepting.
+    const rawKeyMatches = [...trimmed.matchAll(/"([^"\\]+)"\s*:/gu)].map(
+      (m) => m[1],
+    );
+    if (new Set(rawKeyMatches).size !== rawKeyMatches.length) {
+      throw new Error("Duplicate key in HILBERT_PROJECT_TOPICS JSON");
+    }
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      addEntry(k, v);
+    }
+    return result;
+  }
+
+  if (trimmed.startsWith("[") || trimmed.startsWith('"')) {
+    throw new Error("Invalid HILBERT_PROJECT_TOPICS format");
+  }
+
+  for (const part of trimmed.split(/[,;\n]+/u)) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const match = /^([^:=]+?)\s*[:=]\s*([^:=]+)$/u.exec(entry);
+    if (!match) throw new Error("Invalid HILBERT_PROJECT_TOPICS CSV entry");
+    addEntry(match[1], match[2]);
+  }
+  return result;
+}
+
+export function parseProjectTopics(
+  raw: string | undefined,
+): ReadonlyMap<string, string> {
+  try {
+    return parseProjectTopicsStrict(raw);
+  } catch {
+    return new Map();
+  }
+}
+
+// Fail closed: project forum topics are active only when OWNER_FACTORY_GROUP_ID
+// is validly pinned and HILBERT_PROJECT_TOPICS parses cleanly.
+export function configuredProjectTopics(
+  env: OwnerFactoryEnv = process.env,
+): ReadonlyMap<string, string> {
+  if (ownerFactoryGroupId(env) === null) return new Map();
+  return parseProjectTopics(env.HILBERT_PROJECT_TOPICS);
+}
+
+export function resolveOwnerProjectTopic(options: {
+  readonly chatType: string | undefined;
+  readonly chatId: string | number | undefined;
+  readonly userId: string | number | undefined;
+  readonly messageThreadId: string | number | undefined;
+  readonly isBot?: boolean;
+  readonly env?: OwnerFactoryEnv;
+  readonly allowedUsers?: ReadonlySet<string>;
+}): ProjectTopicBinding | null {
+  const env = options.env ?? process.env;
+  if (!isOwnerFactoryGroupCandidate(options)) return null;
+  const threadId = normalizePositiveThreadId(options.messageThreadId);
+  if (!threadId) return null;
+  const projectId = configuredProjectTopics(env).get(threadId);
+  return projectId ? { threadId, projectId } : null;
+}
+
 export function isOwnerUserId(
   userId: string | number | undefined,
   env: OwnerFactoryEnv = process.env,

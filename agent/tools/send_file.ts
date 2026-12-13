@@ -1,7 +1,11 @@
 import { closeSync, constants, fstatSync, read } from "node:fs";
 import { promisify } from "node:util";
 import { credentialFileValues } from "../lib/owner-token-guard.ts";
-import { hilbertEnabled } from "../lib/telegram-allowlist.ts";
+import {
+  hilbertEnabled,
+  isOwnerUserId,
+  ownerFactoryGroupId,
+} from "../lib/telegram-allowlist.ts";
 import type { ToolActor } from "../lib/tool-scope.ts";
 import { currentTelegramScope } from "../lib/telegram-scope.ts";
 import {
@@ -342,7 +346,12 @@ export async function sendFile(
   const owner = () => {
     const scope = currentTelegramScope(actor);
     const thread = actor?.attributes?.message_thread_id;
-    return scope?.role === "owner" &&
+    const ownerFactoryGroup =
+      scope?.role === "group" &&
+      actor?.attributes?.iva_owner_factory_group === "true" &&
+      scope.chatId === ownerFactoryGroupId() &&
+      isOwnerUserId(scope.userId);
+    return (scope?.role === "owner" || ownerFactoryGroup) &&
       chat?.id === scope.chatId &&
       !chat.botId &&
       !botId &&

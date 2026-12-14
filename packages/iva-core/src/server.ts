@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { setDefaultResultOrder } from "node:dns";
+import { setDefaultAutoSelectFamily } from "node:net";
 
 setDefaultResultOrder("ipv4first");
+setDefaultAutoSelectFamily(false);
 import {
   createServer,
   type IncomingMessage,

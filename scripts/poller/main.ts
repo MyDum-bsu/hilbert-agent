@@ -6,9 +6,11 @@ import { real } from "../lib/version-layout.ts";
 import { createHelperOutcomeScan } from "./helper-outcomes.ts";
 import { join } from "node:path";
 import { setDefaultResultOrder } from "node:dns";
+import { setDefaultAutoSelectFamily } from "node:net";
 import { fileURLToPath } from "node:url";
 
 setDefaultResultOrder("ipv4first");
+setDefaultAutoSelectFamily(false);
 import { isColleaguesEnabled, parseColleaguesConfig } from "#lib/colleagues.ts";
 import { readSettings } from "#lib/settings.ts";
 

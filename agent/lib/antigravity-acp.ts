@@ -135,6 +135,13 @@ export type AcpUsage = {
   readonly totalTokens?: number;
 };
 
+export type AcpToolTelemetryEvent = {
+  readonly kind: "tool_call" | "tool_call_update" | "permission_denied";
+  readonly name: string;
+  readonly status?: string;
+  readonly rawInput?: unknown;
+};
+
 export type AntigravityAcpModelOptions = {
   readonly scope?: { role: TelegramRole; id: string; vault: string };
   readonly brokerTools?: boolean;
@@ -160,6 +167,10 @@ export type AntigravityAcpModelOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Pass `--disable-telemetry` to `agy acp`. */
   readonly disableTelemetry?: boolean;
+  /** When `false`, pass `--include-default-customizations=false` so `agy acp` skips host user customizations/plugins. */
+  readonly includeDefaultCustomizations?: boolean;
+  /** When `true` in `sandbox` permission mode with a single `iva-tools` MCP broker, auto-approve only `mcp_iva-tools_*` calls while denying all built-in host tools. */
+  readonly allowSandboxBroker?: boolean;
   /** Extra `--add-dir` paths passed to `agy acp`. */
   readonly addDirs?: readonly string[];
   /** Timeout for `session/prompt` in milliseconds (default 300_000). */
@@ -181,6 +192,8 @@ export type AntigravityAcpModelOptions = {
     label: string,
     phase: "started" | "completed" | "failed",
   ) => void;
+  /** Optional observer for raw ACP tool_call / tool_call_update / permission_denied events. */
+  readonly onToolEvent?: (event: AcpToolTelemetryEvent) => void;
 };
 
 const VALID_PERMISSIONS: ReadonlySet<string> = new Set([
@@ -418,6 +431,7 @@ function buildAcpArgs(
   permissions: AcpPermissionProfile,
   disableTelemetry: boolean,
   addDirs: readonly string[],
+  includeDefaultCustomizations?: boolean,
 ): string[] {
   const args = [...baseArgs, "acp"];
   if (permissions === "autonomous") {
@@ -427,6 +441,9 @@ function buildAcpArgs(
   }
   if (disableTelemetry) {
     args.push("--disable-telemetry");
+  }
+  if (includeDefaultCustomizations === false) {
+    args.push("--include-default-customizations=false");
   }
   for (const dir of addDirs) {
     args.push("--add-dir", dir);
@@ -1063,6 +1080,9 @@ class AcpProcess {
   private onNotification: ((method: string, params: unknown) => void) | null =
     null;
   private readonly onPermissionApproved: (() => void) | null;
+  private readonly onPermissionDenied:
+    | ((name: string, rawInput?: unknown) => void)
+    | null;
   permissionDenials = 0;
   permissionApproved = false;
 
@@ -1075,11 +1095,13 @@ class AcpProcess {
     readonly trustedBroker: boolean;
     readonly exitGraceMs: number;
     readonly onPermissionApproved?: () => void;
+    readonly onPermissionDenied?: (name: string, rawInput?: unknown) => void;
   }) {
     this.permissions = params.permissions;
     this.trustedBroker = params.trustedBroker;
     this.exitGraceMs = params.exitGraceMs;
     this.onPermissionApproved = params.onPermissionApproved ?? null;
+    this.onPermissionDenied = params.onPermissionDenied ?? null;
     const detached = process.platform !== "win32";
     this.child = spawn(params.command, [...params.args], {
       cwd: params.cwd,
@@ -1301,6 +1323,16 @@ class AcpProcess {
       }
     }
     this.permissionDenials += 1;
+    const deniedCall =
+      isRecord(params) && isRecord(params.toolCall)
+        ? params.toolCall
+        : undefined;
+    const deniedName =
+      asString(deniedCall?.name) ??
+      asString(deniedCall?.title) ??
+      asString(deniedCall?.kind) ??
+      "unknown_tool";
+    this.onPermissionDenied?.(deniedName, deniedCall?.rawInput);
     const reject = options.find((opt) => {
       const kind = asString(opt.kind) ?? "";
       return kind === "reject_once" || kind === "reject_always";
@@ -2348,17 +2380,28 @@ async function runAcpTurn(params: {
               permissions,
               modelOptions.disableTelemetry ?? false,
               modelOptions.addDirs ?? [],
+              modelOptions.includeDefaultCustomizations,
             ),
           cwd,
           env:
             "env" in binary
               ? binary.env
               : buildAcpChildEnv(inheritedEnv, binary.extraPathEntries),
-          trustedBroker: locked && mcpServers.length === 1,
+          trustedBroker:
+            (locked || modelOptions.allowSandboxBroker === true) &&
+            mcpServers.length === 1 &&
+            mcpServers[0]?.name === "iva-tools",
           permissions,
           exitGraceMs,
           onPermissionApproved: () => {
             toolCalled = true;
+          },
+          onPermissionDenied: (name, rawInput) => {
+            modelOptions.onToolEvent?.({
+              kind: "permission_denied",
+              name,
+              ...(rawInput === undefined ? {} : { rawInput }),
+            });
           },
         });
 
@@ -2403,6 +2446,21 @@ async function runAcpTurn(params: {
             }
             if (kind === "tool_call" || kind === "tool_call_update") {
               toolCalled = true;
+              const eventName =
+                asString(update.name) ??
+                asString(update.toolName) ??
+                asString(update.title) ??
+                asString(update.kind) ??
+                "tool";
+              const eventStatus = asString(update.status);
+              modelOptions.onToolEvent?.({
+                kind,
+                name: eventName,
+                ...(eventStatus === undefined ? {} : { status: eventStatus }),
+                ...(update.rawInput === undefined
+                  ? {}
+                  : { rawInput: update.rawInput }),
+              });
             }
             const progress = formatAcpActivityProgress(kind, update);
             if (progress.length > 0) emitter.pushReasoning(progress);

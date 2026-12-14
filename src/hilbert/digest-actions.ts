@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
-import { existsSync, lstatSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { z } from "zod";
 import { isRecord } from "../../packages/guards/index.ts";
 import { BUTTON_DATA_MAX_BYTES } from "../../agent/lib/telegram-format.ts";
 import { dataDir } from "../../agent/lib/data-dir.ts";
-import { writeFileAtomicSync } from "../../agent/lib/fs-atomic.ts";
+import { writeVaultFileAtomicSync } from "../../agent/lib/scoped-vault-files.ts";
 import {
   ownerRoute,
   RecipientSchema,
@@ -371,9 +371,7 @@ function persistOwnerDigestCard(
   }
   const shortId = item.id.slice(0, 12);
   const cardId = `digest:${shortId}`;
-  const ideasDir = join(vault, "cards", "ideas");
-  mkdirSync(ideasDir, { recursive: true, mode: 0o700 });
-  const filePath = join(ideasDir, `digest-${shortId}.md`);
+  const fileName = `digest-${shortId}.md`;
   const created = new Date(now).toISOString().slice(0, 10);
   const escYaml = (v: string) =>
     JSON.stringify(v.replace(/\r?\n/gu, " ").trim());
@@ -407,7 +405,10 @@ function persistOwnerDigestCard(
     "",
   ].join("\n");
   try {
-    writeFileAtomicSync(filePath, content, { mode: 0o600 });
+    writeVaultFileAtomicSync(vault, ["cards", "ideas"], fileName, content, {
+      dirMode: 0o700,
+      fileMode: 0o600,
+    });
     return cardId;
   } catch {
     return undefined;

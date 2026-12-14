@@ -1,16 +1,15 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-} from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { constants, lstatSync, readdirSync, readSync } from "node:fs";
+import { resolve } from "node:path";
 import { z } from "zod";
 import { slugify, sanitizeField } from "../../agent/lib/card-store.ts";
-import { writeFileAtomicSync } from "../../agent/lib/fs-atomic.ts";
 import { scanAndRedactInboundSecrets } from "../../agent/lib/inbound-secret-filter.ts";
+import {
+  childPath,
+  withDirectory,
+  withRegularFile,
+  writeVaultFileAtomicSync,
+} from "../../agent/lib/scoped-vault-files.ts";
 import type { TelegramRole } from "../../agent/lib/telegram-scope.ts";
 import { redact } from "../../packages/secret-redaction/index.ts";
 import { DATA_ONLY } from "./data-only.ts";
@@ -84,48 +83,58 @@ export type SaveSecondBrainNoteResult = typeof DATA_ONLY &
 
 function collectVaultCardIds(vault: string): Set<string> {
   const known = new Set<string>();
-  const cardsRoot = join(vault, "cards");
-  if (!existsSync(cardsRoot)) return known;
-  const stack = [cardsRoot];
   let visited = 0;
-  while (stack.length > 0 && visited < 2000) {
-    const dir = stack.pop()!;
-    let stat;
-    try {
-      stat = lstatSync(dir);
-    } catch {
-      continue;
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+
+  function walk(dir: string, relPrefix: string): void {
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
-      continue;
+      return;
     }
     for (const entry of entries) {
       if (visited >= 2000) break;
       if (entry.isSymbolicLink()) continue;
-      const full = join(dir, entry.name);
+      let child: string;
+      try {
+        child = childPath(dir, entry.name);
+      } catch {
+        continue;
+      }
+      const nextRel = `${relPrefix}/${entry.name}`;
       if (entry.isDirectory()) {
-        stack.push(full);
+        try {
+          withDirectory(child, (subDir) => walk(subDir, nextRel));
+        } catch {
+          /* Skip unreadable or symlink-replaced directories. */
+        }
         continue;
       }
       if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
       visited++;
-      const rel = relative(vault, full)
-        .split(sep)
-        .join("/")
-        .replace(/\.md$/u, "");
-      known.add(rel);
+      known.add(nextRel.replace(/\.md$/u, ""));
       try {
-        const head = readFileSync(full, "utf8").slice(0, 1024);
+        const head = withRegularFile(child, constants.O_RDONLY, (fd) => {
+          const buf = Buffer.alloc(1024);
+          const bytes = readSync(fd, buf, 0, buf.length, 0);
+          return buf.toString("utf8", 0, bytes);
+        });
         const match = /^card_id:\s*["']?([^"'\r\n]+)["']?\s*$/mu.exec(head);
         if (match?.[1]) known.add(match[1].trim());
       } catch {
-        /* Unreadable card cannot ground a citation. */
+        /* Unreadable or non-regular card cannot ground a citation. */
       }
     }
+  }
+
+  try {
+    withDirectory(vault, (vaultDir) => {
+      withDirectory(childPath(vaultDir, "cards"), (cardsDir) => {
+        walk(cardsDir, "cards");
+      });
+    });
+  } catch {
+    /* Missing or symlinked cards/ yields no grounded card IDs. */
   }
   return known;
 }
@@ -214,11 +223,9 @@ export function saveOwnerSecondBrainNote(
         : "note";
   const cardId = `sb:${prefix}:${hash.slice(0, 12)}`;
   const subdir = input.kind === "digest_insight" ? "ideas" : "notes";
-  const targetDir = join(vault, "cards", subdir);
-  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const slug = slugify(title).slice(0, 48) || prefix;
+  const fileName = `${slug}-${hash.slice(0, 8)}.md`;
   const relPath = `cards/${subdir}/${slug}-${hash.slice(0, 8)}`;
-  const filePath = join(vault, `${relPath}.md`);
   const created = new Date(options.now ?? Date.now())
     .toISOString()
     .slice(0, 10);
@@ -254,7 +261,14 @@ export function saveOwnerSecondBrainNote(
     "",
   ].join("\n");
 
-  writeFileAtomicSync(filePath, content, { mode: 0o600 });
+  try {
+    writeVaultFileAtomicSync(vault, ["cards", subdir], fileName, content, {
+      dirMode: 0o700,
+      fileMode: 0o600,
+    });
+  } catch {
+    return { ...DATA_ONLY, ok: false, reason: "invalid_vault" };
+  }
   return {
     ...DATA_ONLY,
     ok: true,

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -907,4 +910,65 @@ void test("inline button 📌 В Second Brain / задачу saves a grounded ow
   // Hiding deduplicates cleanly and suppresses future previews.
   await digestCallback({ ...tap, data: `hd:${ticket.key}:hide` }, tg, now);
   assert.equal((await previewDigest(route, {}, now)).items.length, 0);
+});
+
+void test("inline button 📌 В Second Brain / задачу fails closed and never writes outside the vault through symlinked subdirectories", async (t) => {
+  const { root, route, tg, calls, state } = setup(t);
+  const vault = join(root, "vault");
+  const outside = join(root, "outside");
+  mkdirSync(vault, { mode: 0o700 });
+  mkdirSync(outside, { mode: 0o700 });
+  process.env.ASSISTANT_VAULT_DIR = vault;
+
+  const publishAndTapSkill = async (batch: string, itemUrl: string) => {
+    const items = rankDigest(
+      {
+        brief: {
+          ...brief,
+          stack_deltas: [{ ...delta, url: itemUrl }],
+        },
+      },
+      date,
+      process.env,
+    );
+    assert.equal(items.length, 1);
+    assert.equal(await publishDigest(route, batch, items, tg, now), 1);
+    const ticket = state().tickets.at(-1)!;
+    const tap = fixtureTap(ticket.key, ticket.message);
+    await digestCallback({ ...tap, data: `hd:${ticket.key}:skill` }, tg, now);
+    const savedIntent = state().intents.at(-1) as
+      { cardId?: string; proposal: { url: string } } | undefined;
+    assert.equal(savedIntent?.proposal.url, itemUrl);
+    assert.equal(savedIntent?.cardId, undefined);
+    const answer = calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .at(-1);
+    assert.doesNotMatch(String(answer?.body.text), /digest:/u);
+    return items[0];
+  };
+
+  // 1. Symlinked cards/ pointing to a sibling directory outside the vault.
+  symlinkSync(outside, join(vault, "cards"));
+  await publishAndTapSkill("symlink-cards", "https://example.org/escape-1");
+  assert.deepEqual(readdirSync(outside), []);
+
+  // 2. Real cards/, but symlinked cards/ideas pointing to a sibling directory outside the vault.
+  rmSync(join(vault, "cards"));
+  mkdirSync(join(vault, "cards"), { mode: 0o700 });
+  symlinkSync(outside, join(vault, "cards", "ideas"));
+  await publishAndTapSkill("symlink-ideas", "https://example.org/escape-2");
+  assert.deepEqual(readdirSync(outside), []);
+
+  // 3. Real cards/ideas, but leaf target file is a symlink pointing outside the vault.
+  rmSync(join(vault, "cards", "ideas"));
+  mkdirSync(join(vault, "cards", "ideas"), { mode: 0o700 });
+  const leafUrl = "https://example.org/escape-3";
+  const leafId = proposalId(target, leafUrl).slice(0, 12);
+  symlinkSync(
+    join(outside, "escaped.md"),
+    join(vault, "cards", "ideas", `digest-${leafId}.md`),
+  );
+  await publishAndTapSkill("symlink-leaf", leafUrl);
+  assert.equal(existsSync(join(outside, "escaped.md")), false);
+  assert.deepEqual(readdirSync(outside), []);
 });

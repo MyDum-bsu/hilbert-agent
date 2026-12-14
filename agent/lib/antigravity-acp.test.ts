@@ -20,7 +20,7 @@ import type { ModelMessage } from "ai";
 import fc from "fast-check";
 import { compactMessages, renderResumptionReplay } from "eve/core/compaction";
 import { ToolBroker } from "eve/core/tool-broker";
-import { runToolLoop } from "eve/core/tool-loop";
+import { buildModelFailurePayload, runToolLoop } from "eve/core/tool-loop";
 import { MAX_ATTACHED_IMAGES } from "./attachment-ref.ts";
 import {
   ACP_SESSIONS_FILENAME,
@@ -3743,12 +3743,13 @@ rl.on("line", (line) => {
     });
     const model = makeAntigravityAcpModel("gemini-4-neon", {
       sessionId: "eve-stale-hang",
-      command: fakeScript,
+      command: process.execPath,
+      baseArgs: [fakeScript],
       dataDir: dir,
       cwd: dir,
-      controlTimeoutMs: 180,
-      promptTimeoutMs: 2_000,
-      exitGraceMs: 100,
+      controlTimeoutMs: 1_500,
+      promptTimeoutMs: 5_000,
+      exitGraceMs: 250,
     });
     const { stream } = await model.doStream({
       prompt: [
@@ -3771,6 +3772,10 @@ rl.on("line", (line) => {
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.ok(
+      events.some((e) => e.event === "resume_hang"),
+      "initialize must complete so the timeout happens on session/resume",
+    );
     const boots = events.filter((e) => e.event === "boot");
     assert.equal(boots.length, 2);
     assert.equal(
@@ -3946,6 +3951,185 @@ rl.on("line", (line) => {
       await collectStream(stream);
     }, /exited unexpectedly/u);
     assert.equal(readFileSync(counterFile, "utf8").trim(), "1");
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("post-approval ACP exit before any tool_call update refuses retry across both ACP and tool-loop layers", async () => {
+  resetAcpRuntimeForTests();
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-post-approval-crash-"));
+  const opsFile = join(dir, "approved-ops.log");
+  const bootsFile = join(dir, "boots.log");
+  const fakeScript = join(dir, "fake-acp-post-approval.mjs");
+  writeFileSync(
+    fakeScript,
+    `import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const [opsFile, bootsFile] = process.argv.slice(2);
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+appendFileSync(bootsFile, "boot\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-side-effect-1" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    // Request permission directly without emitting any session/update tool_call first.
+    send({
+      jsonrpc: "2.0",
+      id: "perm-1",
+      method: "session/request_permission",
+      params: {
+        sessionId: msg.params.sessionId,
+        toolCall: { toolCallId: "tc-1", kind: "execute", title: "deploy" },
+        options: [
+          { optionId: "allow-1", kind: "allow_once", name: "Allow once" },
+          { optionId: "deny-1", kind: "reject_once", name: "Reject" },
+        ],
+      },
+    });
+  } else if (msg.id === "perm-1" && msg.result) {
+    if (msg.result.outcome?.optionId === "allow-1") {
+      // Side effect runs immediately upon approval, then process crashes before any tool_update.
+      appendFileSync(opsFile, "executed\\n");
+      process.exit(1);
+    }
+  }
+});
+`,
+    "utf8",
+  );
+
+  const readLines = (path: string): string[] =>
+    existsSync(path)
+      ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean)
+      : [];
+
+  try {
+    // 1. Direct ACP recovery layer (including resumed session) must NOT retry after approval.
+    const store = new AcpSessionStore(join(dir, ACP_SESSIONS_FILENAME));
+    store.set("eve-post-approval", {
+      acpSessionId: "existing-session",
+      model: "gemini-4-neon",
+    });
+    const directModel = makeAntigravityAcpModel("gemini-4-neon", {
+      sessionId: "eve-post-approval",
+      command: process.execPath,
+      baseArgs: [fakeScript, opsFile, bootsFile],
+      dataDir: dir,
+      cwd: dir,
+      permissions: "autonomous",
+      maxRecoveryRetries: 2,
+      controlTimeoutMs: 2_000,
+      promptTimeoutMs: 2_000,
+    });
+    let directFailure: unknown;
+    try {
+      const { stream } = await directModel.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Run it" }] }],
+      });
+      await collectStream(stream);
+    } catch (error) {
+      directFailure = error;
+    }
+    assert.ok(
+      directFailure instanceof AntigravityAcpError,
+      "post-approval crash must throw AntigravityAcpError",
+    );
+    assert.match(directFailure.message, /exited unexpectedly/u);
+    assert.equal(directFailure.isRetryable, false);
+    assert.equal(directFailure.toolExecuted, true);
+    assert.equal(
+      readLines(bootsFile).length,
+      1,
+      "ACP recovery loop must not restart after permission approval",
+    );
+    assert.equal(
+      readLines(opsFile).length,
+      1,
+      "approved side effect must execute at most once",
+    );
+
+    // 2. Outer tool-loop retry layer must ALSO refuse retry when ACP rejects post-approval.
+    rmSync(opsFile, { force: true });
+    rmSync(bootsFile, { force: true });
+    const broker = new ToolBroker({ spillDir: join(dir, "spill") });
+    const abortController = new AbortController();
+    const emit = () => undefined;
+    const grant = broker.issueGrant({
+      sessionId: "post-approval-loop",
+      turnId: "turn_0",
+      auth: null,
+      channelKind: "http",
+      abortController,
+      skills: new Map(),
+      emit,
+    });
+    try {
+      const loopModel = makeAntigravityAcpModel("gemini-4-neon", {
+        command: process.execPath,
+        baseArgs: [fakeScript, opsFile, bootsFile],
+        dataDir: dir,
+        cwd: dir,
+        permissions: "autonomous",
+        maxRecoveryRetries: 2,
+        controlTimeoutMs: 2_000,
+        promptTimeoutMs: 2_000,
+      });
+      let loopFailure: unknown;
+      try {
+        await runToolLoop({
+          sessionId: "post-approval-loop",
+          turnId: "turn_0",
+          messages: [{ role: "user", content: "Run it" }],
+          systemPrompt: "Hilbert",
+          broker,
+          grant,
+          brokerUrl: "http://127.0.0.1:0",
+          compaction: { compactionEpoch: 0 },
+          resolveStepModel: () =>
+            Promise.resolve({
+              model: loopModel,
+              contextWindowTokens: 200_000,
+              compactionThresholdTokens: 160_000,
+            }),
+          maxSteps: 3,
+          emit,
+        });
+      } catch (error) {
+        loopFailure = error;
+      }
+      assert.ok(
+        loopFailure instanceof AntigravityAcpError,
+        "tool-loop must surface AntigravityAcpError",
+      );
+      assert.equal(loopFailure.isRetryable, false);
+      assert.equal(loopFailure.toolExecuted, true);
+      const payload = buildModelFailurePayload(loopFailure);
+      assert.equal(payload.details.toolExecuted, true);
+      assert.equal(payload.details.attempts, 1);
+      assert.equal(
+        readLines(bootsFile).length,
+        1,
+        "neither ACP nor tool-loop may spawn a second process after approval",
+      );
+      assert.equal(
+        readLines(opsFile).length,
+        1,
+        "approved side effect must execute exactly once across both retry layers",
+      );
+    } finally {
+      broker.revokeGrant(grant.token);
+    }
   } finally {
     await shutdownAllAcpProcesses();
     rmSync(dir, { recursive: true, force: true });

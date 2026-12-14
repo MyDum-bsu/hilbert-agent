@@ -1062,7 +1062,9 @@ class AcpProcess {
   private exitError: Error | null = null;
   private onNotification: ((method: string, params: unknown) => void) | null =
     null;
+  private readonly onPermissionApproved: (() => void) | null;
   permissionDenials = 0;
+  permissionApproved = false;
 
   constructor(params: {
     readonly command: string;
@@ -1072,10 +1074,12 @@ class AcpProcess {
     readonly permissions: AcpPermissionProfile;
     readonly trustedBroker: boolean;
     readonly exitGraceMs: number;
+    readonly onPermissionApproved?: () => void;
   }) {
     this.permissions = params.permissions;
     this.trustedBroker = params.trustedBroker;
     this.exitGraceMs = params.exitGraceMs;
+    this.onPermissionApproved = params.onPermissionApproved ?? null;
     const detached = process.platform !== "win32";
     this.child = spawn(params.command, [...params.args], {
       cwd: params.cwd,
@@ -1229,7 +1233,13 @@ class AcpProcess {
     params: unknown,
   ): void {
     if (method === "session/request_permission") {
-      const outcome = this.decidePermission(params);
+      const { outcome, approved } = this.decidePermission(params);
+      if (approved) {
+        // Record potential side-effect execution before writing approval to stdin so
+        // an exit right after approval (before any tool_call update) never retries.
+        this.permissionApproved = true;
+        this.onPermissionApproved?.();
+      }
       try {
         this.writeMessage({ jsonrpc: "2.0", id, result: { outcome } });
       } catch {
@@ -1252,7 +1262,10 @@ class AcpProcess {
     }
   }
 
-  private decidePermission(params: unknown): JsonRecord {
+  private decidePermission(params: unknown): {
+    readonly outcome: JsonRecord;
+    readonly approved: boolean;
+  } {
     const options =
       isRecord(params) && Array.isArray(params.options)
         ? params.options.filter(isRecord)
@@ -1265,7 +1278,10 @@ class AcpProcess {
       });
       const optionId = asString(allow?.optionId);
       if (optionId !== undefined) {
-        return { outcome: "selected", optionId };
+        return {
+          outcome: { outcome: "selected", optionId },
+          approved: true,
+        };
       }
     }
 
@@ -1277,7 +1293,12 @@ class AcpProcess {
       const optionId = asString(
         options.find((o) => o.kind === "allow_once")?.optionId,
       );
-      if (optionId) return { outcome: "selected", optionId };
+      if (optionId) {
+        return {
+          outcome: { outcome: "selected", optionId },
+          approved: true,
+        };
+      }
     }
     this.permissionDenials += 1;
     const reject = options.find((opt) => {
@@ -1286,9 +1307,12 @@ class AcpProcess {
     });
     const rejectId = asString(reject?.optionId);
     if (rejectId !== undefined) {
-      return { outcome: "selected", optionId: rejectId };
+      return {
+        outcome: { outcome: "selected", optionId: rejectId },
+        approved: false,
+      };
     }
-    return { outcome: "cancelled" };
+    return { outcome: { outcome: "cancelled" }, approved: false };
   }
 
   private armTimer(
@@ -1789,6 +1813,23 @@ function isRecoverableResumeError(error: unknown, proc: AcpProcess): boolean {
   return true;
 }
 
+function markToolExecutedError(error: unknown): AntigravityAcpError {
+  if (error instanceof AntigravityAcpError) {
+    if (error.toolExecuted && !error.isRetryable) return error;
+    return new AntigravityAcpError(error.message, {
+      code: error.code,
+      authRequired: error.authRequired,
+      retryable: false,
+      toolExecuted: true,
+      cause: error.cause,
+    });
+  }
+  return new AntigravityAcpError(
+    error instanceof Error ? error.message : String(error),
+    { retryable: false, toolExecuted: true, cause: error },
+  );
+}
+
 function shouldRestartAcpAttempt(params: {
   readonly error: unknown;
   readonly procExited: boolean;
@@ -1812,7 +1853,11 @@ function shouldRestartAcpAttempt(params: {
   if (attempt >= maxRetries || aborted || emittedAnyOutput || toolCalled) {
     return false;
   }
-  if (!(error instanceof AntigravityAcpError) || error.authRequired) {
+  if (
+    !(error instanceof AntigravityAcpError) ||
+    error.authRequired ||
+    error.toolExecuted
+  ) {
     return false;
   }
   // Subprocess died/exited unexpectedly before streaming output or invoking tools.
@@ -2284,6 +2329,9 @@ async function runAcpTurn(params: {
           trustedBroker: locked && mcpServers.length === 1,
           permissions,
           exitGraceMs,
+          onPermissionApproved: () => {
+            toolCalled = true;
+          },
         });
 
         proc.setNotificationHandler((method, notificationParams) => {
@@ -2413,7 +2461,11 @@ async function runAcpTurn(params: {
             didResume = true;
           } catch (resumeError) {
             if (signal.aborted) throw abortReasonOf(signal);
-            if (!isRecoverableResumeError(resumeError, proc)) {
+            if (
+              toolCalled ||
+              proc.permissionApproved ||
+              !isRecoverableResumeError(resumeError, proc)
+            ) {
               throw resumeError;
             }
             // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
@@ -2576,20 +2628,8 @@ async function runAcpTurn(params: {
         } catch (error) {
           if (signal.aborted) throw abortReasonOf(signal);
           proc.notify("session/cancel", { sessionId: acpSessionId });
-          if (toolCalled) {
-            if (error instanceof AntigravityAcpError) {
-              throw new AntigravityAcpError(error.message, {
-                code: error.code,
-                authRequired: error.authRequired,
-                retryable: false,
-                toolExecuted: true,
-                cause: error.cause,
-              });
-            }
-            throw new AntigravityAcpError(
-              error instanceof Error ? error.message : String(error),
-              { retryable: false, toolExecuted: true, cause: error },
-            );
+          if (toolCalled || proc.permissionApproved) {
+            throw markToolExecutedError(error);
           }
           if (
             assistantText.trim().length > 0 &&
@@ -2749,6 +2789,11 @@ async function runAcpTurn(params: {
         return;
       } catch (attemptError) {
         const procExited = proc?.isExited === true;
+        const attemptTainted = toolCalled || proc?.permissionApproved === true;
+        const effectiveError =
+          attemptTainted && !signal.aborted
+            ? markToolExecutedError(attemptError)
+            : attemptError;
         if (cancelGraceTimer !== undefined) {
           clearTimeout(cancelGraceTimer);
           cancelGraceTimer = undefined;
@@ -2761,13 +2806,13 @@ async function runAcpTurn(params: {
         proc = undefined;
 
         const canRestart = shouldRestartAcpAttempt({
-          error: attemptError,
+          error: effectiveError,
           procExited,
           attempt,
           maxRetries: maxRecoveryRetries,
           aborted: signal.aborted,
           emittedAnyOutput: emitter.hasEmitted,
-          toolCalled,
+          toolCalled: attemptTainted,
           resumedSession: attemptedResume || didResume,
         });
         if (!canRestart) {
@@ -2782,7 +2827,7 @@ async function runAcpTurn(params: {
           ) {
             store.delete(normalizedSessionId);
           }
-          throw attemptError;
+          throw effectiveError;
         }
         if (attemptedResume || didResume) {
           forceFreshSession = true;

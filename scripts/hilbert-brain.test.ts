@@ -11,6 +11,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -1011,4 +1012,83 @@ void test("saveOwnerSecondBrainNote enforces strict owner-only ACL, grounded car
   );
   assert.ok(groundedText.includes(`[[${first.card_id}]]`));
   assert.ok(groundedText.includes("https://example.org/fts-benchmark"));
+});
+
+void test("saveOwnerSecondBrainNote fails closed and never writes outside the vault through symlinked subdirectories", (t) => {
+  const { root, env } = fixture(t);
+  const ownerVault = join(root, "vault");
+  const outside = join(root, "outside");
+  mkdirSync(ownerVault, { mode: 0o700 });
+  mkdirSync(outside, { mode: 0o700 });
+
+  // 1. Symlinked cards/ pointing to a sibling directory outside the vault.
+  symlinkSync(outside, join(ownerVault, "cards"));
+  for (const kind of ["note", "voice_takeaway", "digest_insight"] as const) {
+    const res = saveOwnerSecondBrainNote(
+      {
+        kind,
+        title: "Private note must not escape",
+        body: "Sensitive owner content.",
+      },
+      { role: "owner", vault: ownerVault, env, now: Date.UTC(2026, 11, 14) },
+    );
+    assert.deepEqual(res, {
+      ...DATA_ONLY,
+      ok: false,
+      reason: "invalid_vault",
+    });
+  }
+  assert.deepEqual(readdirSync(outside), []);
+
+  // 2. Real cards/, but symlinked cards/notes and cards/ideas pointing outside the vault.
+  rmSync(join(ownerVault, "cards"));
+  mkdirSync(join(ownerVault, "cards"), { mode: 0o700 });
+  symlinkSync(outside, join(ownerVault, "cards", "notes"));
+  symlinkSync(outside, join(ownerVault, "cards", "ideas"));
+  for (const kind of ["note", "voice_takeaway", "digest_insight"] as const) {
+    const res = saveOwnerSecondBrainNote(
+      {
+        kind,
+        title: "Subdir symlink must not escape",
+        body: "Sensitive owner content.",
+      },
+      { role: "owner", vault: ownerVault, env, now: Date.UTC(2026, 11, 14) },
+    );
+    assert.deepEqual(res, {
+      ...DATA_ONLY,
+      ok: false,
+      reason: "invalid_vault",
+    });
+  }
+  assert.deepEqual(readdirSync(outside), []);
+
+  // 3. Real cards/notes, but target leaf file is a symlink pointing outside the vault.
+  rmSync(join(ownerVault, "cards", "notes"));
+  mkdirSync(join(ownerVault, "cards", "notes"), { mode: 0o700 });
+  const baseline = saveOwnerSecondBrainNote(
+    {
+      kind: "note",
+      title: "Leaf symlink guard",
+      body: "Original note body.",
+    },
+    { role: "owner", vault: ownerVault, env, now: Date.UTC(2026, 11, 14) },
+  );
+  assert.equal(baseline.ok, true);
+  const leafPath = join(ownerVault, `${baseline.path}.md`);
+  rmSync(leafPath);
+  symlinkSync(join(outside, "escaped.md"), leafPath);
+  const leafRes = saveOwnerSecondBrainNote(
+    {
+      kind: "note",
+      title: "Leaf symlink guard",
+      body: "Original note body.",
+    },
+    { role: "owner", vault: ownerVault, env, now: Date.UTC(2026, 11, 14) },
+  );
+  assert.deepEqual(leafRes, {
+    ...DATA_ONLY,
+    ok: false,
+    reason: "invalid_vault",
+  });
+  assert.deepEqual(readdirSync(outside), []);
 });

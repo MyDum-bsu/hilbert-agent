@@ -21,6 +21,7 @@ import {
   SCHEDULE_CRON,
   ACTIVE_MEMORY_NIGHT_TIME,
 } from "#lib/schedule-table.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { REMINDER_TICK_STALE_MS, readTickPulse } from "#lib/reminder-tick.ts";
 import { list } from "#lib/reminder-store.ts";
 import { resolveTimeZone } from "../../../packages/timezone/index.ts";
@@ -97,8 +98,9 @@ async function schedulesBlock(dataDir: string, T: Translate, envPath?: string) {
     const last = formatLastSuccess(status[name], T);
     return `| ${escapeRichText(name)} | ${escapeRichText(cron)} | ${last} |`;
   });
+  const isHilbert = hilbertEnabled();
   return [
-    `## ${T("📅 Schedules (inside Iva)", "📅 Расписания (внутри Ивы)")}`,
+    `## ${isHilbert ? T("📅 Schedules (inside Hilbert)", "📅 Расписания (внутри Гильберта)") : T("📅 Schedules (inside Iva)", "📅 Расписания (внутри Ивы)")}`,
     [
       `| ${T("Name", "Имя")} | Cron | ${T("Last run", "Последний запуск")} |`,
       "| --- | --- | --- |",
@@ -294,7 +296,9 @@ export default {
     const reminders = await remindersBlock(T);
     const timerBlock =
       timers.length === 0
-        ? T("No Iva timers found.", "Таймеров Iva не найдено.")
+        ? hilbertEnabled()
+          ? T("No Hilbert timers found.", "Таймеров Гильберта не найдено.")
+          : T("No Iva timers found.", "Таймеров Iva не найдено.")
         : timersBlock(timers, st, T);
     const text = [
       `# ${T("⏰ Timers & tasks", "⏰ Кроны и задачи")}`,

@@ -508,8 +508,13 @@ async function waitForLogEvents(
   count: number,
 ): Promise<void> {
   const deadline = Date.now() + 5_000;
-  while (harness.readLogs().filter((entry) => entry.event === event).length < count) {
-    assert.ok(Date.now() < deadline, `timed out waiting for ${count} ${event} events`);
+  while (
+    harness.readLogs().filter((entry) => entry.event === event).length < count
+  ) {
+    assert.ok(
+      Date.now() < deadline,
+      `timed out waiting for ${count} ${event} events`,
+    );
     await sleep(20);
   }
 }
@@ -1172,7 +1177,6 @@ test("compaction doGenerate does not resume the live session; an Eve-applied che
   }
 });
 
-
 test("an ephemeral compaction prompt overlaps an in-flight durable ACP turn", async () => {
   const harness = createHarness({
     thoughtChunks: [],
@@ -1315,7 +1319,8 @@ test("an old-history turn during compaction keeps the pending checkpoint until E
     const resumes = harness
       .readLogs()
       .filter(
-        (entry) => entry.event === "request" && entry.method === "session/resume",
+        (entry) =>
+          entry.event === "request" && entry.method === "session/resume",
       );
     assert.equal(
       (resumes.at(-1)?.params as Record<string, unknown>).sessionId,
@@ -3178,7 +3183,9 @@ test("L6 regression: a prompt timeout after the answer started is not retried an
     const draft = emitted
       .filter((event) => event.type === "message.appended")
       .map((event) => {
-        const data = event.data as { readonly delta?: unknown; readonly messageDelta?: unknown } | undefined;
+        const data = event.data as
+          | { readonly delta?: unknown; readonly messageDelta?: unknown }
+          | undefined;
         return typeof data?.delta === "string"
           ? data.delta
           : typeof data?.messageDelta === "string"
@@ -3492,7 +3499,10 @@ test("AcpCompactionRotation PendingSummaryDurableUntilDelivered: threshold rotat
       const s = await model.doStream({
         prompt: [
           { role: "system", content: "System" },
-          { role: "user", content: [{ type: "text", text: "Turn 2 over threshold" }] },
+          {
+            role: "user",
+            content: [{ type: "text", text: "Turn 2 over threshold" }],
+          },
         ],
       });
       return collectStream(s.stream);
@@ -3564,7 +3574,10 @@ test("AcpCompactionRotation RotationAfterCompactionOrThreshold: lazy compactionE
     const t2 = await model.doStream({
       prompt: [
         { role: "system", content: "System" },
-        { role: "user", content: [{ type: "text", text: "Turn 2 after fallback compaction" }] },
+        {
+          role: "user",
+          content: [{ type: "text", text: "Turn 2 after fallback compaction" }],
+        },
       ],
     });
     await collectStream(t2.stream);
@@ -3576,5 +3589,365 @@ test("AcpCompactionRotation RotationAfterCompactionOrThreshold: lazy compactionE
     assert.equal(store.get(eveSessionId)?.compactionEpoch, 1);
   } finally {
     harness.cleanup();
+  }
+});
+
+test("stale session/resume crash auto-restarts a fresh ACP process with session/new and updates durable mapping", async () => {
+  resetAcpRuntimeForTests();
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-stale-crash-"));
+  const logFile = join(dir, "events.jsonl");
+  const fakeScript = join(dir, "fake-acp-stale-crash.mjs");
+  writeFileSync(
+    fakeScript,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const log = (e) => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, ...e }) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+log({ event: "boot" });
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log({ event: "rpc", method: msg.method });
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/resume") {
+    process.stderr.write("fatal: stale session database corrupted\\n");
+    process.exit(1);
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-recovered-1" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    log({ event: "prompt", blocks: msg.params.prompt });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Восстановлено после падения сессии." },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(fakeScript, 0o755);
+
+  try {
+    const store = new AcpSessionStore(join(dir, ACP_SESSIONS_FILENAME));
+    store.set("eve-stale-crash", {
+      acpSessionId: "stale-dead-session",
+      model: "gemini-4-neon",
+    });
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      sessionId: "eve-stale-crash",
+      command: fakeScript,
+      dataDir: dir,
+      cwd: dir,
+      controlTimeoutMs: 2_000,
+      promptTimeoutMs: 2_000,
+    });
+    const { stream } = await model.doStream({
+      prompt: [
+        { role: "system", content: "Hilbert" },
+        { role: "user", content: [{ type: "text", text: "Earlier context" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Earlier reply" }],
+        },
+        { role: "user", content: [{ type: "text", text: "Current question" }] },
+      ],
+    });
+    const collected = await collectStream(stream);
+    const text = collected
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    assert.equal(text, "Восстановлено после падения сессии.");
+    assert.equal(store.get("eve-stale-crash")?.acpSessionId, "acp-recovered-1");
+
+    const events = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(events.filter((e) => e.event === "boot").length, 2);
+    const promptEvent = events.find((e) => e.event === "prompt");
+    assert.ok(promptEvent);
+    const blocks = promptEvent.blocks as Array<{ text?: string }>;
+    assert.match(blocks[0]?.text ?? "", /Earlier context/u);
+    assert.match(blocks[0]?.text ?? "", /Current question/u);
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stale session/resume hang past controlTimeoutMs auto-restarts a clean ACP process without hanging", async () => {
+  resetAcpRuntimeForTests();
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-stale-hang-"));
+  const logFile = join(dir, "events.jsonl");
+  const fakeScript = join(dir, "fake-acp-stale-hang.mjs");
+  writeFileSync(
+    fakeScript,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const log = (e) => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, ...e }) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+log({ event: "boot" });
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/resume") {
+    log({ event: "resume_hang" });
+    // Intentionally never responds: simulates wedged stale ACP session.
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-fresh-after-hang" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Ответ после перезапуска зависшего ACP." },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(fakeScript, 0o755);
+
+  try {
+    const store = new AcpSessionStore(join(dir, ACP_SESSIONS_FILENAME));
+    store.set("eve-stale-hang", {
+      acpSessionId: "wedged-session",
+      model: "gemini-4-neon",
+    });
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      sessionId: "eve-stale-hang",
+      command: fakeScript,
+      dataDir: dir,
+      cwd: dir,
+      controlTimeoutMs: 180,
+      promptTimeoutMs: 2_000,
+      exitGraceMs: 100,
+    });
+    const { stream } = await model.doStream({
+      prompt: [
+        { role: "system", content: "Hilbert" },
+        { role: "user", content: [{ type: "text", text: "Ping" }] },
+      ],
+    });
+    const collected = await collectStream(stream);
+    const text = collected
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    assert.equal(text, "Ответ после перезапуска зависшего ACP.");
+    assert.equal(
+      store.get("eve-stale-hang")?.acpSessionId,
+      "acp-fresh-after-hang",
+    );
+
+    const events = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const boots = events.filter((e) => e.event === "boot");
+    assert.equal(boots.length, 2);
+    assert.equal(
+      await waitForPidDeath(Number(boots[0].pid)),
+      true,
+      "wedged ACP process must be terminated before retry completes",
+    );
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("exited ACP subprocess recovers with bounded retry and stops cleanly after maxRecoveryRetries", async () => {
+  resetAcpRuntimeForTests();
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-bounded-retry-"));
+  const counterFile = join(dir, "boots.txt");
+  const fakeScript = join(dir, "fake-acp-flaky.mjs");
+  writeFileSync(
+    fakeScript,
+    `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import readline from "node:readline";
+const count = existsSync(${JSON.stringify(counterFile)})
+  ? Number(readFileSync(${JSON.stringify(counterFile)}, "utf8").trim())
+  : 0;
+const boot = count + 1;
+writeFileSync(${JSON.stringify(counterFile)}, String(boot), "utf8");
+const mode = process.argv[2] ?? "once";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/new") {
+    if (mode === "always" || boot === 1) {
+      process.exit(1);
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-ok-" + boot } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Успех на попытке " + boot },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(fakeScript, 0o755);
+
+  try {
+    // 1. Transient exit on attempt 0 recovers cleanly on attempt 1.
+    const flaky = makeAntigravityAcpModel("gemini-4-neon", {
+      command: fakeScript,
+      baseArgs: ["once"],
+      dataDir: dir,
+      cwd: dir,
+      maxRecoveryRetries: 1,
+    });
+    const ok = await flaky.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+    });
+    const okParts = await collectStream(ok.stream);
+    const okText = okParts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    assert.equal(okText, "Успех на попытке 2");
+    assert.equal(readFileSync(counterFile, "utf8").trim(), "2");
+
+    // 2. Persistent crashes stop strictly after 1 + maxRecoveryRetries attempts.
+    writeFileSync(counterFile, "0", "utf8");
+    const broken = makeAntigravityAcpModel("gemini-4-neon", {
+      command: fakeScript,
+      baseArgs: ["always"],
+      dataDir: dir,
+      cwd: dir,
+      maxRecoveryRetries: 1,
+    });
+    const fail = await broken.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+    });
+    await assert.rejects(
+      async () => {
+        await collectStream(fail.stream);
+      },
+      (err: unknown) =>
+        err instanceof AntigravityAcpError &&
+        /exited unexpectedly/u.test(err.message),
+    );
+    assert.equal(readFileSync(counterFile, "utf8").trim(), "2");
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resumed ACP session that crashes after emitting partial text does not retry or duplicate output", async () => {
+  resetAcpRuntimeForTests();
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-partial-crash-"));
+  const counterFile = join(dir, "boots.txt");
+  const fakeScript = join(dir, "fake-acp-partial.mjs");
+  writeFileSync(
+    fakeScript,
+    `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import readline from "node:readline";
+const count = existsSync(${JSON.stringify(counterFile)})
+  ? Number(readFileSync(${JSON.stringify(counterFile)}, "utf8").trim())
+  : 0;
+writeFileSync(${JSON.stringify(counterFile)}, String(count + 1), "utf8");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Часть ответа" },
+        },
+      },
+    });
+    setTimeout(() => process.exit(1), 20);
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(fakeScript, 0o755);
+
+  try {
+    const store = new AcpSessionStore(join(dir, ACP_SESSIONS_FILENAME));
+    store.set("eve-partial-crash", {
+      acpSessionId: "existing-session",
+      model: "gemini-4-neon",
+    });
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      sessionId: "eve-partial-crash",
+      command: fakeScript,
+      dataDir: dir,
+      cwd: dir,
+      maxRecoveryRetries: 2,
+    });
+    const { stream } = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Continue" }] }],
+    });
+    await assert.rejects(async () => {
+      await collectStream(stream);
+    }, /exited unexpectedly/u);
+    assert.equal(readFileSync(counterFile, "utf8").trim(), "1");
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

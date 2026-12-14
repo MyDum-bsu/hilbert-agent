@@ -9,6 +9,7 @@ import { dataDir } from "#lib/data-dir.ts";
 import { jobFactsFile } from "#lib/job-facts.ts";
 import { failureWaitsForBrief, parseProactive } from "#lib/proactive-config.ts";
 import { readSettings } from "#lib/settings.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { zonedParts } from "#lib/zoned-time.ts";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
 import { ownerChat } from "../../packages/notification-chat/index.ts";
@@ -52,7 +53,9 @@ async function wakeDeps(
     send: async (text) => {
       if (!token || !chat)
         throw new Error(
-          "TELEGRAM_BOT_TOKEN or TELEGRAM_ALLOWED_USER_IDS is missing — run: iva doctor",
+          hilbertEnabled(env)
+            ? "TELEGRAM_BOT_TOKEN or TELEGRAM_ALLOWED_USER_IDS is missing — check service configuration (journalctl -u hilbert)"
+            : "TELEGRAM_BOT_TOKEN or TELEGRAM_ALLOWED_USER_IDS is missing — run: iva doctor",
         );
       // rich: кнопка «Починить» доходит кнопкой, а не текстом (без неё sendTelegramHtml шлёт HTML).
       const result = await sendHtml(token, chat, text, { rich: true });

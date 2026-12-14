@@ -121,9 +121,13 @@ export function logPaths(unit: string): string[] {
 
 export function restartFailure(text: string): string {
   if (serviceManager() !== "launchd") return text;
+  const isHilbert =
+    process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+    process.env.HILBERT_ENABLED === "1";
+  const logsCmd = isHilbert ? "journalctl -u hilbert" : "iva logs";
   return /[А-Яа-я]/u.test(text)
-    ? "Не удалось перезапустить — `iva logs`"
-    : "Couldn't restart — `iva logs`";
+    ? `Не удалось перезапустить — \`${logsCmd}\``
+    : `Couldn't restart — \`${logsCmd}\``;
 }
 
 export function controlFailure(

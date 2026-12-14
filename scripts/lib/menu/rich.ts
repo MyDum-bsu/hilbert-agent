@@ -6,6 +6,7 @@ import { restartFailure } from "../systemd-control.ts";
 // (agent/lib/telegram-rich-replies.ts), поэтому новое значение ждёт перезапуска iva.service —
 // предлагаем его сразу, как на экране поиска.
 import { readEnvValues, upsertEnv } from "../env-file.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import {
   button,
   buttonRow,
@@ -93,15 +94,21 @@ export default {
     const widgets = configured(env, WIDGETS);
     const widgetsInvalid = typeof widgets === "string" ? null : widgets.raw;
     const widgetsMark = (value: Mode) => (widgets === value ? " ✓" : "");
+    const isHilbert = hilbertEnabled();
     const text = [
       `# ${ctx.tr("💬 Rich replies", "💬 Богатые ответы")}`,
       ...(invalid === null
         ? []
         : [
-            ctx.tr(
-              `⚠️ .env holds ${VAR}=${escapeRichText(invalid)} — Iva won't start on that value. Pick one of the two below.`,
-              `⚠️ В .env стоит ${VAR}=${escapeRichText(invalid)} — с таким значением Ива не стартует. Выбери один из двух.`,
-            ),
+            isHilbert
+              ? ctx.tr(
+                  `⚠️ .env holds ${VAR}=${escapeRichText(invalid)} — Hilbert won't start on that value. Pick one of the two below.`,
+                  `⚠️ В .env стоит ${VAR}=${escapeRichText(invalid)} — с таким значением Гильберт не стартует. Выбери один из двух.`,
+                )
+              : ctx.tr(
+                  `⚠️ .env holds ${VAR}=${escapeRichText(invalid)} — Iva won't start on that value. Pick one of the two below.`,
+                  `⚠️ В .env стоит ${VAR}=${escapeRichText(invalid)} — с таким значением Ива не стартует. Выбери один из двух.`,
+                ),
           ]),
       buttonRow([
         button(
@@ -116,10 +123,15 @@ export default {
       ...(widgetsInvalid === null
         ? []
         : [
-            ctx.tr(
-              `⚠️ .env holds ${WIDGETS}=${escapeRichText(widgetsInvalid)} — Iva won't start on that value. Pick one of the two below.`,
-              `⚠️ В .env стоит ${WIDGETS}=${escapeRichText(widgetsInvalid)} — с таким значением Ива не стартует. Выбери один из двух.`,
-            ),
+            isHilbert
+              ? ctx.tr(
+                  `⚠️ .env holds ${WIDGETS}=${escapeRichText(widgetsInvalid)} — Hilbert won't start on that value. Pick one of the two below.`,
+                  `⚠️ В .env стоит ${WIDGETS}=${escapeRichText(widgetsInvalid)} — с таким значением Гильберт не стартует. Выбери один из двух.`,
+                )
+              : ctx.tr(
+                  `⚠️ .env holds ${WIDGETS}=${escapeRichText(widgetsInvalid)} — Iva won't start on that value. Pick one of the two below.`,
+                  `⚠️ В .env стоит ${WIDGETS}=${escapeRichText(widgetsInvalid)} — с таким значением Ива не стартует. Выбери один из двух.`,
+                ),
           ]),
       buttonRow([
         button(

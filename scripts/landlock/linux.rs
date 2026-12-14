@@ -18,6 +18,7 @@ const CLOSE_RANGE: c_long = 436;
 const CREATE: c_long = 444;
 const ADD_RULE: c_long = 445;
 const RESTRICT_SELF: c_long = 446;
+const AT_FDCWD: c_int = -100;
 const O_PATH: c_int = 0x200000;
 const O_CLOEXEC: c_int = 0x80000;
 const O_NOFOLLOW: c_int = if cfg!(target_arch = "aarch64") {
@@ -158,7 +159,16 @@ pub fn pin(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(refuse("expected absolute path"));
     }
-    let mut file = File::open("/")?;
+    // Open `/` with O_PATH so pinning paths works even inside a split-root
+    // outer Landlock domain (e.g., schedule-landlock spawning ACP landlock)
+    // where `/` itself does not carry READ_DIR.
+    // SAFETY: AT_FDCWD with a NUL-terminated static literal opens `/` without
+    // reading directory contents; the resulting descriptor is close-on-exec.
+    let mut file = unsafe {
+        let n = openat(AT_FDCWD, c"/".as_ptr(), O_PATH | O_CLOEXEC);
+        checked(n as c_long)?;
+        File::from_raw_fd(n)
+    };
     for part in path.iter().skip(1) {
         file = component(&file, part)?;
     }

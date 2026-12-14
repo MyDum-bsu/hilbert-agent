@@ -392,11 +392,24 @@ void test("Hilbert discovery and return paths enforce the current scope independ
   const policy = hilbertTurnScope(kind, auth);
   assert.ok(policy?.allowsTool("query_second_brain"));
   assert.equal(policy?.allowsTool("read_second_brain_radar"), false);
+  assert.equal(policy?.allowsTool("save_second_brain_note"), false);
   await assert.rejects(
     async () =>
       await tools.read_second_brain_radar.execute({ topic: "moc" }, context),
     /unavailable/u,
   );
+  await assert.rejects(
+    async () =>
+      await tools.save_second_brain_note.execute(
+        { kind: "note", title: "x", body: "y" },
+        context,
+      ),
+    /unavailable/u,
+  );
+  const groupPolicy = hilbertTurnScope(kind, identity("group", "22"));
+  assert.equal(groupPolicy?.allowsTool("read_second_brain_radar"), false);
+  assert.equal(groupPolicy?.allowsTool("save_second_brain_note"), false);
+  assert.equal(groupPolicy?.allowsTool("build_owner_digest"), false);
   assert.deepEqual(
     await tools.query_second_brain.execute(
       { query: "test", source: "handbook/ml" },

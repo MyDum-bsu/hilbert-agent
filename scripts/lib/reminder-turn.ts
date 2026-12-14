@@ -66,7 +66,12 @@ export function reminderClientOptions(
   options?: { readonly botId?: string | null },
 ): ReminderClientOptions {
   const bearer = String(env.ASSISTANT_BEARER ?? "").trim();
-  if (!bearer) throw new Error("ASSISTANT_BEARER is missing — run: iva doctor");
+  if (!bearer)
+    throw new Error(
+      env.IVA_LANDLOCK_SANDBOX === "1" || env.HILBERT_ENABLED === "1"
+        ? "ASSISTANT_BEARER is missing — check service configuration (journalctl -u hilbert)"
+        : "ASSISTANT_BEARER is missing — run: iva doctor",
+    );
   const port = env.IVA_PORT ?? "8723";
   const host = env.ASSISTANT_HOST ?? `http://127.0.0.1:${port}`;
   return {
@@ -168,7 +173,10 @@ export function describeTurnFailure(
   if (failure === "the turn ran past its deadline")
     return tr("the turn did not fit its deadline", "ход не уложился в срок");
   if (failure === "the model returned an empty reply")
-    return tr("the model returned an empty reply", "модель вернула пустой ответ");
+    return tr(
+      "the model returned an empty reply",
+      "модель вернула пустой ответ",
+    );
   if (failure === "session not found on the server")
     return tr(
       "the session is no longer on the server",
@@ -683,11 +691,17 @@ export async function runReminderTurn(
     const created = await createBefore(client, prompt, aborted, log);
     if (created === null) return deadlineTurn(noFeedback);
     session = created.session;
-    const state = await readBefore(created.response, created.session, aborted, signal, {
-      watch,
-      reconcile,
-      log,
-    });
+    const state = await readBefore(
+      created.response,
+      created.session,
+      aborted,
+      signal,
+      {
+        watch,
+        reconcile,
+        log,
+      },
+    );
     return await settleTurn(state, created.session, log);
   } finally {
     if (session) await resetSession(session, aborted);

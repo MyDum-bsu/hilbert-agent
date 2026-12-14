@@ -152,6 +152,7 @@ function toolHint(action: Action, cleanArgs: string): string {
     unified_search: "Проверяю источники…",
     query_second_brain: "Ищу в Second Brain…",
     read_second_brain_radar: "Читаю радар…",
+    save_second_brain_note: "Сохраняю карточку в Second Brain…",
     build_owner_digest: "Сверяю изменения…",
     deep_research: "Ставлю исследование в очередь…",
     generate_image: "Рисую…",

@@ -59,7 +59,10 @@ test("empty-response turn.failed tells the owner the Watch failure cause", async
       type: "turn.failed",
       data: {
         message: "The model did not return a response",
-        outcome: { kind: "failed", reason: "The model did not return a response" },
+        outcome: {
+          kind: "failed",
+          reason: "The model did not return a response",
+        },
       },
     },
     { type: "session.waiting" },
@@ -150,7 +153,7 @@ function turn(
   status: ReminderTurn["status"] = "completed",
 ): ReminderTurn {
   return {
-      outcome: outcomeForDouble(status, message, undefined, undefined),
+    outcome: outcomeForDouble(status, message, undefined, undefined),
     status,
     ...(message === undefined ? {} : { message }),
     feedback: () => Promise.resolve(),
@@ -781,6 +784,37 @@ test("settings.json: no file, garbage or no key → defaults and a journal line;
   assert.match(logs.join("\n"), /watchCapPerDay is not valid, using default/u);
 });
 
+test("settings.json under HILBERT_ENABLED=1: missing file or absent proactive key uses Hilbert defaults silently, corrupt still logs", () => {
+  const dir = mkdtempSync(join(ROOT, "settings-hilbert-"));
+  const file = join(dir, "settings.json");
+  const hilbertEnv = { HILBERT_ENABLED: "1" };
+
+  rmSync(file, { force: true });
+  const missingLogs: string[] = [];
+  const missingCfg = loadConfig(file, (l) => missingLogs.push(l), hilbertEnv);
+  assert.equal(missingCfg.enabled, false);
+  assert.deepEqual(missingCfg.briefTimes, []);
+  assert.deepEqual(
+    missingLogs,
+    [],
+    "Hilbert profile must not spam settings.json is missing every tick",
+  );
+
+  writeFileSync(file, '{"language":"ru"}');
+  const noKeyLogs: string[] = [];
+  const noKeyCfg = loadConfig(file, (l) => noKeyLogs.push(l), hilbertEnv);
+  assert.equal(noKeyCfg.enabled, false);
+  assert.deepEqual(noKeyLogs, []);
+
+  writeFileSync(file, "{ junk");
+  const corruptLogs: string[] = [];
+  loadConfig(file, (l) => corruptLogs.push(l), hilbertEnv);
+  assert.match(
+    corruptLogs.join("\n"),
+    /settings.json is corrupt, defaults used/u,
+  );
+});
+
 const ENV = {
   TELEGRAM_BOT_TOKEN: "123456:secret",
   TELEGRAM_ALLOWED_USER_IDS: "777, 888",
@@ -934,7 +968,7 @@ const hangsUntil = (signal: AbortSignal | undefined): Promise<ReminderTurn> =>
   new Promise((resolve) => {
     signal?.addEventListener("abort", () =>
       resolve({
-      outcome: outcomeForDouble("failed", DEADLINE, undefined, undefined),
+        outcome: outcomeForDouble("failed", DEADLINE, undefined, undefined),
         status: "failed",
         message: DEADLINE,
         feedback: () => Promise.resolve(),

@@ -1,5 +1,6 @@
 // One classifier and one human text for calls, schedule stderr, doctor and Notices.
 import { readClaudeAuthSnapshot } from "./claude-auth-rotation.ts";
+import { hilbertEnabled } from "./telegram-allowlist.ts";
 export const MODEL_AUTH_REPEAT_MS = 24 * 60 * 60 * 1000;
 export type AuthLanguage = "ru" | "en";
 const PROVIDERS: Readonly<Record<string, string>> = {
@@ -170,20 +171,30 @@ function authImpact(facts: AuthTextFacts, lang: AuthLanguage): string {
   return affected + since;
 }
 function externalClaudeAuthText(lang: AuthLanguage, impact: string): string {
+  const isHilbert = hilbertEnabled();
   if (lang === "ru")
-    return `Внешний пропуск Claude, который использует Ива, не принимается${impact}.\nПропуск приходит извне. Проверьте службу синхронизации внешнего пропуска на машине, где стоит Ива, затем напишите мне любое сообщение.`;
-  return `The external Claude access token used by Iva is not accepted${impact}.\nThe token is supplied externally. Check the external access synchronization service on the machine running Iva, then send me any message.`;
+    return isHilbert
+      ? `Внешний пропуск Claude, который использует Гильберт, не принимается${impact}.\nПропуск приходит извне. Проверьте службу синхронизации внешнего пропуска на машине, где стоит Гильберт, затем напишите мне любое сообщение.`
+      : `Внешний пропуск Claude, который использует Ива, не принимается${impact}.\nПропуск приходит извне. Проверьте службу синхронизации внешнего пропуска на машине, где стоит Ива, затем напишите мне любое сообщение.`;
+  return isHilbert
+    ? `The external Claude access token used by Hilbert is not accepted${impact}.\nThe token is supplied externally. Check the external access synchronization service on the machine running Hilbert, then send me any message.`
+    : `The external Claude access token used by Iva is not accepted${impact}.\nThe token is supplied externally. Check the external access synchronization service on the machine running Iva, then send me any message.`;
 }
 function standardAuthText(
   provider: string,
   lang: AuthLanguage,
   impact: string,
 ): string {
+  const isHilbert = hilbertEnabled();
   const name = Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider] : "API";
   const repair = authRepair(provider);
   if (lang === "ru")
-    return `${repair ? `Вход Ивы в ${name} истёк` : "Ключ API, который использует Ива, не принимается"}${impact}.\nКак починить: на машине, где стоит Ива, ${repair ? `выполните \`${repair}\`` : "замените ключ в /menu → Модель"}, затем напишите мне любое сообщение.`;
-  return `${repair ? `Iva's login to ${name} has expired` : "The API key used by Iva is not accepted"}${impact}.\nHow to fix: on the machine running Iva, ${repair ? `run \`${repair}\`` : "replace the key in /menu → Model"}, then send me any message.`;
+    return isHilbert
+      ? `${repair ? `Вход Гильберта в ${name} истёк` : "Ключ API, который использует Гильберт, не принимается"}${impact}.\nКак починить: на машине, где стоит Гильберт, ${repair ? `выполните \`${repair}\`` : "замените ключ в /menu → Модель"}, затем напишите мне любое сообщение.`
+      : `${repair ? `Вход Ивы в ${name} истёк` : "Ключ API, который использует Ива, не принимается"}${impact}.\nКак починить: на машине, где стоит Ива, ${repair ? `выполните \`${repair}\`` : "замените ключ в /menu → Модель"}, затем напишите мне любое сообщение.`;
+  return isHilbert
+    ? `${repair ? `Hilbert's login to ${name} has expired` : "The API key used by Hilbert is not accepted"}${impact}.\nHow to fix: on the machine running Hilbert, ${repair ? `run \`${repair}\`` : "replace the key in /menu → Model"}, then send me any message.`
+    : `${repair ? `Iva's login to ${name} has expired` : "The API key used by Iva is not accepted"}${impact}.\nHow to fix: on the machine running Iva, ${repair ? `run \`${repair}\`` : "replace the key in /menu → Model"}, then send me any message.`;
 }
 export function modelAuthText(
   provider: string,
@@ -201,6 +212,7 @@ export function modelAuthRecoveryText(
   lang: AuthLanguage,
   jobs: readonly string[],
 ): string {
+  const isHilbert = hilbertEnabled();
   const name = Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider] : "API";
   const base =
     lang === "ru"
@@ -213,15 +225,17 @@ export function modelAuthRecoveryText(
     : "";
   const rest = jobs.filter((job) => job !== "memory-night");
   // Names come from jobs.json, but only safe schedule names become command arguments.
-  const commands = rest
-    .filter((job) => /^[a-zA-Z0-9_-]+$/u.test(job))
-    .map((job) => `\`iva jobs ack ${job}\``)
-    .join(", ");
-  const ack = commands
-    ? lang === "ru"
-      ? ` Проверьте оставшиеся провалы и закройте их: ${commands}.`
-      : ` Check the remaining failures and acknowledge them: ${commands}.`
-    : "";
+  const safeRest = rest.filter((job) => /^[a-zA-Z0-9_-]+$/u.test(job));
+  const ack =
+    safeRest.length === 0
+      ? ""
+      : isHilbert
+        ? lang === "ru"
+          ? ` Проверьте оставшиеся провалы (${safeRest.join(", ")}) в \`journalctl -u hilbert\`.`
+          : ` Check the remaining failures (${safeRest.join(", ")}) in \`journalctl -u hilbert\`.`
+        : lang === "ru"
+          ? ` Проверьте оставшиеся провалы и закройте их: ${safeRest.map((job) => `\`iva jobs ack ${job}\``).join(", ")}.`
+          : ` Check the remaining failures and acknowledge them: ${safeRest.map((job) => `\`iva jobs ack ${job}\``).join(", ")}.`;
   return base + night + ack;
 }
 

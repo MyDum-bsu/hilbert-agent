@@ -429,3 +429,118 @@ process.stdout.write(JSON.stringify(out));
     }
   }
 });
+
+void test("schedule-landlock allows memory-night to spawn nested ACP Landlock without weakening isolation", () => {
+  const work = tempDir("iva-sched-ll-nested-");
+  const creds = tempDir("iva-sched-ll-nested-creds-");
+  const vault = join(work, "vault");
+  const scopes = join(work, "scopes");
+  const outsideSecret = join(creds, "owner.token");
+  const publicFile = join(creds, "public.token");
+  const vaultNote = join(vault, "note.md");
+  mkdirSync(vault, { mode: 0o700 });
+  mkdirSync(scopes, { mode: 0o700 });
+  writeFileSync(vaultNote, "memory-night-entry\n", { mode: 0o600 });
+  writeFileSync(outsideSecret, `${"a".repeat(64)}\n`, { mode: 0o600 });
+  writeFileSync(publicFile, `${"b".repeat(64)}\n`, { mode: 0o600 });
+
+  const probe = spawnSync(
+    "/usr/bin/python3",
+    [
+      "-I",
+      "-S",
+      "-c",
+      "import ctypes as c; libc=c.CDLL(None, use_errno=True); libc.syscall.restype=c.c_long; r=libc.syscall(444, None, 0, 1); print(r if r >= 0 else -c.get_errno())",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  const abi = Number(probe.stdout.trim());
+
+  const innerScript = `
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const [vaultNote, ownerSecret] = process.argv.slice(1);
+const out = {
+  vaultRead: readFileSync(vaultNote, "utf8").trim(),
+  homeWrite: "FAIL",
+  vaultWrite: "OK",
+  ownerRead: "OK",
+};
+writeFileSync(join(process.env.HOME, "acp-state.txt"), "ok");
+out.homeWrite = readFileSync(join(process.env.HOME, "acp-state.txt"), "utf8");
+try { writeFileSync(vaultNote, "tampered"); } catch (e) { out.vaultWrite = e.code; }
+try { readFileSync(ownerSecret, "utf8"); } catch (e) { out.ownerRead = e.code; }
+process.stdout.write(JSON.stringify(out));
+`;
+
+  const outerWrapped = wrapScheduleCommandWithLandlock(
+    process.execPath,
+    ["-e", "void 0"],
+    {
+      IVA_LANDLOCK_SANDBOX: "1",
+      CREDENTIALS_DIRECTORY: creds,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile,
+    },
+    { SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+  );
+  for (const deniedDir of [
+    "/run/credentials",
+    "/etc/hilbert",
+    "/etc/hilbert-proxy",
+    "/srv/hilbert-brain",
+  ]) {
+    const idx = outerWrapped.args.indexOf(deniedDir);
+    assert.ok(
+      idx > 0 && outerWrapped.args[idx - 1] === "--deny-dir",
+      `schedule-landlock must deny ${deniedDir}`,
+    );
+  }
+
+  const nestedWrapped = wrapScheduleCommandWithLandlock(
+    outerWrapped.command,
+    [
+      "--acp-vault",
+      vault,
+      "--ro",
+      "/usr/bin/node",
+      "--",
+      "/usr/bin/node",
+      "--input-type=module",
+      "-e",
+      innerScript,
+      vaultNote,
+      outsideSecret,
+    ],
+    {
+      IVA_LANDLOCK_SANDBOX: "1",
+      CREDENTIALS_DIRECTORY: creds,
+      SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile,
+    },
+    { SECOND_BRAIN_PROXY_TOKEN_FILE: publicFile },
+  );
+
+  for (const pass of ["fresh-acp-home", "reused-acp-home"]) {
+    const run = spawnSync(nestedWrapped.command, [...nestedWrapped.args], {
+      cwd: work,
+      env: { PATH: "/usr/bin:/usr/local/bin" },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    if (Number.isInteger(abi) && abi >= 6) {
+      assert.equal(run.status, 0, `${pass}: ${run.stderr}`);
+      assert.deepEqual(
+        JSON.parse(run.stdout),
+        {
+          vaultRead: "memory-night-entry",
+          homeWrite: "ok",
+          vaultWrite: "EACCES",
+          ownerRead: "EACCES",
+        },
+        `${pass}: nested ACP must execute cleanly while preserving vault RO and credential denials`,
+      );
+    } else {
+      assert.equal(run.status, 126, `${pass}: ${run.stderr}`);
+    }
+  }
+});

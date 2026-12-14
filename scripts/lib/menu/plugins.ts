@@ -29,6 +29,7 @@ import {
   type PluginEntry,
   type PluginMode,
 } from "#lib/plugin-store.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import {
   button,
   buttonRow,
@@ -389,7 +390,15 @@ async function renderPluginCard(
   if (st.data.pluginConfigDirty === name) {
     lines.push(
       button(
-        T("↻ Restart Iva to apply config", "↻ Перезапустить Иву для применения"),
+        hilbertEnabled()
+          ? T(
+              "↻ Restart Hilbert to apply config",
+              "↻ Перезапустить Гильберта для применения",
+            )
+          : T(
+              "↻ Restart Iva to apply config",
+              "↻ Перезапустить Иву для применения",
+            ),
         `iva_menu:${SID}:rst`,
         "success",
       ),
@@ -399,12 +408,18 @@ async function renderPluginCard(
   // Управление плагином
   const manageRow: string[] = [];
   if (mode === "full" && menu?.status) {
-    manageRow.push(button(T("🔄 Refresh", "🔄 Проверить"), `iva_menu:${SID}:rf`));
+    manageRow.push(
+      button(T("🔄 Refresh", "🔄 Проверить"), `iva_menu:${SID}:rf`),
+    );
   }
   manageRow.push(
     entry.enabled
       ? button(T("⏸ Disable", "⏸ Выключить"), `iva_menu:${SID}:en:0`)
-      : button(T("▶️ Enable", "▶️ Включить"), `iva_menu:${SID}:en:1`, "success"),
+      : button(
+          T("▶️ Enable", "▶️ Включить"),
+          `iva_menu:${SID}:en:1`,
+          "success",
+        ),
   );
   if (entry.trusted && report && hasProcesses(report)) {
     manageRow.push(
@@ -436,9 +451,7 @@ async function renderMarketplace(
   const installed = new Set(
     (await readPluginsState(ctx.deps.dataDir)).plugins.map((p) => p.name),
   );
-  const lines: string[] = [
-    `# ${T("➕ Marketplace", "➕ Список плагинов")}`,
-  ];
+  const lines: string[] = [`# ${T("➕ Marketplace", "➕ Список плагинов")}`];
 
   if (catalog.length === 0) {
     lines.push(
@@ -455,9 +468,7 @@ async function renderMarketplace(
     for (const [offset, card] of slice.entries()) {
       const idx = start + offset;
       const mark = installed.has(card.name) ? " ✓" : "";
-      const tag = card.tagline
-        ? ` — ${localizeText(card.tagline, lang)}`
-        : "";
+      const tag = card.tagline ? ` — ${localizeText(card.tagline, lang)}` : "";
       const label = `${card.title}${mark}${tag}`.slice(0, 56);
       lines.push(button(label, `iva_menu:${SID}:mi:${idx}`));
     }
@@ -571,10 +582,15 @@ async function applyFieldWrite(
   writePluginConfigValue(name, field.key, value, ctx.deps.dataDir);
   invalidateStatus(ctx.deps.dataDir, name);
   st.data.pluginConfigDirty = name;
-  return T(
-    "Saved to config.json. Tap Restart Iva to apply.",
-    "Сохранено в config.json. Нажми «Перезапустить Иву» для применения.",
-  );
+  return hilbertEnabled()
+    ? T(
+        "Saved to config.json. Tap Restart Hilbert to apply.",
+        "Сохранено в config.json. Нажми «Перезапустить Гильберта» для применения.",
+      )
+    : T(
+        "Saved to config.json. Tap Restart Iva to apply.",
+        "Сохранено в config.json. Нажми «Перезапустить Иву» для применения.",
+      );
 }
 
 async function launchPluginCli(
@@ -706,7 +722,8 @@ export default {
       st.awaitText = null;
       const idx = Number.parseInt(args[0] ?? "-1", 10);
       const catalog =
-        st.data.pluginMarket ?? (await loadMarketplaceCatalog(ctx.deps.dataDir));
+        st.data.pluginMarket ??
+        (await loadMarketplaceCatalog(ctx.deps.dataDir));
       const card = catalog[idx];
       if (!card) return ctx.show(st, SID);
       const spec = `${card.name}@${card.marketplace}`;
@@ -788,7 +805,11 @@ export default {
               `Удалить плагин ${name}? Его данные в data/plugin-data/${name} сохранятся.`,
             ),
             buttonRow([
-              button(T("Yes, remove", "Да, удалить"), `iva_menu:${SID}:rm:yes`, "danger"),
+              button(
+                T("Yes, remove", "Да, удалить"),
+                `iva_menu:${SID}:rm:yes`,
+                "danger",
+              ),
               button(T("Cancel", "Отмена"), `iva_menu:${SID}:p:${name}`),
             ]),
           ].join("\n\n"),
@@ -815,7 +836,9 @@ export default {
         ctx,
         "iva-restart",
         ["restart"],
-        T("↻ Restarting Iva…", "↻ Перезапускаю Иву…"),
+        hilbertEnabled()
+          ? T("↻ Restarting Hilbert…", "↻ Перезапускаю Гильберта…")
+          : T("↻ Restarting Iva…", "↻ Перезапускаю Иву…"),
       );
     }
 
@@ -830,7 +853,8 @@ export default {
       if (field.type === "toggle") {
         const cur = currentFieldValue(name, field, ctx.deps.dataDir);
         const onVal = field.onValue ?? (field.target === "env" ? "1" : "true");
-        const offVal = field.offValue ?? (field.target === "env" ? "0" : "false");
+        const offVal =
+          field.offValue ?? (field.target === "env" ? "0" : "false");
         const isOn =
           cur === true ||
           String(cur ?? "").toLowerCase() === onVal.toLowerCase() ||
@@ -940,7 +964,12 @@ export default {
           `# ${escapeRichText(label)}`,
           escapeRichText(prompt),
           ...(field.allowEmpty || field.type === "secret"
-            ? [button(T("Clear value", "Очистить"), `iva_menu:${SID}:fc:${field.id}`)]
+            ? [
+                button(
+                  T("Clear value", "Очистить"),
+                  `iva_menu:${SID}:fc:${field.id}`,
+                ),
+              ]
             : []),
           button(T("Cancel", "Отмена"), `iva_menu:${SID}:p:${name}`, "danger"),
         ].join("\n\n"),
@@ -1022,7 +1051,9 @@ export default {
         });
         invalidateStatus(ctx.deps.dataDir, name);
         const output =
-          res.stdout || res.stderr || (res.ok ? "OK" : `exit ${res.code ?? "?"}`);
+          res.stdout ||
+          res.stderr ||
+          (res.ok ? "OK" : `exit ${res.code ?? "?"}`);
         return ctx.flows.screen(
           st,
           [
@@ -1101,8 +1132,7 @@ export default {
       ctx: PluginsMenuContext,
     ) {
       const data = st.awaitText?.data as
-        | { name?: string; fieldId?: string }
-        | undefined;
+        { name?: string; fieldId?: string } | undefined;
       st.awaitText = null;
       const name = data?.name ?? st.data.pluginName;
       const loaded = await loadPluginAndField(

@@ -63,7 +63,7 @@ export function readNightSettings(file = nightSettingsFile()) {
   const parsed = parseNightSettings(
     state.state === "valid" ? state.settings : {},
   );
-  if (state.state !== "valid")
+  if (state.state === "corrupt" || state.state === "unreadable")
     parsed.invalid.push(`settings.json: ${state.state}`);
   return parsed;
 }

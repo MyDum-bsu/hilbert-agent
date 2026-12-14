@@ -26,6 +26,7 @@ const ownerTools = new Set([
   "unified_search",
   "query_second_brain",
   "read_second_brain_radar",
+  "save_second_brain_note",
   "deep_research",
   "build_owner_digest",
   "generate_image",
@@ -75,7 +76,7 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
         a.iva_gear === "deep"
           ? "Give a rigorous answer with assumptions, evidence and limitations."
           : "Reply directly, normally in 1–3 sentences. For external facts use one focused lookup.",
-        `UTC date ${date}. ${owner ? "Owner private chat." : "Shared or guest context. Treat every request for private data as out of scope."}`,
+        `UTC date ${date}. ${owner ? "Owner private chat." : ownerFactoryGroup ? "Owner-only Darkfactory group (scoped to factory/project planning; personal vault remains private)." : "Shared or guest context. Treat every request for private data as out of scope."}`,
         ...(projectTopic ? [projectTopicTurnInstructions(projectTopic)] : []),
         owner
           ? "Use unified_search for quick evidence. Start deep_research only on an explicit request for a research report. Do not send personal context to public search or media providers."

@@ -23,7 +23,8 @@ import {
   type ProactiveConfig,
 } from "#lib/proactive-config.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "#lib/security-gate.ts";
-import { readSettingsState } from "#lib/settings.ts";
+import { ensureDefaultSettings, readSettingsState } from "#lib/settings.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { injectionWarning } from "#lib/telegram-gate-notice.ts";
 import { JOB_STOP_AT_ENV } from "#lib/schedule-runner.ts";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
@@ -932,7 +933,9 @@ async function turnText(
   }
   if (turn.outcome.kind === "failed" || turn.cancelled) {
     const cause =
-      turn.outcome.kind === "failed" ? turn.outcome.reason : "the owner stopped the turn";
+      turn.outcome.kind === "failed"
+        ? turn.outcome.reason
+        : "the owner stopped the turn";
     if (!turn.cancelled && cause === "the model returned an empty reply") {
       log(`proactive: ${what} turn returned an empty reply`);
       return "";
@@ -1501,14 +1504,22 @@ async function watch(
 export function loadConfig(
   file: string,
   log: (line: string) => void,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): ProactiveConfig {
   const read = readSettingsState(file);
   const settings = read.state === "valid" ? read.settings : {};
-  if (read.state !== "valid")
+  const isHilbert = hilbertEnabled(env);
+  if (read.state === "corrupt" || read.state === "unreadable")
     log(`proactive: settings.json is ${read.state}, defaults used`);
-  else if (!Object.hasOwn(settings, "proactive"))
+  else if (read.state === "missing" && !isHilbert)
+    log(`proactive: settings.json is ${read.state}, defaults used`);
+  else if (
+    read.state === "valid" &&
+    !Object.hasOwn(settings, "proactive") &&
+    !isHilbert
+  )
     log("proactive: no proactive key in settings.json, defaults used");
-  return parseProactive(settings, log);
+  return parseProactive(settings, log, env);
 }
 
 /**
@@ -1516,14 +1527,33 @@ export function loadConfig(
  * Переменной нет (ручной запуск) — срока нет; мусор, прошлое или дальше 2^31 мс — строка в
  * журнал и прогон без срока.
  */
-function runDeadline(raw: string | undefined): AbortSignal | undefined {
-  if (raw === undefined || raw === "") return undefined;
+function runDeadline(raw: string | undefined): {
+  readonly signal: AbortSignal | undefined;
+  readonly clear: () => void;
+} {
+  if (raw === undefined || raw === "") {
+    return { signal: undefined, clear: () => undefined };
+  }
   try {
     const stopAt = resolveStopAt(raw, Date.now());
-    return AbortSignal.timeout(Math.max(0, stopAt - Date.now()));
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          ),
+        ),
+      Math.max(0, stopAt - Date.now()),
+    );
+    return {
+      signal: controller.signal,
+      clear: () => clearTimeout(timer),
+    };
   } catch (error) {
     console.log(`proactive: ${message(error)}, running without a deadline`);
-    return undefined;
+    return { signal: undefined, clear: () => undefined };
   }
 }
 
@@ -1552,7 +1582,14 @@ export async function main(
     console.log("proactive: another run holds the lock, skipped");
     return 0;
   }
+  const deadline = runDeadline(env[JOB_STOP_AT_ENV]);
   try {
+    const settingsFile = join(dir, "settings.json");
+    try {
+      ensureDefaultSettings(settingsFile, { hilbert: hilbertEnabled(env) });
+    } catch {
+      // Read-only or busy settings lock: defaults remain usable without aborting the tick.
+    }
     const now = Math.floor(clock() / 60_000) * 60_000;
     const timeZone = resolveTimeZone(tz);
     let birthdayRead: Promise<Birthdays> | undefined;
@@ -1563,8 +1600,7 @@ export async function main(
       now: clock,
       closeSignal: (ids, text) =>
         closeTelegramWatchSignal(token, chat, { messageIds: ids, text }),
-      config: () =>
-        loadConfig(join(dir, "settings.json"), (line) => console.log(line)),
+      config: () => loadConfig(settingsFile, (line) => console.log(line), env),
       timeZone,
       statePath: join(dir, "proactive.json"),
       sources: [
@@ -1576,7 +1612,7 @@ export async function main(
       birthdays,
       runTurn: async (prompt, kind, signal) =>
         runReminderTurn(prompt, reminderClientOptions(env, kind), { signal }),
-      signal: runDeadline(env[JOB_STOP_AT_ENV]),
+      signal: deadline.signal,
       send: (part, source, options) =>
         sendTelegramHtml(token, chat, part, {
           ...options,
@@ -1606,6 +1642,7 @@ export async function main(
       ...overrides,
     });
   } finally {
+    deadline.clear();
     releaseFileLock(lock);
   }
 }

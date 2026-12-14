@@ -23,6 +23,10 @@ import {
 } from "../../agent/lib/telegram-scope.ts";
 import type { ToolActor } from "../../agent/lib/tool-scope.ts";
 import { queryBrain, readBrainRadar } from "./brain.ts";
+import {
+  saveOwnerSecondBrainNote,
+  saveSecondBrainNoteInput,
+} from "./brain-notes.ts";
 import { BRAIN_CORPORA, BRAIN_KINDS, RADARS } from "./brain-contract.ts";
 import { SOURCES, unifiedSearch } from "./search.ts";
 
@@ -230,6 +234,18 @@ export function hilbertTools(): Record<string, ToolDefinition> {
       }),
       ({ topic }, { scope, signal }) =>
         readBrainRadar(topic, { role: scope.role, signal }),
+    );
+    tools.save_second_brain_note = scopedTool(
+      "Save an owner note, voice takeaway, or digest insight into the owner's Second Brain with a grounded card_id. Every cited_card_ids entry must exist on disk (no hallucinated card IDs). Owner-only.",
+      saveSecondBrainNoteInput,
+      (input, { scope }) =>
+        Promise.resolve(
+          saveOwnerSecondBrainNote(input, {
+            role: scope.role,
+            vault: scope.vault,
+          }),
+        ),
+      true,
     );
   }
   return tools;

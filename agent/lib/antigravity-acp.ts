@@ -55,6 +55,8 @@ const DEFAULT_CONTROL_TIMEOUT_MS = 20_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 3_000;
 const DEFAULT_CANCEL_GRACE_MS = 1_500;
 const DEFAULT_EXIT_GRACE_MS = 1_000;
+const DEFAULT_STALE_RECOVERY_RETRIES = 1;
+const MAX_STALE_RECOVERY_RETRIES = 2;
 const MAX_STDERR_CHARS = 8_000;
 const MAX_HISTORY_MESSAGES = 24;
 const MAX_HISTORY_CHARS = 24_000;
@@ -168,6 +170,8 @@ export type AntigravityAcpModelOptions = {
   readonly cancelGraceMs?: number;
   /** Grace period between SIGTERM and SIGKILL on process shutdown (default 1_000ms). */
   readonly exitGraceMs?: number;
+  /** Bounded fresh-process recovery retries for stale/exited ACP sessions before output/tools (default 1, max 2). */
+  readonly maxRecoveryRetries?: number;
   /** Durable compaction epoch from Iva session store (or lazy getter); forces fresh session/new when incremented. */
   readonly compactionEpoch?: number | (() => number | undefined);
   /** Per-request input-token threshold above which the ACP session rotates cleanly (default 250_000). */
@@ -1669,6 +1673,7 @@ class AcpStreamEmitter {
   private readonly controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>;
   private activeKind: "text" | "reasoning" | null = null;
   private activeId: string | null = null;
+  private emitted = false;
 
   constructor(
     controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>,
@@ -1676,8 +1681,13 @@ class AcpStreamEmitter {
     this.controller = controller;
   }
 
+  get hasEmitted(): boolean {
+    return this.emitted;
+  }
+
   pushText(delta: string): void {
     if (delta.length === 0) return;
+    this.emitted = true;
     if (this.activeKind === "reasoning") this.closeActive();
     if (this.activeKind !== "text") {
       const id = `txt-${randomUUID()}`;
@@ -1694,6 +1704,7 @@ class AcpStreamEmitter {
 
   pushReasoning(delta: string): void {
     if (delta.length === 0) return;
+    this.emitted = true;
     if (this.activeKind === "text") this.closeActive();
     if (this.activeKind !== "reasoning") {
       const id = `rsn-${randomUUID()}`;
@@ -1770,8 +1781,49 @@ function parseSessionId(raw: unknown, method: string): string {
 
 function isRecoverableResumeError(error: unknown, proc: AcpProcess): boolean {
   if (proc.isExited) return false;
-  if (error instanceof AntigravityAcpError && error.authRequired) return false;
-  return error instanceof AntigravityAcpError;
+  if (!(error instanceof AntigravityAcpError)) return false;
+  if (error.authRequired) return false;
+  // A timed-out session/resume may have wedged the subprocess; let the outer
+  // recovery loop restart a clean AcpProcess instead of reusing the stuck child.
+  if (/timed out/iu.test(error.message)) return false;
+  return true;
+}
+
+function shouldRestartAcpAttempt(params: {
+  readonly error: unknown;
+  readonly procExited: boolean;
+  readonly attempt: number;
+  readonly maxRetries: number;
+  readonly aborted: boolean;
+  readonly emittedAnyOutput: boolean;
+  readonly toolCalled: boolean;
+  readonly resumedSession: boolean;
+}): boolean {
+  const {
+    error,
+    procExited,
+    attempt,
+    maxRetries,
+    aborted,
+    emittedAnyOutput,
+    toolCalled,
+    resumedSession,
+  } = params;
+  if (attempt >= maxRetries || aborted || emittedAnyOutput || toolCalled) {
+    return false;
+  }
+  if (!(error instanceof AntigravityAcpError) || error.authRequired) {
+    return false;
+  }
+  // Subprocess died/exited unexpectedly before streaming output or invoking tools.
+  if (procExited && error.isRetryable) {
+    return true;
+  }
+  // Stale resumed session crashed, timed out, or failed RPC before output/tools.
+  if (resumedSession) {
+    return true;
+  }
+  return false;
 }
 
 const EVE_COMPACTION_SYSTEM_PREFIX =
@@ -2063,11 +2115,6 @@ async function runAcpTurn(params: {
     ? await acquireSessionTurnLock(normalizedSessionId, signal)
     : undefined;
 
-  let proc: AcpProcess | undefined;
-  let acpSessionId: string | undefined;
-  let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-
   try {
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -2098,6 +2145,15 @@ async function runAcpTurn(params: {
       modelOptions.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
     const cancelGraceMs = modelOptions.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     const exitGraceMs = modelOptions.exitGraceMs ?? DEFAULT_EXIT_GRACE_MS;
+    const maxRecoveryRetries = Math.max(
+      0,
+      Math.min(
+        MAX_STALE_RECOVERY_RETRIES,
+        Math.trunc(
+          modelOptions.maxRecoveryRetries ?? DEFAULT_STALE_RECOVERY_RETRIES,
+        ),
+      ),
+    );
     const thinkingEffort = resolveThinkingEffort(
       modelOptions.thinkingEffort,
       callOptions.reasoning,
@@ -2105,113 +2161,6 @@ async function runAcpTurn(params: {
 
     const binary =
       launch ?? resolveAntigravityBinary(inheritedEnv, modelOptions.command);
-    proc = new AcpProcess({
-      command: binary.command,
-      args:
-        launch?.args ??
-        buildAcpArgs(
-          modelOptions.baseArgs ?? [],
-          permissions,
-          modelOptions.disableTelemetry ?? false,
-          modelOptions.addDirs ?? [],
-        ),
-      cwd,
-      env:
-        "env" in binary
-          ? binary.env
-          : buildAcpChildEnv(inheritedEnv, binary.extraPathEntries),
-      trustedBroker: locked && mcpServers.length === 1,
-      permissions,
-      exitGraceMs,
-    });
-
-    const emitter = new AcpStreamEmitter(controller);
-    let streamingActive = false;
-    let streamedUsage: AcpUsage | undefined;
-    let peakUpdateInputTokens = 0;
-    let assistantText = "";
-    let toolCalled = false;
-
-    proc.setNotificationHandler((method, notificationParams) => {
-      if (!streamingActive) return;
-      if (
-        method !== "session/update" ||
-        !isRecord(notificationParams) ||
-        !isRecord(notificationParams.update)
-      ) {
-        return;
-      }
-      const update = notificationParams.update;
-      const kind = asString(update.sessionUpdate);
-      if (kind === "agent_message_chunk") {
-        const chunkText = extractChunkText(update);
-        assistantText += chunkText;
-        emitter.pushText(chunkText);
-      } else if (kind === "agent_thought_chunk") {
-        emitter.pushReasoning(extractChunkText(update));
-      } else if (
-        kind === "tool_call" ||
-        kind === "tool_call_update" ||
-        kind === "plan"
-      ) {
-        if (kind === "tool_call" || kind === "tool_call_update") {
-          toolCalled = true;
-        }
-        const progress = formatAcpActivityProgress(kind, update);
-        if (progress.length > 0) emitter.pushReasoning(progress);
-        const status = asString(update.status);
-        const phase =
-          status === "failed"
-            ? "failed"
-            : status === "completed"
-              ? "completed"
-              : "started";
-        modelOptions.onProgress?.(
-          friendlyAcpProgressLabel(kind, update),
-          phase,
-        );
-      } else if (kind === "usage_update") {
-        const parsed = parseAcpUsage(update.usage ?? update);
-        if (parsed !== undefined) {
-          streamedUsage = parsed;
-          const stepIn = parsed.inputTokens ?? 0;
-          if (stepIn > peakUpdateInputTokens) peakUpdateInputTokens = stepIn;
-        }
-      }
-    });
-
-    const triggerAbort = (): void => {
-      if (proc === undefined) return;
-      if (acpSessionId !== undefined) {
-        proc.notify("session/cancel", { sessionId: acpSessionId });
-        if (cancelGraceTimer === undefined) {
-          cancelGraceTimer = setTimeout(() => {
-            void proc?.close();
-          }, cancelGraceMs);
-          cancelGraceTimer.unref();
-        }
-      } else {
-        void proc.close();
-      }
-    };
-
-    onAbort = triggerAbort;
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) {
-      triggerAbort();
-      throw abortReasonOf(signal);
-    }
-
-    await proc.request(
-      "initialize",
-      {
-        protocolVersion: ACP_PROTOCOL_VERSION,
-        clientCapabilities: {},
-        clientInfo: { name: "iva", version: "1.0.0" },
-      },
-      controlTimeoutMs,
-    );
-    if (signal.aborted) throw abortReasonOf(signal);
 
     const store = hasLogicalSession
       ? resolveSessionStore(modelOptions)
@@ -2296,389 +2245,560 @@ async function runAcpTurn(params: {
           extracted.conversationEntries,
           diskPendingSummary,
         ) >= 0);
-    const savedSession =
-      isDurable && store !== undefined && !rotateForDurableCompaction
-        ? storedBefore
-        : undefined;
     const currentSystemPromptHash = hashSystemPrompt(extracted.systemPrompt);
 
-    const createNewSession = async (
-      systemPrompt = extracted.systemPrompt,
-    ): Promise<string> => {
-      const newParams: JsonRecord = { cwd, mcpServers };
-      if (systemPrompt.length > 0) {
-        newParams._meta = {
-          antigravity: {
-            systemPrompt: {
-              append: systemPrompt,
-            },
-          },
-        };
-      }
-      const rawNew = await proc!.request(
-        "session/new",
-        newParams,
-        controlTimeoutMs,
-      );
-      return parseSessionId(rawNew, "session/new");
-    };
+    let forceFreshSession = false;
 
-    let didResume = false;
-    if (savedSession !== undefined) {
+    for (let attempt = 0; ; attempt += 1) {
+      let proc: AcpProcess | undefined;
+      let acpSessionId: string | undefined;
+      let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      let attemptedResume = false;
+      let didResume = false;
+      let streamingActive = false;
+      let streamedUsage: AcpUsage | undefined;
+      let peakUpdateInputTokens = 0;
+      let assistantText = "";
+      let toolCalled = false;
+      const emitter = new AcpStreamEmitter(controller);
+
       try {
-        const rawResumed = await proc.request(
-          "session/resume",
-          {
-            sessionId: savedSession.acpSessionId,
-            cwd,
-            mcpServers,
-          },
-          controlTimeoutMs,
-        );
-        acpSessionId = parseSessionId(rawResumed, "session/resume");
-        didResume = true;
-      } catch (resumeError) {
         if (signal.aborted) throw abortReasonOf(signal);
-        if (!isRecoverableResumeError(resumeError, proc)) {
-          throw resumeError;
+
+        proc = new AcpProcess({
+          command: binary.command,
+          args:
+            launch?.args ??
+            buildAcpArgs(
+              modelOptions.baseArgs ?? [],
+              permissions,
+              modelOptions.disableTelemetry ?? false,
+              modelOptions.addDirs ?? [],
+            ),
+          cwd,
+          env:
+            "env" in binary
+              ? binary.env
+              : buildAcpChildEnv(inheritedEnv, binary.extraPathEntries),
+          trustedBroker: locked && mcpServers.length === 1,
+          permissions,
+          exitGraceMs,
+        });
+
+        proc.setNotificationHandler((method, notificationParams) => {
+          if (!streamingActive) return;
+          if (
+            method !== "session/update" ||
+            !isRecord(notificationParams) ||
+            !isRecord(notificationParams.update)
+          ) {
+            return;
+          }
+          const update = notificationParams.update;
+          const kind = asString(update.sessionUpdate);
+          if (kind === "agent_message_chunk") {
+            const chunkText = extractChunkText(update);
+            assistantText += chunkText;
+            emitter.pushText(chunkText);
+          } else if (kind === "agent_thought_chunk") {
+            emitter.pushReasoning(extractChunkText(update));
+          } else if (
+            kind === "tool_call" ||
+            kind === "tool_call_update" ||
+            kind === "plan"
+          ) {
+            if (kind === "tool_call" || kind === "tool_call_update") {
+              toolCalled = true;
+            }
+            const progress = formatAcpActivityProgress(kind, update);
+            if (progress.length > 0) emitter.pushReasoning(progress);
+            const status = asString(update.status);
+            const phase =
+              status === "failed"
+                ? "failed"
+                : status === "completed"
+                  ? "completed"
+                  : "started";
+            modelOptions.onProgress?.(
+              friendlyAcpProgressLabel(kind, update),
+              phase,
+            );
+          } else if (kind === "usage_update") {
+            const parsed = parseAcpUsage(update.usage ?? update);
+            if (parsed !== undefined) {
+              streamedUsage = parsed;
+              const stepIn = parsed.inputTokens ?? 0;
+              if (stepIn > peakUpdateInputTokens)
+                peakUpdateInputTokens = stepIn;
+            }
+          }
+        });
+
+        const triggerAbort = (): void => {
+          if (proc === undefined) return;
+          if (acpSessionId !== undefined) {
+            proc.notify("session/cancel", { sessionId: acpSessionId });
+            if (cancelGraceTimer === undefined) {
+              cancelGraceTimer = setTimeout(() => {
+                void proc?.close();
+              }, cancelGraceMs);
+              cancelGraceTimer.unref();
+            }
+          } else {
+            void proc.close();
+          }
+        };
+
+        onAbort = triggerAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) {
+          triggerAbort();
+          throw abortReasonOf(signal);
         }
-        // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
-        acpSessionId = await createNewSession();
-        didResume = false;
-      }
-    } else {
-      acpSessionId = await createNewSession(
-        rotateForDurableCompaction && durablePendingSummary !== undefined
-          ? buildCheckpointSessionSystemPrompt(
-              extracted.systemPrompt,
-              durablePendingSummary,
-            )
-          : extracted.systemPrompt,
-      );
-      didResume = false;
-    }
 
-    if (signal.aborted) throw abortReasonOf(signal);
-
-    const trimmedModel = model.trim();
-    let modelConfigResult: unknown;
-    if (trimmedModel.length > 0) {
-      modelConfigResult = await proc.request(
-        "session/set_config_option",
-        {
-          sessionId: acpSessionId,
-          configId: "model",
-          value: trimmedModel,
-        },
-        controlTimeoutMs,
-      );
-    }
-    const resolvedThoughtLevel = resolveAcpThoughtLevel(
-      thinkingEffort,
-      modelConfigResult,
-    );
-    if (resolvedThoughtLevel !== undefined) {
-      try {
         await proc.request(
-          "session/set_config_option",
+          "initialize",
           {
-            sessionId: acpSessionId,
-            configId: "thought_level",
-            value: resolvedThoughtLevel,
+            protocolVersion: ACP_PROTOCOL_VERSION,
+            clientCapabilities: {},
+            clientInfo: { name: "iva", version: "1.0.0" },
           },
           controlTimeoutMs,
         );
-      } catch (error) {
-        if (!isUnsupportedThoughtLevelError(error)) throw error;
-      }
-    }
+        if (signal.aborted) throw abortReasonOf(signal);
 
-    if (signal.aborted) throw abortReasonOf(signal);
-
-    const saveDurableRecord = (
-      sessionIdToSave: string,
-      extra?: {
-        readonly pendingCheckpointSummary?: string;
-        readonly clearConsumedSummary?: string;
-        readonly lastPeakInputTokens?: number;
-      },
-    ): void => {
-      if (store === undefined) return;
-      const latestOnDisk = store.get(normalizedSessionId);
-      const existingSummary = latestOnDisk?.pendingCheckpointSummary?.trim();
-      const keptPendingSummary =
-        extra?.pendingCheckpointSummary !== undefined
-          ? extra.pendingCheckpointSummary
-          : existingSummary !== undefined &&
-              existingSummary.length > 0 &&
-              existingSummary !== extra?.clearConsumedSummary
-            ? existingSummary
+        const savedSession =
+          isDurable &&
+          store !== undefined &&
+          !rotateForDurableCompaction &&
+          !forceFreshSession
+            ? storedBefore
             : undefined;
-      const effectiveEpoch =
-        resolvedCompactionEpoch !== undefined
-          ? Math.max(
-              resolvedCompactionEpoch,
-              latestOnDisk?.compactionEpoch ??
-                storedBefore?.compactionEpoch ??
-                0,
-            )
-          : (latestOnDisk?.compactionEpoch ?? storedBefore?.compactionEpoch);
-      store.set(normalizedSessionId, {
-        acpSessionId: sessionIdToSave,
-        model: trimmedModel || "default",
-        ...(resolvedThoughtLevel !== undefined
-          ? { thoughtLevel: resolvedThoughtLevel }
-          : {}),
-        ...(effectiveEpoch !== undefined
-          ? { compactionEpoch: effectiveEpoch }
-          : {}),
-        ...(keptPendingSummary !== undefined
-          ? { pendingCheckpointSummary: keptPendingSummary }
-          : {}),
-        ...(extra?.lastPeakInputTokens !== undefined
-          ? { lastPeakInputTokens: extra.lastPeakInputTokens }
-          : {}),
-        systemPromptHash: currentSystemPromptHash,
-      });
-    };
 
-    if (isDurable && !rotateForDurableCompaction) {
-      saveDurableRecord(acpSessionId, {
-        clearConsumedSummary: rejectedPendingSummary,
-        lastPeakInputTokens: storedBefore?.lastPeakInputTokens,
-      });
-    }
-
-    const rotatedHistory =
-      rotateForDurableCompaction && durablePendingSummary !== undefined
-        ? historyWithoutCompactionCheckpoint(
-            extracted.history,
-            durablePendingSummary,
-          )
-        : undefined;
-    const rawPromptBlocks = buildPromptBlocks(extracted, {
-      includeHistory: !didResume,
-      ...(rotatedHistory !== undefined
-        ? {
-            historyText: formatCompleteHistory(rotatedHistory),
-            historyImages: selectRotatedHistoryImages(
-              rotatedHistory,
-              extracted.latestUserImages,
-            ),
+        const createNewSession = async (
+          systemPrompt = extracted.systemPrompt,
+        ): Promise<string> => {
+          const newParams: JsonRecord = { cwd, mcpServers };
+          if (systemPrompt.length > 0) {
+            newParams._meta = {
+              antigravity: {
+                systemPrompt: {
+                  append: systemPrompt,
+                },
+              },
+            };
           }
-        : {}),
-      responseFormat: callOptions.responseFormat,
-    });
-    // On session/resume, if dynamic system instructions/skills changed since session/new,
-    // prepend a compact update header so resumed ACP sessions never run on stale rules/skills.
-    const promptBlocks: AcpPromptBlock[] =
-      didResume &&
-      storedBefore?.systemPromptHash !== undefined &&
-      storedBefore.systemPromptHash !== currentSystemPromptHash &&
-      extracted.systemPrompt.length > 0
-        ? [
-            {
-              type: "text",
-              text: `<updated_turn_context>\n${extracted.systemPrompt.slice(-6000)}\n</updated_turn_context>`,
-            },
-            ...rawPromptBlocks,
-          ]
-        : rawPromptBlocks;
+          const rawNew = await proc!.request(
+            "session/new",
+            newParams,
+            controlTimeoutMs,
+          );
+          return parseSessionId(rawNew, "session/new");
+        };
 
-    streamingActive = true;
-    let rawPromptResult: unknown;
-    try {
-      rawPromptResult = await proc.request(
-        "session/prompt",
-        {
-          sessionId: acpSessionId,
-          prompt: promptBlocks,
-        },
-        promptTimeoutMs,
-        { resetOnActivity: true },
-      );
-    } catch (error) {
-      if (signal.aborted) throw abortReasonOf(signal);
-      proc.notify("session/cancel", { sessionId: acpSessionId });
-      if (toolCalled) {
-        if (error instanceof AntigravityAcpError) {
-          throw new AntigravityAcpError(error.message, {
-            code: error.code,
-            authRequired: error.authRequired,
-            retryable: false,
-            toolExecuted: true,
-            cause: error.cause,
+        if (savedSession !== undefined) {
+          attemptedResume = true;
+          try {
+            const rawResumed = await proc.request(
+              "session/resume",
+              {
+                sessionId: savedSession.acpSessionId,
+                cwd,
+                mcpServers,
+              },
+              controlTimeoutMs,
+            );
+            acpSessionId = parseSessionId(rawResumed, "session/resume");
+            didResume = true;
+          } catch (resumeError) {
+            if (signal.aborted) throw abortReasonOf(signal);
+            if (!isRecoverableResumeError(resumeError, proc)) {
+              throw resumeError;
+            }
+            // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
+            acpSessionId = await createNewSession();
+            didResume = false;
+          }
+        } else {
+          acpSessionId = await createNewSession(
+            rotateForDurableCompaction && durablePendingSummary !== undefined
+              ? buildCheckpointSessionSystemPrompt(
+                  extracted.systemPrompt,
+                  durablePendingSummary,
+                )
+              : extracted.systemPrompt,
+          );
+          didResume = false;
+        }
+
+        if (signal.aborted) throw abortReasonOf(signal);
+
+        const trimmedModel = model.trim();
+        let modelConfigResult: unknown;
+        if (trimmedModel.length > 0) {
+          modelConfigResult = await proc.request(
+            "session/set_config_option",
+            {
+              sessionId: acpSessionId,
+              configId: "model",
+              value: trimmedModel,
+            },
+            controlTimeoutMs,
+          );
+        }
+        const resolvedThoughtLevel = resolveAcpThoughtLevel(
+          thinkingEffort,
+          modelConfigResult,
+        );
+        if (resolvedThoughtLevel !== undefined) {
+          try {
+            await proc.request(
+              "session/set_config_option",
+              {
+                sessionId: acpSessionId,
+                configId: "thought_level",
+                value: resolvedThoughtLevel,
+              },
+              controlTimeoutMs,
+            );
+          } catch (error) {
+            if (!isUnsupportedThoughtLevelError(error)) throw error;
+          }
+        }
+
+        if (signal.aborted) throw abortReasonOf(signal);
+
+        const saveDurableRecord = (
+          sessionIdToSave: string,
+          extra?: {
+            readonly pendingCheckpointSummary?: string;
+            readonly clearConsumedSummary?: string;
+            readonly lastPeakInputTokens?: number;
+          },
+        ): void => {
+          if (store === undefined) return;
+          const latestOnDisk = store.get(normalizedSessionId);
+          const existingSummary =
+            latestOnDisk?.pendingCheckpointSummary?.trim();
+          const keptPendingSummary =
+            extra?.pendingCheckpointSummary !== undefined
+              ? extra.pendingCheckpointSummary
+              : existingSummary !== undefined &&
+                  existingSummary.length > 0 &&
+                  existingSummary !== extra?.clearConsumedSummary
+                ? existingSummary
+                : undefined;
+          const effectiveEpoch =
+            resolvedCompactionEpoch !== undefined
+              ? Math.max(
+                  resolvedCompactionEpoch,
+                  latestOnDisk?.compactionEpoch ??
+                    storedBefore?.compactionEpoch ??
+                    0,
+                )
+              : (latestOnDisk?.compactionEpoch ??
+                storedBefore?.compactionEpoch);
+          store.set(normalizedSessionId, {
+            acpSessionId: sessionIdToSave,
+            model: trimmedModel || "default",
+            ...(resolvedThoughtLevel !== undefined
+              ? { thoughtLevel: resolvedThoughtLevel }
+              : {}),
+            ...(effectiveEpoch !== undefined
+              ? { compactionEpoch: effectiveEpoch }
+              : {}),
+            ...(keptPendingSummary !== undefined
+              ? { pendingCheckpointSummary: keptPendingSummary }
+              : {}),
+            ...(extra?.lastPeakInputTokens !== undefined
+              ? { lastPeakInputTokens: extra.lastPeakInputTokens }
+              : {}),
+            systemPromptHash: currentSystemPromptHash,
+          });
+        };
+
+        if (isDurable && !rotateForDurableCompaction) {
+          saveDurableRecord(acpSessionId, {
+            clearConsumedSummary: rejectedPendingSummary,
+            lastPeakInputTokens: storedBefore?.lastPeakInputTokens,
           });
         }
-        throw new AntigravityAcpError(
-          error instanceof Error ? error.message : String(error),
-          { retryable: false, toolExecuted: true, cause: error },
-        );
-      }
-      if (
-        assistantText.trim().length > 0 &&
-        error instanceof AntigravityAcpError &&
-        /Antigravity ACP session\/prompt timed out/iu.test(error.message)
-      ) {
-        throw new AntigravityAcpError(error.message, { retryable: false });
-      }
-      throw error;
-    } finally {
-      streamingActive = false;
-      if (cancelGraceTimer !== undefined) {
-        clearTimeout(cancelGraceTimer);
-        cancelGraceTimer = undefined;
-      }
-    }
 
-    if (signal.aborted) throw abortReasonOf(signal);
-
-    const rawStopReason =
-      isRecord(rawPromptResult) &&
-      typeof rawPromptResult.stopReason === "string"
-        ? rawPromptResult.stopReason
-        : "end_turn";
-    const resultUsage = isRecord(rawPromptResult)
-      ? parseAcpUsage(rawPromptResult.usage)
-      : undefined;
-    const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
-
-    if (isCompactionCheckpoint && store !== undefined) {
-      const summary = assistantText.trim();
-      if (summary.length === 0) {
-        throw new AntigravityAcpError(
-          "Antigravity ACP compaction returned an empty checkpoint summary",
-          { retryable: true },
-        );
-      }
-      const compactionKey = pendingCompactionCheckpointKey(
-        store.filePath,
-        normalizedSessionId,
-      );
-      const preCompactionSnapshot =
-        durableConversationEntriesBySession.get(compactionKey);
-      pendingCompactionCheckpoints.set(compactionKey, {
-        summary,
-        preCompactionEntries: preCompactionSnapshot?.entries ?? [],
-        preCompactionEntriesAfterCheckpointCount:
-          preCompactionSnapshot?.entriesAfterCheckpointCount ?? 0,
-      });
-      // Persist checkpoint summary durably on disk so a server restart before the next
-      // turn STILL rotates the ACP session instead of resuming an unbounded context.
-      const existingRec = store.get(normalizedSessionId);
-      if (existingRec !== undefined) {
-        store.set(normalizedSessionId, {
-          ...existingRec,
-          pendingCheckpointSummary: summary,
+        const rotatedHistory =
+          rotateForDurableCompaction && durablePendingSummary !== undefined
+            ? historyWithoutCompactionCheckpoint(
+                extracted.history,
+                durablePendingSummary,
+              )
+            : undefined;
+        const rawPromptBlocks = buildPromptBlocks(extracted, {
+          includeHistory: !didResume,
+          ...(rotatedHistory !== undefined
+            ? {
+                historyText: formatCompleteHistory(rotatedHistory),
+                historyImages: selectRotatedHistoryImages(
+                  rotatedHistory,
+                  extracted.latestUserImages,
+                ),
+              }
+            : {}),
+          responseFormat: callOptions.responseFormat,
         });
-      }
-    }
+        // On session/resume, if dynamic system instructions/skills changed since session/new,
+        // prepend a compact update header so resumed ACP sessions never run on stale rules/skills.
+        const promptBlocks: AcpPromptBlock[] =
+          didResume &&
+          storedBefore?.systemPromptHash !== undefined &&
+          storedBefore.systemPromptHash !== currentSystemPromptHash &&
+          extracted.systemPrompt.length > 0
+            ? [
+                {
+                  type: "text",
+                  text: `<updated_turn_context>\n${extracted.systemPrompt.slice(-6000)}\n</updated_turn_context>`,
+                },
+                ...rawPromptBlocks,
+              ]
+            : rawPromptBlocks;
 
-    const observedPeakTokens = Math.max(
-      peakUpdateInputTokens,
-      rotateForDurableCompaction ? 0 : (storedBefore?.lastPeakInputTokens ?? 0),
-      // If usage_update wasn't emitted, estimate conservatively from turn usage capped
-      // against total input so long single-request contexts still trigger rotation.
-      peakUpdateInputTokens === 0
-        ? Math.min(
-            resultUsage?.inputTokens ?? streamedUsage?.inputTokens ?? 0,
-            thresholdTokens,
-          )
-        : 0,
-    );
-
-    if (rotateForDurableCompaction) {
-      saveDurableRecord(acpSessionId, {
-        clearConsumedSummary: durablePendingSummary,
-        lastPeakInputTokens: 0,
-      });
-      if (
-        pendingCompactionKey !== undefined &&
-        durablePendingSummary !== undefined
-      ) {
-        rememberAppliedCompactionCheckpoint(
-          pendingCompactionKey,
-          durablePendingSummary,
-        );
-        if (
-          pendingCompactionCheckpoints
-            .get(pendingCompactionKey)
-            ?.summary.trim() === durablePendingSummary
-        ) {
-          pendingCompactionCheckpoints.delete(pendingCompactionKey);
+        streamingActive = true;
+        let rawPromptResult: unknown;
+        try {
+          rawPromptResult = await proc.request(
+            "session/prompt",
+            {
+              sessionId: acpSessionId,
+              prompt: promptBlocks,
+            },
+            promptTimeoutMs,
+            { resetOnActivity: true },
+          );
+        } catch (error) {
+          if (signal.aborted) throw abortReasonOf(signal);
+          proc.notify("session/cancel", { sessionId: acpSessionId });
+          if (toolCalled) {
+            if (error instanceof AntigravityAcpError) {
+              throw new AntigravityAcpError(error.message, {
+                code: error.code,
+                authRequired: error.authRequired,
+                retryable: false,
+                toolExecuted: true,
+                cause: error.cause,
+              });
+            }
+            throw new AntigravityAcpError(
+              error instanceof Error ? error.message : String(error),
+              { retryable: false, toolExecuted: true, cause: error },
+            );
+          }
+          if (
+            assistantText.trim().length > 0 &&
+            error instanceof AntigravityAcpError &&
+            /Antigravity ACP session\/prompt timed out/iu.test(error.message)
+          ) {
+            throw new AntigravityAcpError(error.message, { retryable: false });
+          }
+          throw error;
+        } finally {
+          streamingActive = false;
+          if (cancelGraceTimer !== undefined) {
+            clearTimeout(cancelGraceTimer);
+            cancelGraceTimer = undefined;
+          }
         }
+
+        if (signal.aborted) throw abortReasonOf(signal);
+
+        const rawStopReason =
+          isRecord(rawPromptResult) &&
+          typeof rawPromptResult.stopReason === "string"
+            ? rawPromptResult.stopReason
+            : "end_turn";
+        const resultUsage = isRecord(rawPromptResult)
+          ? parseAcpUsage(rawPromptResult.usage)
+          : undefined;
+        const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
+
+        if (isCompactionCheckpoint && store !== undefined) {
+          const summary = assistantText.trim();
+          if (summary.length === 0) {
+            throw new AntigravityAcpError(
+              "Antigravity ACP compaction returned an empty checkpoint summary",
+              { retryable: true },
+            );
+          }
+          const compactionKey = pendingCompactionCheckpointKey(
+            store.filePath,
+            normalizedSessionId,
+          );
+          const preCompactionSnapshot =
+            durableConversationEntriesBySession.get(compactionKey);
+          pendingCompactionCheckpoints.set(compactionKey, {
+            summary,
+            preCompactionEntries: preCompactionSnapshot?.entries ?? [],
+            preCompactionEntriesAfterCheckpointCount:
+              preCompactionSnapshot?.entriesAfterCheckpointCount ?? 0,
+          });
+          // Persist checkpoint summary durably on disk so a server restart before the next
+          // turn STILL rotates the ACP session instead of resuming an unbounded context.
+          const existingRec = store.get(normalizedSessionId);
+          if (existingRec !== undefined) {
+            store.set(normalizedSessionId, {
+              ...existingRec,
+              pendingCheckpointSummary: summary,
+            });
+          }
+        }
+
+        const observedPeakTokens = Math.max(
+          peakUpdateInputTokens,
+          rotateForDurableCompaction
+            ? 0
+            : (storedBefore?.lastPeakInputTokens ?? 0),
+          // If usage_update wasn't emitted, estimate conservatively from turn usage capped
+          // against total input so long single-request contexts still trigger rotation.
+          peakUpdateInputTokens === 0
+            ? Math.min(
+                resultUsage?.inputTokens ?? streamedUsage?.inputTokens ?? 0,
+                thresholdTokens,
+              )
+            : 0,
+        );
+
+        if (rotateForDurableCompaction) {
+          saveDurableRecord(acpSessionId, {
+            clearConsumedSummary: durablePendingSummary,
+            lastPeakInputTokens: 0,
+          });
+          if (
+            pendingCompactionKey !== undefined &&
+            durablePendingSummary !== undefined
+          ) {
+            rememberAppliedCompactionCheckpoint(
+              pendingCompactionKey,
+              durablePendingSummary,
+            );
+            if (
+              pendingCompactionCheckpoints
+                .get(pendingCompactionKey)
+                ?.summary.trim() === durablePendingSummary
+            ) {
+              pendingCompactionCheckpoints.delete(pendingCompactionKey);
+            }
+          }
+        } else if (isDurable) {
+          saveDurableRecord(acpSessionId, {
+            clearConsumedSummary: rejectedPendingSummary,
+            lastPeakInputTokens: observedPeakTokens,
+          });
+        }
+
+        if (isDurable && pendingCompactionKey !== undefined) {
+          const entriesWithAssistant =
+            assistantText.length > 0
+              ? [
+                  ...extracted.conversationEntries,
+                  { role: "assistant" as const, text: assistantText },
+                ]
+              : extracted.conversationEntries;
+          rememberDurableConversationEntries(
+            pendingCompactionKey,
+            compactionSnapshotEntries(entriesWithAssistant),
+          );
+        }
+
+        if (!isDurable && !proc.isExited) {
+          await proc
+            .request(
+              "session/close",
+              { sessionId: acpSessionId },
+              Math.min(controlTimeoutMs, DEFAULT_CLOSE_TIMEOUT_MS),
+            )
+            .catch(() => undefined);
+        }
+
+        // Close the subprocess before emitting `finish` so consumers never observe
+        // lingering child processes once the stream completes.
+        const permissionDenials = proc.permissionDenials;
+        await proc.close();
+        proc = undefined;
+
+        if (signal.aborted) throw abortReasonOf(signal);
+
+        emitter.closeActive();
+        controller.enqueue({
+          type: "response-metadata",
+          id: acpSessionId,
+          timestamp: new Date(),
+          modelId: trimmedModel || "default",
+        });
+        controller.enqueue({
+          type: "finish",
+          finishReason: mapStopReason(rawStopReason),
+          usage,
+          providerMetadata: {
+            [ANTIGRAVITY_PROVIDER_ID]: {
+              acpSessionId,
+              stopReason: rawStopReason,
+              resumed: didResume,
+              permissionDenials,
+            },
+          },
+        });
+        controller.close();
+        return;
+      } catch (attemptError) {
+        const procExited = proc?.isExited === true;
+        if (cancelGraceTimer !== undefined) {
+          clearTimeout(cancelGraceTimer);
+          cancelGraceTimer = undefined;
+        }
+        if (onAbort !== undefined) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = undefined;
+        }
+        await proc?.close();
+        proc = undefined;
+
+        const canRestart = shouldRestartAcpAttempt({
+          error: attemptError,
+          procExited,
+          attempt,
+          maxRetries: maxRecoveryRetries,
+          aborted: signal.aborted,
+          emittedAnyOutput: emitter.hasEmitted,
+          toolCalled,
+          resumedSession: attemptedResume || didResume,
+        });
+        if (!canRestart) {
+          if (
+            isDurable &&
+            store !== undefined &&
+            (attemptedResume || didResume) &&
+            storedBefore !== undefined &&
+            !storedBefore.pendingCheckpointSummary &&
+            store.get(normalizedSessionId)?.acpSessionId ===
+              storedBefore.acpSessionId
+          ) {
+            store.delete(normalizedSessionId);
+          }
+          throw attemptError;
+        }
+        if (attemptedResume || didResume) {
+          forceFreshSession = true;
+        }
+      } finally {
+        if (cancelGraceTimer !== undefined) {
+          clearTimeout(cancelGraceTimer);
+        }
+        if (onAbort !== undefined) {
+          signal.removeEventListener("abort", onAbort);
+        }
+        await proc?.close();
       }
-    } else if (isDurable) {
-      saveDurableRecord(acpSessionId, {
-        clearConsumedSummary: rejectedPendingSummary,
-        lastPeakInputTokens: observedPeakTokens,
-      });
     }
-
-    if (isDurable && pendingCompactionKey !== undefined) {
-      const entriesWithAssistant =
-        assistantText.length > 0
-          ? [
-              ...extracted.conversationEntries,
-              { role: "assistant" as const, text: assistantText },
-            ]
-          : extracted.conversationEntries;
-      rememberDurableConversationEntries(
-        pendingCompactionKey,
-        compactionSnapshotEntries(entriesWithAssistant),
-      );
-    }
-
-    if (!isDurable && !proc.isExited) {
-      await proc
-        .request(
-          "session/close",
-          { sessionId: acpSessionId },
-          Math.min(controlTimeoutMs, DEFAULT_CLOSE_TIMEOUT_MS),
-        )
-        .catch(() => undefined);
-    }
-
-    // Close the subprocess before emitting `finish` so consumers never observe
-    // lingering child processes once the stream completes.
-    const permissionDenials = proc.permissionDenials;
-    await proc.close();
-
-    if (signal.aborted) throw abortReasonOf(signal);
-
-    emitter.closeActive();
-    controller.enqueue({
-      type: "response-metadata",
-      id: acpSessionId,
-      timestamp: new Date(),
-      modelId: trimmedModel || "default",
-    });
-    controller.enqueue({
-      type: "finish",
-      finishReason: mapStopReason(rawStopReason),
-      usage,
-      providerMetadata: {
-        [ANTIGRAVITY_PROVIDER_ID]: {
-          acpSessionId,
-          stopReason: rawStopReason,
-          resumed: didResume,
-          permissionDenials,
-        },
-      },
-    });
-    controller.close();
   } finally {
-    if (cancelGraceTimer !== undefined) {
-      clearTimeout(cancelGraceTimer);
-    }
-    if (onAbort !== undefined) {
-      signal.removeEventListener("abort", onAbort);
-    }
-    try {
-      await proc?.close();
-    } finally {
-      releaseLock?.();
-    }
+    releaseLock?.();
   }
 }
 

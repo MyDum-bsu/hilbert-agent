@@ -306,13 +306,18 @@ function thinkingAvailable(provider: string, env: Record<string, string>) {
 }
 function helperModelLabel(provider: string, env: Record<string, string>) {
   const model = env.HELPER_MODEL?.trim();
+  const sameLabel =
+    process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+    process.env.HILBERT_ENABLED === "1"
+      ? tr("same as Hilbert", "как у Гильберта")
+      : tr("same as Iva", "как у Ивы");
   return model === undefined
     ? provider === "claude"
       ? "claude-sonnet-5-5"
       : provider === "antigravity"
         ? ANTIGRAVITY_DEFAULT_HELPER_MODEL
-        : tr("same as Iva", "как у Ивы")
-    : model || tr("same as Iva", "как у Ивы");
+        : sameLabel
+    : model || sameLabel;
 }
 export async function currentConfig({
   readEnv = () => readEnvValues(ENV_PATH),
@@ -826,10 +831,16 @@ async function showCliStatusScreen(st: WizardState, status: ClaudeStatus) {
             "Antigravity CLI (agy) is installed on this server, just sign in to Google to pick a Gemini model.",
             "Antigravity CLI (agy) уже стоит на сервере — войди в Google, чтобы выбрать модель Gemini.",
           )
-        : tr(
-            `Iva calls the ${cliName} CLI on this server, and it isn't ready: ${escapeRichText(status.hint)}`,
-            `Ива зовёт CLI ${cliName} на этом же сервере, а он ещё не готов: ${escapeRichText(status.hint)}`,
-          ),
+        : process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+            process.env.HILBERT_ENABLED === "1"
+          ? tr(
+              `Hilbert calls the ${cliName} CLI on this server, and it isn't ready: ${escapeRichText(status.hint)}`,
+              `Гильберт зовёт CLI ${cliName} на этом же сервере, а он ещё не готов: ${escapeRichText(status.hint)}`,
+            )
+          : tr(
+              `Iva calls the ${cliName} CLI on this server, and it isn't ready: ${escapeRichText(status.hint)}`,
+              `Ива зовёт CLI ${cliName} на этом же сервере, а он ещё не готов: ${escapeRichText(status.hint)}`,
+            ),
       ...(canSignInHere
         ? [
             button(
@@ -1091,7 +1102,13 @@ async function showModelScreen(st: WizardState) {
   ];
   if (st.helperModel)
     lines.push(
-      button(tr("Same as Iva", "Как у Ивы"), "iva_model:helper-same"),
+      button(
+        process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+          process.env.HILBERT_ENABLED === "1"
+          ? tr("Same as Hilbert", "Как у Гильберта")
+          : tr("Same as Iva", "Как у Ивы"),
+        "iva_model:helper-same",
+      ),
       button(tr("‹ Back", "‹ Назад"), "iva_model:back"),
     );
   lines.push(modelPrompt());

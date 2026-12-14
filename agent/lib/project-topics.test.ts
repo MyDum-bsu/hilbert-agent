@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { factoryCall } from "./factory-tools.ts";
+import { factoryCall, factoryTools } from "./factory-tools.ts";
 import { hilbertTurnScope } from "./hilbert-turn.ts";
 import {
   configuredProjectTopics,
@@ -369,4 +369,123 @@ void test("factoryCall auto-filters status, defaults handoff target_topic, and r
     }),
     /must match bound project topic/u,
   );
+  // Staging a handoff never dispatches a POST to df3 without explicit owner confirmation.
+  assert.deepEqual(statusRequests, [
+    "GET /api/factory-status?project=autoresearcher",
+  ]);
+});
+
+void test("project topics degrade gracefully to read-only / draft mode when df3 bridge is offline, paused, or unconfigured", async (t) => {
+  const { root, dataDir } = setupEnv(t, {
+    HILBERT_PROJECT_TOPICS: '{"101":"autoresearcher","202":"darkfactory"}',
+  });
+  await mkdir(dataDir, { recursive: true });
+  const tokenFile = join(root, "bridge-token");
+  await writeFile(tokenFile, "topic_offline_bearer_token", { mode: 0o600 });
+
+  t.mock.method(
+    globalThis,
+    "fetch",
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      const method = new URL(req.url).pathname.split("/").at(-1)!;
+      if (method === "getChatMemberCount")
+        return Promise.resolve(Response.json({ ok: true, result: 3 }));
+      return Promise.resolve(
+        Response.json({ ok: true, result: { message_id: 601 } }),
+      );
+    },
+  );
+
+  const actor = factoryGroupActor("42", "-100900", "101");
+
+  // 1. Unconfigured df3 bridge (FACTORY_HANDOFF_URL unset): read_factory_status works in read-only/draft mode
+  delete process.env.FACTORY_HANDOFF_URL;
+  delete process.env.FACTORY_HANDOFF_TOKEN_FILE;
+  const unconfiguredTools = factoryTools();
+  assert.ok(unconfiguredTools.read_factory_status);
+  assert.equal(unconfiguredTools.prepare_factory_handoff, undefined);
+  const unconfiguredStatus = (await factoryCall(
+    actor,
+    "read_factory_status",
+    {},
+  )) as Record<string, unknown>;
+  assert.equal(unconfiguredStatus.ok, true);
+  assert.equal(unconfiguredStatus.trust_level, "DATA_ONLY");
+  assert.equal(unconfiguredStatus.executable, false);
+  assert.equal(unconfiguredStatus.available, false);
+  assert.equal(unconfiguredStatus.mode, "read_only_draft");
+  assert.equal(unconfiguredStatus.project, "autoresearcher");
+  assert.equal(unconfiguredStatus.status, null);
+  assert.equal(unconfiguredStatus.reason, "df3_bridge_not_configured");
+  await assert.rejects(
+    factoryCall(actor, "prepare_factory_handoff", {
+      kind: "idea",
+      title: "Draft",
+      summary: "Should fail when bridge unconfigured",
+      body: "No live bridge configured.",
+    }),
+    /Factory tool unavailable/u,
+  );
+
+  // 2. Configured df3 bridge that is offline (port closed -> ECONNREFUSED): graceful read_only_draft
+  const closed = createServer();
+  closed.listen(0, "127.0.0.1");
+  await once(closed, "listening");
+  const closedAddr = closed.address();
+  assert.ok(closedAddr && typeof closedAddr === "object");
+  const closedPort = closedAddr.port;
+  await new Promise<void>((resolve, reject) =>
+    closed.close((err) => (err ? reject(err) : resolve())),
+  );
+  process.env.FACTORY_HANDOFF_URL = `http://127.0.0.1:${closedPort}`;
+  process.env.FACTORY_HANDOFF_TOKEN_FILE = tokenFile;
+
+  const offlineStatus = (await factoryCall(
+    actor,
+    "read_factory_status",
+    {},
+  )) as Record<string, unknown>;
+  assert.equal(offlineStatus.ok, true);
+  assert.equal(offlineStatus.trust_level, "DATA_ONLY");
+  assert.equal(offlineStatus.executable, false);
+  assert.equal(offlineStatus.available, false);
+  assert.equal(offlineStatus.mode, "read_only_draft");
+  assert.equal(offlineStatus.project, "autoresearcher");
+  assert.equal(offlineStatus.status, null);
+  assert.equal(offlineStatus.reason, "df3_bridge_offline");
+
+  // Cross-project query still fails closed even while df3 is offline!
+  await assert.rejects(
+    factoryCall(actor, "read_factory_status", { project: "darkfactory" }),
+    /restricted to bound project topic/u,
+  );
+
+  // 3. Configured df3 bridge reporting paused project: available=true, mode="paused_read_only"
+  const pausedServer = createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(
+      JSON.stringify({
+        ok: true,
+        project_filter: "autoresearcher",
+        projects: [{ id: "autoresearcher", slots: 0, paused: true }],
+      }),
+    );
+  });
+  pausedServer.listen(0, "127.0.0.1");
+  await once(pausedServer, "listening");
+  t.after(() => pausedServer[Symbol.asyncDispose]());
+  const pausedAddr = pausedServer.address();
+  assert.ok(pausedAddr && typeof pausedAddr === "object");
+  process.env.FACTORY_HANDOFF_URL = `http://127.0.0.1:${pausedAddr.port}`;
+
+  const pausedStatus = (await factoryCall(
+    actor,
+    "read_factory_status",
+    {},
+  )) as Record<string, unknown>;
+  assert.equal(pausedStatus.ok, true);
+  assert.equal(pausedStatus.available, true);
+  assert.equal(pausedStatus.mode, "paused_read_only");
+  assert.equal(pausedStatus.project, "autoresearcher");
 });

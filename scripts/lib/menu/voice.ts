@@ -37,6 +37,7 @@ import type { AwaitText } from "../tg-flow.ts";
 const SID = "voice";
 const PARENT = "gc";
 const KEY_VAR = "DEEPGRAM_API_KEY";
+const LOCAL_ASR_VAR = "LOCAL_ASR_URL";
 const LANG_VAR = "DEEPGRAM_LANGUAGE";
 const TERMS_VAR = "DEEPGRAM_KEYTERMS";
 // Длинный список, вписанный в .env руками, не должен раздувать экран за предел сообщения.
@@ -192,18 +193,26 @@ export default {
     st.awaitText = null; // возврат на экран снимает ждущий ввод ключа или списка
     const env = await readEnvValues(ctx.deps.envPath);
     const hasKey = Boolean(env[KEY_VAR]);
+    const hasLocalAsr = Boolean((env[LOCAL_ASR_VAR] ?? "").trim());
     const language = configuredLanguage(env);
     const terms = parseKeyterms(env[TERMS_VAR]);
     const text = [
       `# ${ctx.tr("🎤 Voice", "🎤 Голос")}`,
       ...(hasKey
         ? []
-        : [
-            ctx.tr(
-              "Voice notes aren't transcribed without a key.",
-              "Без ключа голосовые не распознаются.",
-            ),
-          ]),
+        : hasLocalAsr
+          ? [
+              ctx.tr(
+                "Local ASR is configured — voice notes are transcribed locally.",
+                "Настроен локальный ASR — голосовые распознаются локально.",
+              ),
+            ]
+          : [
+              ctx.tr(
+                "Voice notes aren't transcribed without a key.",
+                "Без ключа голосовые не распознаются.",
+              ),
+            ]),
       button(
         hasKey
           ? ctx.tr("🔑 Change the Deepgram key", "🔑 Сменить ключ Deepgram")

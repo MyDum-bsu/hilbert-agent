@@ -35,6 +35,9 @@ export type Translate = (english: string, russian: string) => string;
 type Language = "en" | "ru";
 type Env = Record<string, string | undefined>;
 
+const isHilbertProfile = (env: Env = process.env): boolean =>
+  env.IVA_LANDLOCK_SANDBOX === "1" || env.HILBERT_ENABLED === "1";
+
 // Один и тот же вопрос «на каком языке говорить» решает резолвер из authored tree
 // (settings.language → AGENT_LANGUAGE → ru). Без дерева остаётся его же последний шаг —
 // env: молчать или гадать хуже, чем сказать по-русски на русской установке.
@@ -130,6 +133,7 @@ const ruPlural = (n: number, one: string, few: string, many: string) => {
 /** Report ночи: 2–5 строк от первого лица на языке владельца, собранных кодом из фактов
  * ночи. Служебных строк и путей нет; провалы — одной строкой. */
 export function nightReport(tr: Translate, facts: NightFacts): string {
+  const isHilbert = isHilbertProfile();
   const n = facts.days.length;
   const when = new Intl.DateTimeFormat(tr("en-US", "ru-RU"), {
     day: "numeric",
@@ -141,7 +145,9 @@ export function nightReport(tr: Translate, facts: NightFacts): string {
   const lines = [
     tr(
       `Last night I went through ${n} ${n === 1 ? "day" : "days"} of memory.`,
-      `Ночью я разобрала ${n} ${ruPlural(n, "день", "дня", "дней")} памяти.`,
+      isHilbert
+        ? `Ночью я разобрал ${n} ${ruPlural(n, "день", "дня", "дней")} памяти.`
+        : `Ночью я разобрала ${n} ${ruPlural(n, "день", "дня", "дней")} памяти.`,
     ),
     created + updated
       ? tr(
@@ -165,10 +171,15 @@ export function nightReport(tr: Translate, facts: NightFacts): string {
     );
   else if (facts.problems)
     lines.push(
-      tr(
-        "Some small changes were not saved; the details are in the service journal: iva logs.",
-        "Часть мелких правок не записалась; подробности — в журнале: iva logs.",
-      ),
+      isHilbert
+        ? tr(
+            "Some small changes were not saved; the details are in the service journal: journalctl -u hilbert.",
+            "Часть мелких правок не записалась; подробности — в журнале: journalctl -u hilbert.",
+          )
+        : tr(
+            "Some small changes were not saved; the details are in the service journal: iva logs.",
+            "Часть мелких правок не записалась; подробности — в журнале: iva logs.",
+          ),
     );
   return lines.join("\n");
 }
@@ -208,10 +219,15 @@ export function customStockAlert(
       "в прошлый раз версия с ними не поднялась",
     )
   ).replace(/\.$/u, "");
-  return tr(
-    `Iva is running the stock build: your files in data/custom do not build with this version — ${why}. The files are untouched; fix them and the next \`iva update\` puts them back.`,
-    `Ива работает на заводской сборке: ваши файлы в data/custom не собрались с этой версией — ${why}. Файлы на месте; поправьте их, и следующее \`iva update\` поставит их снова.`,
-  );
+  return isHilbertProfile()
+    ? tr(
+        `Hilbert is running the stock build: your files in data/custom do not build with this version — ${why}. The files are untouched; fix them and redeploy to put them back.`,
+        `Гильберт работает на заводской сборке: ваши файлы в data/custom не собрались с этой версией — ${why}. Файлы на месте; поправьте их и пересоберите релиз.`,
+      )
+    : tr(
+        `Iva is running the stock build: your files in data/custom do not build with this version — ${why}. The files are untouched; fix them and the next \`iva update\` puts them back.`,
+        `Ива работает на заводской сборке: ваши файлы в data/custom не собрались с этой версией — ${why}. Файлы на месте; поправьте их, и следующее \`iva update\` поставит их снова.`,
+      );
 }
 
 /**
@@ -223,17 +239,28 @@ export function pluginsSwitchedOffAlert(
   tr: Translate,
   names: readonly string[],
 ): string {
+  const isHilbert = isHilbertProfile();
   const listed = names.join(", ");
   const one = names[0] ?? "<name>";
   if (names.length === 1)
-    return tr(
-      `⚠️ Iva switched the plugin ${one} off: this version does not work with its code, so neither its code nor its skills are loaded. Everything else works as before. Update it and turn it back on:\niva plugin update ${one}\niva plugin enable ${one}`,
-      `⚠️ Ива выключила плагин ${one}: с его кодом эта версия не работает, поэтому ни кода, ни скиллов плагина нет. Остальное работает как раньше. Обнови плагин и включи обратно:\niva plugin update ${one}\niva plugin enable ${one}`,
-    );
-  return tr(
-    `⚠️ Iva switched these plugins off: ${listed}. This version does not work with their code, so neither their code nor their skills are loaded. Everything else works as before. Update and turn them back on one at a time — that way the one at fault is the one you see:\niva plugin update ${one}\niva plugin enable ${one}`,
-    `⚠️ Ива выключила плагины: ${listed}. С их кодом эта версия не работает, поэтому ни кода, ни скиллов этих плагинов нет. Остальное работает как раньше. Обновляй и включай обратно по одному — тогда видно, какой из них виноват:\niva plugin update ${one}\niva plugin enable ${one}`,
-  );
+    return isHilbert
+      ? tr(
+          `⚠️ Hilbert switched the plugin ${one} off: this version does not work with its code, so neither its code nor its skills are loaded. Everything else works as before. Update the plugin and re-enable it.`,
+          `⚠️ Гильберт выключил плагин ${one}: с его кодом эта версия не работает, поэтому ни кода, ни скиллов плагина нет. Остальное работает как раньше. Обнови плагин и включи обратно.`,
+        )
+      : tr(
+          `⚠️ Iva switched the plugin ${one} off: this version does not work with its code, so neither its code nor its skills are loaded. Everything else works as before. Update it and turn it back on:\niva plugin update ${one}\niva plugin enable ${one}`,
+          `⚠️ Ива выключила плагин ${one}: с его кодом эта версия не работает, поэтому ни кода, ни скиллов плагина нет. Остальное работает как раньше. Обнови плагин и включи обратно:\niva plugin update ${one}\niva plugin enable ${one}`,
+        );
+  return isHilbert
+    ? tr(
+        `⚠️ Hilbert switched these plugins off: ${listed}. This version does not work with their code, so neither their code nor their skills are loaded. Everything else works as before. Update and turn them back on one at a time.`,
+        `⚠️ Гильберт выключил плагины: ${listed}. С их кодом эта версия не работает, поэтому ни кода, ни скиллов этих плагинов нет. Остальное работает как раньше. Обновляй и включай обратно по одному — тогда видно, какой из них виноват.`,
+      )
+    : tr(
+        `⚠️ Iva switched these plugins off: ${listed}. This version does not work with their code, so neither their code nor their skills are loaded. Everything else works as before. Update and turn them back on one at a time — that way the one at fault is the one you see:\niva plugin update ${one}\niva plugin enable ${one}`,
+        `⚠️ Ива выключила плагины: ${listed}. С их кодом эта версия не работает, поэтому ни кода, ни скиллов этих плагинов нет. Остальное работает как раньше. Обновляй и включай обратно по одному — тогда видно, какой из них виноват:\niva plugin update ${one}\niva plugin enable ${one}`,
+      );
 }
 
 /** Ключ дросселя для «обновление выключило юзербот»: суть — причина (userbotOffReason). */
@@ -260,10 +287,15 @@ export function userbotOffReason(reason: string): string {
  * слова, без её кодов и чужих фраз.
  */
 export function userbotOffAlert(tr: Translate): string {
-  return tr(
-    "⚠️ Iva switched the userbot off: it did not come up after the update. While it is off, Iva cannot read or search your chats as your account; everything else works as before. Turn it back on: /menu → 📡 Userbot → «Turn on».",
-    "⚠️ Ива выключила юзербот: после обновления он не запустился. Пока он выключен, Ива не читает и не ищет ваши чаты от вашего аккаунта; остальное работает как раньше. Включить обратно: /menu → 📡 Userbot → «Включить».",
-  );
+  return isHilbertProfile()
+    ? tr(
+        "⚠️ Hilbert switched the userbot off: it did not come up after the update. While it is off, Hilbert cannot read or search your chats as your account; everything else works as before. Turn it back on: /menu → 📡 Userbot → «Turn on».",
+        "⚠️ Гильберт выключил юзербот: после обновления он не запустился. Пока он выключен, Гильберт не читает и не ищет ваши чаты от вашего аккаунта; остальное работает как раньше. Включить обратно: /menu → 📡 Userbot → «Включить».",
+      )
+    : tr(
+        "⚠️ Iva switched the userbot off: it did not come up after the update. While it is off, Iva cannot read or search your chats as your account; everything else works as before. Turn it back on: /menu → 📡 Userbot → «Turn on».",
+        "⚠️ Ива выключила юзербот: после обновления он не запустился. Пока он выключен, Ива не читает и не ищет ваши чаты от вашего аккаунта; остальное работает как раньше. Включить обратно: /menu → 📡 Userbot → «Включить».",
+      );
 }
 
 function errorCode(error: unknown): string | undefined {

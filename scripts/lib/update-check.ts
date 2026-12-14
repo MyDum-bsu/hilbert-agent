@@ -354,7 +354,19 @@ export function updateOfferActionLines(locale: string, what: string): string {
  * предложения. Правки в коде Ивы оно не переносит: версия ставится из коммита
  * (решение владельца 13.09.2026), и обещать обратное нельзя.
  */
+function isHilbertBrand(): boolean {
+  return (
+    process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+    process.env.HILBERT_ENABLED === "1"
+  );
+}
+
 export function updateKeepsLine(locale: string): string {
+  if (isHilbertBrand()) {
+    return locale === "ru"
+      ? "Настройки, память и ваши скиллы на месте. Правки в коде Гильберта не переносятся."
+      : "Settings, memory and your skills stay in place. Edits to Hilbert's own code are not carried over.";
+  }
   return locale === "ru"
     ? "Настройки, память и ваши скиллы на месте. Правки в коде Ивы не переносятся."
     : "Settings, memory and your skills stay in place. Edits to Iva's own code are not carried over.";
@@ -369,9 +381,10 @@ export function updateOffer(
   updaterTooOld = false,
 ): UpdateOffer {
   const ru = locale === "ru";
+  const hilbert = isHilbertBrand();
   const head = ru
-    ? `⬆️ Доступна новая версия Ивы\n\nv${escapeRichText(String(localVersion))} → v${escapeRichText(String(remoteVersion))}`
-    : `⬆️ A new Iva version is available\n\nv${escapeRichText(String(localVersion))} → v${escapeRichText(String(remoteVersion))}`;
+    ? `⬆️ Доступна новая версия ${hilbert ? "Гильберта" : "Ивы"}\n\nv${escapeRichText(String(localVersion))} → v${escapeRichText(String(remoteVersion))}`
+    : `⬆️ A new ${hilbert ? "Hilbert" : "Iva"} version is available\n\nv${escapeRichText(String(localVersion))} → v${escapeRichText(String(remoteVersion))}`;
   const tail = updaterTooOld
     ? repairInstructions(locale)
     : updateKeepsLine(locale);
@@ -405,7 +418,8 @@ export function betaOffer(
   updaterTooOld = false,
 ): UpdateOffer {
   const ru = locale === "ru";
-  const head = `${ru ? "🧪 Новая бета-сборка Ивы" : "🧪 A new Iva beta build"}\n\nv${escapeRichText(version)}`;
+  const hilbert = isHilbertBrand();
+  const head = `${ru ? `🧪 Новая бета-сборка ${hilbert ? "Гильберта" : "Ивы"}` : `🧪 A new ${hilbert ? "Hilbert" : "Iva"} beta build`}\n\nv${escapeRichText(version)}`;
   const news = unreleasedHeadlines(changelog)
     .map((line) => `• ${escapeRichText(line)}`)
     .join("\n");

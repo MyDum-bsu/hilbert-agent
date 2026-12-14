@@ -17,6 +17,7 @@ import {
   openJobFailures,
   type OpenFailure,
 } from "#lib/open-failures.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import type { Translate } from "./job-wake.ts";
 
 export const WATCHDOG_SEND_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -86,7 +87,9 @@ export function watchdogMessage(
   failures: readonly OpenFailure[],
   tr: Translate,
   facts: readonly JobFact[] = [],
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
+  const isHilbert = hilbertEnabled(env);
   const names: Record<string, string> = {
     "memory-night": tr("Night memory", "Ночная обработка памяти"),
     "jobs-watchdog": tr("Schedule check", "Проверка расписаний"),
@@ -94,7 +97,7 @@ export function watchdogMessage(
   };
   const lines = failures.map((failure) => {
     const fact = latestFact(facts, failure.name);
-    const reason = watchdogReason(fact?.tail ?? "", failure.reason, tr);
+    const reason = watchdogReason(fact?.tail ?? "", failure.reason, tr, env);
     const when = new Date(failure.at)
       .toISOString()
       .replace("T", " ")
@@ -109,16 +112,27 @@ export function watchdogMessage(
       ),
     );
   lines.push(
-    tr(
-      "Iva did not wake to handle the failure. To check it now, run iva doctor and send Iva: check the failed schedules.",
-      "Ива не проснулась разобрать провал. Для проверки сейчас выполни iva doctor и напиши Иве: проверь упавшие расписания.",
-    ),
+    isHilbert
+      ? tr(
+          "Hilbert did not wake to handle the failure. To check it now, run journalctl -u hilbert -n 100 and send Hilbert: check the failed schedules.",
+          "Гильберт не проснулся разобрать провал. Для проверки сейчас выполни journalctl -u hilbert -n 100 и напиши Гильберту: проверь упавшие расписания.",
+        )
+      : tr(
+          "Iva did not wake to handle the failure. To check it now, run iva doctor and send Iva: check the failed schedules.",
+          "Ива не проснулась разобрать провал. Для проверки сейчас выполни iva doctor и напиши Иве: проверь упавшие расписания.",
+        ),
   );
   return lines.join("\n");
 }
 
 /** Translate known causes, keeping provider traces and raw payloads out of the notice. */
-function watchdogReason(tail: string, error: string, tr: Translate): string {
+function watchdogReason(
+  tail: string,
+  error: string,
+  tr: Translate,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const isHilbert = hilbertEnabled(env);
   const causes: Array<[RegExp, string]> = [
     [/overloaded/iu, tr("the model is overloaded", "модель перегружена")],
     [
@@ -159,10 +173,15 @@ function watchdogReason(tail: string, error: string, tr: Translate): string {
       "the night time or request limit was reached",
       "достигнут предел времени или запросов ночи",
     );
-  return tr(
-    "the command ended with an error; details are in iva logs",
-    "команда завершилась с ошибкой; подробности в iva logs",
-  );
+  return isHilbert
+    ? tr(
+        "the command ended with an error; details are in journalctl -u hilbert",
+        "команда завершилась с ошибкой; подробности в journalctl -u hilbert",
+      )
+    : tr(
+        "the command ended with an error; details are in iva logs",
+        "команда завершилась с ошибкой; подробности в iva logs",
+      );
 }
 
 /**
@@ -170,11 +189,19 @@ function watchdogReason(tail: string, error: string, tr: Translate): string {
  * начинается со чтения строки), поэтому страховка обязана сказать владельцу — иначе она
  * мертва ровно там, где заведена (слепая приёмка T20).
  */
-export function watchdogUnreadableMessage(tr: Translate): string {
-  return tr(
-    "Iva cannot read the schedule run history, so it cannot check the results or wake to handle a failure. Run iva doctor and ask Iva to check the schedule history.",
-    "Ива не смогла прочитать историю запусков расписаний: проверить итоги и проснуться для разбора провала сейчас невозможно. Выполни iva doctor и попроси Иву проверить историю расписаний.",
-  );
+export function watchdogUnreadableMessage(
+  tr: Translate,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return hilbertEnabled(env)
+    ? tr(
+        "Hilbert cannot read the schedule run history, so it cannot check the results or wake to handle a failure. Check journalctl -u hilbert and ask Hilbert to check the schedule history.",
+        "Гильберт не смог прочитать историю запусков расписаний: проверить итоги и проснуться для разбора провала сейчас невозможно. Проверь journalctl -u hilbert и попроси Гильберта проверить историю расписаний.",
+      )
+    : tr(
+        "Iva cannot read the schedule run history, so it cannot check the results or wake to handle a failure. Run iva doctor and ask Iva to check the schedule history.",
+        "Ива не смогла прочитать историю запусков расписаний: проверить итоги и проснуться для разбора провала сейчас невозможно. Выполни iva doctor и попроси Иву проверить историю расписаний.",
+      );
 }
 
 /**
@@ -186,18 +213,20 @@ export function watchdogDecision({
   now,
   lastSentAt,
   tr,
+  env = process.env,
 }: {
   readonly facts: readonly JobFact[] | null;
   readonly now: number;
   readonly lastSentAt: number | null;
   readonly tr: Translate;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }): string | null {
   // Окно считается только вперёд: метка из будущего (часы откатили) значит «не отправляли»,
   // иначе сторож молчал бы до той даты.
   const sentAge = lastSentAt === null ? null : now - lastSentAt;
   if (sentAge !== null && sentAge >= 0 && sentAge < WATCHDOG_SEND_INTERVAL_MS)
     return null;
-  if (facts === null) return watchdogUnreadableMessage(tr);
+  if (facts === null) return watchdogUnreadableMessage(tr, env);
   // Страховка — о провалах последних суток (её текст так и говорит); провал старше остаётся
   // открытым для Brief и doctor (ADR-0020), но второй страховки не будит.
   const failures = openJobFailures(facts).filter(
@@ -206,7 +235,7 @@ export function watchdogDecision({
   if (failures.length === 0) return null;
   const latestFailureAt = Math.max(...failures.map((failure) => failure.at));
   if (agentTurnSeen(facts, latestFailureAt)) return null;
-  return watchdogMessage(failures, tr, facts);
+  return watchdogMessage(failures, tr, facts, env);
 }
 
 export interface WatchdogDeps {
@@ -215,6 +244,7 @@ export interface WatchdogDeps {
   readonly send: (text: string) => Promise<boolean>;
   readonly now?: () => number;
   readonly log?: (...args: unknown[]) => void;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Один прогон сторожа: решить, отправить, отметить. Возвращает текст или null. */
@@ -263,6 +293,7 @@ export async function runJobWatchdog(
     now,
     lastSentAt: state?.lastSentAt ?? null,
     tr: deps.tr,
+    env: deps.env,
   });
   if (message === null) {
     log("watchdog: nothing to send");

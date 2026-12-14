@@ -363,7 +363,9 @@ function dailyTapContext(context: string): string {
 
 function tapText(data: string, context: string): string {
   if (context === "") return data;
-  const label = tr("button under Iva's message", "кнопка под сообщением Ивы");
+  const label = hilbertEnabled()
+    ? tr("button under Hilbert's message", "кнопка под сообщением Гильберта")
+    : tr("button under Iva's message", "кнопка под сообщением Ивы");
   return `${data}\n\n(${label}: «${context}»)`;
 }
 

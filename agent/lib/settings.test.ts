@@ -434,3 +434,44 @@ test("updateSettings on an explicit path refuses corrupt bytes and keeps them", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ensureDefaultSettings creates valid 0600 defaults once and never overwrites customizations or corrupt files", async () => {
+  const { defaultSettings, ensureDefaultSettings } =
+    await import("./settings.ts");
+  const dir = mkdtempSync(join(tmpdir(), "iva-settings-defaults-"));
+  try {
+    const file = join(dir, "settings.json");
+    const first = ensureDefaultSettings(file, { hilbert: true });
+    assert.equal(first.created, true);
+    assert.equal(first.state, "valid");
+    assert.deepEqual(first.settings, defaultSettings({ hilbert: true }));
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+      language: "ru",
+      proactive: { enabled: false, briefTimes: [] },
+    });
+
+    // Idempotent when already present, and preserves owner customizations.
+    writeFileSync(
+      file,
+      JSON.stringify({ language: "en", customKey: "keep-me" }),
+      { mode: 0o600 },
+    );
+    const second = ensureDefaultSettings(file, { hilbert: true });
+    assert.equal(second.created, false);
+    assert.equal(second.state, "valid");
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+      language: "en",
+      customKey: "keep-me",
+    });
+
+    // Corrupt files remain untouched for explicit repair.
+    writeFileSync(file, "{corrupt", { mode: 0o600 });
+    const third = ensureDefaultSettings(file, { hilbert: true });
+    assert.equal(third.created, false);
+    assert.equal(third.state, "corrupt");
+    assert.equal(readFileSync(file, "utf8"), "{corrupt");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

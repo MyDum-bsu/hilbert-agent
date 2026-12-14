@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -207,4 +208,126 @@ test("telegram-media invokes transcribe when LOCAL_ASR_URL is set even without D
     ),
     `expected local transcript in context: ${JSON.stringify(result.context)}`,
   );
+});
+
+test("transcribe rejects empty audio payload and unconfigured voice immediately", async (t) => {
+  withEnv(t, {
+    LOCAL_ASR_URL: undefined,
+    DEEPGRAM_API_KEY: undefined,
+  });
+  await assert.rejects(
+    () => transcribe(new ArrayBuffer(0)),
+    /Empty audio payload/u,
+  );
+  await assert.rejects(
+    () => transcribe(new Uint8Array([1, 2, 3]).buffer),
+    /Voice transcription is not configured/u,
+  );
+});
+
+test("transcribe fails clearly on hanging LOCAL_ASR_URL instead of hanging silently", async (t) => {
+  const hanging = createServer(() => {
+    /* intentionally never responds */
+  });
+  await new Promise<void>((done) => hanging.listen(0, "127.0.0.1", done));
+  t.after(() => new Promise<void>((done) => hanging.close(() => done())));
+  const address = hanging.address();
+  assert.ok(address && typeof address === "object");
+
+  withEnv(t, {
+    LOCAL_ASR_URL: `http://127.0.0.1:${address.port}`,
+    LOCAL_ASR_TIMEOUT_MS: "120",
+    DEEPGRAM_API_KEY: undefined,
+  });
+
+  await assert.rejects(
+    () => transcribe(new Uint8Array([1, 2, 3, 4]).buffer),
+    (error: unknown) =>
+      error instanceof Error &&
+      /Local ASR не ответил за/u.test(error.message) &&
+      error.cause instanceof DOMException,
+  );
+});
+
+test("processMediaPart fails clearly when voice transcription or getFile hangs", async (t) => {
+  const scratchBase =
+    process.env.IVA_TEST_SCRATCH_DIR ??
+    (process.env.HOME === "/tmp"
+      ? "/tmp/iva-test-scratch"
+      : join(REPO_ROOT, ".scratch"));
+  mkdirSync(scratchBase, { recursive: true });
+  const root = mkdtempSync(join(scratchBase, "voice-hang-media-"));
+  const vault = join(root, "vault");
+  const data = join(root, "data");
+  mkdirSync(vault, { recursive: true });
+  mkdirSync(data, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  withEnv(t, {
+    ASSISTANT_VAULT_DIR: vault,
+    ASSISTANT_DATA_DIR: data,
+    TELEGRAM_BOT_TOKEN: "12345:test-token",
+    LOCAL_ASR_URL: "http://127.0.0.1:44130/v1/audio/transcriptions",
+    DEEPGRAM_API_KEY: undefined,
+  });
+
+  t.mock.method(globalThis, "fetch", () =>
+    Promise.resolve(new Response(new Uint8Array([0x4f, 0x67, 0x67, 0x53]))),
+  );
+
+  // 1. Hanging transcribe never hangs the turn — produces explicit failure context.
+  const hangingTranscribeEffects: TelegramMediaEffects = {
+    request: () =>
+      Promise.resolve({
+        body: { ok: true, result: { file_path: "voice/hang.oga" } },
+      }),
+    sendMessage: noticeSender(() => Promise.resolve()),
+    describeImage: () => Promise.resolve(""),
+    chatModelSeesImages: () => Promise.resolve(true),
+    transcribe: () => new Promise<string>(() => undefined),
+  };
+  const timedOutTranscript = await processMediaPart(
+    hangingTranscribeEffects,
+    { message_id: 2 },
+    {
+      tag: "voice",
+      fileId: "voice-hang-1",
+      fileUniqueId: "voice-hang-uniq-1",
+      mimeType: "audio/ogg",
+      transcribe: true,
+    },
+    { transcribeTimeoutMs: 80 },
+  );
+  assert.equal(timedOutTranscript.kind, "context");
+  const joined = timedOutTranscript.context.join("\n");
+  assert.match(joined, /No transcript|Расшифровки нет/u);
+  assert.match(joined, /timed out|не завершилась/u);
+
+  // 2. Hanging getFile fails clearly and notifies the user instead of stalling silently.
+  const notices: string[] = [];
+  const hangingGetFileEffects: TelegramMediaEffects = {
+    request: () => new Promise(() => undefined),
+    sendMessage: noticeSender((text) => {
+      notices.push(text);
+      return Promise.resolve();
+    }),
+    describeImage: () => Promise.resolve(""),
+    chatModelSeesImages: () => Promise.resolve(true),
+    transcribe: () => Promise.resolve("unused"),
+  };
+  const timedOutGetFile = await processMediaPart(
+    hangingGetFileEffects,
+    { message_id: 3 },
+    {
+      tag: "voice",
+      fileId: "voice-getfile-hang-1",
+      fileUniqueId: "voice-getfile-hang-uniq-1",
+      mimeType: "audio/ogg",
+      transcribe: true,
+    },
+    { getFileTimeoutMs: 80 },
+  );
+  assert.equal(timedOutGetFile.kind, "error");
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /getFile/u);
 });

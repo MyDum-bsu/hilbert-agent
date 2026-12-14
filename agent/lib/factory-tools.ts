@@ -16,7 +16,10 @@ import {
   sendFactoryHandoffPreview,
   sendFactoryOperatorPreview,
 } from "./factory-preview.ts";
-import { resolveActorProjectTopic } from "./project-topics.ts";
+import {
+  configuredProjectTopics,
+  resolveActorProjectTopic,
+} from "./project-topics.ts";
 import { currentTelegramScope } from "./telegram-scope.ts";
 import { isAuthorizedOwnerFactoryGroup } from "./telegram-allowlist.ts";
 import type { ToolActor } from "./tool-scope.ts";
@@ -51,9 +54,20 @@ function operatorAction(name: string) {
     : undefined;
 }
 
-export function factoryConfigured() {
-  return Boolean(
-    process.env.FACTORY_HANDOFF_URL && process.env.FACTORY_HANDOFF_TOKEN_FILE,
+export function factoryConfigured(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
+  return Boolean(env.FACTORY_HANDOFF_URL && env.FACTORY_HANDOFF_TOKEN_FILE);
+}
+
+function allProjectsPaused(status: Record<string, unknown>): boolean {
+  if (!Array.isArray(status.projects) || status.projects.length === 0)
+    return false;
+  return status.projects.every(
+    (entry) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      (entry as { paused?: unknown }).paused === true,
   );
 }
 
@@ -67,11 +81,12 @@ export async function factoryCall(
   const group =
     scope?.role === "group" &&
     actor?.attributes?.iva_owner_factory_group === "true";
+  const configured = factoryConfigured();
   if (
     !scope ||
     (!group && scope.role !== "owner") ||
-    !factoryConfigured() ||
-    !OWNER_FACTORY_TOOL_NAMES.some((n) => n === name)
+    !OWNER_FACTORY_TOOL_NAMES.some((n) => n === name) ||
+    (name !== "read_factory_status" && !configured)
   )
     throw new Error("Factory tool unavailable");
   const { chatId, userId } = scope;
@@ -111,17 +126,51 @@ export async function factoryCall(
       throw new Error("Factory status restricted to bound project topic");
     }
     const project = boundTopic?.projectId ?? parsed.project;
-    return {
-      ok: true,
-      trust_level: "DATA_ONLY" as const,
-      executable: false as const,
-      ...(project ? { project } : {}),
-      status: await fetchFactoryStatus(
+    if (!configured) {
+      return {
+        ok: true,
+        trust_level: "DATA_ONLY" as const,
+        executable: false as const,
+        available: false as const,
+        mode: "read_only_draft" as const,
+        ...(project ? { project } : {}),
+        status: null,
+        reason: "df3_bridge_not_configured" as const,
+        message:
+          "Darkfactory (df3) loopback bridge is not configured. Operating in read-only / draft mode: continue planning in this topic and send offline HTML plan reports via send_plan_report.",
+      };
+    }
+    try {
+      const status = await fetchFactoryStatus(
         process.env,
         undefined,
         project ? { project } : undefined,
-      ),
-    };
+      );
+      return {
+        ok: true,
+        trust_level: "DATA_ONLY" as const,
+        executable: false as const,
+        available: true as const,
+        mode: allProjectsPaused(status)
+          ? ("paused_read_only" as const)
+          : ("live" as const),
+        ...(project ? { project } : {}),
+        status,
+      };
+    } catch {
+      return {
+        ok: true,
+        trust_level: "DATA_ONLY" as const,
+        executable: false as const,
+        available: false as const,
+        mode: "read_only_draft" as const,
+        ...(project ? { project } : {}),
+        status: null,
+        reason: "df3_bridge_offline" as const,
+        message:
+          "Darkfactory (df3) loopback bridge is offline or paused. Operating in read-only / draft mode: continue planning in this topic and deliver offline HTML plan reports via send_plan_report.",
+      };
+    }
   }
   // Derive preview routing here, never from a model-supplied field.
   const env = {
@@ -206,15 +255,21 @@ export async function factoryCall(
 }
 
 export function factoryTools(): Record<string, ToolDefinition> {
-  if (!factoryConfigured()) return {};
+  const configured = factoryConfigured();
+  const names = configured
+    ? OWNER_FACTORY_TOOL_NAMES
+    : configuredProjectTopics().size > 0
+      ? (["read_factory_status"] as const)
+      : ([] as const);
+  if (names.length === 0) return {};
   const tools: Record<string, ToolDefinition> = {};
-  for (const name of OWNER_FACTORY_TOOL_NAMES) {
+  for (const name of names) {
     const action = operatorAction(name);
     tools[name] = {
       __eveKind: "tool",
       description:
         name === "read_factory_status"
-          ? "Read the current factory queue status (DATA_ONLY; auto-filtered in project forum topics)."
+          ? "Read the current factory queue status (DATA_ONLY; auto-filtered in project forum topics; degrades cleanly to read-only / draft mode if df3 is offline or paused)."
           : "Stage a factory preview for explicit Telegram confirmation. This does not submit.",
       inputSchema: action
         ? operatorActionSchemas[action]

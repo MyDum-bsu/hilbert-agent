@@ -107,6 +107,19 @@ check_file() {
 }
 ensure_dir "$state" root hilbert 750
 for dir in data vault scopes home; do ensure_dir "$state/$dir" hilbert hilbert 700; done
+# Seed default settings.json as the unprivileged hilbert account (never writing
+# as root inside a service-owned directory, idempotent, mode 0600, never
+# overwriting existing owner customizations or symlinks).
+setpriv --reuid=hilbert --regid=hilbert --clear-groups -- /bin/sh -eu -c '
+  umask 077
+  target=$1
+  if [ -e "$target" ] || [ -L "$target" ]; then exit 0; fi
+  stage=$(mktemp "$target.tmp.XXXXXXXX")
+  trap '\''rm -f -- "$stage"'\'' EXIT
+  printf '\''%s\n'\'' '\''{"language":"ru","proactive":{"enabled":false,"briefTimes":[]}}'\'' >"$stage"
+  chmod 0600 -- "$stage"
+  ln -- "$stage" "$target" 2>/dev/null || true
+' sh "$state/data/settings.json"
 ensure_dir "$bot" root root 700
 ensure_dir "$proxy" root hilbert-proxy 750
 ensure_dir "$brain" root hilbert-proxy 750

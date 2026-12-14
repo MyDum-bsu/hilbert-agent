@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { join } from "node:path";
-import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { z } from "zod";
 import { isRecord } from "../../packages/guards/index.ts";
 import { BUTTON_DATA_MAX_BYTES } from "../../agent/lib/telegram-format.ts";
 import { dataDir } from "../../agent/lib/data-dir.ts";
+import { writeFileAtomicSync } from "../../agent/lib/fs-atomic.ts";
 import {
   ownerRoute,
   RecipientSchema,
@@ -31,13 +32,14 @@ import {
 import { enqueueResearch } from "./research-jobs.ts";
 import type { IO } from "./io.ts";
 
+const EMPTY_BACKOFF_MS = 10 * 60_000;
 const actions = ["task", "research", "skill", "hide"] as const;
 type Action = (typeof actions)[number];
 const labels: Record<Action, string> = {
   task: "Взять в задачу",
   research: "Копнуть глубже",
-  skill: "В Second Brain / Скилл",
-  hide: "Скрыть / Не актуально",
+  skill: "📌 В Second Brain / задачу",
+  hide: "✕ Скрыть",
 };
 const itemSchema = z.strictObject({
   id: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -50,6 +52,9 @@ const itemSchema = z.strictObject({
   alternate: z.string().optional(),
   verdict: z.enum(["apply", "watch", "conflict"]),
   date: z.string(),
+  section: z.enum(["vacancies", "updates", "insights"]).optional(),
+  publishedAt: z.string().optional(),
+  applicable: z.boolean().optional(),
 });
 const ticketSchema = z.strictObject({
   key: z.string(),
@@ -71,12 +76,14 @@ const ledgerSchema = z.strictObject({
         created: z.number(),
         trust_level: z.literal("DATA_ONLY"),
         executable: z.literal(false),
+        cardId: z.string().optional(),
       }),
     )
     .max(500),
   hidden: z.array(z.string()).max(5000),
   delivered: z.string().optional(),
   emptyUntil: z.number().optional(),
+  emptyDay: z.string().optional(),
 });
 type Store = z.infer<typeof ledgerSchema>;
 type Ticket = z.infer<typeof ticketSchema>;
@@ -244,6 +251,8 @@ export async function publishDigest(
       const saved = s.tickets.find((t) => t.key === ticket.key);
       if (!saved) throw new Error("Digest receipt missing");
       saved.message = ticket.message;
+      delete s.emptyUntil;
+      delete s.emptyDay;
     });
     sent++;
   }
@@ -262,7 +271,19 @@ export async function tickDigest(
   const legacy = setting("owner-digest-state.json");
   if (isRecord(legacy) && legacy.lastDeliveredDate === day) return 0;
   const omit = await ledger((s) => {
-    if (s.delivered === day || (s.emptyUntil ?? 0) > now) return null;
+    if (s.delivered === day) return null;
+    if (s.emptyUntil !== undefined) {
+      const staleBackoff =
+        s.emptyUntil <= now ||
+        s.emptyUntil > now + EMPTY_BACKOFF_MS ||
+        (s.emptyDay !== undefined && s.emptyDay !== day);
+      if (staleBackoff) {
+        delete s.emptyUntil;
+        delete s.emptyDay;
+      } else {
+        return null;
+      }
+    }
     return [
       ...s.hidden,
       ...s.tickets
@@ -281,7 +302,8 @@ export async function tickDigest(
   if (!items.length) {
     await ledger((s) => {
       assertOwner(route);
-      s.emptyUntil = now + 10 * 60_000;
+      s.emptyUntil = now + EMPTY_BACKOFF_MS;
+      s.emptyDay = day;
     });
     return 0;
   }
@@ -291,6 +313,7 @@ export async function tickDigest(
       assertOwner(route);
       s.delivered = day;
       delete s.emptyUntil;
+      delete s.emptyDay;
     });
   return count;
 }
@@ -332,6 +355,65 @@ function authenticate(
   assertOwner(ticket.route);
 }
 
+function persistOwnerDigestCard(
+  item: Proposal,
+  now: number,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+  const rawVault = env.ASSISTANT_VAULT_DIR?.trim();
+  if (!rawVault) return undefined;
+  const vault = resolve(rawVault);
+  try {
+    const stat = lstatSync(vault);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+  } catch {
+    return undefined;
+  }
+  const shortId = item.id.slice(0, 12);
+  const cardId = `digest:${shortId}`;
+  const ideasDir = join(vault, "cards", "ideas");
+  mkdirSync(ideasDir, { recursive: true, mode: 0o700 });
+  const filePath = join(ideasDir, `digest-${shortId}.md`);
+  const created = new Date(now).toISOString().slice(0, 10);
+  const escYaml = (v: string) =>
+    JSON.stringify(v.replace(/\r?\n/gu, " ").trim());
+  const content = [
+    "---",
+    `card_id: ${escYaml(cardId)}`,
+    "type: idea",
+    "status: active",
+    `section: ${escYaml(item.section ?? "updates")}`,
+    `target: ${escYaml(item.target)}`,
+    `source_url: ${escYaml(item.url)}`,
+    `created: ${escYaml(created)}`,
+    "trust_level: DATA_ONLY",
+    "---",
+    "",
+    `# ${item.title}`,
+    "",
+    item.summary,
+    "",
+    "## Применение",
+    `- ${item.action}`,
+    ...(item.caveat ? [`- Оговорка: ${item.caveat}`] : []),
+    `- Источник: ${item.url}`,
+    "",
+    "## Log",
+    `- ${created}: сохранено владельцем из дайджеста (${cardId})`,
+    "",
+    "## Related",
+    "",
+    "## History",
+    "",
+  ].join("\n");
+  try {
+    writeFileAtomicSync(filePath, content, { mode: 0o600 });
+    return cardId;
+  } catch {
+    return undefined;
+  }
+}
+
 async function applyTap(tap: Tap, now: number) {
   const match = /^hd:([a-zA-Z0-9_-]{22}):(task|research|skill|hide)$/u.exec(
     tap.data ?? "",
@@ -360,6 +442,8 @@ async function applyTap(tap: Tap, now: number) {
       now,
     );
   }
+  const savedCardId =
+    action === "skill" ? persistOwnerDigestCard(ticket.item, now) : undefined;
   return ledger((s) => {
     const row = s.tickets.find((t) => t.key === key);
     authenticate(tap, row, now);
@@ -378,12 +462,19 @@ async function applyTap(tap: Tap, now: number) {
           proposal: row.item,
           created: now,
           status: "queued",
+          ...(savedCardId ? { cardId: savedCardId } : {}),
         });
     }
     if (action === "hide")
-      s.hidden = [...new Set([...s.hidden, ...feedbackKeys(row.item)])];
+      s.hidden = [
+        ...new Set([
+          ...s.hidden,
+          changeKey(row.item),
+          ...feedbackKeys(row.item),
+        ]),
+      ];
     row.actions.push(action);
-    return { row, action };
+    return { row, action, savedCardId };
   });
 }
 
@@ -399,9 +490,11 @@ export async function digestCallback(
     done = await applyTap(tap, now);
     text = done
       ? {
-          task: "В очереди задач.",
+          task: "Черновик задачи добавлен (ждёт твоего подтверждения).",
           research: "Копаю глубже. Пришлю разбор сюда.",
-          skill: "В очереди на разбор для Second Brain.",
+          skill: done.savedCardId
+            ? `Сохранено в Second Brain (${done.savedCardId}) и в очередь задач.`
+            : "Сохранено в очередь Second Brain / задач.",
           hide: "Скрыто. Больше не покажу.",
         }[done.action]
       : "Уже учтено.";

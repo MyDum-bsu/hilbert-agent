@@ -6,7 +6,8 @@ import { z } from "zod";
 import { resolveVaultDir } from "@iva/vault-dir";
 import { resolveDataDir } from "#lib/data-dir.ts";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
-import { readSettings } from "#lib/settings.ts";
+import { ensureDefaultSettings, readSettings } from "#lib/settings.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import {
   commitVaultSweep,
   commitVaultWrite,
@@ -37,8 +38,14 @@ import type { DayEntry } from "./night-input.ts";
 
 const root = process.cwd();
 const dataDir = resolveDataDir(root, process.env.ASSISTANT_DATA_DIR);
-const settings = readSettings(join(dataDir, "settings.json"));
-const nightSettings = limits.readNightSettings(join(dataDir, "settings.json"));
+const settingsFile = join(dataDir, "settings.json");
+try {
+  ensureDefaultSettings(settingsFile, { hilbert: hilbertEnabled() });
+} catch {
+  // Read-only data dir or lock contention: fall back to defaults without failing the night.
+}
+const settings = readSettings(settingsFile);
+const nightSettings = limits.readNightSettings(settingsFile);
 if ((settings.memory as { night?: unknown } | undefined)?.night === "off") {
   console.error("memory-night: выключено");
   process.exit(0);
@@ -884,7 +891,9 @@ async function finishDay(
           input.summaryEdited(currentSummary))))
   )
     throw new OwnerEditConflict(
-      `выжимка ${date} изменена вручную; день ждёт владельца: верни выжимку или выполни iva jobs skip memory-night ${date}`,
+      hilbertEnabled()
+        ? `выжимка ${date} изменена вручную; день ждёт владельца: верни выжимку или проверь journalctl -u hilbert`
+        : `выжимка ${date} изменена вручную; день ждёт владельца: верни выжимку или выполни iva jobs skip memory-night ${date}`,
     );
   writeAtomic(summary, nextSummary);
   cache.writtenSummaryHash = textHash(nextSummary);
@@ -1008,7 +1017,9 @@ function dayTodo(date: string): boolean {
   const summary = readIf(summaryFile(date));
   if (summary !== null && input.summaryEdited(summary))
     return fail(
-      `выжимка ${date} изменена вручную; день не разбирается: верни body_hash или выполни iva jobs skip memory-night ${date}`,
+      hilbertEnabled()
+        ? `выжимка ${date} изменена вручную; день не разбирается: верни body_hash или проверь journalctl -u hilbert`
+        : `выжимка ${date} изменена вручную; день не разбирается: верни body_hash или выполни iva jobs skip memory-night ${date}`,
     );
   if (cache) return entries.length > cache.through;
   return summary === null && !input.markedDone(raw);
@@ -1252,8 +1263,12 @@ async function alertsAtEnd(today: string, left: string[], fallbacks: string[]) {
     [
       "night-tail",
       old.length,
-      `The night queue holds days older than 7 days: ${old.join(", ")}. Check iva jobs. To release a day, run iva jobs skip memory-night <date> or restore its summary.`,
-      `Очередь ночи старше 7 дней: ${old.join(", ")}. Проверь iva jobs. Чтобы освободить день, выполни iva jobs skip memory-night <дата> или верни выжимку.`,
+      hilbertEnabled()
+        ? `The night queue holds days older than 7 days: ${old.join(", ")}. Check journalctl -u hilbert or restore the edited summary.`
+        : `The night queue holds days older than 7 days: ${old.join(", ")}. Check iva jobs. To release a day, run iva jobs skip memory-night <date> or restore its summary.`,
+      hilbertEnabled()
+        ? `Очередь ночи старше 7 дней: ${old.join(", ")}. Проверь journalctl -u hilbert или верни выжимку.`
+        : `Очередь ночи старше 7 дней: ${old.join(", ")}. Проверь iva jobs. Чтобы освободить день, выполни iva jobs skip memory-night <дата> или верни выжимку.`,
     ],
     [
       "night-transcript",

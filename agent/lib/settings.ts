@@ -90,6 +90,71 @@ export function readSettingsState(
   return { state: "valid", settings: parsed as Settings };
 }
 
+export function defaultSettings(
+  options: { readonly hilbert?: boolean } = {},
+): Settings {
+  if (options.hilbert) {
+    return {
+      language: "ru",
+      proactive: {
+        enabled: false,
+        briefTimes: [],
+      },
+    };
+  }
+  return { language: "ru" };
+}
+
+export type EnsureDefaultSettingsResult =
+  | {
+      readonly created: true;
+      readonly state: "valid";
+      readonly settings: Settings;
+    }
+  | {
+      readonly created: false;
+      readonly state: "valid";
+      readonly settings: Settings;
+    }
+  | {
+      readonly created: false;
+      readonly state: "corrupt" | "unreadable" | "busy";
+    };
+
+// Idempotently provisions a valid default settings.json (mode 0600) only when
+// the file is missing. Existing valid customizations and corrupt/unreadable
+// files are never overwritten.
+export function ensureDefaultSettings(
+  file: string = SETTINGS_FILE,
+  options: { readonly hilbert?: boolean } = {},
+): EnsureDefaultSettingsResult {
+  const initial = readSettingsState(file);
+  if (initial.state === "valid") {
+    return { created: false, state: "valid", settings: initial.settings };
+  }
+  if (initial.state === "corrupt" || initial.state === "unreadable") {
+    return { created: false, state: initial.state };
+  }
+  const lock = acquireFileLockSync(`${file}.lock`, { mode: 0o600 });
+  if (!lock) return { created: false, state: "busy" };
+  try {
+    const current = readSettingsState(file);
+    if (current.state === "valid") {
+      return { created: false, state: "valid", settings: current.settings };
+    }
+    if (current.state === "corrupt" || current.state === "unreadable") {
+      return { created: false, state: current.state };
+    }
+    const defaults = defaultSettings(options);
+    writeFileAtomicSync(file, `${JSON.stringify(defaults, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    return { created: true, state: "valid", settings: defaults };
+  } finally {
+    releaseFileLock(lock);
+  }
+}
+
 // Чтение остаётся settings-specific и fail-safe: UI/Report не включаются из-за
 // битого файла. Запись ниже использует полное состояние и ничего не чинит молча.
 // Путь параметром нужен читателям, которые резолвят каталог данных на каждом вызове

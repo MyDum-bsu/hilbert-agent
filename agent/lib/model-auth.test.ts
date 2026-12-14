@@ -204,3 +204,26 @@ test("REPAIR1: API key explanation in both languages", () => {
     /API key used by Iva is not accepted/u,
   );
 });
+
+test("HILBERT_ENABLED=1: auth and recovery notices use Hilbert persona without Iva or iva jobs", (t) => {
+  const prev = process.env.HILBERT_ENABLED;
+  process.env.HILBERT_ENABLED = "1";
+  t.after(() => {
+    if (prev === undefined) delete process.env.HILBERT_ENABLED;
+    else process.env.HILBERT_ENABLED = prev;
+  });
+  const ruAuth = modelAuthText("antigravity", "ru");
+  assert.match(ruAuth, /Вход Гильберта в Antigravity истёк/u);
+  assert.doesNotMatch(ruAuth, /Ива|Иве|Иву|Ивы/u);
+
+  const ruRecovery = modelAuthRecoveryText("antigravity", "ru", [
+    "memory-night",
+    "proactive",
+  ]);
+  assert.match(ruRecovery, /journalctl -u hilbert/u);
+  assert.doesNotMatch(ruRecovery, /iva jobs|Ива/u);
+
+  const enRecovery = modelAuthRecoveryText("antigravity", "en", ["proactive"]);
+  assert.match(enRecovery, /journalctl -u hilbert/u);
+  assert.doesNotMatch(enRecovery, /iva jobs|\bIva\b/u);
+});

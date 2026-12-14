@@ -476,7 +476,10 @@ async function compactTelegramSession(
   if (!bearer) {
     if (!bearerMissingLogged)
       console.error(
-        "[telegram] свёртка выключена: нет ASSISTANT_BEARER — run: iva doctor",
+        process.env.IVA_LANDLOCK_SANDBOX === "1" ||
+          process.env.HILBERT_ENABLED === "1"
+          ? "[telegram] свёртка выключена: нет ASSISTANT_BEARER — проверь journalctl -u hilbert"
+          : "[telegram] свёртка выключена: нет ASSISTANT_BEARER — run: iva doctor",
       );
     bearerMissingLogged = true;
     return { status: "failed", error: "missing ASSISTANT_BEARER" };

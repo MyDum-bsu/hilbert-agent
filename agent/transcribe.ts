@@ -59,7 +59,21 @@ function keytermQuery(raw: string | undefined): string {
 }
 
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
+const MIN_TRANSCRIBE_TIMEOUT_MS = 100;
 const LOCAL_ASR_DEFAULT_PATH = "/v1/audio/transcriptions";
+
+function resolveTranscribeTimeoutMs(
+  env: Readonly<Record<string, string | undefined>>,
+  primaryKey: "LOCAL_ASR_TIMEOUT_MS" | "VOICE_TRANSCRIBE_TIMEOUT_MS",
+): number {
+  const raw = (env[primaryKey] ?? env.VOICE_TRANSCRIBE_TIMEOUT_MS ?? "").trim();
+  if (!raw) return TRANSCRIBE_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < MIN_TRANSCRIBE_TIMEOUT_MS) {
+    return TRANSCRIBE_TIMEOUT_MS;
+  }
+  return Math.min(Math.trunc(parsed), TRANSCRIBE_TIMEOUT_MS);
+}
 
 export function isVoiceTranscriptionConfigured(
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -94,6 +108,9 @@ export async function transcribeViaLocalAsr(
   endpointUrl: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<string> {
+  if (audio.byteLength === 0) {
+    throw new Error("Empty audio payload");
+  }
   const form = new FormData();
   form.append("file", new Blob([audio], { type: "audio/ogg" }), "voice.ogg");
   const model = (env.LOCAL_ASR_MODEL ?? "gigaam").trim() || "gigaam";
@@ -114,7 +131,8 @@ export async function transcribeViaLocalAsr(
     headers.Authorization = `Bearer ${bearer}`;
   }
 
-  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
+  const timeoutMs = resolveTranscribeTimeoutMs(env, "LOCAL_ASR_TIMEOUT_MS");
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetch(endpointUrl, {
       redirect: "error",
@@ -140,7 +158,7 @@ export async function transcribeViaLocalAsr(
   } catch (error) {
     if (signal.aborted)
       throw new Error(
-        `Local ASR не ответил за ${TRANSCRIBE_TIMEOUT_MS / 1000} с`,
+        `Local ASR не ответил за ${Math.max(1, Math.round(timeoutMs / 1000))} с`,
         { cause: error },
       );
     throw error;
@@ -148,22 +166,33 @@ export async function transcribeViaLocalAsr(
 }
 
 export async function transcribe(audio: ArrayBuffer): Promise<string> {
+  if (audio.byteLength === 0) {
+    throw new Error("Empty audio payload");
+  }
   const localAsrUrl = resolveLocalAsrUrl(process.env.LOCAL_ASR_URL);
   if (localAsrUrl !== null) {
     return transcribeViaLocalAsr(audio, localAsrUrl, process.env);
+  }
+  const apiKey = (process.env.DEEPGRAM_API_KEY ?? "").trim();
+  if (!apiKey) {
+    throw new Error("Voice transcription is not configured");
   }
   const language = process.env.DEEPGRAM_LANGUAGE || "multi";
   const url =
     `https://api.deepgram.com/v1/listen?model=nova-3&language=${language}` +
     `&punctuate=true&smart_format=true` +
     keytermQuery(process.env.DEEPGRAM_KEYTERMS);
-  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
+  const timeoutMs = resolveTranscribeTimeoutMs(
+    process.env,
+    "VOICE_TRANSCRIBE_TIMEOUT_MS",
+  );
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetch(url, {
       signal,
       method: "POST",
       headers: {
-        Authorization: `Token ${process.env.DEEPGRAM_API_KEY ?? ""}`,
+        Authorization: `Token ${apiKey}`,
         "Content-Type": "application/octet-stream",
       },
       body: audio,
@@ -178,7 +207,7 @@ export async function transcribe(audio: ArrayBuffer): Promise<string> {
   } catch (error) {
     if (signal.aborted)
       throw new Error(
-        `Deepgram не ответил за ${TRANSCRIBE_TIMEOUT_MS / 1000} с`,
+        `Deepgram не ответил за ${Math.max(1, Math.round(timeoutMs / 1000))} с`,
         { cause: error },
       );
     throw error;

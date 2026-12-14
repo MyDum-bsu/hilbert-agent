@@ -2,6 +2,7 @@
 // Запускает её расписание agent/schedules/jobs-watchdog.ts раз в сутки. Сообщение
 // отправляет код (не агент): сторож существует ровно для случая, когда агент не отвечает.
 import { dataDir } from "#lib/data-dir.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import { runJobWatchdog } from "../lib/job-watchdog.ts";
 import { notificationChat } from "../../packages/notification-chat/index.ts";
 import { noticeTranslator } from "../lib/notice-policy.ts";
@@ -15,10 +16,13 @@ async function main(): Promise<void> {
   await runJobWatchdog({
     dataDir: dataDir(),
     tr: await noticeTranslator(process.env),
+    env: process.env,
     send: async (text) => {
       if (!token || !chat)
         throw new Error(
-          "TELEGRAM_BOT_TOKEN or the owner chat is missing — run: iva doctor",
+          hilbertEnabled()
+            ? "TELEGRAM_BOT_TOKEN or the owner chat is missing — check service configuration (journalctl -u hilbert)"
+            : "TELEGRAM_BOT_TOKEN or the owner chat is missing — run: iva doctor",
         );
       const result = await sendTelegramHtml(token, chat, text);
       if (result.ok) {

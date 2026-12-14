@@ -65,6 +65,31 @@ export type TelegramMediaPart = {
 };
 
 const DOWNLOAD_TIMEOUT_MS = 300_000;
+const GET_FILE_TIMEOUT_MS = 30_000;
+const TRANSCRIBE_GUARD_TIMEOUT_MS = 130_000;
+
+async function withBoundedTimeout<T>(
+  work: () => Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new Error(timeoutMessage, {
+          cause: new DOMException("The operation timed out.", "TimeoutError"),
+        }),
+      );
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([work(), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function redactMediaText(text: string): string {
   const scan = scanAndRedactInboundSecrets(text);
   // Preserve evidence of invisible-character flooding for the injection gate.
@@ -76,8 +101,16 @@ async function fetchTelegramFile(
   request: TelegramMediaEffects["request"],
   fileId: string,
   botToken?: string,
+  getFileTimeoutMs = GET_FILE_TIMEOUT_MS,
 ): Promise<{ bytes: ArrayBuffer } | { tooBig: true } | null> {
-  const r = await request("getFile", { file_id: fileId });
+  const r = await withBoundedTimeout(
+    () => request("getFile", { file_id: fileId }),
+    getFileTimeoutMs,
+    tr(
+      `Telegram getFile timed out after ${Math.max(1, Math.round(getFileTimeoutMs / 1000))}s`,
+      `Telegram getFile не ответил за ${Math.max(1, Math.round(getFileTimeoutMs / 1000))} с`,
+    ),
+  );
   const body = r.body as {
     result?: { file_path?: string };
     description?: string;
@@ -115,7 +148,15 @@ export async function processMediaPart(
     dropSilent = false,
     vaultDir,
     cacheDataDir,
-  }: { dropSilent?: boolean; vaultDir?: string; cacheDataDir?: string } = {},
+    transcribeTimeoutMs = TRANSCRIBE_GUARD_TIMEOUT_MS,
+    getFileTimeoutMs = GET_FILE_TIMEOUT_MS,
+  }: {
+    dropSilent?: boolean;
+    vaultDir?: string;
+    cacheDataDir?: string;
+    transcribeTimeoutMs?: number;
+    getFileTimeoutMs?: number;
+  } = {},
 ): Promise<TelegramMediaPart> {
   const tag = `[${media.tag}]`;
   const failures: string[] = [];
@@ -206,6 +247,7 @@ export async function processMediaPart(
           effects.request,
           media.fileId,
           effects.botToken,
+          getFileTimeoutMs,
         );
         if (file && "tooBig" in file) {
           if (effects.botId === undefined) {
@@ -290,10 +332,18 @@ export async function processMediaPart(
 
       if (needsTranscript) {
         try {
-          transcript = redactMediaText(await effects.transcribe(bytes)).trim();
+          const rawTranscript = await withBoundedTimeout(
+            () => effects.transcribe(bytes),
+            transcribeTimeoutMs,
+            tr(
+              `Voice transcription timed out after ${Math.max(1, Math.round(transcribeTimeoutMs / 1000))}s`,
+              `Расшифровка голоса не завершилась за ${Math.max(1, Math.round(transcribeTimeoutMs / 1000))} с`,
+            ),
+          );
+          transcript = redactMediaText(rawTranscript).trim();
         } catch (error) {
           console.error(
-            "[telegram] Deepgram упал, оставляю только файл:",
+            "[telegram] расшифровка голоса упала, оставляю только файл:",
             error,
           );
           if (error instanceof Error && error.cause instanceof DOMException)

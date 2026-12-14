@@ -15,6 +15,7 @@ const DEFAULT_DENY_DIRS = [
   "/run/credentials",
   "/etc/hilbert",
   "/etc/hilbert-proxy",
+  "/srv/hilbert-brain",
 ] as const;
 
 function pathExistsOnDisk(candidate: string | undefined): boolean {

@@ -24,6 +24,8 @@ import {
   collectDigest,
   digestLines,
   feedbackKeys,
+  isEnglishWallOfText,
+  isFreshVacancyDate,
   proposalId,
   rankDigest,
 } from "../src/hilbert/digest.ts";
@@ -478,8 +480,8 @@ void test("buttons bind an opaque receipt, route work once, queue research and p
     [
       "Взять в задачу",
       "Копнуть глубже",
-      "В Second Brain / Скилл",
-      "Скрыть / Не актуально",
+      "📌 В Second Brain / задачу",
+      "✕ Скрыть",
     ],
   );
   assert.ok(
@@ -723,3 +725,186 @@ void test(
     assert.equal(calls.filter((c) => c.method === "editMessageText").length, 4);
   },
 );
+
+void test("vacancies enforce strict <= 14 day freshness and reject undated, stale, future, and previous-year posts", (t) => {
+  setup(t);
+  assert.equal(isFreshVacancyDate("2026-12-11", date), true);
+  assert.equal(isFreshVacancyDate("2026-11-27", date), true); // exactly 14 days
+  assert.equal(isFreshVacancyDate("2026-11-26", date), false); // 15 days stale
+  assert.equal(isFreshVacancyDate("2025-12-11", date), false); // previous year
+  assert.equal(isFreshVacancyDate("2026-12-12", date), false); // future
+  assert.equal(isFreshVacancyDate("", date), false); // undated
+  assert.equal(isFreshVacancyDate(undefined, date), false); // missing
+  assert.equal(isFreshVacancyDate("recently", date), false); // vague
+
+  const result = rankDigest(
+    {
+      brief: {
+        schema: "second-brain.morning-brief.v2",
+        reference_date: date,
+        vacancies: [
+          {
+            company: "Яндекс · ML/Agentic",
+            title: "Senior Agentic Systems Engineer",
+            summary:
+              "Команда строит автономных кодинг-агентов с формальной верификацией патчей и песочницей. Ищут инженера с опытом Go/Rust и LLM evaluation. Удалёнка, вилка открыта.",
+            published_at: "2026-12-01",
+            action_proposal:
+              "Обновить CV с проектами Darkfactory и откликнуться.",
+            url: "https://jobs.example.org/fresh-agentic",
+          },
+          {
+            company: "Старая компания",
+            title: "Протухшая вакансия (15 дней)",
+            summary:
+              "Эта вакансия старше четырнадцати дней и должна отсеяться фильтром свежести.",
+            published_at: "2026-11-26",
+            url: "https://jobs.example.org/stale-15d",
+          },
+          {
+            company: "Прошлогодняя компания",
+            title: "Прошлогодняя вакансия 2025",
+            summary:
+              "Пост прошлого года без обновления не должен попадать в утренний дайджест.",
+            published_at: "2025-12-05",
+            url: "https://jobs.example.org/prev-year",
+          },
+          {
+            company: "Без даты",
+            title: "Вакансия без даты публикации",
+            summary:
+              "Пост без даты публикации нельзя считать актуальной вакансией.",
+            url: "https://jobs.example.org/undated",
+          },
+        ],
+      },
+    },
+    date,
+    process.env,
+  );
+  assert.equal(result.length, 1);
+  assert.equal(result[0].section, "vacancies");
+  assert.equal(result[0].publishedAt, "2026-12-01");
+  const html = htmlChunks(digestLines(result[0], 1, 1)).join("\n");
+  assert.match(html, /Вакансии \(ML\/AI &amp; Agentic Systems\)/u);
+  assert.match(html, /Опубликовано: 2026-12-01/u);
+  assert.match(html, /Источник: jobs\.example\.org/u);
+});
+
+void test("Russian digest formatting puts substance first, emits applicability verdict, rejects English walls of text, and puts compact source link at the end", (t) => {
+  setup(t);
+  const englishWall =
+    "We are thrilled to announce a comprehensive multi-region distributed inference orchestration platform engineered from the ground up for enterprise teams seeking seamless horizontal scalability across heterogeneous accelerator clusters with unified observability and automated failover pipelines.";
+  assert.equal(isEnglishWallOfText(englishWall), true);
+  assert.equal(
+    isEnglishWallOfText(
+      "Новая версия Vector Engine ускорила batching p95 с 80 до 60 мс без деградации recall. Архитектура использует ring-buffer и хорошо ложится на наш пайплайн.",
+    ),
+    false,
+  );
+
+  const result = rankDigest(
+    {
+      brief: {
+        schema: "second-brain.morning-brief.v2",
+        reference_date: date,
+        stack_deltas: [
+          {
+            ...delta,
+            summary:
+              "Vector Engine v2 ускорил поиск по эмбеддингам на 25% без потери точности. Память индекса снизилась на треть за счёт квантования. Это напрямую разгружает наш Second Brain на 4 GiB узле.",
+            applicable: true,
+          },
+          {
+            ...delta,
+            url: "https://example.org/english-dump",
+            title: "Raw English press release",
+            summary: englishWall,
+          },
+        ],
+        insights: [
+          {
+            topic: "Верификация агентов",
+            title: "Механическая проверка инвариантов перед коммитом",
+            summary:
+              "Разбор показывает, что короткие property-based и contract-тесты ловят 80% регрессий агента ещё до ревью. Главное — запускать их на каждом шаге и не допускать моков на границе прав.",
+            action_proposal:
+              "Добавить contract-check в шаг финализации воркеров.",
+            verdict: "apply",
+            url: "https://blog.example.org/agent-verification",
+          },
+        ],
+      },
+    },
+    date,
+    process.env,
+  );
+  assert.equal(result.length, 2);
+  const updateItem = result.find((i) => i.section === "updates");
+  const insightItem = result.find((i) => i.section === "insights");
+  assert.ok(updateItem && insightItem);
+
+  const updateHtml = htmlChunks(digestLines(updateItem, 1, 2)).join("\n");
+  assert.match(updateHtml, /Обновления моделей, инструментов и скиллов/u);
+  assert.match(updateHtml, /Применимо у нас: да — Vector Engine:/u);
+  assert.ok(
+    updateHtml.indexOf("ускорил поиск") <
+      updateHtml.indexOf("Источник: example.org"),
+    "Russian substance must come before the compact source link at the end",
+  );
+  assert.doesNotMatch(updateHtml, /thrilled to announce/iu);
+
+  const insightHtml = htmlChunks(digestLines(insightItem, 2, 2)).join("\n");
+  assert.match(insightHtml, /Инсайты, идеи и ценные треды/u);
+  assert.match(
+    insightHtml,
+    /Применимо у нас: да — Верификация агентов: Добавить contract-check/u,
+  );
+  assert.match(insightHtml, /Источник: blog\.example\.org/u);
+});
+
+void test("inline button 📌 В Second Brain / задачу saves a grounded owner insight card and stale emptyUntil never freezes tickDigest", async (t) => {
+  const { root, route, tg, state } = setup(t);
+  const vault = join(root, "vault");
+  mkdirSync(vault, { recursive: true });
+  process.env.ASSISTANT_VAULT_DIR = vault;
+
+  // Simulate a stuck/clock-skewed emptyUntil far in the future with empty tickets:[].
+  mkdirSync(privateRoot(), { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(privateRoot(), "digest.json"),
+    JSON.stringify({
+      tickets: [],
+      intents: [],
+      hidden: [],
+      emptyUntil: now + 7 * 86_400_000,
+      emptyDay: "2026-12-10",
+    }),
+    { mode: 0o600 },
+  );
+
+  // Fresh items exist -> tickDigest must recover immediately instead of staying frozen.
+  assert.equal(await tickDigest(tg, now), 1);
+  const ticket = state().tickets[0];
+  assert.ok(ticket);
+  const tap = fixtureTap(ticket.key, ticket.message);
+  await digestCallback({ ...tap, data: `hd:${ticket.key}:skill` }, tg, now);
+
+  const expectedCardPath = join(
+    vault,
+    "cards",
+    "ideas",
+    `digest-${proposal.id.slice(0, 12)}.md`,
+  );
+  const cardText = readFileSync(expectedCardPath, "utf8");
+  assert.match(cardText, new RegExp(`digest:${proposal.id.slice(0, 12)}`, "u"));
+  assert.match(cardText, /trust_level: DATA_ONLY/u);
+  assert.match(
+    cardText,
+    new RegExp(url.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"), "u"),
+  );
+
+  // Hiding deduplicates cleanly and suppresses future previews.
+  await digestCallback({ ...tap, data: `hd:${ticket.key}:hide` }, tg, now);
+  assert.equal((await previewDigest(route, {}, now)).items.length, 0);
+});

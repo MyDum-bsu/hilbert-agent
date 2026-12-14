@@ -6,6 +6,7 @@ import { runHelperTick } from "./helper-tick.ts";
 import { HelperStoreError } from "./helper-store.ts";
 import { isQuietHour, parseProactive } from "./proactive-config.ts";
 import { readSettings } from "./settings.ts";
+import { hilbertEnabled } from "./telegram-allowlist.ts";
 import { zonedParts } from "./zoned-time.ts";
 import { ownerTimeZone } from "./reminder-time.ts";
 export async function goalExecute(
@@ -21,7 +22,9 @@ export async function goalExecute(
   const pair = [ctx?.session?.auth?.initiator, ctx?.session?.auth?.current];
   const helper = isHelperTurn(ctx) ? pair[0]?.attributes?.iva_helper : null;
   if (!chat && !pair.every((a) => a?.authenticator === "iva-bearer"))
-    return "goal доступен из личного хода владельца или служебного хода Ивы.";
+    return hilbertEnabled()
+      ? "goal доступен из личного хода владельца или служебного хода Гильберта."
+      : "goal доступен из личного хода владельца или служебного хода Ивы.";
   if (
     helper !== null &&
     (typeof helper !== "string" ||

@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -363,6 +366,58 @@ void test("provisioning uses the reviewed external binary for both immutable tre
   for (const action of ["audit-install", "audit-brain"])
     assert.ok(script.includes("/usr/local/sbin/hilbert-switch " + action));
   assert.doesNotMatch(script, /python|exec "\$app/u);
+});
+
+void test("provisioner seeds default settings.json as hilbert with mode 0600 without overwriting existing customizations", () => {
+  const script = artifact("provision-nonroot-hilbert.sh");
+  assert.ok(
+    script.includes("setpriv --reuid=hilbert --regid=hilbert --clear-groups"),
+    "default settings.json must be seeded after dropping root privileges",
+  );
+  const start = script.indexOf("setpriv --reuid=hilbert");
+  assert.notEqual(start, -1);
+  const end = script.indexOf('"$state/data/settings.json"', start);
+  assert.notEqual(end, -1);
+  const block = script.slice(start, end + '"$state/data/settings.json"'.length);
+  const innerMatch = /\/bin\/sh -eu -c '([\s\S]*?)' sh /u.exec(block);
+  assert.ok(innerMatch, "missing inner sh script for settings.json seeding");
+  const innerScript = innerMatch[1].replaceAll("'\\''", "'");
+
+  const dir = mkdtempSync(join(tmpdir(), "hilbert-settings-seed-"));
+  try {
+    const target = join(dir, "settings.json");
+    const runSeed = () =>
+      spawnSync("/bin/sh", ["-eu", "-c", innerScript, "sh", target], {
+        encoding: "utf8",
+      });
+    const first = runSeed();
+    assert.equal(first.status, 0, first.stderr);
+    const stat = statSync(target);
+    assert.equal(stat.mode & 0o777, 0o600);
+    assert.equal(stat.nlink, 1);
+    assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), {
+      language: "ru",
+      proactive: { enabled: false, briefTimes: [] },
+    });
+
+    // Idempotent: existing owner customizations survive intact.
+    const custom = '{"language":"en","custom":42}\n';
+    writeFileSync(target, custom, { mode: 0o600 });
+    const second = runSeed();
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(readFileSync(target, "utf8"), custom);
+
+    // Never follows or replaces a symlink.
+    rmSync(target);
+    const outside = join(dir, "outside.json");
+    symlinkSync(outside, target);
+    const third = runSeed();
+    assert.equal(third.status, 0, third.stderr);
+    assert.equal(lstatSync(target).isSymbolicLink(), true);
+    assert.equal(existsSync(outside), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 void test(

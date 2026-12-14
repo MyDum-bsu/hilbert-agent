@@ -118,11 +118,12 @@ function rawProactive(settings: unknown): Record<string, unknown> {
 export function parseProactive(
   settings: unknown,
   log: (line: string) => void = console.error,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): ProactiveConfig {
   const raw = rawProactive(settings);
   const config: Record<string, unknown> = {
     ...PROACTIVE_DEFAULTS,
-    ...(hilbertEnabled() ? { enabled: false, briefTimes: [] } : {}),
+    ...(hilbertEnabled(env) ? { enabled: false, briefTimes: [] } : {}),
   };
   for (const key of PROACTIVE_KEYS) {
     if (!Object.hasOwn(raw, key)) continue;

@@ -270,3 +270,69 @@ void test("deliverHtmlPlanReport writes 0600 file in scoped vault and sends via 
   assert.equal(denied.ok, false);
   assert.equal(uploads.length, 1);
 });
+
+void test("offline Russian HTML plan report works cleanly on mobile/Telegram even when df3 is paused/unconfigured", async (t) => {
+  setupEnv(t);
+  delete process.env.FACTORY_HANDOFF_URL;
+  delete process.env.FACTORY_HANDOFF_TOKEN_FILE;
+
+  const uploads: { fileName: string; html: string }[] = [];
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const form = init?.body as FormData;
+      const doc = form.get("document") as File;
+      uploads.push({ fileName: doc.name, html: await doc.text() });
+      return Response.json({ ok: true, result: { message_id: 991 } });
+    },
+  );
+
+  const groupScope = telegramScope("group", "42", "-100900");
+  const topicActor = {
+    authenticator: "telegram-webhook",
+    principalType: "user",
+    attributes: {
+      user_id: "42",
+      chat_id: "-100900",
+      chat_type: "supergroup",
+      message_id: "56",
+      message_thread_id: "101",
+      iva_role: "group",
+      iva_scope_id: groupScope.id,
+      iva_scope_vault: groupScope.vault,
+      iva_scope_epoch: scopeEpoch(groupScope.id),
+      iva_owner_factory_group: "true",
+    },
+  };
+
+  const sent = await deliverHtmlPlanReport(
+    {
+      title: "План релиза Hilbert v3.1",
+      summary:
+        "Автономный мобильный отчёт для обсуждения в топике даже при остановленном df3.",
+      status: "draft",
+      sections: [
+        {
+          heading: "Ключевые шаги",
+          bullets: [
+            "Проверить изоляцию топиков",
+            "Отправлять HTML без внешних ресурсов",
+          ],
+        },
+      ],
+    },
+    { id: "-100900", threadId: "101" },
+    { actor: topicActor },
+  );
+  assert.equal(sent.ok, true);
+  assert.equal(uploads.length, 1);
+  const { html } = uploads[0];
+  assert.ok(html.includes('<html lang="ru">'));
+  assert.ok(html.includes("План релиза Hilbert v3.1"));
+  assert.ok(html.includes("-webkit-text-size-adjust: 100%"));
+  assert.ok(html.includes("safe-area-inset-bottom"));
+  assert.doesNotMatch(html, /<script/iu);
+  assert.doesNotMatch(html, /https?:\/\//iu);
+  assert.doesNotMatch(html, /<(?:iframe|object|embed|link|img)\b/iu);
+});

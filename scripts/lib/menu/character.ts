@@ -7,6 +7,7 @@
 // ответов), поэтому смена формулировок/архетипов не трогает экран.
 import { join } from "node:path";
 import { writeFileAtomic } from "#lib/fs-atomic.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 import {
   QUIZ,
   QUIZ_ANSWERS,
@@ -66,8 +67,9 @@ function renderQuestion(st: MenuState, ctx: MenuContext) {
 // Экран портрета: сводка архетипа + [Принять]/[Пройти заново].
 function renderPortrait(st: MenuState, ctx: MenuContext) {
   const code = st.data.quiz?.code;
+  const isHilbert = hilbertEnabled();
   const text = [
-    `# ${ctx.tr("🎭 Iva's character", "🎭 Характер Ивы")}`,
+    `# ${isHilbert ? ctx.tr("🎭 Hilbert's character", "🎭 Характер Гильберта") : ctx.tr("🎭 Iva's character", "🎭 Характер Ивы")}`,
     quizSummary(code ?? "", ctx.getLang() === "en" ? "en" : "ru"),
     button(
       ctx.tr("✅ Accept", "✅ Принять"),
@@ -85,12 +87,18 @@ export default {
 
   // Заход на экран (verb o) — интро-предупреждение. Квиз стартует по кнопке go.
   render(st: MenuState, ctx: MenuContext) {
+    const isHilbert = hilbertEnabled();
     const text = [
-      `# ${ctx.tr("🎭 Iva's character", "🎭 Характер Ивы")}`,
-      ctx.tr(
-        "10 statements about what you want Iva to be like.",
-        "10 утверждений о том, какой ты хочешь видеть Иву.",
-      ),
+      `# ${isHilbert ? ctx.tr("🎭 Hilbert's character", "🎭 Характер Гильберта") : ctx.tr("🎭 Iva's character", "🎭 Характер Ивы")}`,
+      isHilbert
+        ? ctx.tr(
+            "10 statements about what you want Hilbert to be like.",
+            "10 утверждений о том, каким ты хочешь видеть Гильберта.",
+          )
+        : ctx.tr(
+            "10 statements about what you want Iva to be like.",
+            "10 утверждений о том, какой ты хочешь видеть Иву.",
+          ),
       button(ctx.tr("Start", "Начать"), `iva_menu:${SID}:go`),
       menuBackLine(ctx, PARENT),
     ].join("\n\n");

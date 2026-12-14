@@ -7,13 +7,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { MCP_SCHEMA_URL, PLUGIN_SCHEMA_URL } from "#lib/plugin-reader.ts";
 import { resolveAntigravityMcpServers } from "#provider.ts";
-import {
-  loadAgentApp,
-  startIvaServer,
-} from "../packages/iva-core/src/server.ts";
-import { ToolBroker } from "../packages/iva-core/src/tool-broker.ts";
-import { activeBrokerStorage } from "../packages/iva-core/src/tool-loop.ts";
-import type { ConnectedMcpServer } from "../packages/iva-core/src/mcp-client.ts";
+import { loadAgentApp, startIvaServer } from "eve/core/server";
+import { ToolBroker } from "eve/core/tool-broker";
+import { activeBrokerStorage } from "eve/core/tool-loop";
+import type { ConnectedMcpServer } from "eve/core/mcp-client";
 import {
   createBrokerToolsDispatcher,
   handleMcpLine,

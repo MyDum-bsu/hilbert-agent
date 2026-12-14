@@ -1,7 +1,8 @@
 // Дневной сторож расписаний (T20 п.4) — thin spawner: раз в сутки запускает
 // scripts/jobs/watchdog.ts, который сам решает, слать ли владельцу сообщение
-// («за сутки N провалов, агент не отвечает; iva doctor»). Запуск оставляет факт, но
-// агента о себе не будит: сторож и есть страховка на случай молчащего агента.
+// о провалах, если агент не проснулся (в профиле Hilbert — от имени Гильберта
+// с подсказкой journalctl -u hilbert). Запуск оставляет факт, но агента о себе
+// не будит: сторож и есть страховка на случай молчащего агента.
 import { defineSchedule } from "eve/schedules";
 import { resolvePaths } from "../lib/schedule-paths.js";
 import { runScheduledJob } from "../lib/schedule-runner.js";

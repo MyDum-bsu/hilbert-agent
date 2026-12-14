@@ -285,10 +285,12 @@ const REPORT_CSS = `
 body {
   margin: 0;
   padding: 1.25rem;
+  padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
   background: var(--bg);
   color: var(--text);
   font: 15px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%;
   overflow-wrap: anywhere;
 }
 .shell { max-width: 64rem; margin: 0 auto; display: flex; flex-direction: column; gap: 1rem; }
@@ -353,10 +355,10 @@ thead th { border-top: none; font-size: 0.78rem; text-transform: uppercase; lett
 .dag-node { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 0.8rem 0.9rem; }
 .dag-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .dag-meta { display: flex; gap: 0.35rem; flex-wrap: wrap; }
-code.node-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; font-weight: 700; color: var(--accent); background: var(--accent-soft); padding: 0.1rem 0.45rem; border-radius: 6px; }
-.meta-chip { font-size: 0.74rem; padding: 0.08rem 0.42rem; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); background: var(--surface); }
+code.node-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; font-weight: 700; color: var(--accent); background: var(--accent-soft); padding: 0.1rem 0.45rem; border-radius: 6px; max-width: 100%; overflow-wrap: anywhere; }
+.meta-chip { font-size: 0.74rem; padding: 0.08rem 0.42rem; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); background: var(--surface); max-width: 100%; overflow-wrap: anywhere; }
 .deps { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.35rem; }
-.dep-chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.76rem; padding: 0.1rem 0.42rem; border-radius: 6px; background: var(--info-bg); color: var(--info); }
+.dep-chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.76rem; padding: 0.1rem 0.42rem; border-radius: 6px; background: var(--info-bg); color: var(--info); max-width: 100%; overflow-wrap: anywhere; }
 .dep-root { font-size: 0.76rem; color: var(--muted); }
 .acceptance { margin-top: 0.5rem; font-size: 0.86rem; color: var(--muted); }
 .q-item { padding: 0.75rem 0; border-top: 1px solid var(--border); }
@@ -401,9 +403,13 @@ export function renderHtmlPlanReport(rawInput: HtmlPlanReportInput): string {
     .filter(Boolean)
     .join("");
 
+  const lang = /[А-Яа-яЁё]/u.test(`${input.title} ${input.summary}`)
+    ? "ru"
+    : "en";
+
   return [
     "<!doctype html>",
-    '<html lang="en">',
+    `<html lang="${lang}">`,
     "<head>",
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width,initial-scale=1">',

@@ -7,9 +7,11 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -22,6 +24,7 @@ import {
   readBrainRadar,
   brainCommand,
 } from "../src/hilbert/brain.ts";
+import { saveOwnerSecondBrainNote } from "../src/hilbert/brain-notes.ts";
 import {
   BRAIN_CORPORA,
   isValidPublicSourceSlug,
@@ -930,4 +933,82 @@ void test("a completed lookup releases its HTTP session without delaying chat or
   } finally {
     finish(new Response(null, { status: 204 }));
   }
+});
+
+void test("saveOwnerSecondBrainNote enforces strict owner-only ACL, grounded card citations, and secret redaction", (t) => {
+  const { root, env, owner } = fixture(t);
+  const ownerVault = join(root, "vault");
+  mkdirSync(ownerVault, { mode: 0o700 });
+
+  // Non-owners (friends in DM and group chats) are always denied before touching disk.
+  for (const deniedRole of ["guest_dm", "group"] as const) {
+    const res = saveOwnerSecondBrainNote(
+      {
+        kind: "note",
+        title: "Private note",
+        body: "Secret owner thought",
+      },
+      { role: deniedRole, vault: ownerVault, env },
+    );
+    assert.deepEqual(res, {
+      ...DATA_ONLY,
+      ok: false,
+      reason: "owner_only",
+    });
+  }
+  assert.equal(existsSync(join(ownerVault, "cards")), false);
+
+  // Owner can save a voice takeaway and gets a grounded card_id on disk.
+  const first = saveOwnerSecondBrainNote(
+    {
+      kind: "voice_takeaway",
+      title: "Итоги созвона по архитектуре",
+      body: `Переводим поиск на FTS-first. Секрет ${owner} не должен попасть на диск.`,
+      tags: ["architecture", "second-brain"],
+    },
+    { role: "owner", vault: ownerVault, env, now: Date.UTC(2026, 11, 14) },
+  );
+  assert.equal(first.ok, true);
+  assert.match(first.card_id, /^sb:voice:[a-f0-9]{12}$/u);
+  const firstFile = join(ownerVault, `${first.path}.md`);
+  const firstText = readFileSync(firstFile, "utf8");
+  assert.ok(firstText.includes(first.card_id));
+  assert.ok(!firstText.includes(owner), "owner bearer must be redacted");
+
+  // Hallucinated card citation fails closed without writing anything.
+  const hallucinated = saveOwnerSecondBrainNote(
+    {
+      kind: "digest_insight",
+      title: "Связанная заметка с выдуманной ссылкой",
+      body: "Попытка сослаться на несуществующую карточку.",
+      cited_card_ids: ["sb:note:deadbeef0000"],
+    },
+    { role: "owner", vault: ownerVault, env },
+  );
+  assert.deepEqual(hallucinated, {
+    ...DATA_ONLY,
+    ok: false,
+    reason: "ungrounded_citation",
+    missing_card_ids: ["sb:note:deadbeef0000"],
+  });
+
+  // Grounded citation to an existing card_id succeeds and records the link.
+  const grounded = saveOwnerSecondBrainNote(
+    {
+      kind: "digest_insight",
+      title: "Инсайт из дайджеста по FTS",
+      body: "Подтверждает решение из голосовой заметки.",
+      source_url: "https://example.org/fts-benchmark",
+      cited_card_ids: [first.card_id],
+    },
+    { role: "owner", vault: ownerVault, env, now: Date.UTC(2026, 11, 14) },
+  );
+  assert.equal(grounded.ok, true);
+  assert.deepEqual(grounded.cited_card_ids, [first.card_id]);
+  const groundedText = readFileSync(
+    join(ownerVault, `${grounded.path}.md`),
+    "utf8",
+  );
+  assert.ok(groundedText.includes(`[[${first.card_id}]]`));
+  assert.ok(groundedText.includes("https://example.org/fts-benchmark"));
 });

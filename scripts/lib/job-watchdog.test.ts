@@ -488,3 +488,48 @@ test("сторож молчит о провале снятого расписа�
       name,
     );
 });
+
+test("HILBERT_ENABLED=1: watchdog alerts use Hilbert persona and never leak Iva or iva doctor/logs", () => {
+  for (const hilbertEnv of [
+    { HILBERT_ENABLED: "1" },
+    { IVA_LANDLOCK_SANDBOX: "1" },
+  ]) {
+    const ruMsg = watchdogDecision({
+      facts: [fact({ tail: "RAW_UNEXPECTED_ERROR" })],
+      now: NOW,
+      lastSentAt: null,
+      tr,
+      env: hilbertEnv,
+    });
+    assert.ok(ruMsg);
+    assert.match(ruMsg, /Гильберт не проснулся разобрать провал/u);
+    assert.match(ruMsg, /напиши Гильберту/u);
+    assert.match(ruMsg, /journalctl -u hilbert/u);
+    assert.doesNotMatch(ruMsg, /Ива|Иве|Иву|Ивой|iva doctor|iva logs/u);
+
+    const enMsg = watchdogDecision({
+      facts: [fact({ tail: "RAW_UNEXPECTED_ERROR" })],
+      now: NOW,
+      lastSentAt: null,
+      tr: (en) => en,
+      env: hilbertEnv,
+    });
+    assert.ok(enMsg);
+    assert.match(enMsg, /Hilbert did not wake to handle the failure/u);
+    assert.match(enMsg, /journalctl -u hilbert/u);
+    assert.doesNotMatch(enMsg, /\bIva\b|iva doctor|iva logs/u);
+
+    const unreadableRu = watchdogDecision({
+      facts: null,
+      now: NOW,
+      lastSentAt: null,
+      tr,
+      env: hilbertEnv,
+    });
+    assert.ok(unreadableRu);
+    assert.match(unreadableRu, /Гильберт не смог прочитать историю/u);
+    assert.match(unreadableRu, /попроси Гильберта/u);
+    assert.match(unreadableRu, /journalctl -u hilbert/u);
+    assert.doesNotMatch(unreadableRu, /Ива|Иве|Иву|Ивой|iva doctor|iva logs/u);
+  }
+});

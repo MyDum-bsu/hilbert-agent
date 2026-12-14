@@ -18,6 +18,8 @@ import { citationKey, citationUrl } from "./search.ts";
 import { fingerprint, verifyRoute, type Recipient } from "./state.ts";
 import { plainText, type Line } from "./telegram.ts";
 
+export type DigestSection = "vacancies" | "updates" | "insights";
+
 export type Proposal = {
   id: string;
   target: string;
@@ -29,14 +31,22 @@ export type Proposal = {
   alternate?: string;
   verdict: "apply" | "watch" | "conflict";
   date: string;
+  section?: DigestSection;
+  publishedAt?: string;
+  applicable?: boolean;
 };
 export interface Feed {
   brief?: unknown;
   proposals?: unknown;
+  vacancies?: unknown;
+  insights?: unknown;
   conflicts?: BrainHit[][];
   deltas?: BrainHit[];
   watches?: Awaited<ReturnType<typeof watches>>;
 }
+
+export const VACANCY_MAX_AGE_DAYS = 14;
+const MAX_DIGEST_ITEMS = 6;
 
 const eventDay = (row: BrainHit) =>
   typeof row.event_time === "string" ? row.event_time.slice(0, 10) : "";
@@ -91,17 +101,50 @@ function targetLabels(env: Env, watchRows: Feed["watches"]) {
   ];
 }
 
-function dateOk(date: unknown, day: string): date is string {
+function dateOk(date: unknown, day: string, maxAgeDays = 3): date is string {
   if (typeof date !== "string" || !/^\d{4}-\d\d-\d\d$/u.test(date))
     return false;
-  const start = Date.parse(date);
-  const age = Date.parse(day) - start;
+  const start = Date.parse(`${date}T00:00:00Z`);
+  const ref = Date.parse(`${day}T00:00:00Z`);
+  const age = ref - start;
   return (
     Number.isFinite(age) &&
     new Date(start).toISOString().startsWith(date) &&
     age >= 0 &&
-    age <= 3 * dayMs
+    age <= maxAgeDays * dayMs
   );
+}
+
+/**
+ * Strict freshness filter for ML/AI & Agentic Systems vacancies:
+ * requires an explicit ISO publication date within <= 14 days of referenceDay.
+ * Undated, malformed, future-dated, stale, and previous-year posts are rejected.
+ */
+export function isFreshVacancyDate(
+  publishedAt: unknown,
+  referenceDay: string,
+  maxAgeDays = VACANCY_MAX_AGE_DAYS,
+): publishedAt is string {
+  if (typeof publishedAt !== "string") return false;
+  const match = /^(\d{4}-\d{2}-\d{2})(?:$|T)/u.exec(publishedAt.trim());
+  if (!match) return false;
+  return dateOk(match[1], referenceDay, maxAgeDays);
+}
+
+/**
+ * Rejects unadapted English wall-of-text dumps while preserving concise Russian
+ * takeaways with English technical identifiers and short metric snippets.
+ */
+export function isEnglishWallOfText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 120) return false;
+  const latinWords = trimmed.match(/\b[A-Za-z]{2,}\b/gu) ?? [];
+  if (latinWords.length < 18) return false;
+  const cyrillicChars = (trimmed.match(/[А-Яа-яЁё]/gu) ?? []).length;
+  const latinChars = (trimmed.match(/[A-Za-z]/gu) ?? []).length;
+  const totalLetters = cyrillicChars + latinChars;
+  if (totalLetters === 0) return false;
+  return cyrillicChars / totalLetters < 0.15;
 }
 
 function document(
@@ -218,18 +261,53 @@ export function rankDigest(
       proposals.set(id, item);
     }
   }
-  function add(raw: Record<string, unknown>, date: unknown, native = false) {
-    if (!dateOk(date, day) || !publicHit(raw)) return;
+  function add(
+    raw: Record<string, unknown>,
+    date: unknown,
+    native = false,
+    section: DigestSection = "updates",
+  ) {
+    if (!publicHit(raw)) return;
+    let resolvedDate: string;
+    let publishedAt: string | undefined;
+    if (section === "vacancies") {
+      const pub = raw.published_at ?? raw.publishedAt ?? raw.date;
+      if (!isFreshVacancyDate(pub, day)) return;
+      resolvedDate = pub.trim().slice(0, 10);
+      publishedAt = resolvedDate;
+    } else {
+      const explicitDate =
+        typeof raw.published_at === "string"
+          ? raw.published_at.trim().slice(0, 10)
+          : typeof raw.date === "string"
+            ? raw.date.trim().slice(0, 10)
+            : date;
+      const maxAge = section === "insights" ? 14 : 3;
+      if (!dateOk(explicitDate, day, maxAge)) return;
+      resolvedDate = explicitDate;
+    }
     const url = safeLink(raw.url, secrets);
-    const title = scrub(raw.title, 90, secrets);
-    const summary = scrub(raw.summary, 255, secrets);
-    const target = scrub(raw.target, 96, secrets);
+    const title = scrub(raw.title, 120, secrets);
+    const summary = scrub(raw.summary, 420, secrets);
+    const rawTarget =
+      raw.target ??
+      (section === "vacancies"
+        ? (raw.company ?? raw.role ?? "ML/AI & Agentic")
+        : section === "insights"
+          ? (raw.topic ?? "Инженерный инсайт")
+          : undefined);
+    const target = scrub(rawTarget, 96, secrets);
+    const rawVerdict =
+      raw.verdict ??
+      (section === "vacancies" || section === "insights" ? "watch" : "");
     if (
       !url ||
       !title ||
       !target ||
       !summary ||
-      !["apply", "watch", "conflict"].includes(String(raw.verdict))
+      isEnglishWallOfText(summary) ||
+      typeof rawVerdict !== "string" ||
+      !["apply", "watch", "conflict"].includes(rawVerdict)
     )
       return;
     const id = proposalId(target, url);
@@ -241,32 +319,59 @@ export function rankDigest(
       matched.ref_id !== raw.ref_id
     )
       return;
-    const verdict = raw.verdict as Proposal["verdict"];
+    const verdict = rawVerdict as Proposal["verdict"];
     if (matched && matched.verdict !== verdict) return;
     const active = targets.findIndex(
       (t) => normalized(t) === normalized(target),
     );
-    // Without a local profile, accept only deltas paired with a pending
+    // Without a local profile, accept only stack deltas paired with a pending
     // proposal by the producer's deterministic target + evidence URL id.
-    if (active < 0 && (env.HILBERT_PORTFOLIO_FILE || !matched || native))
+    // Fresh vacancies and engineering insights are owner-scoped directly.
+    if (
+      section === "updates" &&
+      active < 0 &&
+      (env.HILBERT_PORTFOLIO_FILE || !matched || native)
+    )
       return;
+    const defaultAction =
+      section === "vacancies"
+        ? "Сверить требования с профилем и откликнуться при совпадении."
+        : section === "insights"
+          ? "Сохранить в Second Brain и примерить на текущий стек."
+          : "";
     const action = scrub(
-      matched?.action_proposal ?? raw.action_proposal,
-      180,
+      matched?.action_proposal ??
+        raw.action_proposal ??
+        raw.action ??
+        defaultAction,
+      200,
       secrets,
     );
-    const caveat = scrub(matched?.caveat ?? raw.caveat, 115, secrets);
+    const caveat = scrub(matched?.caveat ?? raw.caveat, 140, secrets);
     const second = safeLink(raw.alternate, secrets);
     const alternate =
       second && citationKey(second) !== citationKey(url) ? second : null;
     if (!action || (verdict === "conflict" && !alternate)) return;
+    const explicitApplicable =
+      typeof raw.applicable === "boolean"
+        ? raw.applicable
+        : typeof matched?.applicable === "boolean"
+          ? matched.applicable
+          : undefined;
+    const applicable = explicitApplicable ?? verdict === "apply";
+    const ageDays = Math.max(
+      0,
+      (Date.parse(`${day}T00:00:00Z`) -
+        Date.parse(`${resolvedDate}T00:00:00Z`)) /
+        dayMs,
+    );
     const score =
       (verdict === "apply" ? 100 : verdict === "conflict" ? 95 : 65) +
       (matched ? 15 : 0) +
       (active >= 0 ? Math.max(0, 12 - active) : 0) +
       (caveat ? 3 : 0) -
-      ((Date.parse(day) - Date.parse(date)) / dayMs) * 7;
-    const entry = {
+      ageDays * (section === "vacancies" ? 2 : 7);
+    const entry: Proposal & { score: number } = {
       id,
       target,
       title,
@@ -274,9 +379,12 @@ export function rankDigest(
       action,
       caveat,
       verdict,
-      date,
+      date: resolvedDate,
       url,
+      section,
+      applicable,
       score,
+      ...(publishedAt ? { publishedAt } : {}),
       ...(alternate ? { alternate } : {}),
     };
     if (
@@ -287,12 +395,26 @@ export function rankDigest(
     if ((selected.get(id)?.score ?? -1) < score) selected.set(id, entry);
   }
   if (brief) {
-    for (const delta of [...rows(brief.stack_deltas), ...rows(brief.deltas)])
-      add(delta, brief.reference_date);
+    for (const delta of [
+      ...rows(brief.stack_deltas),
+      ...rows(brief.deltas),
+      ...rows(brief.model_updates),
+      ...rows(brief.tool_updates),
+      ...rows(brief.skill_updates),
+    ])
+      add(delta, brief.reference_date, false, "updates");
+    for (const vacancy of rows(brief.vacancies))
+      add(vacancy, undefined, false, "vacancies");
+    for (const insight of [...rows(brief.insights), ...rows(brief.threads)])
+      add(insight, brief.reference_date, false, "insights");
   }
+  for (const vacancy of rows(feed.vacancies))
+    add(vacancy, undefined, false, "vacancies");
+  for (const insight of rows(feed.insights))
+    add(insight, day, false, "insights");
   for (const item of proposals.values())
     if (typeof item.summary === "string")
-      add(item, manifest?.reference_date, true);
+      add(item, manifest?.reference_date, true, "updates");
   for (const row of feed.watches ?? []) {
     for (const change of row.changes.slice(0, 1)) {
       const version = /^Вышла версия (v?\d[\w.-]{0,31})$/u.exec(
@@ -373,27 +495,63 @@ export function rankDigest(
     if (score <= 0 || used.has(key)) continue;
     used.add(key);
     result.push(entry);
-    if (result.length === 5) break;
+    if (result.length === MAX_DIGEST_ITEMS) break;
   }
   return result;
 }
 
+const SECTION_LABELS: Record<DigestSection, string> = {
+  vacancies: "Вакансии (ML/AI & Agentic Systems)",
+  updates: "Обновления моделей, инструментов и скиллов",
+  insights: "Инсайты, идеи и ценные треды",
+};
+
+function compactSourceLabel(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./iu, "") || "источник";
+  } catch {
+    return "источник";
+  }
+}
+
 export function digestLines(item: Proposal, n: number, total: number): Line[] {
+  const section: DigestSection = item.section ?? "updates";
+  const sectionLabel = SECTION_LABELS[section];
   const decision =
     item.verdict === "apply"
       ? "В дело"
       : item.verdict === "watch"
         ? "Проверить"
         : "Расхождение";
+  const applicable = item.applicable ?? item.verdict === "apply";
   const lines: Line[] = [
-    { text: `${n} из ${total} · ${item.target} · ${decision}`, bold: true },
-    { text: item.title, url: item.url },
+    {
+      text: `${n} из ${total} · ${sectionLabel} · ${item.target} · ${decision}`,
+      bold: true,
+    },
+    { text: item.title, bold: true },
     { text: item.summary },
   ];
-  if (item.alternate)
-    lines.push({ text: "Второй источник", url: item.alternate });
+  if (section === "vacancies") {
+    lines.push({
+      text: `Опубликовано: ${item.publishedAt ?? item.date} · Шаг: ${item.action}`,
+    });
+  } else {
+    const verdictWord = applicable ? "да" : "нет";
+    lines.push({
+      text: `Применимо у нас: ${verdictWord} — ${item.target}: ${item.action}`,
+    });
+  }
   if (item.caveat) lines.push({ text: "Оговорка · " + item.caveat });
-  lines.push({ text: "→ " + item.action });
+  lines.push({
+    text: `Источник: ${compactSourceLabel(item.url)}`,
+    url: item.url,
+  });
+  if (item.alternate)
+    lines.push({
+      text: `Второй источник: ${compactSourceLabel(item.alternate)}`,
+      url: item.alternate,
+    });
   return lines;
 }
 

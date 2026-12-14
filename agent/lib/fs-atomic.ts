@@ -451,7 +451,8 @@ export function writeFileAtomicSync(
       } catch (openError) {
         if (
           directory === "/" &&
-          (errorCode(openError) === "EACCES" || errorCode(openError) === "EPERM")
+          (errorCode(openError) === "EACCES" ||
+            errorCode(openError) === "EPERM")
         )
           break;
         throw openError;
@@ -567,7 +568,8 @@ export async function writeFileAtomic(
       } catch (openError) {
         if (
           directory === "/" &&
-          (errorCode(openError) === "EACCES" || errorCode(openError) === "EPERM")
+          (errorCode(openError) === "EACCES" ||
+            errorCode(openError) === "EPERM")
         )
           break;
         throw openError;
@@ -724,7 +726,11 @@ function attemptLock(
     if (!createdDirectory.isDirectory()) return "retry";
     directoryFd = openSync(path, "r");
     const directory = fstatSync(directoryFd, { bigint: true });
-    if (!sameIdentity(createdDirectory, directory)) {
+    if (
+      !sameIdentity(createdDirectory, directory) ||
+      createdDirectory.ctimeNs !== directory.ctimeNs ||
+      createdDirectory.birthtimeNs !== directory.birthtimeNs
+    ) {
       closeSync(directoryFd);
       directoryFd = undefined;
       return "retry";
@@ -737,6 +743,9 @@ function attemptLock(
     const names = readdirSync(path);
     if (
       !sameIdentity(directory, currentDirectory) ||
+      (directory.birthtimeNs !== 0n &&
+        currentDirectory.birthtimeNs !== 0n &&
+        directory.birthtimeNs !== currentDirectory.birthtimeNs) ||
       !canonicalOwner.isFile() ||
       names.length !== 1 ||
       names[0] !== lockOwnerName(token)

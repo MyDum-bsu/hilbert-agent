@@ -25,6 +25,7 @@ import {
 } from "../../../packages/vault-dir/index.ts";
 import { button, escapeRichText, menuBackLine } from "../telegram-buttons.ts";
 import { readSettings, writeSettings } from "#lib/settings.ts";
+import { hilbertEnabled } from "#lib/telegram-allowlist.ts";
 
 const SID = "core";
 const PARENT = "gmem";
@@ -339,13 +340,21 @@ async function finish(
   // chatKey как у continuation-hook eve: threadId берём из реального сообщения ответа, если
   // оно было (иначе главный чат). Занятость проверяем ПЕРЕД deliver — иначе HookConflict.
   const key = chatKeyOf(st.chatId, threadId);
+  const isHilbert = hilbertEnabled();
   if (isRunning(key)) {
     return ctx.flows.screen(
       st,
-      `${ctx.tr(
-        "Answers saved to vault/core-interview.md. Iva is busy right now — send her «update your memory core» once she's free.",
-        "Ответы сохранены в vault/core-interview.md. Ива сейчас занята — напиши ей «обнови ядро памяти», когда освободится.",
-      )}\n\n${menuBackLine(ctx, PARENT)}`,
+      `${
+        isHilbert
+          ? ctx.tr(
+              "Answers saved to vault/core-interview.md. Hilbert is busy right now — send «update your memory core» once he's free.",
+              "Ответы сохранены в vault/core-interview.md. Гильберт сейчас занят — напиши ему «обнови ядро памяти», когда освободится.",
+            )
+          : ctx.tr(
+              "Answers saved to vault/core-interview.md. Iva is busy right now — send her «update your memory core» once she's free.",
+              "Ответы сохранены в vault/core-interview.md. Ива сейчас занята — напиши ей «обнови ядро памяти», когда освободится.",
+            )
+      }\n\n${menuBackLine(ctx, PARENT)}`,
     );
   }
 
@@ -361,10 +370,17 @@ async function finish(
   if (delivered === true) {
     await ctx.flows.screen(
       st,
-      `${ctx.tr(
-        "Sent to Iva — she'll distill your answers into the memory core and confirm.",
-        "Передал иве — она сожмёт ответы в ядро памяти и подтвердит.",
-      )}\n\n${menuBackLine(ctx, PARENT)}`,
+      `${
+        isHilbert
+          ? ctx.tr(
+              "Sent to Hilbert — he'll distill your answers into the memory core and confirm.",
+              "Передал Гильберту — он сожмёт ответы в ядро памяти и подтвердит.",
+            )
+          : ctx.tr(
+              "Sent to Iva — she'll distill your answers into the memory core and confirm.",
+              "Передал иве — она сожмёт ответы в ядро памяти и подтвердит.",
+            )
+      }\n\n${menuBackLine(ctx, PARENT)}`,
     );
     return true;
   }

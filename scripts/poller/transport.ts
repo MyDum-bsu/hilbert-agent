@@ -35,7 +35,10 @@ const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,39}$/u;
 
 const errorMessage = (error: unknown) => {
   const err = error as ErrorLike | null | undefined;
-  const base = typeof err?.message === "string" ? err.message : String(error);
+  const base =
+    typeof err?.message === "string" && err.message.length > 0
+      ? err.message
+      : "network error";
   const rawCode =
     typeof err?.cause?.code === "string"
       ? err.cause.code

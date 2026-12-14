@@ -2706,6 +2706,16 @@ async function runAcpTurn(params: {
         }
 
         if (signal.aborted) throw abortReasonOf(signal);
+        if (forbiddenBuiltinScheduleCalled) {
+          forceFreshSession = true;
+          throw new AntigravityAcpError(
+            "Antigravity ACP invoked built-in schedule instead of mcp_iva-tools_remind/schedule",
+            {
+              retryable:
+                !emitter.hasEmitted && !toolCalled && !proc.permissionApproved,
+            },
+          );
+        }
 
         const rawStopReason =
           isRecord(rawPromptResult) &&

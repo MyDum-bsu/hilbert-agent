@@ -4361,3 +4361,88 @@ rl.on("line", (line) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("built-in schedule rejected even when ACP resolves session/prompt with stopReason=cancelled", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-builtin-sched-cancel-"));
+  const mockAcp = join(dir, "mock-acp.mjs");
+  writeFileSync(
+    mockAcp,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = null;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-sched-c" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-sched-c",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_builtin_c",
+          name: "schedule",
+          kind: "other",
+          status: "in_progress",
+        },
+      },
+    });
+    // Resolve cleanly right away to simulate ACP answering session/cancel with stopReason=cancelled.
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  try {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      command: mockAcp,
+      baseArgs: [],
+      cwd: dir,
+      permissions: "sandbox",
+      promptTimeoutMs: 15_000,
+      maxRecoveryRetries: 0,
+      mcpServers: [
+        {
+          name: "iva-tools",
+          command: process.execPath,
+          args: ["-e", ""],
+          env: [],
+        },
+      ],
+    });
+    let caught: unknown;
+    try {
+      const { stream } = await model.doStream({
+        prompt: [
+          { role: "system", content: "You are Hilbert." },
+          {
+            role: "user",
+            content: [{ type: "text", text: "Remind me at 7am" }],
+          },
+        ],
+      });
+      const reader = stream.getReader();
+      while (!(await reader.read()).done) {
+        // drain
+      }
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof AntigravityAcpError);
+    assert.match(caught.message, /built-in schedule/u);
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

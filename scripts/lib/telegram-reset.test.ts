@@ -450,8 +450,11 @@ test("a client timeout leaves the server call alive and the fence absorbs it", a
             { once: true },
           );
         }
-        handleTelegramResetRequest(new Request(url, init), operations, "secret")
-          .then(resolve, reject);
+        handleTelegramResetRequest(
+          new Request(url, init),
+          operations,
+          "secret",
+        ).then(resolve, reject);
       },
     );
   const reset = (resetEpoch: number, timeoutMs = 5_000) =>
@@ -468,7 +471,8 @@ test("a client timeout leaves the server call alive and the fence absorbs it", a
   const stale = reset(1, 25);
   await assert.rejects(stale);
   // Серверный вызов жив: клиент отпустил ожидание, а reset исполняется.
-  for (let i = 0; i < 50 && resets.length === 0; i += 1) await Promise.resolve();
+  for (let i = 0; i < 50 && resets.length === 0; i += 1)
+    await Promise.resolve();
   assert.deepEqual(resets, ["s-e1"]);
 
   const fresh = reset(2);

@@ -9,10 +9,7 @@ import type { LanguageModel, ModelMessage } from "ai";
 import { z } from "zod";
 import { defineTool } from "eve/tools";
 import { webFetch } from "eve/tools/web_fetch";
-import {
-  capToolOutputWithSpill,
-  ToolBroker,
-} from "eve/core/tool-broker";
+import { capToolOutputWithSpill, ToolBroker } from "eve/core/tool-broker";
 import {
   compactMessages,
   estimateTokens,
@@ -32,7 +29,10 @@ import {
 } from "./iva-acp-tools-mcp.ts";
 
 function makeFakeModel(
-  handler: (callIndex: number, prompt: unknown) => {
+  handler: (
+    callIndex: number,
+    prompt: unknown,
+  ) => {
     text: string;
     inputTokens?: number;
     outputTokens?: number;
@@ -52,8 +52,17 @@ function makeFakeModel(
         content: [{ type: "text", text: res.text }],
         finishReason: { unified: "stop", raw: "stop" },
         usage: {
-          inputTokens: { total: res.inputTokens ?? 100, noCache: res.inputTokens ?? 100, cacheRead: 0, cacheWrite: 0 },
-          outputTokens: { total: res.outputTokens ?? 20, text: res.outputTokens ?? 20, reasoning: 0 },
+          inputTokens: {
+            total: res.inputTokens ?? 100,
+            noCache: res.inputTokens ?? 100,
+            cacheRead: 0,
+            cacheWrite: 0,
+          },
+          outputTokens: {
+            total: res.outputTokens ?? 20,
+            text: res.outputTokens ?? 20,
+            reasoning: 0,
+          },
         },
         warnings: [],
       });
@@ -70,8 +79,17 @@ function makeFakeModel(
             type: "finish",
             finishReason: { unified: "stop", raw: "stop" },
             usage: {
-              inputTokens: { total: res.inputTokens ?? 100, noCache: res.inputTokens ?? 100, cacheRead: 0, cacheWrite: 0 },
-              outputTokens: { total: res.outputTokens ?? 20, text: res.outputTokens ?? 20, reasoning: 0 },
+              inputTokens: {
+                total: res.inputTokens ?? 100,
+                noCache: res.inputTokens ?? 100,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+              outputTokens: {
+                total: res.outputTokens ?? 20,
+                text: res.outputTokens ?? 20,
+                reasoning: 0,
+              },
             },
           });
           controller.close();
@@ -156,15 +174,25 @@ test("Goal 2: ToolBroker exposes all Iva tools + load_skill via MCP bridge with 
       }
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+      const body = JSON.parse(
+        Buffer.concat(chunks).toString("utf8") || "{}",
+      ) as Record<string, unknown>;
       if (req.url === "/iva/v1/broker/tools/list") {
         const tools = await broker.listTools({ compact: true });
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ tools }));
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ tools }));
         return;
       }
       if (req.url === "/iva/v1/broker/tools/call") {
-        const result = await broker.executeTool(verified, String(body.name), body.arguments);
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));
+        const result = await broker.executeTool(
+          verified,
+          String(body.name),
+          body.arguments,
+        );
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify(result));
         return;
       }
       res.writeHead(404).end("not found");
@@ -182,7 +210,12 @@ test("Goal 2: ToolBroker exposes all Iva tools + load_skill via MCP bridge with 
     // 2. Valid broker dispatcher lists all tools including load_skill, todo, connection_search
     const dispatcher = createBrokerToolsDispatcher(brokerUrl, grant.token);
     const listResp = await handleMcpLine(
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      }),
       dispatcher,
     );
     assert.ok(listResp && "result" in listResp);
@@ -199,13 +232,17 @@ test("Goal 2: ToolBroker exposes all Iva tools + load_skill via MCP bridge with 
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "load_skill", arguments: { name: "work-followthrough" } },
+        params: {
+          name: "load_skill",
+          arguments: { name: "work-followthrough" },
+        },
       }),
       dispatcher,
     );
     assert.ok(skillResp && "result" in skillResp);
     const skillPayload = JSON.parse(
-      (skillResp.result as { content: Array<{ text: string }> }).content[0].text,
+      (skillResp.result as { content: Array<{ text: string }> }).content[0]
+        .text,
     ) as { content: string };
     assert.match(skillPayload.content, /Always delegate long tasks/);
     assert.ok(events.some((e) => e.type === "actions.requested"));
@@ -224,11 +261,17 @@ test("Goal 2: ToolBroker exposes all Iva tools + load_skill via MCP bridge with 
 
 test("Goal 2: friendlyAcpProgressLabel hides paths/commands and checkPinnedCliVersion validates versions", () => {
   assert.equal(
-    friendlyAcpProgressLabel("tool_call", { toolName: "read_file", title: "/secret/path.ts" }),
+    friendlyAcpProgressLabel("tool_call", {
+      toolName: "read_file",
+      title: "/secret/path.ts",
+    }),
     "читаю файлы",
   );
   assert.equal(
-    friendlyAcpProgressLabel("tool_call", { toolName: "run_command", title: "rm -rf /tmp/x" }),
+    friendlyAcpProgressLabel("tool_call", {
+      toolName: "run_command",
+      title: "rm -rf /tmp/x",
+    }),
     "выполняю команду",
   );
   assert.equal(
@@ -300,7 +343,10 @@ test("Goal 3: auto-compaction bounds per-step input, survives >50M cumulative to
       broker.revokeGrant(grant.token);
     }
 
-    assert.ok(compaction.compactionEpoch >= 1, "pre-step compaction must have incremented compactionEpoch");
+    assert.ok(
+      compaction.compactionEpoch >= 1,
+      "pre-step compaction must have incremented compactionEpoch",
+    );
     assert.ok(events.some((e) => e.type === "compaction.completed"));
 
     // Explicit opt-in fallback compaction still works if requested
@@ -327,7 +373,8 @@ test("Goal 3: AcpSessionStore persists compactionEpoch, pendingCheckpointSummary
       acpSessionId: "acp-old",
       model: "gemini-4-neon",
       compactionEpoch: 2,
-      pendingCheckpointSummary: "User prefers concise replies; project X deadline Friday.",
+      pendingCheckpointSummary:
+        "User prefers concise replies; project X deadline Friday.",
       lastPeakInputTokens: 280_000,
       systemPromptHash: "abc123",
     });
@@ -356,7 +403,12 @@ test("Goal 3: capToolOutputWithSpill saves oversized output to disk without losi
     const capped = capToolOutputWithSpill(huge, {
       spillDir: dir,
       toolName: "bash",
-    }) as { truncated: boolean; fullOutputFile: string; head: string; tail: string };
+    }) as {
+      truncated: boolean;
+      fullOutputFile: string;
+      head: string;
+      tail: string;
+    };
     assert.equal(capped.truncated, true);
     assert.ok(capped.head.length > 0 && capped.tail.length > 0);
     const onDisk = readFileSync(capped.fullOutputFile, "utf8");
@@ -375,24 +427,18 @@ test("Goal 1: webFetch blocks non-https and loopback SSRF addresses", async () =
       auth: { initiator: null, current: null },
     },
   };
-  await assert.rejects(
-    async () => {
-      await webFetch.execute({ url: "http://example.com" }, ctx);
-    },
-    /Only https:\/\//,
-  );
-  await assert.rejects(
-    async () => {
-      await webFetch.execute({ url: "https://127.0.0.1:8723/eve/v1/health" }, ctx);
-    },
-    /Blocked IP/,
-  );
-  await assert.rejects(
-    async () => {
-      await webFetch.execute({ url: "https://localhost/secret" }, ctx);
-    },
-    /Blocked host/,
-  );
+  await assert.rejects(async () => {
+    await webFetch.execute({ url: "http://example.com" }, ctx);
+  }, /Only https:\/\//);
+  await assert.rejects(async () => {
+    await webFetch.execute(
+      { url: "https://127.0.0.1:8723/eve/v1/health" },
+      ctx,
+    );
+  }, /Blocked IP/);
+  await assert.rejects(async () => {
+    await webFetch.execute({ url: "https://localhost/secret" }, ctx);
+  }, /Blocked host/);
 });
 
 test("Goal 2 + Goal 3 E2E: mock agy acp rotates durably across restart, syncs dynamic context on resume, and emits friendly progress", async () => {
@@ -473,12 +519,18 @@ for await (const line of rl) {
         { role: "user", content: [{ type: "text", text: "Hello" }] },
       ],
     });
-    assert.ok(r1.content.some((c) => c.type === "text" && c.text.includes("ok from mock agy")));
+    assert.ok(
+      r1.content.some(
+        (c) => c.type === "text" && c.text.includes("ok from mock agy"),
+      ),
+    );
     assert.ok(progressLabels.includes("работаю с памятью"));
 
     // Turn 2 (even after a fresh store instance simulating restart!):
     // because Turn 1 hit 260k >= 250k threshold, Turn 2 MUST rotate via session/new (NOT session/resume!)
-    const storeAfterRestart = new AcpSessionStore(join(dir, "acp-sessions.json"));
+    const storeAfterRestart = new AcpSessionStore(
+      join(dir, "acp-sessions.json"),
+    );
     const model2 = makeAntigravityAcpModel("gemini-4-neon", {
       sessionId: "logical-sess-e2e",
       sessionStore: storeAfterRestart,
@@ -499,7 +551,11 @@ for await (const line of rl) {
       .map((l) => JSON.parse(l) as { method: string });
     const newCalls = calls.filter((c) => c.method === "session/new");
     const resumeCalls = calls.filter((c) => c.method === "session/resume");
-    assert.equal(newCalls.length, 2, "second turn after crossing 250k threshold must rotate to session/new");
+    assert.equal(
+      newCalls.length,
+      2,
+      "second turn after crossing 250k threshold must rotate to session/new",
+    );
     assert.equal(resumeCalls.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -569,7 +625,10 @@ test("AcpCompactionRotation SingleCompactionPerSession: manual /compact waits fo
       async doGenerate() {
         compactionCalls += 1;
         activeCompactions += 1;
-        maxActiveCompactions = Math.max(maxActiveCompactions, activeCompactions);
+        maxActiveCompactions = Math.max(
+          maxActiveCompactions,
+          activeCompactions,
+        );
         if (compactionCalls === 1) {
           releaseFirstCompaction();
           await bgGate;
@@ -579,7 +638,12 @@ test("AcpCompactionRotation SingleCompactionPerSession: manual /compact waits fo
           content: [{ type: "text", text: `Summary #${compactionCalls}` }],
           finishReason: { unified: "stop", raw: "stop" },
           usage: {
-            inputTokens: { total: 50, noCache: 50, cacheRead: 0, cacheWrite: 0 },
+            inputTokens: {
+              total: 50,
+              noCache: 50,
+              cacheRead: 0,
+              cacheWrite: 0,
+            },
             outputTokens: { total: 10, text: 10, reasoning: 0 },
           },
           warnings: [],
@@ -648,7 +712,10 @@ test("AcpCompactionRotation SingleCompactionPerSession: manual /compact waits fo
     const turn2Promise = runToolLoop({
       sessionId: "sess-single-compact",
       turnId: "turn_2",
-      messages: [...res1.messages, { role: "user", content: "Turn 2 with /compact" }],
+      messages: [
+        ...res1.messages,
+        { role: "user", content: "Turn 2 with /compact" },
+      ],
       systemPrompt: "You are Iva.",
       broker,
       grant: grant2,

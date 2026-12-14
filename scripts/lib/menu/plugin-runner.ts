@@ -58,7 +58,9 @@ export type PluginStatusView = {
 
 export type PluginAuthHandle = {
   readonly url: string;
-  readonly submit: (code: string) => Promise<{ readonly ok: boolean; readonly output: string }>;
+  readonly submit: (
+    code: string,
+  ) => Promise<{ readonly ok: boolean; readonly output: string }>;
   readonly cancel: () => void;
 };
 
@@ -201,7 +203,9 @@ function asTrimmedString(value: unknown): string | undefined {
 }
 
 /** Разбор ответа `status`: JSON `{ state?, summary, detail?, hint? }` или обычный текст. */
-export function parseStatusOutput(result: PluginCommandResult): PluginStatusView {
+export function parseStatusOutput(
+  result: PluginCommandResult,
+): PluginStatusView {
   if (result.timedOut) {
     return { state: "error", summary: "Status check timed out." };
   }
@@ -234,7 +238,9 @@ export function parseStatusOutput(result: PluginCommandResult): PluginStatusView
 }
 
 /** Разбор ответа `optionsCommand`: JSON-массив `[{ value, label }]` (до 24 вариантов). */
-export function parseOptionsOutput(stdout: string): readonly PluginMenuOption[] {
+export function parseOptionsOutput(
+  stdout: string,
+): readonly PluginMenuOption[] {
   if (!stdout.trim()) return [];
   let parsed: unknown;
   try {
@@ -480,9 +486,13 @@ export async function restartPluginUnits(options: {
   }
   let restarted = 0;
   for (const unit of candidates) {
-    const active = await options.sc(["is-active", unit]).catch(() => ({ ok: false }));
+    const active = await options
+      .sc(["is-active", unit])
+      .catch(() => ({ ok: false }));
     if (!active.ok) continue;
-    const res = await options.sc(["restart", unit]).catch(() => ({ ok: false }));
+    const res = await options
+      .sc(["restart", unit])
+      .catch(() => ({ ok: false }));
     if (res.ok) restarted += 1;
   }
   return restarted;
@@ -574,7 +584,10 @@ export async function loadMarketplaceCatalog(
     let manifest: unknown;
     try {
       manifest = JSON.parse(
-        readFileSync(join(dir, ".agents", "plugins", "marketplace.json"), "utf8"),
+        readFileSync(
+          join(dir, ".agents", "plugins", "marketplace.json"),
+          "utf8",
+        ),
       );
     } catch {
       continue;

@@ -87,7 +87,7 @@ function turn(
   status: ReminderTurn["status"] = "completed",
 ): ReminderTurn {
   return {
-      outcome: outcomeForDouble(status, message, undefined, undefined),
+    outcome: outcomeForDouble(status, message, undefined, undefined),
     status,
     ...(message === undefined ? {} : { message }),
     feedback: () => Promise.resolve(),
@@ -314,9 +314,7 @@ test("the Brief turn fails: no Brief for the slot, Watch still runs, the run end
   assert.equal(briefPrompts(h).length, 1);
 
   // Отмена — тоже провал хода.
-  for (const reply of [
-    { ...turn(undefined), cancelled: true },
-  ]) {
+  for (const reply of [{ ...turn(undefined), cancelled: true }]) {
     const other = harness();
     await seed(other);
     other.reply = reply;

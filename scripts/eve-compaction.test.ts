@@ -159,8 +159,14 @@ void test("свёртка крупного multipart-вопроса: запро�
     replacement.includes("LATEST_MULTIPART_REQUEST"),
     "запрос остался в истории отрисованным реплеем",
   );
-  assert.ok(!replacement.includes("A".repeat(600_000)), "base64 не вернулся в историю");
-  assert.ok(!replacement.includes("OLD_QUESTION"), "прежний вопрос не реплеится вместо нового");
+  assert.ok(
+    !replacement.includes("A".repeat(600_000)),
+    "base64 не вернулся в историю",
+  );
+  assert.ok(
+    !replacement.includes("OLD_QUESTION"),
+    "прежний вопрос не реплеится вместо нового",
+  );
 });
 
 void test("сокращение хвоста: вытесненный вопрос попадает в пересказ, последний остаётся дословно", async () => {
@@ -184,8 +190,14 @@ void test("сокращение хвоста: вытесненный вопро�
     summaryPrompt.includes("EARLIEST_QUESTION"),
     "вытесненный из хвоста вопрос представлен в пересказе",
   );
-  assert.ok(replacement.includes("MIDDLE_QUESTION"), "средний вопрос остался дословно");
-  assert.ok(replacement.includes("LATEST_QUESTION"), "последний вопрос остался дословно");
+  assert.ok(
+    replacement.includes("MIDDLE_QUESTION"),
+    "средний вопрос остался дословно",
+  );
+  assert.ok(
+    replacement.includes("LATEST_QUESTION"),
+    "последний вопрос остался дословно",
+  );
   assert.ok(
     !replacement.includes(earliest),
     "тело вытесненного вопроса не удерживается целиком",
@@ -197,11 +209,15 @@ void test("сокращение хвоста: вытесненный вопро�
 // (compaction-prompt.ts degradeOversizedTranscript); прошлый пересказ — отдельным блоком
 // <previous-checkpoint> без обреза (compaction.ts extractPreviousCheckpoint).
 const summaryPromptText = (model: MockLanguageModelV4): string =>
-  JSON.stringify(model.doGenerateCalls[0]?.prompt ?? [])
-    .replaceAll("\\n", "\n");
+  JSON.stringify(model.doGenerateCalls[0]?.prompt ?? []).replaceAll(
+    "\\n",
+    "\n",
+  );
 
 const previousCheckpointBlock = (prompt: string): string =>
-  /<previous-checkpoint>\n([\s\S]*?)\n<\/previous-checkpoint>/u.exec(prompt)?.[1] ?? "";
+  /<previous-checkpoint>\n([\s\S]*?)\n<\/previous-checkpoint>/u.exec(
+    prompt,
+  )?.[1] ?? "";
 
 void test("D2: каждое сообщение старой части доходит до пересказчика, новейшие тоже", async () => {
   const model = summarizer("Checkpoint.");
@@ -210,10 +226,17 @@ void test("D2: каждое сообщение старой части дохо�
     content: `MSG-${String(i + 1).padStart(4, "0")} ${"y".repeat(990)}`,
   }));
 
-  const result = await compactMessages({ messages, model, tailBudgetTokens: 2_000 });
+  const result = await compactMessages({
+    messages,
+    model,
+    tailBudgetTokens: 2_000,
+  });
 
   const prompt = summaryPromptText(model);
-  assert.ok(result.compactedMessageCount > 250, "старая часть — почти вся беседа");
+  assert.ok(
+    result.compactedMessageCount > 250,
+    "старая часть — почти вся беседа",
+  );
   const missing = Array.from(
     { length: result.compactedMessageCount },
     (_, i) => `MSG-${String(i + 1).padStart(4, "0")}`,
@@ -228,15 +251,26 @@ void test("D2: сверх бюджета стенограмма сжимаетс
     content: `OLD-${String(i).padStart(2, "0")} ${"d".repeat(2_400)}DEEP-${String(i).padStart(2, "0")} ${"e".repeat(2_600)}`,
   }));
 
-  const result = await compactMessages({ messages, model, tailBudgetTokens: 2_000 });
+  const result = await compactMessages({
+    messages,
+    model,
+    tailBudgetTokens: 2_000,
+  });
 
   const prompt = summaryPromptText(model);
   const older = result.compactedMessageCount;
   const id = (i: number) => String(i).padStart(2, "0");
   assert.ok(older > 60, "старая часть шире бюджета стенограммы");
-  for (let i = 0; i < older; i++) assert.ok(prompt.includes(`OLD-${id(i)}`), `OLD-${id(i)} видно`);
-  assert.ok(!prompt.includes(`DEEP-${id(0)}`), "самое старое сообщение сжато первым");
-  assert.ok(prompt.includes(`DEEP-${id(older - 1)}`), "новейшее сообщение старой части не сжато");
+  for (let i = 0; i < older; i++)
+    assert.ok(prompt.includes(`OLD-${id(i)}`), `OLD-${id(i)} видно`);
+  assert.ok(
+    !prompt.includes(`DEEP-${id(0)}`),
+    "самое старое сообщение сжато первым",
+  );
+  assert.ok(
+    prompt.includes(`DEEP-${id(older - 1)}`),
+    "новейшее сообщение старой части не сжато",
+  );
 });
 
 void test("D4: прошлый пересказ свёртки перед шагом идёт блоком <previous-checkpoint> целиком", async () => {

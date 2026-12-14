@@ -702,7 +702,11 @@ test("help prints in both languages and an unknown subcommand names the three", 
   for (const args of [[], ["help"], ["--help"], ["-h"]]) {
     const { cmdTrace, out } = commands(root);
     await cmdTrace(args);
-    assert.match(out(), /iva trace tail \[-n N\] \[--since N\] \[--follow\]/u, args.join(" "));
+    assert.match(
+      out(),
+      /iva trace tail \[-n N\] \[--since N\] \[--follow\]/u,
+      args.join(" "),
+    );
     assert.match(out(), /read the turn journal/u);
   }
 

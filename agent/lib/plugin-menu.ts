@@ -46,8 +46,7 @@ const ACTION_KINDS = new Set(["command", "auth-code"]);
 const ACTION_STYLES = new Set(["default", "primary", "success", "danger"]);
 
 export type LocalizedText =
-  | string
-  | { readonly en: string; readonly ru?: string };
+  string | { readonly en: string; readonly ru?: string };
 
 export type PluginMenuCommand = {
   readonly command: string;
@@ -85,7 +84,8 @@ export type PluginMenuField =
       readonly placeholder?: LocalizedText;
     });
 
-export type PluginMenuActionStyle = "default" | "primary" | "success" | "danger";
+export type PluginMenuActionStyle =
+  "default" | "primary" | "success" | "danger";
 
 export type PluginMenuAction = {
   readonly id: string;
@@ -148,7 +148,10 @@ function parseCommand(
   if (problem) return problem;
   let args: string[] | undefined;
   if (raw.args !== undefined) {
-    if (!Array.isArray(raw.args) || !raw.args.every((a) => typeof a === "string"))
+    if (
+      !Array.isArray(raw.args) ||
+      !raw.args.every((a) => typeof a === "string")
+    )
       return "args must be an array of strings";
     args = raw.args;
   }
@@ -233,10 +236,15 @@ function parseField(
     }
     let optionsCommand: PluginMenuCommand | undefined;
     if (raw.optionsCommand !== undefined) {
-      const parsed = parseCommand(root, raw.optionsCommand, validateExecutable, {
-        min: MIN_CMD_TIMEOUT_MS,
-        max: MAX_CMD_TIMEOUT_MS,
-      });
+      const parsed = parseCommand(
+        root,
+        raw.optionsCommand,
+        validateExecutable,
+        {
+          min: MIN_CMD_TIMEOUT_MS,
+          max: MAX_CMD_TIMEOUT_MS,
+        },
+      );
       if (typeof parsed === "string") return `optionsCommand: ${parsed}`;
       optionsCommand = parsed;
     }
@@ -245,7 +253,8 @@ function parseField(
     let emptyLabel: LocalizedText | undefined;
     if (raw.emptyLabel !== undefined) {
       const parsed = parseLocalized(raw.emptyLabel);
-      if (!parsed) return "emptyLabel must be a non-empty string or { en, ru? }";
+      if (!parsed)
+        return "emptyLabel must be a non-empty string or { en, ru? }";
       emptyLabel = parsed;
     }
     return {
@@ -418,7 +427,9 @@ export function parsePluginMenu(
       diagnostics.push(`${label}: actions must be an array; ignored`);
     } else {
       const seenIds = new Set<string>();
-      for (const [index, entry] of raw.actions.slice(0, MAX_ACTIONS).entries()) {
+      for (const [index, entry] of raw.actions
+        .slice(0, MAX_ACTIONS)
+        .entries()) {
         const parsed = parseAction(root, entry, validateExecutable);
         if (typeof parsed === "string") {
           diagnostics.push(`${label}: actions[${index}] skipped: ${parsed}`);
@@ -448,7 +459,9 @@ export function parsePluginMenu(
 }
 
 /** Список команд, которые `sh.iva/menu.json` может запускать (для показа до `trust`). */
-export function menuCommandLines(menu: PluginMenu | null | undefined): string[] {
+export function menuCommandLines(
+  menu: PluginMenu | null | undefined,
+): string[] {
   if (!menu) return [];
   const lines: string[] = [];
   if (menu.status) {

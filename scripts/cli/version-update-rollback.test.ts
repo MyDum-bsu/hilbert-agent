@@ -55,7 +55,10 @@ function world(t: TestContext): World {
   writeFileSync(join(home, ".env"), "");
   const serve = (name: string): void => {
     const dir = store.stage(name);
-    writeFileSync(join(dir, "package.json"), `{"name":"iva","version":"${name.split("-")[0]}"}\n`);
+    writeFileSync(
+      join(dir, "package.json"),
+      `{"name":"iva","version":"${name.split("-")[0]}"}\n`,
+    );
     mkdirSync(join(dir, ".output"), { recursive: true });
     writeFileSync(join(dir, ".output/server.mjs"), SERVER);
     store.linkState(dir);
@@ -67,9 +70,12 @@ function world(t: TestContext): World {
     writeFileSync(join(cache, "sessions/s1/blob"), "session\n");
     mkdirSync(join(cache, "templates/t1"), { recursive: true });
     writeFileSync(join(cache, "templates/t1/blob"), "template\n");
-    mkdirSync(join(dir, ".eve/sandbox-cache/template-locks/just-bash/t1.lock"), {
-      recursive: true,
-    });
+    mkdirSync(
+      join(dir, ".eve/sandbox-cache/template-locks/just-bash/t1.lock"),
+      {
+        recursive: true,
+      },
+    );
     writeFileSync(join(dir, ".eve/agent-summary.json"), "{}");
     store.complete(name);
   };
@@ -145,9 +151,7 @@ test("iva rollback collects the demoted version's .eve and lands on a version th
     seedFiles: [],
     templateKey: "t2",
   });
-  assert.ok(
-    existsSync(join(dir, ".eve/sandbox-cache/just-bash/templates/t2")),
-  );
+  assert.ok(existsSync(join(dir, ".eve/sandbox-cache/just-bash/templates/t2")));
   // Prewarm writes templates only: the surviving session payload is untouched.
   assert.equal(
     existsSync(join(dir, ".eve/sandbox-cache/just-bash/sessions/s1/blob")),

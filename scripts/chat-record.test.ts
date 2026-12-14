@@ -262,11 +262,7 @@ void test("ReleasedByOwnerOrReaper: the reaper leaves a live record and frees it
 void test("TurnFieldsOnlyWhenBusy: a writer that clears a busy record field-by-field and misses one gets an error and the record stays whole", () => {
   // Контрпример мутанта leave-turn-field: TurnStart, TurnEnd с частичной очисткой.
   const key = freshChat();
-  setChatStatusIf(
-    key,
-    {},
-    { status: "running", sessionId: "s", turnId: "t" },
-  );
+  setChatStatusIf(key, {}, { status: "running", sessionId: "s", turnId: "t" });
   const before = rawOf(key);
   assert.throws(
     () =>
@@ -295,11 +291,7 @@ void test("TurnFieldsOnlyWhenBusy: a reminder turn that printed output frees the
 
 void test("TurnFieldsOnlyWhenBusy: outside a test run the same write goes through without the field and is named in the journal", () => {
   const key = freshChat();
-  setChatStatusIf(
-    key,
-    {},
-    { status: "running", sessionId: "s", turnId: "t" },
-  );
+  setChatStatusIf(key, {}, { status: "running", sessionId: "s", turnId: "t" });
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const live = spawnSync(

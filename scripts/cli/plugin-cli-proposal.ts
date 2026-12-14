@@ -263,7 +263,9 @@ export function createPluginProposalCommands(
     if (!source || source.startsWith("-"))
       throw new Error("iva plugin install-menu <name|source>");
     const owner = ownerChat();
-    const label = source.includes("@") ? source.slice(0, source.indexOf("@")) : source;
+    const label = source.includes("@")
+      ? source.slice(0, source.indexOf("@"))
+      : source;
     let failure: string | null = null;
     let count: PendingCount | null = null;
     try {
@@ -275,7 +277,9 @@ export function createPluginProposalCommands(
       failure === null && /^[a-z0-9][a-z0-9.-]{0,40}$/u.test(label);
     const sent =
       failure === null
-        ? await (await screenSender())(
+        ? await (
+            await screenSender()
+          )(
             owner.token,
             owner.chat,
             [
@@ -291,7 +295,9 @@ export function createPluginProposalCommands(
                 : []),
             ].join("\n\n"),
           )
-        : await (await textSender())(
+        : await (
+            await textSender()
+          )(
             owner.token,
             owner.chat,
             notInstalledText(translate, label, failure),

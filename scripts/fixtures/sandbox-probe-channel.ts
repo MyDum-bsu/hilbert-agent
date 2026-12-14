@@ -24,7 +24,10 @@ function authorized(request: Request): boolean {
 function note(entry: Record<string, unknown>): void {
   const dir = process.env.ASSISTANT_DATA_DIR ?? "data";
   mkdirSync(dir, { recursive: true });
-  appendFileSync(join(dir, "sandbox-probe.jsonl"), `${JSON.stringify(entry)}\n`);
+  appendFileSync(
+    join(dir, "sandbox-probe.jsonl"),
+    `${JSON.stringify(entry)}\n`,
+  );
 }
 
 export default defineChannel({
@@ -66,12 +69,25 @@ export default defineChannel({
             path: MARKER_PATH,
             content: ctx.session.id,
           });
-          note({ event: "opened", sessionId: ctx.session.id, reattached: false });
+          note({
+            event: "opened",
+            sessionId: ctx.session.id,
+            reattached: false,
+          });
         } else {
-          note({ event: "opened", sessionId: ctx.session.id, reattached: true, marker });
+          note({
+            event: "opened",
+            sessionId: ctx.session.id,
+            reattached: true,
+            marker,
+          });
         }
       } catch (error) {
-        note({ event: "opened", sessionId: ctx.session.id, error: String(error) });
+        note({
+          event: "opened",
+          sessionId: ctx.session.id,
+          error: String(error),
+        });
       }
     },
     async "message.completed"(data, _channel, ctx) {
@@ -87,7 +103,11 @@ export default defineChannel({
         }
         note({ event: "completed", sessionId: ctx.session.id, marker });
       } catch (error) {
-        note({ event: "completed", sessionId: ctx.session.id, error: String(error) });
+        note({
+          event: "completed",
+          sessionId: ctx.session.id,
+          error: String(error),
+        });
       }
     },
   },

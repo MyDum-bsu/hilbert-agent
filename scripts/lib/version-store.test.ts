@@ -771,9 +771,7 @@ test("garbage collection never strips a version through a linked directory", (t)
   assert.deepEqual(store.gc(2), [outside]);
   assert.ok(existsSync(payload));
   assert.ok(existsSync(foreignPayload));
-  assert.ok(
-    lstatSync(join(store.layout.versions, inside)).isSymbolicLink(),
-  );
+  assert.ok(lstatSync(join(store.layout.versions, inside)).isSymbolicLink());
   assert.ok(!readdirSync(store.layout.versions).includes(outside));
 });
 

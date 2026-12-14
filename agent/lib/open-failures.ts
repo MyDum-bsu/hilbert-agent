@@ -63,7 +63,8 @@ export function openReminderFailures(
     // Ива обязана видеть свой сбой следующим ходом. Чистый отказ доставки — delivered=false.
     // Брошенное срабатывание (delivered=null, error=REMINDER_ABANDONED) молча повторяется
     // до 3 попыток и попадает сюда только после 3 неудач (когда delivered станет false).
-    if (row.delivered !== false && !(row.error ?? "").startsWith("agent turn ")) continue;
+    if (row.delivered !== false && !(row.error ?? "").startsWith("agent turn "))
+      continue;
     if (row.error === null || row.error.length === 0) continue;
     if (row.firedAt === null) continue;
     if (now - row.firedAt > OPEN_FAILURES_WINDOW_MS) continue;

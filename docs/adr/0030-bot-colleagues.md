@@ -135,7 +135,7 @@
      группы от владельца и от других ботов этой установки (`can_communicate_with_bots`,
      кроме самого себя) **без обязательного `@`-упоминания**. Чужие пользователи вне allowlist
      и сторонние боты по-прежнему отбрасываются. Подготовка группы относится к общему шагу 6/6:
-     владелец в [@BotFather](https://t.me/botfather) включает *Bot-to-Bot Communication Mode*
+     владелец в [@BotFather](https://t.me/botfather) включает _Bot-to-Bot Communication Mode_
      у каждого бота (для личных поручений он нужен и отправителю, и получателю), а для приёма
      всех сообщений группы без `@` либо выключает Group Privacy Mode у каждого бота в группе
      (после изменения бота нужно удалить из группы и добавить заново), либо даёт ботам права
@@ -180,6 +180,7 @@
      пачек межоботовых DM (`iva_parts`) проверяется каждая часть пачки отдельно: повторы
      уже исполненных поручений вырезаются, а свежие поручения из той же пачки запускают ход
      и переводятся в `done` (`NoLostAssignment`, `NoDuplicateAssignment`).
+
 ## Что отвергнуто
 
 - **Отдельный процесс / отдельный systemd-юнит на каждого коллегу.** Противоречит решению
@@ -207,39 +208,39 @@
 
 ### Рабочий код (30 файлов)
 
-| Файл | Строки | Решение | Обоснование |
-|---|---|---|---|
-| `agent/channels/telegram.ts` | 108, 205 | **бот адресата** | `credentials.botToken` динамический по активному боту; `sendWidget` берёт токен адресата (фолбэк `TELEGRAM_BOT_TOKEN`) |
-| `agent/lib/telegram-acceptance.ts` | 113 | **бот адресата** | `botId` берётся из запроса/метки апдейта (фолбэк `TELEGRAM_BOT_TOKEN`); отдельный ledger `completed-updates.<botId>.json` на коллегу |
-| `agent/lib/telegram-bot-context.ts` | 29 | **бот адресата** | Новый модуль контекста активного бота (`AsyncLocalStorage`): возвращает токен активного бота, при отсутствии бросает `TELEGRAM_BOT_TOKEN is required.` |
-| `agent/lib/telegram-inbound.ts` | 694 | **бот адресата** | `botId` адресата передаётся в `buildTelegramReplyContext` и `auth.attributes.bot_id` (фолбэк `TELEGRAM_BOT_TOKEN`) |
-| `agent/lib/telegram-media.ts` | 72, 366 | **бот адресата** | Скачивание файла `/file/bot<token>/…` и маскирование токена в ошибке используют токен адресата |
-| `agent/tools/send_file.ts` | 282 | **бот адресата** | Отправка файла в чат хода берёт токен по `bot_id` хода (фолбэк `TELEGRAM_BOT_TOKEN`); проверка утечки проверяет и токены коллег |
-| `agent/skills/security-defense/outbound-sensitive-keys.json` | 16 | **бот адресата** | Сохраняем `TELEGRAM_BOT_TOKEN` и добавляем `TELEGRAM_COLLEAGUE_BOT_TOKENS`, чтобы outbound-Gate вырезал секреты всех ботов |
-| `eve/packages/eve/src/public/channels/telegram/api.ts` | 100–103 | **не трогаем** | `resolveTelegramBotToken` уже принимает `token?: string \| (() => string \| Promise<string>)`; `TELEGRAM_BOT_TOKEN` лишь фолбэк |
-| `scripts/poller/config.ts` | 13 | **бот адресата** | `TOKEN` остаётся токеном Ивы для совместимости; рядом строится реестр ботов из `TELEGRAM_BOT_TOKEN` и `TELEGRAM_COLLEAGUE_BOT_TOKENS` |
-| `scripts/poller/main.ts` | 319 | **бот адресата** | Требует основной `TELEGRAM_BOT_TOKEN` и запускает независимый опрос всех настроенных ботов в одном процессе под одним замком |
-| `scripts/poller/update-flow.ts` | 451, 474 | **бот Ивы** | Экран обновления инсталляции принадлежит основному боту Ивы |
-| `scripts/reminders/fire.ts` | 246, 259 | **бот Ивы** | На шаге 1/6 диспетчер Reminder шлёт через бота Ивы; расписания коллег — отдельный шаг |
-| `scripts/reminders/command.ts` | 92 | **бот Ивы** | Alert командных задач инсталляции шлёт Ива |
-| `scripts/jobs/watchdog.ts` | 13, 21 | **бот Ивы** | Сторож расписаний инсталляции шлёт Alert от Ивы |
-| `scripts/jobs/wake.ts` | 41, 55 | **бот Ивы** | Пробуждение по сбоям расписаний шлёт Ива |
-| `scripts/proactive/precheck.ts` | 345 | **бот Ивы** | Watch юзербота отфильтровывает собственный чат бота Ивы |
-| `scripts/proactive/tick.ts` | 1546 | **бот Ивы** | Watch, Brief и Insight отправляет Ива |
-| `scripts/memory/night.ts` | 1131 | **бот Ивы** | Ночной Report Rollup отправляет Ива |
-| `scripts/memory/brain.ts` | 195 | **бот Ивы** | Ночной Alert Brain отправляет Ива |
-| `scripts/model-auth-alert.ts` | 10 | **бот Ивы** | Alert протухшей авторизации модели отправляет Ива |
-| `scripts/check-update.ts` | 123 | **бот Ивы** | Alert о новом Release отправляет Ива |
-| `scripts/update-finish.ts` | 896 | **бот Ивы** | Итог `iva update` отправляет Ива |
-| `scripts/cli/version-update-command.ts` | 304 | **бот Ивы** | Прогресс обновления из CLI отправляет Ива |
-| `scripts/cli/doctor.ts` | 566 | **бот Ивы** | `iva doctor` проверяет обязательный основной токен установки |
-| `scripts/cli/notify.ts` | 35, 37 | **бот Ивы** | CLI-команда `iva notify` отправляет от имени Ивы |
-| `scripts/cli/post.ts` | 377, 379 | **бот Ивы** | CLI-команда `iva post` отправляет от имени Ивы |
-| `scripts/cli/remind.ts` | 41, 43 | **бот Ивы** | CLI-команда напоминаний работает через бота Ивы |
-| `scripts/cli/plugin-cli-proposal.ts` | 89, 91 | **бот Ивы** | Предложение плагина на тап владельца идёт только через бота Ивы |
-| `scripts/setup/steps.ts` | 868, 871, 991 | **бот Ивы** | Мастер первоначальной настройки инсталляции спрашивает основной токен |
-| `scripts/setup/config-file.ts` | 46 | **бот Ивы** | Список ключей конфигурации установки |
-| `scripts/setup/wizard.ts` | 97, 226 | **бот Ивы** | Проверка обязательных переменных инсталляции |
+| Файл                                                         | Строки        | Решение          | Обоснование                                                                                                                                            |
+| ------------------------------------------------------------ | ------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `agent/channels/telegram.ts`                                 | 108, 205      | **бот адресата** | `credentials.botToken` динамический по активному боту; `sendWidget` берёт токен адресата (фолбэк `TELEGRAM_BOT_TOKEN`)                                 |
+| `agent/lib/telegram-acceptance.ts`                           | 113           | **бот адресата** | `botId` берётся из запроса/метки апдейта (фолбэк `TELEGRAM_BOT_TOKEN`); отдельный ledger `completed-updates.<botId>.json` на коллегу                   |
+| `agent/lib/telegram-bot-context.ts`                          | 29            | **бот адресата** | Новый модуль контекста активного бота (`AsyncLocalStorage`): возвращает токен активного бота, при отсутствии бросает `TELEGRAM_BOT_TOKEN is required.` |
+| `agent/lib/telegram-inbound.ts`                              | 694           | **бот адресата** | `botId` адресата передаётся в `buildTelegramReplyContext` и `auth.attributes.bot_id` (фолбэк `TELEGRAM_BOT_TOKEN`)                                     |
+| `agent/lib/telegram-media.ts`                                | 72, 366       | **бот адресата** | Скачивание файла `/file/bot<token>/…` и маскирование токена в ошибке используют токен адресата                                                         |
+| `agent/tools/send_file.ts`                                   | 282           | **бот адресата** | Отправка файла в чат хода берёт токен по `bot_id` хода (фолбэк `TELEGRAM_BOT_TOKEN`); проверка утечки проверяет и токены коллег                        |
+| `agent/skills/security-defense/outbound-sensitive-keys.json` | 16            | **бот адресата** | Сохраняем `TELEGRAM_BOT_TOKEN` и добавляем `TELEGRAM_COLLEAGUE_BOT_TOKENS`, чтобы outbound-Gate вырезал секреты всех ботов                             |
+| `eve/packages/eve/src/public/channels/telegram/api.ts`       | 100–103       | **не трогаем**   | `resolveTelegramBotToken` уже принимает `token?: string \| (() => string \| Promise<string>)`; `TELEGRAM_BOT_TOKEN` лишь фолбэк                        |
+| `scripts/poller/config.ts`                                   | 13            | **бот адресата** | `TOKEN` остаётся токеном Ивы для совместимости; рядом строится реестр ботов из `TELEGRAM_BOT_TOKEN` и `TELEGRAM_COLLEAGUE_BOT_TOKENS`                  |
+| `scripts/poller/main.ts`                                     | 319           | **бот адресата** | Требует основной `TELEGRAM_BOT_TOKEN` и запускает независимый опрос всех настроенных ботов в одном процессе под одним замком                           |
+| `scripts/poller/update-flow.ts`                              | 451, 474      | **бот Ивы**      | Экран обновления инсталляции принадлежит основному боту Ивы                                                                                            |
+| `scripts/reminders/fire.ts`                                  | 246, 259      | **бот Ивы**      | На шаге 1/6 диспетчер Reminder шлёт через бота Ивы; расписания коллег — отдельный шаг                                                                  |
+| `scripts/reminders/command.ts`                               | 92            | **бот Ивы**      | Alert командных задач инсталляции шлёт Ива                                                                                                             |
+| `scripts/jobs/watchdog.ts`                                   | 13, 21        | **бот Ивы**      | Сторож расписаний инсталляции шлёт Alert от Ивы                                                                                                        |
+| `scripts/jobs/wake.ts`                                       | 41, 55        | **бот Ивы**      | Пробуждение по сбоям расписаний шлёт Ива                                                                                                               |
+| `scripts/proactive/precheck.ts`                              | 345           | **бот Ивы**      | Watch юзербота отфильтровывает собственный чат бота Ивы                                                                                                |
+| `scripts/proactive/tick.ts`                                  | 1546          | **бот Ивы**      | Watch, Brief и Insight отправляет Ива                                                                                                                  |
+| `scripts/memory/night.ts`                                    | 1131          | **бот Ивы**      | Ночной Report Rollup отправляет Ива                                                                                                                    |
+| `scripts/memory/brain.ts`                                    | 195           | **бот Ивы**      | Ночной Alert Brain отправляет Ива                                                                                                                      |
+| `scripts/model-auth-alert.ts`                                | 10            | **бот Ивы**      | Alert протухшей авторизации модели отправляет Ива                                                                                                      |
+| `scripts/check-update.ts`                                    | 123           | **бот Ивы**      | Alert о новом Release отправляет Ива                                                                                                                   |
+| `scripts/update-finish.ts`                                   | 896           | **бот Ивы**      | Итог `iva update` отправляет Ива                                                                                                                       |
+| `scripts/cli/version-update-command.ts`                      | 304           | **бот Ивы**      | Прогресс обновления из CLI отправляет Ива                                                                                                              |
+| `scripts/cli/doctor.ts`                                      | 566           | **бот Ивы**      | `iva doctor` проверяет обязательный основной токен установки                                                                                           |
+| `scripts/cli/notify.ts`                                      | 35, 37        | **бот Ивы**      | CLI-команда `iva notify` отправляет от имени Ивы                                                                                                       |
+| `scripts/cli/post.ts`                                        | 377, 379      | **бот Ивы**      | CLI-команда `iva post` отправляет от имени Ивы                                                                                                         |
+| `scripts/cli/remind.ts`                                      | 41, 43        | **бот Ивы**      | CLI-команда напоминаний работает через бота Ивы                                                                                                        |
+| `scripts/cli/plugin-cli-proposal.ts`                         | 89, 91        | **бот Ивы**      | Предложение плагина на тап владельца идёт только через бота Ивы                                                                                        |
+| `scripts/setup/steps.ts`                                     | 868, 871, 991 | **бот Ивы**      | Мастер первоначальной настройки инсталляции спрашивает основной токен                                                                                  |
+| `scripts/setup/config-file.ts`                               | 46            | **бот Ивы**      | Список ключей конфигурации установки                                                                                                                   |
+| `scripts/setup/wizard.ts`                                    | 97, 226       | **бот Ивы**      | Проверка обязательных переменных инсталляции                                                                                                           |
 
 ### Тесты, фикстуры и смоки (96 файлов — решение: **не трогаем**)
 

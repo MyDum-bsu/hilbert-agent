@@ -15,15 +15,15 @@ iva-core зовёт `run()` на каждом срабатывании и бро
 after-failure), `Lane = "tick"` — секундный тик напоминаний (взятие строки, закрытие
 брошенного, тихий повтор, текст в чат).
 
-| Инвариант | Правило одной фразой | Вред, если сломано |
-|---|---|---|
-| `OneWorker` | Работу proactive под замком делает один ребёнок | Два прогона пишут `data/proactive.json` и шлют Brief/Watch дважды |
-| `ClaimOnce` | Разовую строку напоминания берут один раз | Напоминание срабатывает дважды |
-| `OneRunInFlight` | У расписания один прогон в полёте (обещание eve) | Пропуск срабатывания держится только на замках Ивы |
-| `OneTickInFlight` | Один тик напоминаний в полёте (обещание eve) | То же для тика напоминаний |
-| `FailureClosedByWork` | Провал закрывает только прогон, сделавший работу | Провал proactive пропадает из Brief, doctor и сторожа |
-| `OneChildPerFiring` | У срабатывания один ход | Два хода модели на одно напоминание |
-| `OneTextPerFiring` | Текст срабатывания уходит в чат один раз | Владелец получает напоминание дважды |
+| Инвариант             | Правило одной фразой                             | Вред, если сломано                                                |
+| --------------------- | ------------------------------------------------ | ----------------------------------------------------------------- |
+| `OneWorker`           | Работу proactive под замком делает один ребёнок  | Два прогона пишут `data/proactive.json` и шлют Brief/Watch дважды |
+| `ClaimOnce`           | Разовую строку напоминания берут один раз        | Напоминание срабатывает дважды                                    |
+| `OneRunInFlight`      | У расписания один прогон в полёте (обещание eve) | Пропуск срабатывания держится только на замках Ивы                |
+| `OneTickInFlight`     | Один тик напоминаний в полёте (обещание eve)     | То же для тика напоминаний                                        |
+| `FailureClosedByWork` | Провал закрывает только прогон, сделавший работу | Провал proactive пропадает из Brief, doctor и сторожа             |
+| `OneChildPerFiring`   | У срабатывания один ход                          | Два хода модели на одно напоминание                               |
+| `OneTextPerFiring`    | Текст срабатывания уходит в чат один раз         | Владелец получает напоминание дважды                              |
 
 На коммите сверки iva-core держит `OneWorker` и `ClaimOnce`; `OneRunInFlight` и
 `OneTickInFlight` нарушены намеренно (изменение движка, вход 16 описи
@@ -54,18 +54,18 @@ specs/schedule-host-check.sh
 **Коммит сверки: `75548b70`** (код охвата тот же, что на `c3835f97`). eve — `951deb0c`,
 Nitro 3.0.260610-beta вне git (`node_modules/nitro/dist/runtime/internal/task.mjs`).
 
-| Действие модели | Файл и функция |
-|---|---|
-| `Fire`, `TickStart` | `packages/iva-core/src/server.ts:1176-1193` (запуск croner, `void sched.run`, `waitUntil`); `packages/iva-core/src/schedules.ts`, `definitions.ts:94-99` (`defineSchedule`); eve — `schedule-task.ts:58-62`, `channel/schedule.ts:99-105`, `task.mjs:16-18` |
-| `Admit`, `Skip` | `agent/lib/schedule-runner.ts` `admitUnderLock` (:379-452); `agent/lib/job-state.ts` `jobState` (:103) |
-| `Lock`, `Finish`, `Hang` | `scripts/proactive/tick.ts` замок `:1557-1564`, `LOCK_STALE_MS` `:89`, `LOCK_WAIT_MS` `:94`, `finally` `:1619`; `agent/lib/fs-atomic.ts` `inspectOccupiedLock` (:635, :655) |
-| `Kill` | `schedule-runner.ts` `watchChild` killTimer (:568-583) |
-| `Fact`, `Complete` | `schedule-runner.ts` `recordJobFact` (:614-645), `completeUnderLock` (:674-720); `agent/lib/job-facts.ts` `recordFact` (:250-264), `latestFact` (:323-341) |
-| `Advance` | `agent/lib/schedule-table.ts` `PROACTIVE_TICK_CRON` (:33), `PROACTIVE_TIMEOUT_MS` (:36), `REMINDER_TICK_CRON` (:28); `agent/schedules/proactive.ts:17-36`, `reminders.ts:16-35` |
-| `Due`, `Claim` | `agent/lib/reminder-tick.ts` `runReminderTick` (:383); `agent/lib/reminder-store.ts` `fireDue` (:1003-1050) |
-| `Close`, `Expire` | `reminder-tick.ts:406-408`; `reminder-store.ts` `closeAbandoned` (:1203-1222), `reminderPhase` (:1274-1292); `agent/lib/run-status.ts` `RUN_STALE_MS` (:446) |
-| `List`, `Dispatch` | `reminder-tick.ts:409`, `pendingAbandonedRetries` (:359-365), `fireRow` (:217-231), `retryAbandoned` (:296-354), `:426-428` |
-| `KidSend`, `KidRecord` | `scripts/reminders/fire.ts` `fireRow` (:587-588), `retryAbandoned` (:718-747); `reminder-store.ts` `recordDelivery` (:1105-1128) |
+| Действие модели          | Файл и функция                                                                                                                                                                                                                                              |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Fire`, `TickStart`      | `packages/iva-core/src/server.ts:1176-1193` (запуск croner, `void sched.run`, `waitUntil`); `packages/iva-core/src/schedules.ts`, `definitions.ts:94-99` (`defineSchedule`); eve — `schedule-task.ts:58-62`, `channel/schedule.ts:99-105`, `task.mjs:16-18` |
+| `Admit`, `Skip`          | `agent/lib/schedule-runner.ts` `admitUnderLock` (:379-452); `agent/lib/job-state.ts` `jobState` (:103)                                                                                                                                                      |
+| `Lock`, `Finish`, `Hang` | `scripts/proactive/tick.ts` замок `:1557-1564`, `LOCK_STALE_MS` `:89`, `LOCK_WAIT_MS` `:94`, `finally` `:1619`; `agent/lib/fs-atomic.ts` `inspectOccupiedLock` (:635, :655)                                                                                 |
+| `Kill`                   | `schedule-runner.ts` `watchChild` killTimer (:568-583)                                                                                                                                                                                                      |
+| `Fact`, `Complete`       | `schedule-runner.ts` `recordJobFact` (:614-645), `completeUnderLock` (:674-720); `agent/lib/job-facts.ts` `recordFact` (:250-264), `latestFact` (:323-341)                                                                                                  |
+| `Advance`                | `agent/lib/schedule-table.ts` `PROACTIVE_TICK_CRON` (:33), `PROACTIVE_TIMEOUT_MS` (:36), `REMINDER_TICK_CRON` (:28); `agent/schedules/proactive.ts:17-36`, `reminders.ts:16-35`                                                                             |
+| `Due`, `Claim`           | `agent/lib/reminder-tick.ts` `runReminderTick` (:383); `agent/lib/reminder-store.ts` `fireDue` (:1003-1050)                                                                                                                                                 |
+| `Close`, `Expire`        | `reminder-tick.ts:406-408`; `reminder-store.ts` `closeAbandoned` (:1203-1222), `reminderPhase` (:1274-1292); `agent/lib/run-status.ts` `RUN_STALE_MS` (:446)                                                                                                |
+| `List`, `Dispatch`       | `reminder-tick.ts:409`, `pendingAbandonedRetries` (:359-365), `fireRow` (:217-231), `retryAbandoned` (:296-354), `:426-428`                                                                                                                                 |
+| `KidSend`, `KidRecord`   | `scripts/reminders/fire.ts` `fireRow` (:587-588), `retryAbandoned` (:718-747); `reminder-store.ts` `recordDelivery` (:1105-1128)                                                                                                                            |
 
 `jobs-watchdog` и `memory-night` в модель не входят: период сутки, срок брони 1 ч, хозяин на
 них не влияет (их бронь — `JobRun.tla`). Вне модели также: смерть процесса и отказ записи

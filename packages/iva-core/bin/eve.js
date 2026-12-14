@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 
 const args = process.argv.slice(2);
@@ -27,20 +33,28 @@ function collectSummary(rootDir) {
   const skills = [];
   const skillsDir = join(agentDir, "skills");
   if (existsSync(skillsDir)) {
-    for (const entry of readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of readdirSync(skillsDir, { withFileTypes: true }).sort(
+      (a, b) => a.name.localeCompare(b.name),
+    )) {
       if (entry.isDirectory()) {
         const md = join(skillsDir, entry.name, "SKILL.md");
         if (existsSync(md)) {
           skills.push({
             name: entry.name,
-            description: parseFrontmatterDescription(readFileSync(md, "utf8"), entry.name),
+            description: parseFrontmatterDescription(
+              readFileSync(md, "utf8"),
+              entry.name,
+            ),
           });
         }
       } else if (entry.name.endsWith(".md")) {
         const name = basename(entry.name, ".md");
         skills.push({
           name,
-          description: parseFrontmatterDescription(readFileSync(join(skillsDir, entry.name), "utf8"), name),
+          description: parseFrontmatterDescription(
+            readFileSync(join(skillsDir, entry.name), "utf8"),
+            name,
+          ),
         });
       }
     }
@@ -60,14 +74,21 @@ function collectSummary(rootDir) {
   const extensions = [];
   const extDir = join(agentDir, "extensions");
   if (existsSync(extDir)) {
-    for (const file of readdirSync(extDir).filter((f) => /\.(?:ts|js)$/u.test(f) && !f.endsWith(".test.ts")).sort()) {
+    for (const file of readdirSync(extDir)
+      .filter((f) => /\.(?:ts|js)$/u.test(f) && !f.endsWith(".test.ts"))
+      .sort()) {
       const ns = file.replace(/\.(?:ts|js)$/u, "");
       extensions.push(ns);
       const src = readFileSync(join(extDir, file), "utf8");
       const relMatch = /from\s+["']([^"']+)["']/u.exec(src);
       if (relMatch) {
         const pluginDir = resolve(extDir, relMatch[1]);
-        const manifestPath = join(pluginDir, "dist", "extension", "_manifest.json");
+        const manifestPath = join(
+          pluginDir,
+          "dist",
+          "extension",
+          "_manifest.json",
+        );
         if (existsSync(manifestPath)) {
           try {
             const m = JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -98,7 +119,11 @@ function runBuild(rootDir) {
   mkdirSync(eveDir, { recursive: true });
 
   const summary = collectSummary(rootDir);
-  writeFileSync(join(eveDir, "agent-summary.json"), `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+  writeFileSync(
+    join(eveDir, "agent-summary.json"),
+    `${JSON.stringify(summary, null, 2)}\n`,
+    "utf8",
+  );
 
   const entrySource = [
     `import { startIvaServer } from "eve/core/server";`,
@@ -112,16 +137,22 @@ function runBuild(rootDir) {
     "",
   ].join("\n");
   writeFileSync(join(outServerDir, "index.mjs"), entrySource, "utf8");
-  console.log(`[iva-core] build ready -> .output/server/index.mjs (${summary.tools.length} tools, ${summary.skills.length} skills)`);
+  console.log(
+    `[iva-core] build ready -> .output/server/index.mjs (${summary.tools.length} tools, ${summary.skills.length} skills)`,
+  );
 }
 
 async function runStart(rootDir, isDev) {
   if (isDev) process.env.EVE_DEV = "1";
   const host = parseFlag("--host", process.env.HOST ?? "127.0.0.1");
-  const port = Number(parseFlag("--port", process.env.PORT ?? process.env.IVA_PORT ?? "8723"));
+  const port = Number(
+    parseFlag("--port", process.env.PORT ?? process.env.IVA_PORT ?? "8723"),
+  );
   const { startIvaServer } = await import("../src/server.ts");
   const srv = await startIvaServer({ rootDir, host, port });
-  console.log(`[iva-core] ${isDev ? "dev" : "start"} listening on http://${srv.host}:${srv.port}`);
+  console.log(
+    `[iva-core] ${isDev ? "dev" : "start"} listening on http://${srv.host}:${srv.port}`,
+  );
   for (const sig of ["SIGTERM", "SIGINT"]) {
     process.on(sig, () => {
       void srv.close().finally(() => process.exit(0));
@@ -161,11 +192,12 @@ function runExtension(rootDir) {
     const distDir = join(rootDir, "dist");
     const distExtDir = join(distDir, "extension");
     mkdirSync(distExtDir, { recursive: true });
-    const foundToolsDir = [
-      join(rootDir, "extension", "tools"),
-      join(rootDir, "tools"),
-      join(rootDir, "src", "tools"),
-    ].find((d) => existsSync(d)) ?? null;
+    const foundToolsDir =
+      [
+        join(rootDir, "extension", "tools"),
+        join(rootDir, "tools"),
+        join(rootDir, "src", "tools"),
+      ].find((d) => existsSync(d)) ?? null;
     const toolFiles = foundToolsDir
       ? readdirSync(foundToolsDir)
           .filter((f) => /\.(?:ts|js|mjs)$/u.test(f) && !f.endsWith(".test.ts"))
@@ -177,12 +209,19 @@ function runExtension(rootDir) {
       builtAt: new Date().toISOString(),
       tools: extTools,
     };
-    writeFileSync(join(distExtDir, "_manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+    writeFileSync(
+      join(distExtDir, "_manifest.json"),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      "utf8",
+    );
     writeFileSync(
       join(distDir, "index.mjs"),
       [
         // The extension carries its tools: the server registers them as <ns>__<tool>.
-        ...toolFiles.map((f, i) => `import t${i} from ${JSON.stringify(relative(distDir, join(foundToolsDir, f)).split("\\").join("/"))};`),
+        ...toolFiles.map(
+          (f, i) =>
+            `import t${i} from ${JSON.stringify(relative(distDir, join(foundToolsDir, f)).split("\\").join("/"))};`,
+        ),
         `export const manifest = ${JSON.stringify(manifest)};`,
         `const tools = { ${extTools.map((name, i) => `${JSON.stringify(name)}: t${i}`).join(", ")} };`,
         `export default function extension() { return { __eveKind: "extension", manifest, tools }; }`,

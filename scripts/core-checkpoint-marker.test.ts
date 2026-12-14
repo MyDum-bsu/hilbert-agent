@@ -28,10 +28,7 @@ import {
 } from "eve/core/compaction";
 import { startIvaServer } from "eve/core/server";
 import { ToolBroker } from "eve/core/tool-broker";
-import {
-  runToolLoop,
-  type SessionCompactionState,
-} from "eve/core/tool-loop";
+import { runToolLoop, type SessionCompactionState } from "eve/core/tool-loop";
 import {
   makeAntigravityAcpModel,
   resetAcpRuntimeForTests,
@@ -49,10 +46,7 @@ const big = (tag: string, chars = 4_000): string =>
 const tick = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
 
-function scriptedModel(
-  summaries: string[],
-  replies: string[],
-): LanguageModel {
+function scriptedModel(summaries: string[], replies: string[]): LanguageModel {
   return {
     specificationVersion: "v3",
     provider: "test",
@@ -168,7 +162,8 @@ async function applyBackgroundCheckpointViaToolLoop(
 
 test("I-72: applyPendingBackgroundCheckpoint writes the unified COMPACTION_CHECKPOINT_MARKER pair", async () => {
   const summary = "BG-CHECKPOINT-SUMMARY-UNIQUE-42";
-  const { checkpointHead } = await applyBackgroundCheckpointViaToolLoop(summary);
+  const { checkpointHead } =
+    await applyBackgroundCheckpointViaToolLoop(summary);
 
   assert.equal(
     checkpointHead.length,
@@ -250,7 +245,10 @@ export default eveChannel({
     const base = `http://127.0.0.1:${srv.port}`;
     try {
       // 1) Checkpoint produced by applyPendingBackgroundCheckpoint.
-      const s1 = srv.sessions.create({ channelKind: "channel:eve", auth: null });
+      const s1 = srv.sessions.create({
+        channelKind: "channel:eve",
+        auth: null,
+      });
       s1.messages = structuredClone(checkpointHead);
       srv.sessions.save(s1);
 
@@ -271,7 +269,10 @@ export default eveChannel({
       );
 
       // 2) Legacy on-disk session with old single-message background checkpoint (>1000 tokens).
-      const s2 = srv.sessions.create({ channelKind: "channel:eve", auth: null });
+      const s2 = srv.sessions.create({
+        channelKind: "channel:eve",
+        auth: null,
+      });
       s2.messages = [legacyBackgroundCheckpointMessage(longSummary)];
       srv.sessions.save(s2);
 
@@ -500,7 +501,11 @@ test("I-72 consumer 3: ACP rotation after background compaction strips checkpoin
 
     // Turn 1: history > 85% of threshold (12_000) -> starts background compaction via ACP.
     await runTurn("turn_1", "TURN1_PROMPT");
-    for (let i = 0; i < 200 && (compaction.backgroundInFlight || !compaction.pendingSummary); i++) {
+    for (
+      let i = 0;
+      i < 200 && (compaction.backgroundInFlight || !compaction.pendingSummary);
+      i++
+    ) {
       await new Promise((r) => setTimeout(r, 20));
     }
     assert.equal(
@@ -515,7 +520,14 @@ test("I-72 consumer 3: ACP rotation after background compaction strips checkpoin
     const requests = readFileSync(logPath, "utf8")
       .trim()
       .split("\n")
-      .map((l) => JSON.parse(l) as { event: string; method: string; params: Record<string, unknown> })
+      .map(
+        (l) =>
+          JSON.parse(l) as {
+            event: string;
+            method: string;
+            params: Record<string, unknown>;
+          },
+      )
       .filter((e) => e.event === "request");
 
     const newReqs = requests.filter((e) => e.method === "session/new");
@@ -524,11 +536,12 @@ test("I-72 consumer 3: ACP rotation after background compaction strips checkpoin
       3,
       "initial durable session + ephemeral bg compaction + rotated durable session",
     );
-    const rotatedAppend = (
-      (newReqs[2]?.params._meta as {
-        antigravity?: { systemPrompt?: { append?: string } };
-      })?.antigravity?.systemPrompt?.append ?? ""
-    );
+    const rotatedAppend =
+      (
+        newReqs[2]?.params._meta as {
+          antigravity?: { systemPrompt?: { append?: string } };
+        }
+      )?.antigravity?.systemPrompt?.append ?? "";
     assert.ok(
       rotatedAppend.includes(bgSummary),
       "rotated ACP session/new systemPrompt must carry the background checkpoint summary",
@@ -608,7 +621,11 @@ test("I-72 compat: splitPreviousCheckpoint reads both unified and legacy checkpo
     { role: "user", content: COMPACTION_CHECKPOINT_MARKER },
     { role: "assistant", content: prior },
   ]);
-  assert.equal(block(unifiedPrompt), prior, "unified checkpoint preserved whole");
+  assert.equal(
+    block(unifiedPrompt),
+    prior,
+    "unified checkpoint preserved whole",
+  );
 
   const legacyPrompt = await capturePrompt([
     legacyBackgroundCheckpointMessage(prior),

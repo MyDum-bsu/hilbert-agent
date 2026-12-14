@@ -12,13 +12,13 @@ R280-B LIMIT-COMPACTION (T2340). Код iva-core — `75548b70` (origin/beta), e
 только пакет `ai` (заглушка `specs/limit-compaction-ai-stub.ts`: модель и пересказчик
 отвечают по сценарию).
 
-| # | Правило | Оценка | Модель или повтор | Коротко |
-|---|---|---|---|---|
-| 1 | `EveryOlderMessageSummarized` | 8 | повтор на коде; модель `CompactionTranscript.tla` | новейшая часть старой истории не попадает в пересказ — вернули в T2383 |
-| 2 | `CoreKeepsNewestCheckpoint` | 7 | модель + повтор | пересказ старой истории ложится поверх более новой свёртки — вернули в T2384 |
-| 3 | `PriorCheckpointWhole` | 7 | повтор на коде; модель `CompactionTranscript.tla` | прошлый пересказ режется до 3 800 знаков — вернули в T2383 |
-| 4 | `LimitTurnEndsWithText` | 6 | модель + повтор | ход на пределе шагов кончается без итога — вернули в T2385 |
-| 5 | `SingleCompactionPerSession` | 3 | модель | `/compact` идёт одновременно с фоновой свёрткой |
+| #   | Правило                       | Оценка | Модель или повтор                                 | Коротко                                                                      |
+| --- | ----------------------------- | ------ | ------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 1   | `EveryOlderMessageSummarized` | 8      | повтор на коде; модель `CompactionTranscript.tla` | новейшая часть старой истории не попадает в пересказ — вернули в T2383       |
+| 2   | `CoreKeepsNewestCheckpoint`   | 7      | модель + повтор                                   | пересказ старой истории ложится поверх более новой свёртки — вернули в T2384 |
+| 3   | `PriorCheckpointWhole`        | 7      | повтор на коде; модель `CompactionTranscript.tla` | прошлый пересказ режется до 3 800 знаков — вернули в T2383                   |
+| 4   | `LimitTurnEndsWithText`       | 6      | модель + повтор                                   | ход на пределе шагов кончается без итога — вернули в T2385                   |
+| 5   | `SingleCompactionPerSession`  | 3      | модель                                            | `/compact` идёт одновременно с фоновой свёрткой                              |
 
 ## 1. Новейшая часть старой истории не попадает в пересказ — 8/10
 
@@ -178,25 +178,25 @@ session» (`tool-loop.ts:256-258`); прежняя модель держала �
 
 ## Обещания описи по этой подсистеме
 
-| Обещание (ENGINE.md) | Где проверено |
-|---|---|
-| Потолок сессии `maxInputTokensPerSession: false` (вход 1, «держит») | `TurnLimitCompaction-iva-core.cfg`: `NeverParkedOnSessionLimit` зелёный; мутант `-iva-core-session-cap` красный |
-| `input.requested` `kind: "session-limit"` (класс T2334, «ВЫКИНУТО намеренно») | то же: в iva-core парковки нет; `GrantSurvivesCancel`, `NoRepeatedSameLimit` — обещания eve, проверены в `TurnLimitCompaction.cfg` (режим eve) |
-| Скрытая ACP-история: usage шага пишется, свёртка по нему (вход 1; T2277) | `TurnLimitCompaction-iva-core.cfg`: `HiddenUsageIsRecorded`, `HiddenBulkIsCompacted`; мутант `-iva-core-hide-usage` |
-| Последний шаг без инструментов и итог (вход 1, «ВЫКИНУТО») | находка 4; вернули в T2385, инвариант `LimitTurnEndsWithText` |
-| Предел шагов `iva_max_steps`, 60 по умолчанию (вход 1, «изменено») | `MaxSteps` модели; вред — в находке 4 |
-| Фоновый пересказ сверяется со снимком (вход 19, «изменено») | находка 2 |
-| Прошлый пересказ отдельным блоком (вход 19, «изменено») | находка 3 |
-| `/compact` сворачивает сразу (входы 2 и 19, «изменено») | `CompactNowStart/Done/Nothing` в модели; находка 5 |
-| Свёртка `SessionCompactionState`: эпоха, флаг фоновой, холодная загрузка (P2) | `AcpCompactionRotation.cfg`: `NoZombieBgInFlight`, `PostRestartTurnCompletes`, `TurnAlwaysCompletes`, мутанты `-persist-bg-flag`, `-stale-lock`, `-no-bg-guard` |
-| Ротация ACP по эпохе, порогу и пересказу (P3) | `AcpCompactionRotation.cfg`: `RotationAfterCompactionOrThreshold`, `PendingSummaryDurableUntilDelivered`, `NoContextLoss`, `StoreNeverCorrupt`, `FreshSystemPromptContext` и их мутанты |
-| `/compact` во время хода (P3) | очередь сессии ставит `/compact` после хода (`server.ts:707`): в модели `CompactNowStart` только при `turnPhase = "idle"` |
-| Срок жизни сессии `sessionTimeoutMs` (вход 1, «изменено») | вне модели: срока нет, машины нет. Следствие усиливает находки 1–3 |
-| Предел входных токенов хода `iva_max_input_tokens` (вход 1, «ВЫКИНУТО») | вне модели: в iva-core нет ни счётчика, ни перехода; сторона Ивы — `specs/HelperRun.tla` |
-| `turn.completed.reason = "step-limit"` (вход 1, «ВЫКИНУТО») | вне охвата: договор событий хода — задача T2337 (SESSION-TURN) |
-| `compaction.thresholdPercent` агента (вход 1, «изменено») | вне модели: настройка, а не состояние; Ива задаёт оба поля одинаково |
-| Хвост хранит `tool`-сообщения (вход 19, «изменено») | вне модели: форма хвоста, не порядок шагов; пары вызов/результат держатся |
-| Глоссарий `CONTEXT.md` о `/compact` (вход 19) | вне охвата: текст документа |
+| Обещание (ENGINE.md)                                                          | Где проверено                                                                                                                                                                           |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Потолок сессии `maxInputTokensPerSession: false` (вход 1, «держит»)           | `TurnLimitCompaction-iva-core.cfg`: `NeverParkedOnSessionLimit` зелёный; мутант `-iva-core-session-cap` красный                                                                         |
+| `input.requested` `kind: "session-limit"` (класс T2334, «ВЫКИНУТО намеренно») | то же: в iva-core парковки нет; `GrantSurvivesCancel`, `NoRepeatedSameLimit` — обещания eve, проверены в `TurnLimitCompaction.cfg` (режим eve)                                          |
+| Скрытая ACP-история: usage шага пишется, свёртка по нему (вход 1; T2277)      | `TurnLimitCompaction-iva-core.cfg`: `HiddenUsageIsRecorded`, `HiddenBulkIsCompacted`; мутант `-iva-core-hide-usage`                                                                     |
+| Последний шаг без инструментов и итог (вход 1, «ВЫКИНУТО»)                    | находка 4; вернули в T2385, инвариант `LimitTurnEndsWithText`                                                                                                                           |
+| Предел шагов `iva_max_steps`, 60 по умолчанию (вход 1, «изменено»)            | `MaxSteps` модели; вред — в находке 4                                                                                                                                                   |
+| Фоновый пересказ сверяется со снимком (вход 19, «изменено»)                   | находка 2                                                                                                                                                                               |
+| Прошлый пересказ отдельным блоком (вход 19, «изменено»)                       | находка 3                                                                                                                                                                               |
+| `/compact` сворачивает сразу (входы 2 и 19, «изменено»)                       | `CompactNowStart/Done/Nothing` в модели; находка 5                                                                                                                                      |
+| Свёртка `SessionCompactionState`: эпоха, флаг фоновой, холодная загрузка (P2) | `AcpCompactionRotation.cfg`: `NoZombieBgInFlight`, `PostRestartTurnCompletes`, `TurnAlwaysCompletes`, мутанты `-persist-bg-flag`, `-stale-lock`, `-no-bg-guard`                         |
+| Ротация ACP по эпохе, порогу и пересказу (P3)                                 | `AcpCompactionRotation.cfg`: `RotationAfterCompactionOrThreshold`, `PendingSummaryDurableUntilDelivered`, `NoContextLoss`, `StoreNeverCorrupt`, `FreshSystemPromptContext` и их мутанты |
+| `/compact` во время хода (P3)                                                 | очередь сессии ставит `/compact` после хода (`server.ts:707`): в модели `CompactNowStart` только при `turnPhase = "idle"`                                                               |
+| Срок жизни сессии `sessionTimeoutMs` (вход 1, «изменено»)                     | вне модели: срока нет, машины нет. Следствие усиливает находки 1–3                                                                                                                      |
+| Предел входных токенов хода `iva_max_input_tokens` (вход 1, «ВЫКИНУТО»)       | вне модели: в iva-core нет ни счётчика, ни перехода; сторона Ивы — `specs/HelperRun.tla`                                                                                                |
+| `turn.completed.reason = "step-limit"` (вход 1, «ВЫКИНУТО»)                   | вне охвата: договор событий хода — задача T2337 (SESSION-TURN)                                                                                                                          |
+| `compaction.thresholdPercent` агента (вход 1, «изменено»)                     | вне модели: настройка, а не состояние; Ива задаёт оба поля одинаково                                                                                                                    |
+| Хвост хранит `tool`-сообщения (вход 19, «изменено»)                           | вне модели: форма хвоста, не порядок шагов; пары вызов/результат держатся                                                                                                               |
+| Глоссарий `CONTEXT.md` о `/compact` (вход 19)                                 | вне охвата: текст документа                                                                                                                                                             |
 
 `specs/IdleCompaction.cfg` — сирота: `IdleCompaction.tla` удалён вместе с
 `agent/lib/idle-compaction.ts` в `e88681ff` (ADR 0028). Его обещание — «чат занят, пока сессия

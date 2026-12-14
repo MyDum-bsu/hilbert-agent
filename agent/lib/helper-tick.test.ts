@@ -524,9 +524,6 @@ test("r339 helper failure records its cause", async (t) => {
   await f.flush();
   const result = await s.getHelper(row.id);
   assert.equal(result?.outcome, "failed");
-  assert.equal(
-    result?.reason,
-    "upstream failure",
-  );
+  assert.equal(result?.reason, "upstream failure");
   assert.equal(result?.deliveredAt, null);
 });

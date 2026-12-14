@@ -276,7 +276,11 @@ test("6. the claim not written: no turn, exit 1; a failed turn exits 0, logs and
     assert.ok(f.logs.some((l) => l.includes("insight turn failed")));
     await tick(f, at(12, 0));
     assert.equal(insights(f).length, 1);
-    const failed = reply instanceof Error || (typeof reply === "object" && "status" in reply && reply.status === "failed");
+    const failed =
+      reply instanceof Error ||
+      (typeof reply === "object" &&
+        "status" in reply &&
+        reply.status === "failed");
     const cause = reply instanceof Error ? "502" : "x";
     assert.deepEqual(
       f.sent,

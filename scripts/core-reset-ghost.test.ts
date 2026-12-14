@@ -4,7 +4,15 @@
 // итог — pendingSummary не пишется, а файл сброшенной сессии не появляется снова.
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,7 +28,10 @@ const usage = {
   outputTokens: { total: 1, text: 1, reasoning: 0 },
 };
 
-function scriptedModel(onSummary: () => Promise<string>, replies: string[]): LanguageModel {
+function scriptedModel(
+  onSummary: () => Promise<string>,
+  replies: string[],
+): LanguageModel {
   return {
     specificationVersion: "v3",
     provider: "test",
@@ -42,7 +53,11 @@ function scriptedModel(onSummary: () => Promise<string>, replies: string[]): Lan
           c.enqueue({ type: "text-start", id: "t1" });
           c.enqueue({ type: "text-delta", id: "t1", delta: text });
           c.enqueue({ type: "text-end", id: "t1" });
-          c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage });
+          c.enqueue({
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage,
+          });
           c.close();
         },
       });
@@ -51,8 +66,10 @@ function scriptedModel(onSummary: () => Promise<string>, replies: string[]): Lan
   } as unknown as LanguageModel;
 }
 
-const big = (tag: string, len = 3995): string => `${tag} ${"x".repeat(Math.max(1, len - tag.length))}`;
-const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+const big = (tag: string, len = 3995): string =>
+  `${tag} ${"x".repeat(Math.max(1, len - tag.length))}`;
+const tick = (): Promise<void> =>
+  new Promise((resolve) => setImmediate(resolve));
 
 test("runToolLoop: reset during background compaction drops pendingSummary and never recreates session file", async () => {
   const dir = mkdtempSync(join(tmpdir(), "iva-reset-ghost-loop-"));
@@ -60,15 +77,25 @@ test("runToolLoop: reset during background compaction drops pendingSummary and n
     const sessions = new SessionManager(dir);
     const record = sessions.create({ channelKind: "channel:telegram" });
     for (let i = 0; i < 6; i++) {
-      record.messages.push({ role: i % 2 ? "assistant" : "user", content: big(`H${String(i)}`) });
+      record.messages.push({
+        role: i % 2 ? "assistant" : "user",
+        content: big(`H${String(i)}`),
+      });
     }
     sessions.save(record);
     const sessionFile = join(dir, `${record.id}.json`);
-    assert.equal(existsSync(sessionFile), true, "session file exists before reset");
+    assert.equal(
+      existsSync(sessionFile),
+      true,
+      "session file exists before reset",
+    );
 
     let releaseBg: (() => void) | undefined;
     const model = scriptedModel(
-      () => new Promise<string>((resolve) => (releaseBg = () => resolve(BG_SUMMARY))),
+      () =>
+        new Promise<string>(
+          (resolve) => (releaseBg = () => resolve(BG_SUMMARY)),
+        ),
       ["reply-1"],
     );
     const broker = new ToolBroker({ spillDir: join(dir, "spill") });
@@ -83,11 +110,18 @@ test("runToolLoop: reset during background compaction drops pendingSummary and n
       emit: () => {},
     });
 
-    const step = { model, contextWindowTokens: 200_000, compactionThresholdTokens: 8_000 };
+    const step = {
+      model,
+      contextWindowTokens: 200_000,
+      compactionThresholdTokens: 8_000,
+    };
     const loopInput = {
       sessionId: record.id,
       turnId: "turn_0",
-      messages: [...record.messages, { role: "user", content: big("T1") }] as ModelMessage[],
+      messages: [
+        ...record.messages,
+        { role: "user", content: big("T1") },
+      ] as ModelMessage[],
       systemPrompt: "",
       broker,
       grant,
@@ -107,7 +141,11 @@ test("runToolLoop: reset during background compaction drops pendingSummary and n
     await runToolLoop(loopInput);
     broker.revokeGrant(grant.token);
 
-    assert.equal(record.compaction.backgroundInFlight, true, "background compaction started after turn");
+    assert.equal(
+      record.compaction.backgroundInFlight,
+      true,
+      "background compaction started after turn",
+    );
     for (let i = 0; i < 50 && !releaseBg; i++) await tick();
     assert.ok(releaseBg, "background compaction called summarizer");
 
@@ -116,14 +154,38 @@ test("runToolLoop: reset during background compaction drops pendingSummary and n
     assert.equal(existsSync(sessionFile), false, "reset removed session file");
 
     releaseBg();
-    for (let i = 0; i < 100 && record.compaction.backgroundInFlight; i++) await tick();
+    for (let i = 0; i < 100 && record.compaction.backgroundInFlight; i++)
+      await tick();
 
-    assert.equal(record.compaction.backgroundInFlight, false, "background compaction settled");
-    assert.equal(record.compaction.pendingSummary, undefined, "pendingSummary not written after reset");
-    assert.equal(record.compaction.pendingCompactedCount, undefined, "pendingCompactedCount not written");
-    assert.equal(record.compaction.pendingAtMessageCount, undefined, "pendingAtMessageCount not written");
-    assert.equal(existsSync(sessionFile), false, "reset session file was not recreated as a ghost");
-    assert.ok(!events.includes("compaction.completed"), "compaction.completed not emitted after reset");
+    assert.equal(
+      record.compaction.backgroundInFlight,
+      false,
+      "background compaction settled",
+    );
+    assert.equal(
+      record.compaction.pendingSummary,
+      undefined,
+      "pendingSummary not written after reset",
+    );
+    assert.equal(
+      record.compaction.pendingCompactedCount,
+      undefined,
+      "pendingCompactedCount not written",
+    );
+    assert.equal(
+      record.compaction.pendingAtMessageCount,
+      undefined,
+      "pendingAtMessageCount not written",
+    );
+    assert.equal(
+      existsSync(sessionFile),
+      false,
+      "reset session file was not recreated as a ghost",
+    );
+    assert.ok(
+      !events.includes("compaction.completed"),
+      "compaction.completed not emitted after reset",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -215,9 +277,15 @@ export default defineChannel({
 test("startIvaServer: /reset during background compaction leaves no ghost session file on disk", async () => {
   const appDir = mkdtempSync(join(tmpdir(), "iva-reset-ghost-srv-"));
   mkdirSync(join(appDir, "agent", "channels"), { recursive: true });
-  symlinkSync(join(process.cwd(), "node_modules"), join(appDir, "node_modules"));
+  symlinkSync(
+    join(process.cwd(), "node_modules"),
+    join(appDir, "node_modules"),
+  );
   writeFileSync(join(appDir, "agent", "agent.ts"), SERVER_AGENT);
-  writeFileSync(join(appDir, "agent", "channels", "telegram.ts"), SERVER_CHANNEL);
+  writeFileSync(
+    join(appDir, "agent", "channels", "telegram.ts"),
+    SERVER_CHANNEL,
+  );
 
   const ctrl: {
     bgStarted: boolean;
@@ -237,7 +305,11 @@ test("startIvaServer: /reset during background compaction leaves no ghost sessio
   const dataDir = join(appDir, "data");
   process.env.ASSISTANT_DATA_DIR = dataDir;
 
-  const srv = await startIvaServer({ rootDir: appDir, host: "127.0.0.1", port: 0 });
+  const srv = await startIvaServer({
+    rootDir: appDir,
+    host: "127.0.0.1",
+    port: 0,
+  });
   try {
     const post = async (path: string, body: unknown) => {
       const res = await fetch(`http://127.0.0.1:${String(srv.port)}${path}`, {
@@ -249,24 +321,48 @@ test("startIvaServer: /reset during background compaction leaves no ghost sessio
       return (await res.json()) as Record<string, unknown>;
     };
 
-    const { sessionId } = await post("/test/send", { message: big("U1", 12_000) });
+    const { sessionId } = await post("/test/send", {
+      message: big("U1", 12_000),
+    });
     assert.equal(typeof sessionId, "string");
-    for (let i = 0; i < 100 && ctrl.events.filter((e) => e === "session.waiting").length < 1; i++) {
+    for (
+      let i = 0;
+      i < 100 && ctrl.events.filter((e) => e === "session.waiting").length < 1;
+      i++
+    ) {
       await new Promise((r) => setTimeout(r, 15));
     }
 
     await post("/test/send", { message: big("U2", 10_000) });
-    for (let i = 0; i < 100 && (!ctrl.bgStarted || ctrl.events.filter((e) => e === "session.waiting").length < 2); i++) {
+    for (
+      let i = 0;
+      i < 100 &&
+      (!ctrl.bgStarted ||
+        ctrl.events.filter((e) => e === "session.waiting").length < 2);
+      i++
+    ) {
       await new Promise((r) => setTimeout(r, 15));
     }
-    assert.equal(ctrl.bgStarted, true, "background compaction started after turn 2");
+    assert.equal(
+      ctrl.bgStarted,
+      true,
+      "background compaction started after turn 2",
+    );
 
     const sessionFile = join(dataDir, "sessions", `${String(sessionId)}.json`);
-    assert.equal(existsSync(sessionFile), true, "session file exists before /reset");
+    assert.equal(
+      existsSync(sessionFile),
+      true,
+      "session file exists before /reset",
+    );
 
     const resetRes = await post("/test/reset", {});
     assert.equal(resetRes.status, "reset");
-    assert.equal(existsSync(sessionFile), false, "session file removed by /reset");
+    assert.equal(
+      existsSync(sessionFile),
+      false,
+      "session file removed by /reset",
+    );
 
     ctrl.releaseBg?.();
     for (let i = 0; i < 100 && !ctrl.bgFinished; i++) {
@@ -281,7 +377,10 @@ test("startIvaServer: /reset during background compaction leaves no ghost sessio
         ? `ghost session file recreated: ${readFileSync(sessionFile, "utf8").slice(0, 200)}`
         : "no ghost session file",
     );
-    assert.ok(!ctrl.events.includes("compaction.completed"), "compaction.completed not emitted after /reset");
+    assert.ok(
+      !ctrl.events.includes("compaction.completed"),
+      "compaction.completed not emitted after /reset",
+    );
   } finally {
     await srv.close();
     delete g.__ivaResetGhostCtrl;

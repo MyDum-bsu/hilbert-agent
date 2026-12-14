@@ -51,12 +51,16 @@ export function estimateMessageText(message: ModelMessage): string {
       parts.push(`[tool:${name} ${JSON.stringify(p.input ?? p.args ?? {})}]`);
     } else if (p.type === "tool-result") {
       const name = typeof p.toolName === "string" ? p.toolName : "";
-      parts.push(`[result:${name} ${JSON.stringify(p.output ?? p.result ?? "")}]`);
+      parts.push(
+        `[result:${name} ${JSON.stringify(p.output ?? p.result ?? "")}]`,
+      );
     } else if (p.type === "image") {
-      const mediaType = typeof p.mediaType === "string" && p.mediaType ? p.mediaType : "image";
+      const mediaType =
+        typeof p.mediaType === "string" && p.mediaType ? p.mediaType : "image";
       parts.push(`[image: ${mediaType}]`);
     } else if (p.type === "file") {
-      const mediaType = typeof p.mediaType === "string" && p.mediaType ? p.mediaType : "file";
+      const mediaType =
+        typeof p.mediaType === "string" && p.mediaType ? p.mediaType : "file";
       parts.push(`[file: ${mediaType}]`);
     }
   }
@@ -74,10 +78,12 @@ function estimatePayloadChars(message: ModelMessage): number {
     if (typeof p.text === "string") chars += p.text.length;
     else if (p.type === "tool-call") {
       const name = typeof p.toolName === "string" ? p.toolName : "";
-      chars += JSON.stringify(p.input ?? p.args ?? {}).length + name.length + 12;
+      chars +=
+        JSON.stringify(p.input ?? p.args ?? {}).length + name.length + 12;
     } else if (p.type === "tool-result") {
       const name = typeof p.toolName === "string" ? p.toolName : "";
-      chars += JSON.stringify(p.output ?? p.result ?? "").length + name.length + 12;
+      chars +=
+        JSON.stringify(p.output ?? p.result ?? "").length + name.length + 12;
     } else if (p.type === "image") {
       const raw = p.image;
       if (typeof raw === "string") chars += raw.length;
@@ -87,8 +93,12 @@ function estimatePayloadChars(message: ModelMessage): number {
       const raw = p.data;
       if (typeof raw === "string") chars += raw.length;
       else if (raw instanceof Uint8Array) chars += raw.byteLength;
-      else if (typeof raw === "object" && raw !== null && typeof (raw as { data?: unknown }).data === "string") {
-        chars += ((raw as { data: string }).data).length;
+      else if (
+        typeof raw === "object" &&
+        raw !== null &&
+        typeof (raw as { data?: unknown }).data === "string"
+      ) {
+        chars += (raw as { data: string }).data.length;
       } else {
         chars += JSON.stringify(p).length;
       }
@@ -121,7 +131,10 @@ export function getInputTokenCount(
   ) {
     return estimated;
   }
-  return Math.max(estimated, prior + estimateTokens(messages.slice(priorCount)));
+  return Math.max(
+    estimated,
+    prior + estimateTokens(messages.slice(priorCount)),
+  );
 }
 
 export function measureContextTokensBeforeCompaction(
@@ -145,7 +158,10 @@ export function measureContextTokensBeforeCompaction(
   ) {
     return estimatedTotal;
   }
-  return Math.max(estimatedTotal, prior + estimateTokens(messages.slice(priorCount)));
+  return Math.max(
+    estimatedTotal,
+    prior + estimateTokens(messages.slice(priorCount)),
+  );
 }
 
 export function measureContextTokensAfterCompaction(
@@ -179,9 +195,10 @@ export function shouldCompact(
   return inputTokens >= config.threshold;
 }
 
-function pruneToolResults(
-  messages: readonly ModelMessage[],
-): { pruned: ModelMessage[]; changed: boolean } {
+function pruneToolResults(messages: readonly ModelMessage[]): {
+  pruned: ModelMessage[];
+  changed: boolean;
+} {
   let changed = false;
   const pruned = messages.map((msg) => {
     if (msg.role !== "tool" || !Array.isArray(msg.content)) return msg;
@@ -228,7 +245,10 @@ function splitOlderAndTail(
   }
   if (splitIdx === 0 && messages.length > 2) {
     splitIdx = Math.max(1, Math.floor(messages.length / 2));
-    while (splitIdx < messages.length - 1 && messages[splitIdx]?.role === "tool") {
+    while (
+      splitIdx < messages.length - 1 &&
+      messages[splitIdx]?.role === "tool"
+    ) {
       splitIdx++;
     }
   }
@@ -254,16 +274,26 @@ function splitOlderAndTail(
 }
 
 const clipText = (raw: string, max: number): string =>
-  raw.length > max ? `${raw.slice(0, max * 0.8)}\n…[truncated]…\n${raw.slice(-max * 0.15)}` : raw;
+  raw.length > max
+    ? `${raw.slice(0, max * 0.8)}\n…[truncated]…\n${raw.slice(-max * 0.15)}`
+    : raw;
 
 // Over MAX_TRANSCRIPT_CHARS the oldest messages are clipped first; none is dropped,
 // and the budget is soft (eve compaction-prompt.ts degradeOversizedTranscript).
 function formatTranscriptForSummary(messages: readonly ModelMessage[]): string {
   const entries = messages
-    .map((msg) => ({ role: msg.role.toUpperCase(), raw: estimateMessageText(msg).trim() }))
+    .map((msg) => ({
+      role: msg.role.toUpperCase(),
+      raw: estimateMessageText(msg).trim(),
+    }))
     .filter((entry) => entry.raw)
-    .map((entry) => ({ ...entry, line: `${entry.role}: ${clipText(entry.raw, 4_000)}` }));
-  let excess = entries.reduce((sum, entry) => sum + entry.line.length, 0) - MAX_TRANSCRIPT_CHARS;
+    .map((entry) => ({
+      ...entry,
+      line: `${entry.role}: ${clipText(entry.raw, 4_000)}`,
+    }));
+  let excess =
+    entries.reduce((sum, entry) => sum + entry.line.length, 0) -
+    MAX_TRANSCRIPT_CHARS;
   for (const entry of entries) {
     if (excess <= 0) break;
     const degraded = `${entry.role}: ${clipText(entry.raw, DEGRADED_TEXT_CHARS)}`;
@@ -294,9 +324,16 @@ function splitPreviousCheckpoint(older: readonly ModelMessage[]): {
   readonly conversation: readonly ModelMessage[];
 } {
   const [first, second] = older;
-  if (first?.role !== "user" || typeof first.content !== "string") return { conversation: older };
-  if (first.content.trim() === COMPACTION_CHECKPOINT_MARKER && second?.role === "assistant") {
-    return { previousCheckpoint: estimateMessageText(second).trim(), conversation: older.slice(2) };
+  if (first?.role !== "user" || typeof first.content !== "string")
+    return { conversation: older };
+  if (
+    first.content.trim() === COMPACTION_CHECKPOINT_MARKER &&
+    second?.role === "assistant"
+  ) {
+    return {
+      previousCheckpoint: estimateMessageText(second).trim(),
+      conversation: older.slice(2),
+    };
   }
   const background = BACKGROUND_CHECKPOINT.exec(first.content)?.[1];
   return background === undefined
@@ -304,7 +341,9 @@ function splitPreviousCheckpoint(older: readonly ModelMessage[]): {
     : { previousCheckpoint: background.trim(), conversation: older.slice(1) };
 }
 
-function deterministicFallbackSummary(messages: readonly ModelMessage[]): string {
+function deterministicFallbackSummary(
+  messages: readonly ModelMessage[],
+): string {
   const bullets: string[] = [];
   let chars = 0;
   for (const msg of messages) {
@@ -325,14 +364,17 @@ function deterministicFallbackSummary(messages: readonly ModelMessage[]): string
 const REPLAY_TEXT_LIMIT = 4_000;
 
 export function renderResumptionReplay(summary: string | ModelMessage): string {
-  const raw = typeof summary === "string" ? summary : estimateMessageText(summary);
+  const raw =
+    typeof summary === "string" ? summary : estimateMessageText(summary);
   const normalized = raw.replace(/\s+/gu, " ").trim();
   if (normalized.length === 0) return COMPACTION_RESUMPTION_MESSAGE;
   if (normalized.length <= REPLAY_TEXT_LIMIT) return normalized;
   return `${normalized.slice(0, REPLAY_TEXT_LIMIT).trimEnd()}…`;
 }
 
-export function buildCheckpointMessages(summary: string): [ModelMessage, ModelMessage] {
+export function buildCheckpointMessages(
+  summary: string,
+): [ModelMessage, ModelMessage] {
   return [
     { role: "user", content: COMPACTION_CHECKPOINT_MARKER },
     { role: "assistant", content: summary },
@@ -352,7 +394,9 @@ export async function compactMessages(input: {
   readonly lastKnownPromptMessageCount?: number;
 }): Promise<CompactionResult>;
 export async function compactMessages(
-  messages: readonly ModelMessage[] | readonly { readonly role: string; readonly content: unknown }[],
+  messages:
+    | readonly ModelMessage[]
+    | readonly { readonly role: string; readonly content: unknown }[],
   model: LanguageModel,
   config?: {
     readonly threshold?: number;
@@ -497,7 +541,9 @@ export async function compactMessages(
       }
       summary = result.text.trim().length > 0 ? result.text : "";
       if (!summary && !allowFallback) {
-        throw new Error("Compaction model returned an empty checkpoint summary");
+        throw new Error(
+          "Compaction model returned an empty checkpoint summary",
+        );
       }
     } catch (error) {
       if (!allowFallback || input.abortSignal?.aborted) throw error;
@@ -513,7 +559,8 @@ export async function compactMessages(
     usedFallback = true;
   }
 
-  const [checkpointUser, checkpointAssistant] = buildCheckpointMessages(summary);
+  const [checkpointUser, checkpointAssistant] =
+    buildCheckpointMessages(summary);
   const summaryHead: ModelMessage[] = [checkpointUser, checkpointAssistant];
 
   // If summary isn't shorter than what it replaces, reject in strict mode
@@ -538,7 +585,10 @@ export async function compactMessages(
       const m = input.messages[i];
       if (
         m?.role === "user" &&
-        !(typeof m.content === "string" && m.content.trim() === COMPACTION_CHECKPOINT_MARKER) &&
+        !(
+          typeof m.content === "string" &&
+          m.content.trim() === COMPACTION_CHECKPOINT_MARKER
+        ) &&
         !isLegacyBackgroundCheckpoint(m)
       ) {
         lastUser = m;

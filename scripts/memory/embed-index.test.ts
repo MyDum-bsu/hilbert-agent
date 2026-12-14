@@ -486,10 +486,7 @@ test("staged owner.md не мешает снять .index и в наш комм�
     );
     const shown = git("show", "--format=%s", "--name-only", "HEAD");
     assert.match(shown, /untrack derived \.index cache/u);
-    assert.ok(
-      !shown.includes("owner.md"),
-      "чужой файл не в нашем коммите",
-    );
+    assert.ok(!shown.includes("owner.md"), "чужой файл не в нашем коммите");
     assert.equal(git("rev-list", "--count", "HEAD"), "2");
   } finally {
     await stub.close();

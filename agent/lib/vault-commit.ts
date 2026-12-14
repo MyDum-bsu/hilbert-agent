@@ -442,7 +442,8 @@ async function commitWith(
         // Only an unborn branch starts with an empty tree. Propagate real
         // Git errors and timeouts instead of preparing a root commit.
         if (
-          head.code !== 128 || head.out !== "" ||
+          head.code !== 128 ||
+          head.out !== "" ||
           (await git(["rev-parse", "-q", "--verify", "HEAD"], vault)).code !== 1
         )
           return head;

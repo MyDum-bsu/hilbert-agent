@@ -115,7 +115,10 @@ export default defineChannel({
       if (process.env.COMPACT_STEP1_MATRIX !== MATRIX_FIXTURE.enabledFlag)
         return;
       appendFileSync(
-        join(process.env.ASSISTANT_DATA_DIR ?? "data", "restart-hang-events.jsonl"),
+        join(
+          process.env.ASSISTANT_DATA_DIR ?? "data",
+          "restart-hang-events.jsonl",
+        ),
         `${JSON.stringify({ event: "turn.cancelled", turnId: data.turnId, at: Date.now() })}\n`,
       );
       setChatStatus(MATRIX_FIXTURE.chatKey, { status: "idle" });
@@ -124,7 +127,10 @@ export default defineChannel({
       if (process.env.COMPACT_STEP1_MATRIX !== MATRIX_FIXTURE.enabledFlag)
         return;
       appendFileSync(
-        join(process.env.ASSISTANT_DATA_DIR ?? "data", "restart-hang-events.jsonl"),
+        join(
+          process.env.ASSISTANT_DATA_DIR ?? "data",
+          "restart-hang-events.jsonl",
+        ),
         `${JSON.stringify({ event: "turn.failed", turnId: data.turnId, at: Date.now() })}\n`,
       );
       setChatStatus(MATRIX_FIXTURE.chatKey, { status: "idle" });

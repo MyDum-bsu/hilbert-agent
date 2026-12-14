@@ -20,10 +20,14 @@ export function extractBearerToken(
 }
 
 function isLoopbackHost(host: string): boolean {
-  const clean = host.trim().toLowerCase().replace(/^\[|\]$/gu, "");
-  const hostname = clean.includes(":") && !clean.startsWith("::")
-    ? clean.slice(0, clean.lastIndexOf(":"))
-    : clean;
+  const clean = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "");
+  const hostname =
+    clean.includes(":") && !clean.startsWith("::")
+      ? clean.slice(0, clean.lastIndexOf(":"))
+      : clean;
   return (
     hostname === "localhost" ||
     hostname === "127.0.0.1" ||

@@ -35,24 +35,24 @@ iva-core без лимита), `specs/CompactionTranscript.tla` (что види
 гоняют настоящие `runToolLoop` и `compactMessages`, подменяя только пакет `ai` заглушкой
 `specs/limit-compaction-ai-stub.ts`.
 
-| Правило | Простыми словами | Вред, если нарушено |
-|---|---|---|
-| `SingleCompactionPerSession` | по сессии идёт одна свёртка | двойной вызов пересказчика, гонка записей ACP |
-| `NoZombieBgInFlight` | флаг фоновой свёртки не переживает её саму | фоновая свёртка выключена навсегда |
-| `StoreNeverCorrupt` | `data/acp-sessions.json` цел после падения | ACP-сессия потеряна |
-| `PendingSummaryDurableUntilDelivered` | пересказ ACP живёт на диске, пока не доставлен | новая ACP-сессия без пересказа |
-| `NoContextLoss` | модель получает полную историю или свежий пересказ | модель отвечает без контекста |
-| `RotationAfterCompactionOrThreshold` | после свёртки или порога ACP открывает новую сессию | ACP тащит раздутый контекст |
-| `FreshSystemPromptContext` | каждый вызов несёт текущий системный промпт | устаревшие инструкции |
-| `CoreKeepsNewestCheckpoint` | фоновый пересказ ложится только на свой снимок | пересказ старой истории стирает свежую свёртку |
-| `LimitTurnEndsWithText` | ход на пределе шагов кончается итогом | владелец не получает ответа |
-| `UnifiedCheckpointMarker` (модель + повтор, T2434, I-72) | фоновый и ручной чекпоинты используют один маркер `COMPACTION_CHECKPOINT_MARKER` | ACP шлёт пересказ дважды (в `systemPrompt` и `historyText`), `/compact` сжимает чекпоинт повторно |
-| `TurnAlwaysCompletes`, `PostRestartTurnCompletes` | каждый ход доходит до конца, после рестарта ход идёт | чат завис |
-| `NeverParkedOnSessionLimit`, `HiddenUsageIsRecorded`, `HiddenBulkIsCompacted` | лимита сессии нет; usage шага пишется и запускает свёртку | ход встал на лимите; скрытая ACP-история не сворачивается |
-| `PriorCheckpointWhole` (модель + повтор, T2383) | прошлый пересказ доходит до пересказчика целым, блоком `<previous-checkpoint>` | факты старше двух свёрток тают |
-| `EveryOlderMessageSummarized` (модель + повтор, T2383) | каждое убираемое сообщение попадает в стенограмму пересказчика | середина беседы пропадает при свёртке |
-| `OldestFirst`, `FitsWhenDegradable` (модель, T2383) | сверх бюджета сжимаются самые старые сообщения; бюджет держится, если стенограмма влезает сжатой | пересказчик теряет свежие факты или получает раздутую стенограмму |
-| `SummarizerFailureKeepsHistory`, `CancelDuringCompactionKeepsHistory`, `NoRetryWithoutGrowth` (модель + повтор, T2386) | сбой или «Стоп» пересказчика не подменяет историю выжимкой и не применяет свёртку; повтор ждёт роста истории | старая часть беседы молча заменена выжимкой по 260 знаков на сообщение |
+| Правило                                                                                                                | Простыми словами                                                                                             | Вред, если нарушено                                                                               |
+| ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `SingleCompactionPerSession`                                                                                           | по сессии идёт одна свёртка                                                                                  | двойной вызов пересказчика, гонка записей ACP                                                     |
+| `NoZombieBgInFlight`                                                                                                   | флаг фоновой свёртки не переживает её саму                                                                   | фоновая свёртка выключена навсегда                                                                |
+| `StoreNeverCorrupt`                                                                                                    | `data/acp-sessions.json` цел после падения                                                                   | ACP-сессия потеряна                                                                               |
+| `PendingSummaryDurableUntilDelivered`                                                                                  | пересказ ACP живёт на диске, пока не доставлен                                                               | новая ACP-сессия без пересказа                                                                    |
+| `NoContextLoss`                                                                                                        | модель получает полную историю или свежий пересказ                                                           | модель отвечает без контекста                                                                     |
+| `RotationAfterCompactionOrThreshold`                                                                                   | после свёртки или порога ACP открывает новую сессию                                                          | ACP тащит раздутый контекст                                                                       |
+| `FreshSystemPromptContext`                                                                                             | каждый вызов несёт текущий системный промпт                                                                  | устаревшие инструкции                                                                             |
+| `CoreKeepsNewestCheckpoint`                                                                                            | фоновый пересказ ложится только на свой снимок                                                               | пересказ старой истории стирает свежую свёртку                                                    |
+| `LimitTurnEndsWithText`                                                                                                | ход на пределе шагов кончается итогом                                                                        | владелец не получает ответа                                                                       |
+| `UnifiedCheckpointMarker` (модель + повтор, T2434, I-72)                                                               | фоновый и ручной чекпоинты используют один маркер `COMPACTION_CHECKPOINT_MARKER`                             | ACP шлёт пересказ дважды (в `systemPrompt` и `historyText`), `/compact` сжимает чекпоинт повторно |
+| `TurnAlwaysCompletes`, `PostRestartTurnCompletes`                                                                      | каждый ход доходит до конца, после рестарта ход идёт                                                         | чат завис                                                                                         |
+| `NeverParkedOnSessionLimit`, `HiddenUsageIsRecorded`, `HiddenBulkIsCompacted`                                          | лимита сессии нет; usage шага пишется и запускает свёртку                                                    | ход встал на лимите; скрытая ACP-история не сворачивается                                         |
+| `PriorCheckpointWhole` (модель + повтор, T2383)                                                                        | прошлый пересказ доходит до пересказчика целым, блоком `<previous-checkpoint>`                               | факты старше двух свёрток тают                                                                    |
+| `EveryOlderMessageSummarized` (модель + повтор, T2383)                                                                 | каждое убираемое сообщение попадает в стенограмму пересказчика                                               | середина беседы пропадает при свёртке                                                             |
+| `OldestFirst`, `FitsWhenDegradable` (модель, T2383)                                                                    | сверх бюджета сжимаются самые старые сообщения; бюджет держится, если стенограмма влезает сжатой             | пересказчик теряет свежие факты или получает раздутую стенограмму                                 |
+| `SummarizerFailureKeepsHistory`, `CancelDuringCompactionKeepsHistory`, `NoRetryWithoutGrowth` (модель + повтор, T2386) | сбой или «Стоп» пересказчика не подменяет историю выжимкой и не применяет свёртку; повтор ждёт роста истории | старая часть беседы молча заменена выжимкой по 260 знаков на сообщение                            |
 
 Пределы: одна сессия, `MaxTurns = 2` (3 в конфиге находки 2), `MaxSteps = 2`, `MaxRestarts = 1`,
 `MaxEpochs = 2`. Зелёное значит «держится в этих пределах», не больше.
@@ -111,16 +111,16 @@ iva-core без лимита), `specs/CompactionTranscript.tla` (что види
 **Коммит сверки: `75548b70`** (origin/beta). На нём модель и повтор сверены с кодом; ссылки
 файл:строка в моделях — на этот коммит.
 
-| Файл | Что покрыто |
-|---|---|
-| `packages/iva-core/src/tool-loop.ts` | `applyPendingBackgroundCheckpoint` (29-64), `waitForInFlightBackgroundCompaction` (66-84, вне модели), `SessionCompactionState` (86-96), `runToolLoop`: 222-316 (применение, свёртка перед шагом), 435-452 (usage шага), 480-536 (конец хода, фоновая свёртка), 230 (предел шагов) |
+| Файл                                  | Что покрыто                                                                                                                                                                                                                                                                                   |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/iva-core/src/tool-loop.ts`  | `applyPendingBackgroundCheckpoint` (29-64), `waitForInFlightBackgroundCompaction` (66-84, вне модели), `SessionCompactionState` (86-96), `runToolLoop`: 222-316 (применение, свёртка перед шагом), 435-452 (usage шага), 480-536 (конец хода, фоновая свёртка), 230 (предел шагов)            |
 | `packages/iva-core/src/compaction.ts` | `shouldCompact` (164-171), `getInputTokenCount` (106-123), `splitOlderAndTail` (199-245), `formatTranscriptForSummary` (247-263), `compactMessages` (300-523); после T2383 `formatTranscriptForSummary` и `splitPreviousCheckpoint` — в `CompactionTranscript.tla` (ссылки по именам функций) |
-| `packages/iva-core/src/sessions.ts` | `get` (76-99, холодная загрузка), `save` (148-159), `beginTurn`/`endTurn` (196-220), `requestCompaction` (235-241, не вызывается) |
-| `packages/iva-core/src/server.ts` | `resolveModelForSession` (414-452, порог), `runSessionTurn` (454-662: 470, 552-556, 583-584, 656-658), `enqueueSessionOp` (664-679), `compactSessionNow` (703-860) |
-| `packages/iva-core/src/types.ts` | `limits.maxInputTokensPerSession` (589, не читается) |
-| `agent/lib/antigravity-acp.ts` | `runAcpTurn`: 2032-2041, 2227-2314, 2354-2405, 2428-2448, 2480-2545; `AcpSessionStore` (840-900) |
-| `agent/provider.ts` | `compactionEpoch` в ACP (1078) |
-| `agent/agent.ts` | `limits` (129-132) |
+| `packages/iva-core/src/sessions.ts`   | `get` (76-99, холодная загрузка), `save` (148-159), `beginTurn`/`endTurn` (196-220), `requestCompaction` (235-241, не вызывается)                                                                                                                                                             |
+| `packages/iva-core/src/server.ts`     | `resolveModelForSession` (414-452, порог), `runSessionTurn` (454-662: 470, 552-556, 583-584, 656-658), `enqueueSessionOp` (664-679), `compactSessionNow` (703-860)                                                                                                                            |
+| `packages/iva-core/src/types.ts`      | `limits.maxInputTokensPerSession` (589, не читается)                                                                                                                                                                                                                                          |
+| `agent/lib/antigravity-acp.ts`        | `runAcpTurn`: 2032-2041, 2227-2314, 2354-2405, 2428-2448, 2480-2545; `AcpSessionStore` (840-900)                                                                                                                                                                                              |
+| `agent/provider.ts`                   | `compactionEpoch` в ACP (1078)                                                                                                                                                                                                                                                                |
+| `agent/agent.ts`                      | `limits` (129-132)                                                                                                                                                                                                                                                                            |
 
 Задевает ли правка проверку:
 

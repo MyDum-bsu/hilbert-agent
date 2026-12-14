@@ -37,7 +37,10 @@ const MAX_OUTPUT_CHARS = 50_000;
 
 function isBlockedIpv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+  if (
+    parts.length !== 4 ||
+    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
     return true;
   }
   const [a, b] = parts;
@@ -80,7 +83,12 @@ async function assertSafeUrl(rawUrl: string): Promise<URL> {
     throw new Error("Only https:// URLs are allowed");
   }
   const host = parsed.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
     throw new Error(`Blocked host: ${host}`);
   }
   if (isIP(host) !== 0) {
@@ -88,7 +96,8 @@ async function assertSafeUrl(rawUrl: string): Promise<URL> {
     return parsed;
   }
   const records = await lookup(host, { all: true });
-  if (records.length === 0) throw new Error(`DNS lookup returned no addresses for ${host}`);
+  if (records.length === 0)
+    throw new Error(`DNS lookup returned no addresses for ${host}`);
   for (const rec of records) {
     if (isBlockedIp(rec.address)) {
       throw new Error(`Blocked resolved IP address for ${host}`);
@@ -103,17 +112,25 @@ function htmlToText(html: string, mode: "markdown" | "text"): string {
     .replace(/<!--[\s\S]*?-->/gu, " ");
   if (mode === "markdown") {
     out = out
-      .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/giu, (_m, lvl: string, txt: string) =>
-        `\n${"#".repeat(Number(lvl))} ${txt.replace(/<[^>]+>/gu, "").trim()}\n`,
+      .replace(
+        /<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/giu,
+        (_m, lvl: string, txt: string) =>
+          `\n${"#".repeat(Number(lvl))} ${txt.replace(/<[^>]+>/gu, "").trim()}\n`,
       )
-      .replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/giu, (_m, href: string, txt: string) => {
-        const clean = txt.replace(/<[^>]+>/gu, "").trim();
-        return clean ? `[${clean}](${href})` : href;
-      })
+      .replace(
+        /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/giu,
+        (_m, href: string, txt: string) => {
+          const clean = txt.replace(/<[^>]+>/gu, "").trim();
+          return clean ? `[${clean}](${href})` : href;
+        },
+      )
       .replace(/<li[^>]*>/giu, "\n- ")
       .replace(/<(?:p|div|section|article|br|tr)[^>]*>/giu, "\n");
   } else {
-    out = out.replace(/<(?:p|div|section|article|br|tr|li|h[1-6])[^>]*>/giu, "\n");
+    out = out.replace(
+      /<(?:p|div|section|article|br|tr|li|h[1-6])[^>]*>/giu,
+      "\n",
+    );
   }
   return out
     .replace(/<[^>]+>/gu, " ")
@@ -128,7 +145,9 @@ function htmlToText(html: string, mode: "markdown" | "text"): string {
     .trim();
 }
 
-async function readCappedText(response: Response): Promise<{ text: string; truncated: boolean }> {
+async function readCappedText(
+  response: Response,
+): Promise<{ text: string; truncated: boolean }> {
   const lenHeader = response.headers.get("content-length");
   if (lenHeader !== null) {
     const parsed = Number(lenHeader);
@@ -173,7 +192,8 @@ export async function executeWebFetch(
     signal,
     headers: {
       "user-agent": "Iva/1.0 (+https://github.com/smixs/iva-agent)",
-      accept: "text/markdown, text/html, text/plain, application/json;q=0.9, */*;q=0.5",
+      accept:
+        "text/markdown, text/html, text/plain, application/json;q=0.9, */*;q=0.5",
     },
   });
   if (response.status >= 300 && response.status < 400) {
@@ -191,7 +211,10 @@ export async function executeWebFetch(
   const body = await readCappedText(response);
   let content = body.text;
   let truncated = body.truncated;
-  if (format !== "html" && /text\/html|application\/xhtml/iu.test(contentType)) {
+  if (
+    format !== "html" &&
+    /text\/html|application\/xhtml/iu.test(contentType)
+  ) {
     content = htmlToText(content, format);
   }
   if (content.length > MAX_OUTPUT_CHARS) {
@@ -214,7 +237,9 @@ export const webFetch: ToolDefinition<unknown, WebFetchToolOutput> = {
   inputSchema: WEB_FETCH_INPUT_SCHEMA,
   outputSchema: WEB_FETCH_OUTPUT_SCHEMA,
   async execute(input, ctx) {
-    return executeWebFetch(input as WebFetchToolInput, { abortSignal: ctx.abortSignal });
+    return executeWebFetch(input as WebFetchToolInput, {
+      abortSignal: ctx.abortSignal,
+    });
   },
 };
 

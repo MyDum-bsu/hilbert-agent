@@ -8,15 +8,20 @@ const SAMPLE_TOOLS: readonly McpToolMetadata[] = [
     connectionName: "telegram-userbot",
     toolName: "list_chats",
     qualifiedName: "connection__telegram-userbot__list_chats",
-    description: "List recent Telegram dialogs and group chats for the owner account.",
+    description:
+      "List recent Telegram dialogs and group chats for the owner account.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     connectionName: "telegram-userbot",
     toolName: "send_message",
     qualifiedName: "connection__telegram-userbot__send_message",
-    description: "Send a Telegram message to a peer or chat on behalf of the owner.",
-    inputSchema: { type: "object", properties: { chat_id: { type: "string" }, text: { type: "string" } } },
+    description:
+      "Send a Telegram message to a peer or chat on behalf of the owner.",
+    inputSchema: {
+      type: "object",
+      properties: { chat_id: { type: "string" }, text: { type: "string" } },
+    },
   },
   {
     connectionName: "telegram-userbot",

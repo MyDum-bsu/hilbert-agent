@@ -57,7 +57,15 @@ async function run(settings: unknown) {
       now: () => NIGHT,
       runTurn: () =>
         Promise.resolve({
-      outcome: outcomeForDouble("completed", "ночь упала", undefined, undefined), status: "completed", message: "ночь упала" }),
+          outcome: outcomeForDouble(
+            "completed",
+            "ночь упала",
+            undefined,
+            undefined,
+          ),
+          status: "completed",
+          message: "ночь упала",
+        }),
       sendHtml: (_token, chat, text) => {
         sent.push({ chat, text: String(text) });
         return Promise.resolve({ ok: true, fellBack: false, error: "" });

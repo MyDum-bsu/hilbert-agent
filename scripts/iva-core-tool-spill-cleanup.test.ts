@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -42,13 +49,25 @@ void test("I-74: stale tool-output spills are removed while the fresh spill rema
     emit: (event) => events.push(event),
   });
 
-  const result = await broker.executeTool(grant, "huge_output", {}, "call-spill-1");
+  const result = await broker.executeTool(
+    grant,
+    "huge_output",
+    {},
+    "call-spill-1",
+  );
 
   assert.equal(result.isError, false);
-  const output = result.output as { fullOutputFile?: unknown; truncated?: unknown };
+  const output = result.output as {
+    fullOutputFile?: unknown;
+    truncated?: unknown;
+  };
   assert.equal(output.truncated, true);
   assert.equal(typeof output.fullOutputFile, "string");
-  assert.equal(existsSync(staleFile), false, "stale spill file must be removed");
+  assert.equal(
+    existsSync(staleFile),
+    false,
+    "stale spill file must be removed",
+  );
   assert.equal(existsSync(freshFile), true, "fresh spill file must be kept");
   assert.equal(readFileSync(output.fullOutputFile as string, "utf8"), huge);
 

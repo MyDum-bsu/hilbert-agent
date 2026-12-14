@@ -26,15 +26,16 @@ export function outcomeForDouble(
 }
 
 /** События старого сценарного потока, доведённые до контракта нового ядра. */
-export function eventsWithCoreOutcomes<T extends { readonly type: string; readonly data?: unknown }>(
-  events: readonly T[],
-): T[] {
+export function eventsWithCoreOutcomes<
+  T extends { readonly type: string; readonly data?: unknown },
+>(events: readonly T[]): T[] {
   let finalText: string | undefined;
   let terminalSeen = false;
   const out: T[] = [];
   for (const event of events) {
     if (event.type === "message.completed") {
-      const text = (event.data as { readonly message?: unknown } | undefined)?.message;
+      const text = (event.data as { readonly message?: unknown } | undefined)
+        ?.message;
       if (typeof text === "string") finalText = text;
     }
     const terminal =

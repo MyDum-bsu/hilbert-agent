@@ -546,7 +546,12 @@ test("settings drive CLI, menu and tick despite legacy state times (seed 2026101
             runTurn: (_prompt, source) => {
               turns.push(source);
               return Promise.resolve({
-      outcome: outcomeForDouble("completed", "QUIET", undefined, undefined),
+                outcome: outcomeForDouble(
+                  "completed",
+                  "QUIET",
+                  undefined,
+                  undefined,
+                ),
                 status: "completed",
                 message: "QUIET",
                 feedback: () => Promise.resolve(),

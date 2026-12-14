@@ -208,15 +208,17 @@ void test("L6: a failed turn keeps the written draft below the honest failure li
   const cause = "Antigravity ACP session/prompt timed out after 300s";
   const runTurn = realTurn(
     [
-      { type: "message.appended", data: { delta: "Договорённости проверены: " } },
+      {
+        type: "message.appended",
+        data: { delta: "Договорённости проверены: " },
+      },
       { type: "message.appended", data: { messageDelta: "новых нет." } },
       { type: "turn.failed", data: { message: cause } },
       { type: "session.waiting" },
     ],
     { sessionId: "l6-draft" },
   );
-  const translator = () =>
-    Promise.resolve((_en: string, ru: string) => ru);
+  const translator = () => Promise.resolve((_en: string, ru: string) => ru);
 
   const logs: string[] = [];
   const log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
@@ -225,15 +227,20 @@ void test("L6: a failed turn keeps the written draft below the honest failure li
     0,
   );
 
-  assert.deepEqual(calls.map((c) => c.text), [
-    `Напоминание r1: итог не получен — ход упал: ${cause}.\n\nЧто успел написать: Договорённости проверены: новых нет.`,
-  ]);
+  assert.deepEqual(
+    calls.map((c) => c.text),
+    [
+      `Напоминание r1: итог не получен — ход упал: ${cause}.\n\nЧто успел написать: Договорённости проверены: новых нет.`,
+    ],
+  );
   const [row] = await list();
   assert.equal(row?.delivered, true);
   assert.equal(row?.error, `agent turn failed: ${cause}`);
   assert.ok(
     logs.some((line) =>
-      line.includes(`reminders: r1 agent turn failed: ${cause}; draft attached`),
+      line.includes(
+        `reminders: r1 agent turn failed: ${cause}; draft attached`,
+      ),
     ),
     logs.join("\n"),
   );
@@ -244,7 +251,10 @@ void test("поток кончился после turn.completed без гран
   const { calls, send } = makeSend();
   const runTurn = realTurn(
     [
-      { type: "message.completed", data: { message: "Договорённости: новых нет" } },
+      {
+        type: "message.completed",
+        data: { message: "Договорённости: новых нет" },
+      },
       { type: "turn.completed" },
     ],
     { sessionId: "boundary-lost" },
@@ -252,7 +262,10 @@ void test("поток кончился после turn.completed без гран
 
   assert.equal(await runReminderFire("r1", deps({ send, runTurn })), 0);
 
-  assert.deepEqual(calls.map((c) => c.text), ["Договорённости: новых нет"]);
+  assert.deepEqual(
+    calls.map((c) => c.text),
+    ["Договорённости: новых нет"],
+  );
   const [row] = await list();
   assert.equal(row?.delivered, true);
   assert.equal(row?.error, null);
@@ -812,7 +825,6 @@ void test("отмена, а потом обрыв стрима: текст не 
   assert.match(String(row?.error), /cancelled by owner/u);
 });
 
-
 void test("протухшая запись владельца: напоминание забирает чат и называет осиротевший индикатор", async () => {
   const chat = freshChat();
   await firedRow(chat);
@@ -1111,7 +1123,12 @@ void test("T2304 (D4491): вход хода агента (prompt и опции �
       bearer: auth?.bearer ? await auth.bearer() : undefined,
     });
     return {
-      outcome: outcomeForDouble("completed", "<!-- iva:none -->\nНичего срочного", undefined, undefined),
+      outcome: outcomeForDouble(
+        "completed",
+        "<!-- iva:none -->\nНичего срочного",
+        undefined,
+        undefined,
+      ),
       status: "completed",
       message: "<!-- iva:none -->\nНичего срочного",
       feedback: () => Promise.resolve(undefined),
@@ -1252,7 +1269,12 @@ void test("T2304: повторяющаяся строка повторяется
         runTurn: () => {
           hourlyTurns += 1;
           return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, "не должно запускаться", undefined, undefined),
+            outcome: outcomeForDouble(
+              "completed" as const,
+              "не должно запускаться",
+              undefined,
+              undefined,
+            ),
             status: "completed" as const,
             message: "не должно запускаться",
             feedback: () => Promise.resolve(undefined),
@@ -1397,7 +1419,12 @@ void test("T2304: 3 неудачи повтора логируются без с
         runTurn: () => {
           fourthTurns += 1;
           return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, "x", undefined, undefined),
+            outcome: outcomeForDouble(
+              "completed" as const,
+              "x",
+              undefined,
+              undefined,
+            ),
             status: "completed" as const,
             message: "x",
             feedback: () => Promise.resolve(undefined),
@@ -1438,7 +1465,12 @@ void test("T2304: 3 жёстких обрыва процесса повтора 
         runTurn: () => {
           turns += 1;
           return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, "x", undefined, undefined),
+            outcome: outcomeForDouble(
+              "completed" as const,
+              "x",
+              undefined,
+              undefined,
+            ),
             status: "completed" as const,
             message: "x",
             feedback: () => Promise.resolve(undefined),
@@ -1473,7 +1505,12 @@ void test("T2307 P2: если Telegram принял повтор, а recordFact 
   const runTurn: ReminderFireDependencies["runTurn"] = () => {
     turns += 1;
     return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, "Пора выпить воду!", undefined, undefined),
+      outcome: outcomeForDouble(
+        "completed" as const,
+        "Пора выпить воду!",
+        undefined,
+        undefined,
+      ),
       status: "completed" as const,
       message: "Пора выпить воду!",
       feedback: () => Promise.resolve(undefined),

@@ -6,7 +6,15 @@
 // воскрешает.
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -82,14 +90,21 @@ export default defineChannel({
 });
 `;
 
-const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number): Promise<void> =>
+  new Promise((r) => setTimeout(r, ms));
 
 test("startIvaServer: /new with a turn queued behind the active one drops it visibly and leaves no session file", async () => {
   const appDir = mkdtempSync(join(tmpdir(), "iva-reset-queue-"));
   mkdirSync(join(appDir, "agent", "channels"), { recursive: true });
-  symlinkSync(join(process.cwd(), "node_modules"), join(appDir, "node_modules"));
+  symlinkSync(
+    join(process.cwd(), "node_modules"),
+    join(appDir, "node_modules"),
+  );
   writeFileSync(join(appDir, "agent", "agent.ts"), SERVER_AGENT);
-  writeFileSync(join(appDir, "agent", "channels", "telegram.ts"), SERVER_CHANNEL);
+  writeFileSync(
+    join(appDir, "agent", "channels", "telegram.ts"),
+    SERVER_CHANNEL,
+  );
 
   const ctrl = { calls: 0, events: [] as string[] };
   const g = globalThis as Record<string, unknown>;
@@ -100,10 +115,16 @@ test("startIvaServer: /new with a turn queued behind the active one drops it vis
   const errors: string[] = [];
   const origError = console.error;
   console.error = (...args: unknown[]) => {
-    errors.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(" "));
+    errors.push(
+      args.map((a) => (a instanceof Error ? a.message : String(a))).join(" "),
+    );
   };
 
-  const srv = await startIvaServer({ rootDir: appDir, host: "127.0.0.1", port: 0 });
+  const srv = await startIvaServer({
+    rootDir: appDir,
+    host: "127.0.0.1",
+    port: 0,
+  });
   try {
     const post = async (path: string, body: unknown) => {
       const res = await fetch(`http://127.0.0.1:${String(srv.port)}${path}`, {
@@ -121,7 +142,11 @@ test("startIvaServer: /new with a turn queued behind the active one drops it vis
     await post("/test/send", { message: "U2 queued behind turn 1" });
 
     const sessionFile = join(dataDir, "sessions", `${String(sessionId)}.json`);
-    assert.equal(existsSync(sessionFile), true, "session file exists before /new");
+    assert.equal(
+      existsSync(sessionFile),
+      true,
+      "session file exists before /new",
+    );
 
     const resetRes = await post("/test/reset", {});
     const fileRightAfterReset = existsSync(sessionFile);
@@ -148,7 +173,12 @@ test("startIvaServer: /new with a turn queued behind the active one drops it vis
         modelCalls: 1,
         notFoundErrors: [],
         // Активный ход кончается отменой, ход из очереди — видимым session.completed.
-        channelEvents: ["turn.started", "turn.cancelled", "session.waiting", "session.completed"],
+        channelEvents: [
+          "turn.started",
+          "turn.cancelled",
+          "session.waiting",
+          "session.completed",
+        ],
       },
     );
   } finally {

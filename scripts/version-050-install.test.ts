@@ -220,7 +220,9 @@ void test("eve archive npm ci accepts the 0.5.0 and 0.5.1 package/lock manifest 
 });
 
 void test("in-repo iva-core runtime version is independent of Iva package version", () => {
-  const ivaPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+  const ivaPkg = JSON.parse(
+    readFileSync(join(ROOT, "package.json"), "utf8"),
+  ) as {
     version: string;
     dependencies: { eve: string };
   };

@@ -49,7 +49,11 @@ const NOW = Date.UTC(2026, 11, 9, 19, 0, 0);
 const RU = (_en: string, ru: string) => ru;
 const EN = (en: string) => en;
 
-function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+function withTimeout<T>(
+  work: Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`timed out after ${ms}ms waiting for ${label}`));
@@ -197,7 +201,11 @@ export default eveChannel({
 
   const prevDataDir = process.env.ASSISTANT_DATA_DIR;
   delete process.env.ASSISTANT_DATA_DIR;
-  const srv = await startIvaServer({ rootDir: app, host: "127.0.0.1", port: 0 });
+  const srv = await startIvaServer({
+    rootDir: app,
+    host: "127.0.0.1",
+    port: 0,
+  });
   try {
     const base = `http://127.0.0.1:${String(srv.port)}`;
     const auth = { authorization: "Bearer p1a-token" };
@@ -460,7 +468,12 @@ void test("P2: прежний ход жив на сервере -> одна ст
   ): Promise<RunScheduledJobResult> => {
     spawnedArgvs.push(options.argv);
     if (options.argv[2] === "running") {
-      return Promise.resolve({ skipped: false, ok: true, code: 0, signal: null });
+      return Promise.resolve({
+        skipped: false,
+        ok: true,
+        code: 0,
+        signal: null,
+      });
     }
     options.onSpawn?.({
       kill: (sig: NodeJS.Signals) => {
@@ -634,7 +647,8 @@ void test("P3: законный долгий ход с живой работой
       };
     },
   });
-  let turnPromise: Promise<Awaited<ReturnType<typeof runReminderTurn>>> | undefined;
+  let turnPromise:
+    Promise<Awaited<ReturnType<typeof runReminderTurn>>> | undefined;
   try {
     const listeners = new Set<() => void>();
     turnPromise = runReminderTurn(

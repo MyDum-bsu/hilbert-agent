@@ -181,7 +181,7 @@ test("ReminderLifecycle ResetRetainsDelivery: explicit /stop still sends nothing
     await runReminderFire("r-f1", {
       ...delivery(sends),
       runTurn: async () => ({
-      outcome: outcomeForDouble("waiting", undefined, undefined, true),
+        outcome: outcomeForDouble("waiting", undefined, undefined, true),
         status: "waiting",
         cancelled: true,
         feedback: async () => {},
@@ -360,7 +360,12 @@ test(`ReminderLifecycle legacy content: schema-2 rows from 0.5.0–0.5.12 remain
           runTurn: async () => {
             turns++;
             return {
-      outcome: outcomeForDouble("completed", "done", undefined, undefined),
+              outcome: outcomeForDouble(
+                "completed",
+                "done",
+                undefined,
+                undefined,
+              ),
               status: "completed",
               message: "done",
               feedback: async () => {},
@@ -422,7 +427,11 @@ test("ReminderLifecycle LoseContent: AcceptedVisibleOutcome and OneAttemptPerCap
     runTurn: async () => {
       turns++;
       return {
-      outcome: outcomeForDouble("completed", TEXT, undefined, undefined), status: "completed", message: TEXT, feedback: async () => {} };
+        outcome: outcomeForDouble("completed", TEXT, undefined, undefined),
+        status: "completed",
+        message: TEXT,
+        feedback: async () => {},
+      };
     },
   });
   assert.equal(turns, 1);
@@ -447,7 +456,11 @@ for (const raw of [
       runTurn: async () => {
         turns++;
         return {
-      outcome: outcomeForDouble("completed", TEXT, undefined, undefined), status: "completed", message: TEXT, feedback: async () => {} };
+          outcome: outcomeForDouble("completed", TEXT, undefined, undefined),
+          status: "completed",
+          message: TEXT,
+          feedback: async () => {},
+        };
       },
     });
     assert.equal(turns, 1);

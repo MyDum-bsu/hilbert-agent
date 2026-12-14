@@ -26,7 +26,11 @@ const boundaryStatus = {
   "session.failed": "failed",
 } as const;
 
-const terminalTypes = new Set(["turn.completed", "turn.failed", "turn.cancelled"]);
+const terminalTypes = new Set([
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+]);
 
 const validOutcome = fc.oneof(
   fc.record({ kind: fc.constant("text"), text: fc.string() }),
@@ -79,7 +83,9 @@ test("reduceTurnEvents never throws and keeps the first terminal core outcome", 
         assert.deepEqual(result.outcome, {
           kind: "failed",
           reason: "the turn ended without its core outcome",
-          ...(firstTerminal.type === "turn.cancelled" ? { cancelled: true } : {}),
+          ...(firstTerminal.type === "turn.cancelled"
+            ? { cancelled: true }
+            : {}),
         });
       }
     }),

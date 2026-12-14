@@ -597,9 +597,23 @@ void test(
                               (async function* () {
                                 ready.resolve();
                                 if (!m.abandoned && (await finish.promise))
-                                  yield { type: "turn.cancelled", data: { outcome: { kind: "failed", reason: "cancelled", cancelled: true } } };
+                                  yield {
+                                    type: "turn.cancelled",
+                                    data: {
+                                      outcome: {
+                                        kind: "failed",
+                                        reason: "cancelled",
+                                        cancelled: true,
+                                      },
+                                    },
+                                  };
                                 else
-                                  yield { type: "turn.completed", data: { outcome: { kind: "text", text: ANSWER } } };
+                                  yield {
+                                    type: "turn.completed",
+                                    data: {
+                                      outcome: { kind: "text", text: ANSWER },
+                                    },
+                                  };
                                 yield { type: "session.waiting" };
                               })(),
                               {

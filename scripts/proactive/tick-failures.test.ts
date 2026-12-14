@@ -51,7 +51,7 @@ type Harness = {
 
 function turn(message: string): ReminderTurn {
   return {
-      outcome: outcomeForDouble("completed", message, undefined, undefined),
+    outcome: outcomeForDouble("completed", message, undefined, undefined),
     status: "completed",
     message,
     feedback: () => Promise.resolve(),

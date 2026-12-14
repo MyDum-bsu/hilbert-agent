@@ -276,7 +276,12 @@ test(`Watch and Brief writes carry insight.tree byte for byte on any sequence of
             ],
             runTurn: () =>
               Promise.resolve({
-      outcome: outcomeForDouble("completed", run.reply, undefined, undefined),
+                outcome: outcomeForDouble(
+                  "completed",
+                  run.reply,
+                  undefined,
+                  undefined,
+                ),
                 status: "completed",
                 message: run.reply,
                 feedback: () => Promise.resolve(),

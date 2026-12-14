@@ -1,5 +1,10 @@
 import type { CompactSessionResult, MessageStreamEvent } from "./types.ts";
-import { failedTurnOutcome, outcomeFromFinalText, readTurnOutcome, type TurnOutcome } from "./turn-outcome.ts";
+import {
+  failedTurnOutcome,
+  outcomeFromFinalText,
+  readTurnOutcome,
+  type TurnOutcome,
+} from "./turn-outcome.ts";
 
 export type { MessageStreamEvent, TurnOutcome };
 export { failedTurnOutcome, outcomeFromFinalText, readTurnOutcome };
@@ -17,7 +22,9 @@ export class ClientError extends Error {
 
 export interface ClientOptions {
   readonly host: string;
-  readonly auth?: { readonly bearer: string | (() => string | Promise<string>) };
+  readonly auth?: {
+    readonly bearer: string | (() => string | Promise<string>);
+  };
   readonly headers?: Readonly<Record<string, string>>;
   readonly fetch?: typeof fetch;
 }
@@ -53,16 +60,12 @@ export interface AttachedSession {
     readonly reason?: string;
     readonly signal?: AbortSignal;
   }): Promise<CompactSessionResult>;
-  snapshot(options?: {
-    readonly signal?: AbortSignal;
-  }): Promise<{
+  snapshot(options?: { readonly signal?: AbortSignal }): Promise<{
     readonly events: readonly MessageStreamEvent[];
     readonly status: string;
     readonly tailIndex?: number;
   }>;
-  status(options?: {
-    readonly signal?: AbortSignal;
-  }): Promise<{
+  status(options?: { readonly signal?: AbortSignal }): Promise<{
     readonly id: string;
     readonly status: string;
     readonly events: readonly MessageStreamEvent[];
@@ -147,7 +150,9 @@ export class MessageResponse implements AsyncIterable<MessageStreamEvent> {
   }
 
   cancel(): Promise<unknown> {
-    return this.cancelTurnFn ? this.cancelTurnFn() : Promise.resolve({ status: "cancelled" });
+    return this.cancelTurnFn
+      ? this.cancelTurnFn()
+      : Promise.resolve({ status: "cancelled" });
   }
 
   [Symbol.asyncIterator](): AsyncIterator<MessageStreamEvent> {
@@ -192,7 +197,9 @@ export class Client {
     return this.fetchImpl ?? globalThis.fetch;
   }
 
-  private async buildHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  private async buildHeaders(
+    extra: Record<string, string> = {},
+  ): Promise<Record<string, string>> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       ...this.extraHeaders,
@@ -210,7 +217,11 @@ export class Client {
 
   private async requestJson(
     path: string,
-    init: { method: string; body?: Record<string, unknown>; signal?: AbortSignal },
+    init: {
+      method: string;
+      body?: Record<string, unknown>;
+      signal?: AbortSignal;
+    },
   ): Promise<unknown> {
     const headers = await this.buildHeaders();
     const cleanBody =
@@ -242,13 +253,21 @@ export class Client {
     return parsed;
   }
 
-  private makeLazyStreamHandle(sessionId: string, signal?: AbortSignal): StreamHandle {
+  private makeLazyStreamHandle(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): StreamHandle {
     const encoded = encodeURIComponent(sessionId);
-    const buildHeaders = (extra?: Record<string, string>) => this.buildHeaders(extra);
+    const buildHeaders = (extra?: Record<string, string>) =>
+      this.buildHeaders(extra);
     const getFetch = () => this.getFetch();
     const requestJson = (
       path: string,
-      opts: { readonly method: string; readonly body?: Record<string, unknown>; readonly signal?: AbortSignal },
+      opts: {
+        readonly method: string;
+        readonly body?: Record<string, unknown>;
+        readonly signal?: AbortSignal;
+      },
     ) => this.requestJson(path, opts);
     const host = this.host;
     let cachedPromise: Promise<{
@@ -261,7 +280,9 @@ export class Client {
       ? AbortSignal.any([signal, controller.signal])
       : controller.signal;
     async function* iterate(): AsyncGenerator<MessageStreamEvent> {
-      const headers = await buildHeaders({ accept: "application/x-ndjson, text/event-stream" });
+      const headers = await buildHeaders({
+        accept: "application/x-ndjson, text/event-stream",
+      });
       delete headers["content-type"];
       const res = await getFetch()(`${host}/eve/v1/session/${encoded}/stream`, {
         method: "GET",
@@ -269,7 +290,11 @@ export class Client {
         signal: streamSignal,
       });
       if (!res.ok) {
-        throw new ClientError(`HTTP ${res.status} on stream`, res.status, await res.text());
+        throw new ClientError(
+          `HTTP ${res.status} on stream`,
+          res.status,
+          await res.text(),
+        );
       }
       for await (const ev of readEventStream(res, streamSignal)) {
         yield ev;
@@ -285,13 +310,32 @@ export class Client {
           let outcome: TurnOutcome | undefined;
           let lastStatus: string | undefined;
           for await (const ev of iterate()) {
-            if (ev.type !== "turn.completed" && ev.type !== "turn.failed" && ev.type !== "turn.cancelled") continue;
-            lastStatus = ev.type === "turn.completed" ? "completed" : ev.type === "turn.failed" ? "failed" : "cancelled";
-            outcome ??= readTurnOutcome(ev.data?.outcome) ??
-              failedTurnOutcome("the turn ended without its core outcome", { cancelled: ev.type === "turn.cancelled" });
+            if (
+              ev.type !== "turn.completed" &&
+              ev.type !== "turn.failed" &&
+              ev.type !== "turn.cancelled"
+            )
+              continue;
+            lastStatus =
+              ev.type === "turn.completed"
+                ? "completed"
+                : ev.type === "turn.failed"
+                  ? "failed"
+                  : "cancelled";
+            outcome ??=
+              readTurnOutcome(ev.data?.outcome) ??
+              failedTurnOutcome("the turn ended without its core outcome", {
+                cancelled: ev.type === "turn.cancelled",
+              });
           }
-          outcome ??= failedTurnOutcome("the event stream ended before the turn outcome");
-          return { outcome, ...(outcome.kind === "text" ? { message: outcome.text } : {}), status: lastStatus };
+          outcome ??= failedTurnOutcome(
+            "the event stream ended before the turn outcome",
+          );
+          return {
+            outcome,
+            ...(outcome.kind === "text" ? { message: outcome.text } : {}),
+            status: lastStatus,
+          };
         })();
         return cachedPromise;
       },
@@ -318,15 +362,19 @@ export class Client {
         return this.makeLazyStreamHandle(sessionId, opts?.signal);
       },
       cancel: async (opts) => {
-        const res = (await this.requestJson(`/eve/v1/session/${encoded}/cancel`, {
-          method: "POST",
-          body: {
-            tasks: opts?.tasks ?? true,
-            ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+        const res = (await this.requestJson(
+          `/eve/v1/session/${encoded}/cancel`,
+          {
+            method: "POST",
+            body: {
+              tasks: opts?.tasks ?? true,
+              ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+            },
+            signal: opts?.signal,
           },
-          signal: opts?.signal,
-        })) as Record<string, unknown> | undefined;
-        const status = typeof res?.status === "string" ? res.status : "cancelled";
+        )) as Record<string, unknown> | undefined;
+        const status =
+          typeof res?.status === "string" ? res.status : "cancelled";
         return {
           status,
           ...(typeof res?.turnId === "string" ? { turnId: res.turnId } : {}),
@@ -359,7 +407,11 @@ export class Client {
           } catch {
             // keep text
           }
-          throw new ClientError(`HTTP ${res.status} on snapshot`, res.status, parsed);
+          throw new ClientError(
+            `HTTP ${res.status} on snapshot`,
+            res.status,
+            parsed,
+          );
         }
         const events: MessageStreamEvent[] = [];
         for (const line of text.split("\n")) {
@@ -373,19 +425,32 @@ export class Client {
         return {
           events,
           status: "ok",
-          ...(tailIndex !== undefined && Number.isFinite(tailIndex) ? { tailIndex } : {}),
+          ...(tailIndex !== undefined && Number.isFinite(tailIndex)
+            ? { tailIndex }
+            : {}),
         };
       },
       status: async (opts) => {
         try {
-          const data = (await this.requestJson(`/eve/v1/session/${encoded}/snapshot`, {
-            method: "GET",
-            signal: opts?.signal,
-          })) as { readonly id?: unknown; readonly status?: unknown; readonly events?: unknown } | undefined;
+          const data = (await this.requestJson(
+            `/eve/v1/session/${encoded}/snapshot`,
+            {
+              method: "GET",
+              signal: opts?.signal,
+            },
+          )) as
+            | {
+                readonly id?: unknown;
+                readonly status?: unknown;
+                readonly events?: unknown;
+              }
+            | undefined;
           return {
             id: typeof data?.id === "string" ? data.id : sessionId,
             status: typeof data?.status === "string" ? data.status : "unknown",
-            events: Array.isArray(data?.events) ? (data.events as MessageStreamEvent[]) : [],
+            events: Array.isArray(data?.events)
+              ? (data.events as MessageStreamEvent[])
+              : [],
           };
         } catch (error) {
           if (error instanceof ClientError && error.status === 404) return null;
@@ -407,7 +472,11 @@ export class Client {
     })) as { readonly sessionId?: string } | undefined;
     const sessionId = typeof data?.sessionId === "string" ? data.sessionId : "";
     if (!sessionId) {
-      throw new ClientError("Server returned no sessionId on session create", 500, data);
+      throw new ClientError(
+        "Server returned no sessionId on session create",
+        500,
+        data,
+      );
     }
     const session = this.attachSession(sessionId);
     return {

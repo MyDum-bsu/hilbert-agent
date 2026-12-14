@@ -85,10 +85,7 @@ await test("no patch that clears the turn fields removes progressMessageId (seed
       "TURN_FIELDS_CLEARED",
       { status: "idle", ...runStatus.TURN_FIELDS_CLEARED },
     ],
-    [
-      "chatTakeOverPatch",
-      turnStart.chatTakeOverPatch({ sessionId: "s2" }),
-    ],
+    ["chatTakeOverPatch", turnStart.chatTakeOverPatch({ sessionId: "s2" })],
     [
       "chatTakeOverPatch (ingress)",
       turnStart.chatTakeOverPatch({ ingressId: "i2", ingressAt: 5 }),

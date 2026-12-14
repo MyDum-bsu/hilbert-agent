@@ -56,10 +56,7 @@ function instantRetryBackoff(t: test.TestContext): void {
   );
 }
 
-function registerSideEffectTool(
-  broker: ToolBroker,
-  count: () => void,
-): void {
+function registerSideEffectTool(broker: ToolBroker, count: () => void): void {
   broker.registerTool("side_effect", {
     __eveKind: "tool",
     description: "test side effect",
@@ -111,7 +108,9 @@ function makeBroker() {
   return { broker, grant };
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: IncomingMessage,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     chunks.push(
@@ -213,7 +212,11 @@ test("P1: a retryable stream error after an executed tool does not execute that 
     assert.ok(failure instanceof Error, "the step must fail visibly");
     assert.match(failure.message, /socket hang up/u);
     assert.equal(executions, 1, "the side-effect tool runs exactly once");
-    assert.equal(modelAttempts, 1, "the model call must not be retried after a tool executed");
+    assert.equal(
+      modelAttempts,
+      1,
+      "the model call must not be retried after a tool executed",
+    );
     assert.equal(buildModelFailurePayload(failure).details.toolExecuted, true);
   } finally {
     broker.revokeGrant(grant.token);
@@ -239,7 +242,9 @@ test("P2: a retryable error before any tool execution still retries the model ca
             if (first) {
               c.enqueue({
                 type: "error",
-                error: Object.assign(new Error("temporary 503"), { statusCode: 503 }),
+                error: Object.assign(new Error("temporary 503"), {
+                  statusCode: 503,
+                }),
               });
             } else {
               c.enqueue({ type: "text-start", id: "t1" });
@@ -342,10 +347,17 @@ rl.on("line", async (line) => {
       .trim()
       .split("\n")
       .filter(Boolean).length;
-    assert.ok(failure instanceof Error, "ACP timeout after tool must fail visibly");
+    assert.ok(
+      failure instanceof Error,
+      "ACP timeout after tool must fail visibly",
+    );
     assert.match(failure.message, /session\/prompt timed out/u);
     assert.equal(sideEffects, 1, "broker side-effect tool runs exactly once");
-    assert.equal(promptAttempts, 1, "session/prompt must not retry after broker tool execution");
+    assert.equal(
+      promptAttempts,
+      1,
+      "session/prompt must not retry after broker tool execution",
+    );
     const payload = buildModelFailurePayload(failure);
     assert.equal(payload.details.toolExecuted, true);
     assert.equal(payload.details.attempts, 1);
@@ -421,11 +433,18 @@ rl.on("line", (line) => {
       .trim()
       .split("\n")
       .filter(Boolean).length;
-    assert.ok(failure instanceof AntigravityAcpError, "failure must preserve AntigravityAcpError");
+    assert.ok(
+      failure instanceof AntigravityAcpError,
+      "failure must preserve AntigravityAcpError",
+    );
     assert.match(failure.message, /exited unexpectedly/u);
     assert.equal(failure.isRetryable, false);
     assert.equal(failure.toolExecuted, true);
-    assert.equal(promptAttempts, 1, "session/prompt must not retry after native tool_call");
+    assert.equal(
+      promptAttempts,
+      1,
+      "session/prompt must not retry after native tool_call",
+    );
     const payload = buildModelFailurePayload(failure);
     assert.equal(payload.details.toolExecuted, true);
     assert.equal(payload.details.attempts, 1);

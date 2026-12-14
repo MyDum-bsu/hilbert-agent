@@ -925,22 +925,22 @@ rotation, crash and cold restart. Keys `EvePrefixCheck`, `CompactNowWaitsBg` and
 what eve promised; `AcpCompactionRotation-eve.cfg` turns them all on and every invariant holds. The code keeps
 `EveLastStepNoTools` since T2385, so `AcpCompactionRotation.cfg` sets it and checks `LimitTurnEndsWithText`.
 
-| Config | Expected |
-| --- | --- |
-| `AcpCompactionRotation` | no error, no deadlock (code as is; invariants it keeps, liveness) |
-| `AcpCompactionRotation-eve` | no error (all nine invariants) |
-| `AcpCompactionRotation-finding-stale-checkpoint` | no error (former finding D3, fixed in T2384) |
-| `AcpCompactionRotation-finding-compact-overlap` | `SingleCompactionPerSession` (finding on current code) |
-| `-no-atomic-store` / `-no-bg-guard` / `-early-erase-summary` / `-intervening-wipes-summary` | `NoContextLoss` / `SingleCompactionPerSession` / `PendingSummaryDurableUntilDelivered` ×2 |
-| `-persist-bg-flag` / `-no-epoch-sync` / `-no-threshold-rotation` / `-stale-lock` | `NoZombieBgInFlight` / `RotationAfterCompactionOrThreshold` ×2 / `PostRestartTurnCompletes` |
-| `-prestep-keeps-pending` | `CoreKeepsNewestCheckpoint` (T2384 fix rolled back) |
-| `-limit-tools-last-step` | `LimitTurnEndsWithText` (code before T2385: the last step still has tools) |
-| `TurnLimitCompaction`, `TurnLimitCompaction-iva-core` | no error (eve session limit; iva-core without one) |
-| `TurnLimitCompaction-hide-usage`, `-iva-core-hide-usage` / `-lose-grant` / `-iva-core-session-cap` | `HiddenUsageIsRecorded` / `GrantSurvivesCancel` / `NeverParkedOnSessionLimit` |
-| `CompactionTranscript` | no error (T2383: the summarizer sees every older message, oldest compressed first, and the prior checkpoint whole) |
-| `CompactionTranscript-cut-at-budget` / `-prior-in-transcript` | `EveryOlderMessageSummarized` / `PriorCheckpointWhole` (code before T2383) |
-| `CompactionFailure` | no error, no deadlock (T2386: summarizer failure or Stop keeps history intact; auto-compaction waits for history growth) |
-| `CompactionFailure-allow-fallback` / `-apply-on-cancel` / `-retry-without-growth` | `SummarizerFailureKeepsHistory` / `CancelDuringCompactionKeepsHistory` / `NoRetryWithoutGrowth` (T2386 fix rolled back) |
+| Config                                                                                             | Expected                                                                                                                 |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `AcpCompactionRotation`                                                                            | no error, no deadlock (code as is; invariants it keeps, liveness)                                                        |
+| `AcpCompactionRotation-eve`                                                                        | no error (all nine invariants)                                                                                           |
+| `AcpCompactionRotation-finding-stale-checkpoint`                                                   | no error (former finding D3, fixed in T2384)                                                                             |
+| `AcpCompactionRotation-finding-compact-overlap`                                                    | `SingleCompactionPerSession` (finding on current code)                                                                   |
+| `-no-atomic-store` / `-no-bg-guard` / `-early-erase-summary` / `-intervening-wipes-summary`        | `NoContextLoss` / `SingleCompactionPerSession` / `PendingSummaryDurableUntilDelivered` ×2                                |
+| `-persist-bg-flag` / `-no-epoch-sync` / `-no-threshold-rotation` / `-stale-lock`                   | `NoZombieBgInFlight` / `RotationAfterCompactionOrThreshold` ×2 / `PostRestartTurnCompletes`                              |
+| `-prestep-keeps-pending`                                                                           | `CoreKeepsNewestCheckpoint` (T2384 fix rolled back)                                                                      |
+| `-limit-tools-last-step`                                                                           | `LimitTurnEndsWithText` (code before T2385: the last step still has tools)                                               |
+| `TurnLimitCompaction`, `TurnLimitCompaction-iva-core`                                              | no error (eve session limit; iva-core without one)                                                                       |
+| `TurnLimitCompaction-hide-usage`, `-iva-core-hide-usage` / `-lose-grant` / `-iva-core-session-cap` | `HiddenUsageIsRecorded` / `GrantSurvivesCancel` / `NeverParkedOnSessionLimit`                                            |
+| `CompactionTranscript`                                                                             | no error (T2383: the summarizer sees every older message, oldest compressed first, and the prior checkpoint whole)       |
+| `CompactionTranscript-cut-at-budget` / `-prior-in-transcript`                                      | `EveryOlderMessageSummarized` / `PriorCheckpointWhole` (code before T2383)                                               |
+| `CompactionFailure`                                                                                | no error, no deadlock (T2386: summarizer failure or Stop keeps history intact; auto-compaction waits for history growth) |
+| `CompactionFailure-allow-fallback` / `-apply-on-cancel` / `-retry-without-growth`                  | `SummarizerFailureKeepsHistory` / `CancelDuringCompactionKeepsHistory` / `NoRetryWithoutGrowth` (T2386 fix rolled back)  |
 
 `limit-compaction-replay.ts` replays the findings on the real `runToolLoop` and `compactMessages`, with only the
 `ai` package stubbed (`limit-compaction-ai-stub.ts`), and checks the two summary properties of `CompactionTranscript.tla`
@@ -993,24 +993,24 @@ sh specs/delivery-auth-hooks-check.sh
 
 `ScheduleHost.tla` covers three half-hour boundaries, three proactive runs and three ticks of a one-shot reminder. The `job` lane follows the reservation, file lock and failure record. The `tick` lane follows the claim, abandonment, retry and delivery. In the current host, each schedule registration shares one active promise through `run()` and every `waitUntil`. This restores the single-dispatch rule in both lanes. Separate registrations can use the same cron expression independently. The historical `core` configurations keep the earlier failures reproducible. See the [schedule replays](../docs/state-machines/findings/schedules.md).
 
-| Config | Engine, lane, mutation | Expected |
-| --- | --- | --- |
-| `ScheduleHost` | current iva-core, job | none (all job invariants) |
-| `ScheduleHost-tick` | current iva-core, tick | none (all tick invariants) |
-| `ScheduleHost-eve` | eve, job | none (all job invariants) |
-| `ScheduleHost-eve-tick` | eve, tick | none (all tick invariants) |
-| `ScheduleHost-core-inflight` | prior iva-core, job | `OneRunInFlight` |
-| `ScheduleHost-core-tick-inflight` | prior iva-core, tick | `OneTickInFlight` |
-| `ScheduleHost-core-falseclose` | prior iva-core, job | `FailureClosedByWork` |
-| `ScheduleHost-core-twochildren` | prior iva-core, tick | `OneChildPerFiring` |
-| `ScheduleHost-core-twotexts` | prior iva-core, tick | `OneTextPerFiring` |
-| `ScheduleHost-nolock` | the run ignores a busy `proactive.lock` | `OneWorker` |
-| `ScheduleHost-splitclaim` | `fireDue` reads and writes the row in two steps | `ClaimOnce` |
-| `ScheduleHost-eve-nocoalesce` | Nitro without the same-name guard | `OneRunInFlight` |
-| `ScheduleHost-eve-nowait` | eve without awaiting `waitUntil` | `FailureClosedByWork` |
-| `ScheduleHost-eve-tick-nowait` | the same, tick lane | `OneTickInFlight` |
-| `ScheduleHost-eve-tick-nocoalesce` | Nitro without the same-name guard, tick lane | `OneChildPerFiring` |
-| `ScheduleHost-eve-tick-nowait-text` | eve without awaiting `waitUntil`, tick lane | `OneTextPerFiring` |
+| Config                              | Engine, lane, mutation                          | Expected                   |
+| ----------------------------------- | ----------------------------------------------- | -------------------------- |
+| `ScheduleHost`                      | current iva-core, job                           | none (all job invariants)  |
+| `ScheduleHost-tick`                 | current iva-core, tick                          | none (all tick invariants) |
+| `ScheduleHost-eve`                  | eve, job                                        | none (all job invariants)  |
+| `ScheduleHost-eve-tick`             | eve, tick                                       | none (all tick invariants) |
+| `ScheduleHost-core-inflight`        | prior iva-core, job                             | `OneRunInFlight`           |
+| `ScheduleHost-core-tick-inflight`   | prior iva-core, tick                            | `OneTickInFlight`          |
+| `ScheduleHost-core-falseclose`      | prior iva-core, job                             | `FailureClosedByWork`      |
+| `ScheduleHost-core-twochildren`     | prior iva-core, tick                            | `OneChildPerFiring`        |
+| `ScheduleHost-core-twotexts`        | prior iva-core, tick                            | `OneTextPerFiring`         |
+| `ScheduleHost-nolock`               | the run ignores a busy `proactive.lock`         | `OneWorker`                |
+| `ScheduleHost-splitclaim`           | `fireDue` reads and writes the row in two steps | `ClaimOnce`                |
+| `ScheduleHost-eve-nocoalesce`       | Nitro without the same-name guard               | `OneRunInFlight`           |
+| `ScheduleHost-eve-nowait`           | eve without awaiting `waitUntil`                | `FailureClosedByWork`      |
+| `ScheduleHost-eve-tick-nowait`      | the same, tick lane                             | `OneTickInFlight`          |
+| `ScheduleHost-eve-tick-nocoalesce`  | Nitro without the same-name guard, tick lane    | `OneChildPerFiring`        |
+| `ScheduleHost-eve-tick-nowait-text` | eve without awaiting `waitUntil`, tick lane     | `OneTextPerFiring`         |
 
 ```sh
 specs/schedule-host-check.sh

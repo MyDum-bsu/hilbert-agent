@@ -279,10 +279,7 @@ void test("канал отдаёт режим в транспорт: при auto
   const channel = (await loadChannel()).default;
   const adapter = (channel as unknown as { adapter: WiringAdapter }).adapter;
   const [{ ContextContainer, contextStorage }, { SessionKey }] =
-    await Promise.all([
-      import("eve/core/context"),
-      import("eve/core/context"),
-    ]);
+    await Promise.all([import("eve/core/context"), import("eve/core/context")]);
 
   const chatId = "77";
   const sessionId = "rich-replies-wiring";

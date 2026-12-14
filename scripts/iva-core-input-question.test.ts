@@ -374,7 +374,6 @@ test("P1/P2: button answer resolves its question once and continuation sees the 
   }
 });
 
-
 test("P2: a reply to an already answered question falls back to a new turn", async () => {
   const root = mkdtempSync(join(tmpdir(), "iva-input-q-stale-reply-"));
   writeFixture(root);
@@ -385,12 +384,14 @@ test("P2: a reply to an already answered question falls back to a new turn", asy
     await postUpdate(srv.port, callbackUpdate(2, 42, "eve:0"));
     await waitFor(() => {
       const current = recordFor(srv);
-      return current?.pendingInputs === undefined &&
+      return (
+        current?.pendingInputs === undefined &&
         current?.events.some(
           (ev) =>
             ev.type === "message.completed" &&
             ev.data?.message === "continued:yes",
-        ) === true;
+        ) === true
+      );
     }, "continuation after first answer");
 
     await postUpdate(

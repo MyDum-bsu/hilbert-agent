@@ -35,7 +35,7 @@ void test("iva remind delivers model buttons through sendRichMessage", async () 
       }),
     runAgentTurn: () =>
       Promise.resolve({
-      outcome: outcomeForDouble("completed", text, undefined, undefined),
+        outcome: outcomeForDouble("completed", text, undefined, undefined),
         status: "completed",
         message: text,
         feedback: () => Promise.resolve(),
@@ -80,7 +80,12 @@ void test("iva remind ignores the iva:none marker and sends the original text", 
       }),
     runAgentTurn: () =>
       Promise.resolve({
-      outcome: outcomeForDouble("completed", "<!-- iva:none -->\nнового нет", undefined, undefined),
+        outcome: outcomeForDouble(
+          "completed",
+          "<!-- iva:none -->\nнового нет",
+          undefined,
+          undefined,
+        ),
         status: "completed",
         message: "<!-- iva:none -->\nнового нет",
         feedback: () => Promise.resolve(),
@@ -161,16 +166,30 @@ function remindCommand(
       try {
         if (agentOutcome === "failed")
           return {
-      outcome: outcomeForDouble("failed", "ignore me", undefined, undefined),
+            outcome: outcomeForDouble(
+              "failed",
+              "ignore me",
+              undefined,
+              undefined,
+            ),
             status: "failed",
             message: "ignore me",
             feedback: async () => {},
           };
         if (agentOutcome === "empty")
           return {
-      outcome: outcomeForDouble("waiting", "", undefined, undefined), status: "waiting", message: "", feedback: async () => {} };
+            outcome: outcomeForDouble("waiting", "", undefined, undefined),
+            status: "waiting",
+            message: "",
+            feedback: async () => {},
+          };
         return {
-      outcome: outcomeForDouble("waiting", "Короткое напоминание", undefined, undefined),
+          outcome: outcomeForDouble(
+            "waiting",
+            "Короткое напоминание",
+            undefined,
+            undefined,
+          ),
           status: "waiting",
           message: "Короткое напоминание",
           feedback: (message) => {

@@ -48,7 +48,14 @@ export type ColleagueToolContext = {
 // Плоский object на проводе — без oneOf/anyOf/allOf в корне (scripts/tool-wire-schema.test.ts).
 export const colleagueInputSchema = z.object({
   action: z
-    .enum(["list", "suggest_model", "hire", "configure", "set_model", "delegate"])
+    .enum([
+      "list",
+      "suggest_model",
+      "hire",
+      "configure",
+      "set_model",
+      "delegate",
+    ])
     .describe(
       "list — показать опцию и коллег; suggest_model — предложить модель под роль; hire — собрать ссылку найма t.me/newbot/... для подтверждения владельцем; configure — задать роль и модель коллеги; set_model — сменить провайдера и модель коллеги; delegate — передать поручение другому боту личным сообщением (владелец увидит строку в чате коллеги)",
     ),

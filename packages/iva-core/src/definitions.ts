@@ -22,7 +22,9 @@ import type {
   ToolDefinition,
 } from "./types.ts";
 
-export function defineAgent<T extends AgentConfig>(config: T): T & { readonly __eveKind: "agent" } {
+export function defineAgent<T extends AgentConfig>(
+  config: T,
+): T & { readonly __eveKind: "agent" } {
   return { __eveKind: "agent", ...config };
 }
 
@@ -30,7 +32,10 @@ export function defineDynamic<TResult = unknown>(config: {
   readonly events: Readonly<
     Record<
       string,
-      (event: Partial<MessageStreamEvent> | null | undefined, ctx: HookContext) => TResult | Promise<TResult>
+      (
+        event: Partial<MessageStreamEvent> | null | undefined,
+        ctx: HookContext,
+      ) => TResult | Promise<TResult>
     >
   >;
 }): DynamicResolver<TResult> {
@@ -58,7 +63,9 @@ export function defineTool<TSchema = unknown, TOutput = unknown>(config: {
   };
 }
 
-export function isDisabledToolSentinel(value: unknown): value is DisabledToolSentinel {
+export function isDisabledToolSentinel(
+  value: unknown,
+): value is DisabledToolSentinel {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -83,23 +90,30 @@ export type HookEventHandlers = {
     ctx: HookContext,
   ) => void | Promise<void>;
 } & {
-  readonly "*"?: (event: MessageStreamEvent, ctx: HookContext) => void | Promise<void>;
+  readonly "*"?: (
+    event: MessageStreamEvent,
+    ctx: HookContext,
+  ) => void | Promise<void>;
 };
 
-export function defineHook<TEvents extends HookEventHandlers = HookEventHandlers>(config: {
-  readonly events: TEvents;
-}) {
+export function defineHook<
+  TEvents extends HookEventHandlers = HookEventHandlers,
+>(config: { readonly events: TEvents }) {
   return { __eveKind: "hook" as const, ...config };
 }
 
 export function defineSchedule(config: {
   readonly cron: string;
-  readonly run: (ctx: { waitUntil: (p: Promise<unknown>) => void }) => void | Promise<void>;
+  readonly run: (ctx: {
+    waitUntil: (p: Promise<unknown>) => void;
+  }) => void | Promise<void>;
 }): ScheduleDefinition {
   return { __eveKind: "schedule", ...config };
 }
 
-export function defineSkill<T extends Record<string, unknown> = SkillDefinition>(skill: T): T {
+export function defineSkill<
+  T extends Record<string, unknown> = SkillDefinition,
+>(skill: T): T {
   return { ...skill, __eveKind: "skill" };
 }
 
@@ -115,10 +129,7 @@ export function defineMcpClientConnection(config: {
   };
   readonly headers?: Readonly<Record<string, McpHeaderValue>>;
   readonly unconfiguredReason?: () =>
-    | string
-    | null
-    | undefined
-    | Promise<string | null | undefined>;
+    string | null | undefined | Promise<string | null | undefined>;
 }): McpConnectionDefinition {
   return { __eveKind: "mcp-connection", ...config };
 }
@@ -136,27 +147,48 @@ export function justbash(options: Record<string, unknown> = {}) {
     options,
     prewarm(opts?: Record<string, unknown>) {
       const appRoot =
-        (opts?.runtimeContext as { readonly appRoot?: string } | undefined)?.appRoot ??
-        process.cwd();
-      const templateKey = typeof opts?.templateKey === "string" ? opts.templateKey : "default";
-      const tplDir = join(appRoot, ".eve", "sandbox-cache", "just-bash", "templates", templateKey);
+        (opts?.runtimeContext as { readonly appRoot?: string } | undefined)
+          ?.appRoot ?? process.cwd();
+      const templateKey =
+        typeof opts?.templateKey === "string" ? opts.templateKey : "default";
+      const tplDir = join(
+        appRoot,
+        ".eve",
+        "sandbox-cache",
+        "just-bash",
+        "templates",
+        templateKey,
+      );
       mkdirSync(tplDir, { recursive: true });
-      writeFileSync(join(tplDir, "manifest.json"), JSON.stringify({ templateKey, seededAt: new Date().toISOString() }), "utf8");
+      writeFileSync(
+        join(tplDir, "manifest.json"),
+        JSON.stringify({ templateKey, seededAt: new Date().toISOString() }),
+        "utf8",
+      );
       return Promise.resolve();
     },
     async create(opts?: Record<string, unknown>) {
       const { Bash } = await import("just-bash");
-      const appRoot =
-        (opts?.runtimeContext as { readonly appRoot?: string } | undefined)?.appRoot;
+      const appRoot = (
+        opts?.runtimeContext as { readonly appRoot?: string } | undefined
+      )?.appRoot;
       const sessionKey =
         typeof opts?.sessionKey === "string" && opts.sessionKey.length > 0
           ? opts.sessionKey
           : `jb_${Date.now()}`;
-      const existingMeta = opts?.existingMetadata as { readonly sessionDir?: string } | undefined;
+      const existingMeta = opts?.existingMetadata as
+        { readonly sessionDir?: string } | undefined;
       const sessionDir =
         existingMeta?.sessionDir ??
         (appRoot
-          ? join(appRoot, ".eve", "sandbox-cache", "just-bash", "sessions", sessionKey)
+          ? join(
+              appRoot,
+              ".eve",
+              "sandbox-cache",
+              "just-bash",
+              "sessions",
+              sessionKey,
+            )
           : undefined);
       if (sessionDir) mkdirSync(sessionDir, { recursive: true });
 
@@ -171,7 +203,9 @@ export function justbash(options: Record<string, unknown> = {}) {
         const rel = p.replace(/^\/+/u, "");
         return resolve(sessionDir, rel);
       };
-      const readTextFile = (input: string | { readonly path: string }): Promise<string | null> => {
+      const readTextFile = (
+        input: string | { readonly path: string },
+      ): Promise<string | null> => {
         const p = typeof input === "string" ? input : input.path;
         const mem = files.get(p);
         if (mem !== undefined) return Promise.resolve(mem);
@@ -213,10 +247,14 @@ export function justbash(options: Record<string, unknown> = {}) {
             files: Object.fromEntries(files),
           });
         },
-        writeFiles(entries: readonly { path: string; content: string | Uint8Array }[]) {
+        writeFiles(
+          entries: readonly { path: string; content: string | Uint8Array }[],
+        ) {
           for (const e of entries) {
             const text =
-              typeof e.content === "string" ? e.content : Buffer.from(e.content).toString("utf8");
+              typeof e.content === "string"
+                ? e.content
+                : Buffer.from(e.content).toString("utf8");
             files.set(e.path, text);
             const dp = diskPathFor(e.path);
             if (dp) {
@@ -260,8 +298,15 @@ export function defineChannel<
 >(
   config: ChannelDefinition<TState, TContext, TReceiveTarget, TMetadata>,
 ): Channel<TState, TContext, TReceiveTarget, TMetadata> {
-  const buildEventCtx = (channelCtx: unknown, explicitCtx: unknown): HookContext => {
-    if (explicitCtx && typeof explicitCtx === "object" && "session" in explicitCtx) {
+  const buildEventCtx = (
+    channelCtx: unknown,
+    explicitCtx: unknown,
+  ): HookContext => {
+    if (
+      explicitCtx &&
+      typeof explicitCtx === "object" &&
+      "session" in explicitCtx
+    ) {
       return explicitCtx as HookContext;
     }
     const store = contextStorage.getStore();
@@ -276,7 +321,14 @@ export function defineChannel<
       | undefined;
     const chSess =
       channelCtx && typeof channelCtx === "object" && "session" in channelCtx
-        ? (channelCtx as { readonly session?: { readonly id?: string; readonly auth?: HookContext["session"]["auth"] } }).session
+        ? (
+            channelCtx as {
+              readonly session?: {
+                readonly id?: string;
+                readonly auth?: HookContext["session"]["auth"];
+              };
+            }
+          ).session
         : undefined;
     return {
       session: {
@@ -295,7 +347,11 @@ export function defineChannel<
   const wrappedEvents: Record<string, (...args: unknown[]) => unknown> = {};
   for (const [eventName, handler] of Object.entries(config.events ?? {})) {
     if (!handler) continue;
-    wrappedEvents[eventName] = (data: unknown, channelCtx: unknown, explicitCtx?: unknown) =>
+    wrappedEvents[eventName] = (
+      data: unknown,
+      channelCtx: unknown,
+      explicitCtx?: unknown,
+    ) =>
       (handler as (d: unknown, ch: unknown, c: HookContext) => unknown)(
         data,
         channelCtx,
@@ -325,9 +381,16 @@ export function defineChannel<
         }
         return built;
       },
-      deliver: async (payload: unknown, channelCtx?: unknown, explicitCtx?: unknown) => {
+      deliver: async (
+        payload: unknown,
+        channelCtx?: unknown,
+        explicitCtx?: unknown,
+      ) => {
         if (payload && typeof payload === "object" && "type" in payload) {
-          const ev = payload as { readonly type: string; readonly data?: unknown };
+          const ev = payload as {
+            readonly type: string;
+            readonly data?: unknown;
+          };
           const fn = wrappedEvents[ev.type];
           if (fn) return await fn(ev.data, channelCtx, explicitCtx);
         }

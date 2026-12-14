@@ -24,10 +24,8 @@ const { default: instruction } =
 const { createHelperOutcomeScan } =
   await import("../scripts/poller/helper-outcomes.ts");
 const { default: channel } = await import("../agent/channels/telegram.ts");
-const { ContextContainer, contextStorage } =
-  await import("eve/core/context");
-const { SessionKey } =
-  await import("eve/core/context");
+const { ContextContainer, contextStorage } = await import("eve/core/context");
+const { SessionKey } = await import("eve/core/context");
 const chat = { id: "41", threadId: null };
 const auth = {
   authenticator: "telegram-webhook",
@@ -192,10 +190,7 @@ test("dynamic instruction is chat-only and preserves broken table; unread turn t
     "alert",
   ])
     assert.equal(
-      await instruction.events["turn.started"](
-        {},
-        ctx("owner", kind) as never,
-      ),
+      await instruction.events["turn.started"]({}, ctx("owner", kind) as never),
       null,
     );
   await writeFile(join(dir, "helpers.json"), "broken");

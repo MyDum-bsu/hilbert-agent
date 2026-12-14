@@ -128,8 +128,7 @@ export function expandPluginEnv(name: string, template: string): string {
 function formatEnvValue(value: string): string {
   if (/[\r\n]/u.test(value))
     throw new Error("plugin env values must be single-line");
-  if (value === "" || /[\s#"'`\\$]/u.test(value))
-    return JSON.stringify(value);
+  if (value === "" || /[\s#"'`\\$]/u.test(value)) return JSON.stringify(value);
   return value;
 }
 

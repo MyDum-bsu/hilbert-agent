@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { ModelMessage } from "ai";
 import type { SessionCompactionState } from "./tool-loop.ts";
@@ -77,7 +85,10 @@ export class SessionManager {
   private readonly continuationsFile: string;
   private readonly cache = new Map<string, StoredSessionRecord>();
   private readonly activeTurns = new Map<string, ActiveTurnRuntime>();
-  private readonly subscribers = new Map<string, Set<(ev: MessageStreamEvent) => void>>();
+  private readonly subscribers = new Map<
+    string,
+    Set<(ev: MessageStreamEvent) => void>
+  >();
   private continuations: Record<string, string> = {};
 
   constructor(sessionsDir: string) {
@@ -90,7 +101,9 @@ export class SessionManager {
   private loadContinuations(): void {
     try {
       if (existsSync(this.continuationsFile)) {
-        this.continuations = JSON.parse(readFileSync(this.continuationsFile, "utf8")) as Record<string, string>;
+        this.continuations = JSON.parse(
+          readFileSync(this.continuationsFile, "utf8"),
+        ) as Record<string, string>;
       }
     } catch {
       this.continuations = {};
@@ -112,7 +125,9 @@ export class SessionManager {
     const file = this.sessionFile(sessionId);
     if (!existsSync(file)) return null;
     try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as StoredSessionRecord;
+      const parsed = JSON.parse(
+        readFileSync(file, "utf8"),
+      ) as StoredSessionRecord;
       if (parsed.status === "reset") return null;
       // Cold load after process restart: clear volatile in-process run/compaction state
       // so a crash mid-turn or mid-background-compaction never wedges future turns.
@@ -124,10 +139,16 @@ export class SessionManager {
       } else {
         parsed.compaction.backgroundInFlight = false;
       }
-      if (!Array.isArray(parsed.pendingTurns) || parsed.pendingTurns.length === 0) {
+      if (
+        !Array.isArray(parsed.pendingTurns) ||
+        parsed.pendingTurns.length === 0
+      ) {
         delete parsed.pendingTurns;
       }
-      if (!Array.isArray(parsed.pendingInputs) || parsed.pendingInputs.length === 0) {
+      if (
+        !Array.isArray(parsed.pendingInputs) ||
+        parsed.pendingInputs.length === 0
+      ) {
         delete parsed.pendingInputs;
       }
       this.cache.set(sessionId, parsed);
@@ -221,7 +242,10 @@ export class SessionManager {
     }
   }
 
-  subscribe(sessionId: string, fn: (ev: MessageStreamEvent) => void): () => void {
+  subscribe(
+    sessionId: string,
+    fn: (ev: MessageStreamEvent) => void,
+  ): () => void {
     let set = this.subscribers.get(sessionId);
     if (!set) {
       set = new Set();
@@ -251,7 +275,11 @@ export class SessionManager {
       rec.turnSeq--;
       throw error;
     }
-    this.activeTurns.set(sessionId, { turnId, abortController, revokeBrokerToken });
+    this.activeTurns.set(sessionId, {
+      turnId,
+      abortController,
+      revokeBrokerToken,
+    });
     return turnId;
   }
 
@@ -315,7 +343,9 @@ export class SessionManager {
     return true;
   }
 
-  private listSessionsWith(key: "pendingTurns" | "pendingInputs"): StoredSessionRecord[] {
+  private listSessionsWith(
+    key: "pendingTurns" | "pendingInputs",
+  ): StoredSessionRecord[] {
     const out: StoredSessionRecord[] = [];
     for (const file of readdirSync(this.dir).sort()) {
       if (!file.endsWith(".json") || file === "continuations.json") continue;
@@ -333,7 +363,8 @@ export class SessionManager {
           pendingTurns?: unknown;
           pendingInputs?: unknown;
         };
-        const list = key === "pendingTurns" ? parsed.pendingTurns : parsed.pendingInputs;
+        const list =
+          key === "pendingTurns" ? parsed.pendingTurns : parsed.pendingInputs;
         if (
           typeof parsed.id !== "string" ||
           parsed.status === "reset" ||
@@ -343,7 +374,8 @@ export class SessionManager {
           continue;
         }
         const rec = this.get(parsed.id);
-        if (rec && ((rec[key] as unknown[] | undefined)?.length ?? 0) > 0) out.push(rec);
+        if (rec && ((rec[key] as unknown[] | undefined)?.length ?? 0) > 0)
+          out.push(rec);
       } catch {
         // skip unreadable session files
       }

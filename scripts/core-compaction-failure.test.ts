@@ -10,7 +10,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { LanguageModel, ModelMessage } from "ai";
-import { COMPACTION_CHECKPOINT_MARKER, compactMessages } from "eve/core/compaction";
+import {
+  COMPACTION_CHECKPOINT_MARKER,
+  compactMessages,
+} from "eve/core/compaction";
 import { ToolBroker } from "eve/core/tool-broker";
 import { runToolLoop, type SessionCompactionState } from "eve/core/tool-loop";
 
@@ -43,7 +46,11 @@ function makeModel(
           c.enqueue({ type: "text-start", id: "t1" });
           c.enqueue({ type: "text-delta", id: "t1", delta: replyText });
           c.enqueue({ type: "text-end", id: "t1" });
-          c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage });
+          c.enqueue({
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage,
+          });
           c.close();
         },
       });
@@ -70,9 +77,14 @@ function longHistory(): ModelMessage[] {
 }
 
 const allText = (messages: readonly ModelMessage[]): string =>
-  messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+  messages
+    .map((m) =>
+      typeof m.content === "string" ? m.content : JSON.stringify(m.content),
+    )
+    .join("\n");
 
-const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+const tick = (): Promise<void> =>
+  new Promise((resolve) => setImmediate(resolve));
 
 test("D6a: сбой пересказчика (529/таймаут/пустой ответ) перед шагом оставляет историю и ждёт роста", async () => {
   const dir = mkdtempSync(join(tmpdir(), "iva-d6-prestep-"));
@@ -89,8 +101,10 @@ test("D6a: сбой пересказчика (529/таймаут/пустой о
       supportedUrls: {},
       doGenerate() {
         calls += 1;
-        if (mode === "throw") return Promise.reject(new Error("529 overloaded"));
-        const text = mode === "empty" ? "   " : "GOOD-SUMMARY PRIOR-MIDDLE-FACT";
+        if (mode === "throw")
+          return Promise.reject(new Error("529 overloaded"));
+        const text =
+          mode === "empty" ? "   " : "GOOD-SUMMARY PRIOR-MIDDLE-FACT";
         return Promise.resolve({
           content: [{ type: "text", text }],
           finishReason: { unified: "stop", raw: "stop" },
@@ -104,14 +118,22 @@ test("D6a: сбой пересказчика (529/таймаут/пустой о
             c.enqueue({ type: "text-start", id: "t1" });
             c.enqueue({ type: "text-delta", id: "t1", delta: "ok" });
             c.enqueue({ type: "text-end", id: "t1" });
-            c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage });
+            c.enqueue({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage,
+            });
             c.close();
           },
         });
         return Promise.resolve({ stream });
       },
     } as unknown as LanguageModel;
-    const step = { model, contextWindowTokens: 200_000, compactionThresholdTokens: 8_000 };
+    const step = {
+      model,
+      contextWindowTokens: 200_000,
+      compactionThresholdTokens: 8_000,
+    };
     const run = async (messages: ModelMessage[], turnId: string) => {
       const grant = broker.issueGrant({
         sessionId: "sess-d6-fail",
@@ -144,15 +166,25 @@ test("D6a: сбой пересказчика (529/таймаут/пустой о
     const initial = longHistory();
     const res1 = await run(initial, "turn_1");
     assert.equal(res1.finishReason, "stop");
-    assert.equal(compaction.compactionEpoch, 0, "эпоха свёртки не выросла после сбоя");
+    assert.equal(
+      compaction.compactionEpoch,
+      0,
+      "эпоха свёртки не выросла после сбоя",
+    );
     assert.equal(
       events.filter((e) => e.type === "compaction.completed").length,
       0,
       "compaction.completed не уходит при провале пересказчика",
     );
     const text1 = allText(res1.messages);
-    assert.ok(!text1.includes("deterministic summary"), "выжимка не подменила историю");
-    assert.ok(text1.includes("PRIOR-MIDDLE-FACT"), "факт из прошлого пересказа сохранён");
+    assert.ok(
+      !text1.includes("deterministic summary"),
+      "выжимка не подменила историю",
+    );
+    assert.ok(
+      text1.includes("PRIOR-MIDDLE-FACT"),
+      "факт из прошлого пересказа сохранён",
+    );
     for (let i = 1; i <= 40; i++) {
       const id = `MSG-${String(i).padStart(3, "0")}`;
       assert.ok(text1.includes(`FACT-${id}`), `факт ${id} сохранён`);
@@ -161,23 +193,39 @@ test("D6a: сбой пересказчика (529/таймаут/пустой о
 
     // Повтор на том же размере истории (без роста) не дёргает пересказчик снова.
     await run(initial.slice(0, -1), "turn_2_same_size");
-    assert.equal(calls, callsAfterFail, "автосвёртка ждёт роста истории после провала");
+    assert.equal(
+      calls,
+      callsAfterFail,
+      "автосвёртка ждёт роста истории после провала",
+    );
 
     // История выросла — пересказчик пробует снова; пустой ответ тоже отклоняется.
     mode = "empty";
-    const grown: ModelMessage[] = [...res1.messages, { role: "user", content: "MORE ".repeat(200) }];
+    const grown: ModelMessage[] = [
+      ...res1.messages,
+      { role: "user", content: "MORE ".repeat(200) },
+    ];
     const res3 = await run(grown, "turn_3_empty");
-    assert.equal(calls, callsAfterFail + 1, "после роста истории пересказчик вызван снова");
+    assert.equal(
+      calls,
+      callsAfterFail + 1,
+      "после роста истории пересказчик вызван снова",
+    );
     assert.equal(compaction.compactionEpoch, 0, "пустой пересказ отклонён");
     assert.ok(!allText(res3.messages).includes("deterministic summary"));
     assert.ok(allText(res3.messages).includes("PRIOR-MIDDLE-FACT"));
 
     // После ещё одного роста валидный пересказ применяется.
     mode = "ok";
-    const grownMore: ModelMessage[] = [...res3.messages, { role: "user", content: "EVEN-MORE ".repeat(200) }];
+    const grownMore: ModelMessage[] = [
+      ...res3.messages,
+      { role: "user", content: "EVEN-MORE ".repeat(200) },
+    ];
     const res4 = await run(grownMore, "turn_4_ok");
     assert.equal(compaction.compactionEpoch, 1, "валидный пересказ применился");
-    assert.ok(allText(res4.messages).includes("GOOD-SUMMARY PRIOR-MIDDLE-FACT"));
+    assert.ok(
+      allText(res4.messages).includes("GOOD-SUMMARY PRIOR-MIDDLE-FACT"),
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -196,9 +244,13 @@ test("D6b: «Стоп» во время свёртки перед шагом о�
       const model = makeModel(
         (opts) =>
           new Promise<string>((_, reject) => {
-            opts.abortSignal?.addEventListener("abort", () => reject(new Error("aborted")), {
-              once: true,
-            });
+            opts.abortSignal?.addEventListener(
+              "abort",
+              () => reject(new Error("aborted")),
+              {
+                once: true,
+              },
+            );
             setTimeout(() => ac.abort(), 10);
           }),
       );
@@ -221,7 +273,11 @@ test("D6b: «Стоп» во время свёртки перед шагом о�
         brokerUrl: "http://127.0.0.1:0",
         compaction,
         resolveStepModel: () =>
-          Promise.resolve({ model, contextWindowTokens: 200_000, compactionThresholdTokens: 8_000 }),
+          Promise.resolve({
+            model,
+            contextWindowTokens: 200_000,
+            compactionThresholdTokens: 8_000,
+          }),
         maxSteps: 2,
         emit: (ev) => events.push(ev),
       });
@@ -230,7 +286,10 @@ test("D6b: «Стоп» во время свёртки перед шагом о�
       assert.equal(res.cancelled, true);
       assert.equal(res.finishReason, "cancelled");
       assert.equal(compaction.compactionEpoch, 0);
-      assert.equal(events.filter((e) => e.type === "compaction.completed").length, 0);
+      assert.equal(
+        events.filter((e) => e.type === "compaction.completed").length,
+        0,
+      );
       const out = allText(res.messages);
       assert.ok(!out.includes("deterministic summary"));
       assert.ok(out.includes("PRIOR-MIDDLE-FACT"));
@@ -265,7 +324,11 @@ test("D6b: «Стоп» во время свёртки перед шагом о�
         brokerUrl: "http://127.0.0.1:0",
         compaction,
         resolveStepModel: () =>
-          Promise.resolve({ model, contextWindowTokens: 200_000, compactionThresholdTokens: 8_000 }),
+          Promise.resolve({
+            model,
+            contextWindowTokens: 200_000,
+            compactionThresholdTokens: 8_000,
+          }),
         maxSteps: 2,
         emit: () => {},
       });
@@ -316,7 +379,11 @@ test("D6: сбой фонового пересказчика не кладёт �
       brokerUrl: "http://127.0.0.1:0",
       compaction,
       resolveStepModel: () =>
-        Promise.resolve({ model, contextWindowTokens: 200_000, compactionThresholdTokens: 8_000 }),
+        Promise.resolve({
+          model,
+          contextWindowTokens: 200_000,
+          compactionThresholdTokens: 8_000,
+        }),
       maxSteps: 2,
       emit: (ev) => events.push(ev),
     });
@@ -324,9 +391,20 @@ test("D6: сбой фонового пересказчика не кладёт �
 
     for (let i = 0; i < 50 && compaction.backgroundInFlight; i++) await tick();
     assert.equal(bgCalls, 1, "фоновый пересказчик был вызван");
-    assert.equal(compaction.backgroundInFlight, false, "флаг фоновой свёртки снят");
-    assert.equal(compaction.pendingSummary, undefined, "выжимка не попала в pendingSummary");
-    assert.equal(events.filter((e) => e.type === "compaction.completed").length, 0);
+    assert.equal(
+      compaction.backgroundInFlight,
+      false,
+      "флаг фоновой свёртки снят",
+    );
+    assert.equal(
+      compaction.pendingSummary,
+      undefined,
+      "выжимка не попала в pendingSummary",
+    );
+    assert.equal(
+      events.filter((e) => e.type === "compaction.completed").length,
+      0,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -335,7 +413,12 @@ test("D6: сбой фонового пересказчика не кладёт �
 test("D6: compactMessages по умолчанию строгий и не подменяет историю выжимкой при сбое или отмене", async () => {
   const failing = makeModel(() => Promise.reject(new Error("timeout")));
   await assert.rejects(
-    () => compactMessages({ messages: longHistory(), model: failing, tailBudgetTokens: 2_000 }),
+    () =>
+      compactMessages({
+        messages: longHistory(),
+        model: failing,
+        tailBudgetTokens: 2_000,
+      }),
     /timeout/u,
   );
 

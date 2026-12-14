@@ -446,7 +446,10 @@ void test("a mismatched process start is treated as pid reuse", async (t) => {
   );
   assert.equal(code, 0, stderr);
   const result = JSON.parse(stdout) as { elapsed: number };
-  assert.ok(result.elapsed < 1_500, `pid reuse check took ${result.elapsed} ms`);
+  assert.ok(
+    result.elapsed < 1_500,
+    `pid reuse check took ${result.elapsed} ms`,
+  );
 });
 
 void test("owner proof does not evict a live lock holder", async (t) => {

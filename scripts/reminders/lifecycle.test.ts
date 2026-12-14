@@ -97,7 +97,12 @@ const fireDeps = (send: ReturnType<typeof chat>["send"]) => ({
   translator: () => Promise.resolve((_en: string, ru: string) => ru),
   runTurn: () =>
     Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, TEXT, undefined, undefined),
+      outcome: outcomeForDouble(
+        "completed" as const,
+        TEXT,
+        undefined,
+        undefined,
+      ),
       status: "completed" as const,
       message: TEXT,
       feedback: () => Promise.resolve(undefined),
@@ -565,7 +570,12 @@ void test("ReminderLifecycle OneAttemptPerCapture: ответ Telegram поте�
     runTurn: () => {
       turns += 1;
       return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, TEXT, undefined, undefined),
+        outcome: outcomeForDouble(
+          "completed" as const,
+          TEXT,
+          undefined,
+          undefined,
+        ),
         status: "completed" as const,
         message: TEXT,
         feedback: () => Promise.resolve(undefined),

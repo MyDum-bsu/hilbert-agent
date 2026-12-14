@@ -14,11 +14,8 @@ import type {
   TurnWatch,
 } from "./reminder-turn.ts";
 
-const {
-  failedTurnOutcome,
-  outcomeFromFinalText,
-  runReminderTurn,
-} = await import("./reminder-turn.ts");
+const { failedTurnOutcome, outcomeFromFinalText, runReminderTurn } =
+  await import("./reminder-turn.ts");
 
 const OPTIONS: ReminderClientOptions = {
   host: "http://127.0.0.1:8723",
@@ -75,7 +72,8 @@ async function* withCoreOutcomes(
   let terminalSeen = false;
   for await (const event of stream) {
     if (event.type === "message.completed") {
-      const text = (event.data as { readonly message?: unknown } | undefined)?.message;
+      const text = (event.data as { readonly message?: unknown } | undefined)
+        ?.message;
       if (typeof text === "string") finalText = text;
     }
     if (
@@ -287,8 +285,7 @@ for (const mode of [
               send: async () => {},
               cancel: async ({ tasks }) => {
                 calls.push(`session.cancel tasks=${String(tasks)}`);
-                if (mode === "rejected")
-                  throw new Error("cancel unavailable");
+                if (mode === "rejected") throw new Error("cancel unavailable");
                 if (mode === "hanging") await new Promise(() => {});
               },
               reset: async () => {
@@ -443,7 +440,10 @@ void test("the last message.completed text is returned and the session is reset"
 
 void test("a stream ending after turn.completed keeps the core outcome without a second reading", async () => {
   const spy = spyTurn(async function* () {
-    yield { type: "message.completed", data: { message: "Договорённости: новых нет" } };
+    yield {
+      type: "message.completed",
+      data: { message: "Договорённости: новых нет" },
+    };
     yield { type: "turn.completed" };
     // session.waiting потеряна: готовый ответ всё равно не выбрасывается.
   });

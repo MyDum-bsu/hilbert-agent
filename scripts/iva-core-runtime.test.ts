@@ -1,7 +1,14 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node owns test registrations. */
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -27,7 +34,8 @@ const { default: writeCardTool } = await import("../agent/tools/write_card.ts");
 const { default: helperTool } = await import("../agent/tools/helper.ts");
 const { default: goalTool } = await import("../agent/tools/goal.ts");
 const { default: colleagueTool } = await import("../agent/tools/colleague.ts");
-const { default: helperInstruction } = await import("../agent/instructions/00-helper.ts");
+const { default: helperInstruction } =
+  await import("../agent/instructions/00-helper.ts");
 const pluginMenu = await import("../agent/lib/plugin-menu.ts");
 const liveTurnPath = "../scripts/live-turn.ts";
 
@@ -37,7 +45,9 @@ test("iva-core: failed admission leaves no active turn and consumes no sequence 
   const store = new SessionManager(root);
   const record = store.create({ channelKind: "channel:telegram" });
   const abort = new AbortController();
-  const failure = t.mock.method(store, "save", () => { throw new Error("write rejected"); });
+  const failure = t.mock.method(store, "save", () => {
+    throw new Error("write rejected");
+  });
   assert.throws(() => store.beginTurn(record.id, abort), /write rejected/u);
   failure.mock.restore();
   assert.equal(record.status, "idle");
@@ -96,7 +106,10 @@ test("iva-core: live HTTP server + Client health, auth, compact, and reset lifec
     // Health endpoint works without auth
     const health = await fetch(`${base}/eve/v1/health`);
     assert.equal(health.status, 200);
-    const healthJson = (await health.json()) as { ok: boolean; runtime: string };
+    const healthJson = (await health.json()) as {
+      ok: boolean;
+      runtime: string;
+    };
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.runtime, "iva-core");
 
@@ -135,7 +148,10 @@ test("iva-core: live HTTP server + Client health, auth, compact, and reset lifec
       "todo",
       "connection_search",
     ]) {
-      assert.ok(names.has(expected), `missing tool in server broker: ${expected}`);
+      assert.ok(
+        names.has(expected),
+        `missing tool in server broker: ${expected}`,
+      );
     }
 
     // Client attach + compact/reset on non-existent session returns clean status
@@ -158,15 +174,21 @@ test("iva-core: live HTTP server + Client health, auth, compact, and reset lifec
 });
 
 test("iva-core: resolveTurnInstructions preserves object defineInstructions ({markdown} and {content, role}) including T2307 open-failures", async () => {
-  assert.deepEqual(normalizeInstructionPiece("  plain  "), { role: "system", content: "plain" });
+  assert.deepEqual(normalizeInstructionPiece("  plain  "), {
+    role: "system",
+    content: "plain",
+  });
   assert.deepEqual(normalizeInstructionPiece({ markdown: "  ## Block  " }), {
     role: "system",
     content: "## Block",
   });
-  assert.deepEqual(normalizeInstructionPiece({ content: "  now  ", role: "user" }), {
-    role: "user",
-    content: "now",
-  });
+  assert.deepEqual(
+    normalizeInstructionPiece({ content: "  now  ", role: "user" }),
+    {
+      role: "user",
+      content: "now",
+    },
+  );
   assert.deepEqual(normalizeInstructionPiece({ content: "  sys  " }), {
     role: "system",
     content: "sys",
@@ -179,7 +201,11 @@ test("iva-core: resolveTurnInstructions preserves object defineInstructions ({ma
   const tmpVault = join(tmpRoot, "vault");
   mkdirSync(tmpData, { recursive: true });
   mkdirSync(tmpVault, { recursive: true });
-  writeFileSync(join(tmpVault, "CORE.md"), "Owner prefers concise answers.", "utf8");
+  writeFileSync(
+    join(tmpVault, "CORE.md"),
+    "Owner prefers concise answers.",
+    "utf8",
+  );
 
   const prevData = process.env.ASSISTANT_DATA_DIR;
   const prevVault = process.env.ASSISTANT_VAULT_DIR;
@@ -219,8 +245,16 @@ test("iva-core: resolveTurnInstructions preserves object defineInstructions ({ma
         id: "s1",
         turn: { id: "t1" },
         auth: {
-          initiator: { principalId: "owner", authenticator: "iva-bearer", attributes: {} },
-          current: { principalId: "owner", authenticator: "iva-bearer", attributes: {} },
+          initiator: {
+            principalId: "owner",
+            authenticator: "iva-bearer",
+            attributes: {},
+          },
+          current: {
+            principalId: "owner",
+            authenticator: "iva-bearer",
+            attributes: {},
+          },
         },
       },
       channel: { kind: "channel:telegram" },
@@ -235,7 +269,11 @@ test("iva-core: resolveTurnInstructions preserves object defineInstructions ({ma
       /reminder-cmd-t2307.*abandoned: failed after 3 retries \(exit 7\)/su,
       "40-open-failures.ts {markdown} must reach systemPrompt in iva-core",
     );
-    assert.match(systemPrompt, /## Язык \/ Language/u, "05-language.ts {markdown} must reach systemPrompt");
+    assert.match(
+      systemPrompt,
+      /## Язык \/ Language/u,
+      "05-language.ts {markdown} must reach systemPrompt",
+    );
     assert.match(
       systemPrompt,
       /Owner prefers concise answers\./u,
@@ -251,7 +289,9 @@ test("iva-core: resolveTurnInstructions preserves object defineInstructions ({ma
         (m) =>
           m.role === "user" &&
           typeof m.content === "string" &&
-          /(?:Текущая дата и время пользователя:|Current user date and time:)/u.test(m.content),
+          /(?:Текущая дата и время пользователя:|Current user date and time:)/u.test(
+            m.content,
+          ),
       ),
       "now.ts {content, role: user} must be emitted as a user message",
     );
@@ -275,7 +315,11 @@ test("iva-core: resolveTurnInstructions preserves object defineInstructions ({ma
         },
       },
     };
-    const helperResolved = await resolveTurnInstructions(app, startEvent, helperCtx);
+    const helperResolved = await resolveTurnInstructions(
+      app,
+      startEvent,
+      helperCtx,
+    );
     const helperSystem = helperResolved.systemParts.join("\n\n");
     assert.match(helperSystem, /background helper of Iva/u);
     assert.doesNotMatch(helperSystem, /reminder-cmd-t2307/u);
@@ -294,7 +338,10 @@ test("iva-core: live startIvaServer turn injects {markdown} into system prompt a
   const capturePath = join(tmpApp, "captured-prompt.json");
   mkdirSync(join(tmpApp, "agent", "instructions"), { recursive: true });
   mkdirSync(join(tmpApp, "agent", "channels"), { recursive: true });
-  symlinkSync(join(process.cwd(), "node_modules"), join(tmpApp, "node_modules"));
+  symlinkSync(
+    join(process.cwd(), "node_modules"),
+    join(tmpApp, "node_modules"),
+  );
 
   writeFileSync(
     join(tmpApp, "agent", "agent.ts"),
@@ -374,7 +421,11 @@ export default defineDynamic({
   process.env.ASSISTANT_DATA_DIR = join(tmpApp, "data");
   process.env.IVA_HEALTH_PROBE = "1";
 
-  const srv = await startIvaServer({ rootDir: tmpApp, host: "127.0.0.1", port: 0 });
+  const srv = await startIvaServer({
+    rootDir: tmpApp,
+    host: "127.0.0.1",
+    port: 0,
+  });
   try {
     const base = `http://127.0.0.1:${srv.port}`;
     const created = await fetch(`${base}/eve/v1/session`, {
@@ -384,7 +435,9 @@ export default defineDynamic({
     });
     assert.equal(created.status, 200);
     const { sessionId } = (await created.json()) as { sessionId: string };
-    const streamRes = await fetch(`${base}/eve/v1/session/${encodeURIComponent(sessionId)}/stream`);
+    const streamRes = await fetch(
+      `${base}/eve/v1/session/${encodeURIComponent(sessionId)}/stream`,
+    );
     assert.equal(streamRes.status, 200);
     await streamRes.text();
 

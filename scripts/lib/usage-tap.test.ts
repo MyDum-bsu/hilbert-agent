@@ -173,11 +173,7 @@ await test("компактация eve пишет строку расхода so
       model: mockModel(usage(5000, 1000, 300)),
       middleware: [compactionUsageMiddleware(LABEL)],
     });
-    await compactMessages(
-      HISTORY,
-      model,
-      CONFIG,
-    );
+    await compactMessages(HISTORY, model, CONFIG);
     const rows = readEntries(dir);
     assert.equal(rows.length, 1, JSON.stringify(rows));
     const [row] = rows;
@@ -507,11 +503,7 @@ await test("компактация проходит, даже если лог н
         model: mockModel(usage(5000, 1000, 300)),
         middleware: [compactionUsageMiddleware(LABEL)],
       });
-      const out = await compactMessages(
-        HISTORY,
-        model,
-        CONFIG,
-      );
+      const out = await compactMessages(HISTORY, model, CONFIG);
       assert.ok(out !== null && out.length > 0);
     } finally {
       console.error = original;
@@ -565,11 +557,7 @@ await test("R1 compaction usage records each selected step model", () =>
         model: mockModel(usage(5000, 1000, 300)),
         middleware: [compactionUsageMiddleware(LABEL, modelName)],
       });
-      await compactMessages(
-        HISTORY,
-        model,
-        CONFIG,
-      );
+      await compactMessages(HISTORY, model, CONFIG);
     }
     assert.deepEqual(
       readEntries(dir).map((row) => row.model),

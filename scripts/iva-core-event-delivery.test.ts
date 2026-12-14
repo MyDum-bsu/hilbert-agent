@@ -61,7 +61,10 @@ export default defineChannel({
 async function runTurns(messages: number): Promise<string[]> {
   const appDir = mkdtempSync(join(tmpdir(), "iva-event-delivery-"));
   mkdirSync(join(appDir, "agent", "channels"), { recursive: true });
-  symlinkSync(join(process.cwd(), "node_modules"), join(appDir, "node_modules"));
+  symlinkSync(
+    join(process.cwd(), "node_modules"),
+    join(appDir, "node_modules"),
+  );
   writeFileSync(join(appDir, "agent", "agent.ts"), AGENT);
   writeFileSync(join(appDir, "agent", "channels", "telegram.ts"), CHANNEL);
   const log: string[] = [];
@@ -69,17 +72,25 @@ async function runTurns(messages: number): Promise<string[]> {
   g.__ivaDeliveryLog = log;
   const prev = process.env.ASSISTANT_DATA_DIR;
   process.env.ASSISTANT_DATA_DIR = join(appDir, "data");
-  const srv = await startIvaServer({ rootDir: appDir, host: "127.0.0.1", port: 0 });
+  const srv = await startIvaServer({
+    rootDir: appDir,
+    host: "127.0.0.1",
+    port: 0,
+  });
   try {
     for (let i = 1; i <= messages; i++) {
-      const res = await fetch(`http://127.0.0.1:${String(srv.port)}/test/send`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: `message ${String(i)}` }),
-      });
+      const res = await fetch(
+        `http://127.0.0.1:${String(srv.port)}/test/send`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ message: `message ${String(i)}` }),
+        },
+      );
       assert.equal(res.ok, true);
     }
-    const ends = () => log.filter((l) => l.startsWith("end session.waiting")).length;
+    const ends = () =>
+      log.filter((l) => l.startsWith("end session.waiting")).length;
     for (let i = 0; i < 100 && ends() < messages; i++)
       await new Promise((r) => setTimeout(r, 20));
     return log;
@@ -96,9 +107,12 @@ test("a channel handler returns before the next event of the session is delivere
   const log = await runTurns(1);
   assert.deepEqual(
     log.filter((l) => !l.startsWith("model")),
-    ["turn.started", "message.completed", "turn.completed", "session.waiting"].flatMap(
-      (type) => [`start ${type} turn_0`, `end ${type} turn_0`],
-    ),
+    [
+      "turn.started",
+      "message.completed",
+      "turn.completed",
+      "session.waiting",
+    ].flatMap((type) => [`start ${type} turn_0`, `end ${type} turn_0`]),
   );
 });
 
@@ -109,6 +123,9 @@ test("the next turn goes on only after the previous turn's handlers returned (D8
     assert.notEqual(i, -1, `${line} missing in ${log.join(" | ")}`);
     return i;
   };
-  assert.ok(at("end session.waiting turn_0") < at("start turn.started turn_1"), log.join(" | "));
+  assert.ok(
+    at("end session.waiting turn_0") < at("start turn.started turn_1"),
+    log.join(" | "),
+  );
   assert.ok(at("end turn.started turn_1") < at("model 2"), log.join(" | "));
 });

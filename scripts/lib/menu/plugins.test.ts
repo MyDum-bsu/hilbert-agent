@@ -7,14 +7,8 @@ import {
   PLUGIN_MENU_SCHEMA_URL,
   PLUGIN_SCHEMA_URL,
 } from "#lib/plugin-reader.ts";
-import {
-  readPluginConfigState,
-  readPluginEnv,
-} from "#lib/plugin-config.ts";
-import {
-  pluginRoot,
-  writePluginsState,
-} from "#lib/plugin-store.ts";
+import { readPluginConfigState, readPluginEnv } from "#lib/plugin-config.ts";
+import { pluginRoot, writePluginsState } from "#lib/plugin-store.ts";
 import { DEFAULT_MARKETPLACE, marketplaceSlug } from "../marketplace.ts";
 import { marketplaceMenuCacheDir } from "./plugin-runner.ts";
 import { createMenu } from "./index.ts";
@@ -36,7 +30,11 @@ function setupMenuEnv() {
   const tg = (method: string, params: Record<string, unknown>) => {
     const rich = params.rich_message as { markdown?: string } | undefined;
     const markup = params.reply_markup as
-      | { inline_keyboard?: Array<Array<{ text?: string; callback_data?: string }>> }
+      | {
+          inline_keyboard?: Array<
+            Array<{ text?: string; callback_data?: string }>
+          >;
+        }
       | undefined;
     const btnLines = (markup?.inline_keyboard ?? [])
       .flat()
@@ -81,9 +79,8 @@ function setupMenuEnv() {
   const lastText = () =>
     [...messages]
       .reverse()
-      .find(
-        (m) => m.method === "sendMessage" || m.method === "editMessageText",
-      )?.text ?? "";
+      .find((m) => m.method === "sendMessage" || m.method === "editMessageText")
+      ?.text ?? "";
 
   return { dataDir, menu, messages, scCalls, launched, lastText };
 }
@@ -333,7 +330,10 @@ test("Marketplace list shows cards and triggers install-menu via launchIva, and 
 
   await tap("iva_menu:plg:in:0");
   assert.deepEqual(launched, [
-    ["iva-plugin-install", ["plugin", "install-menu", "antigravity@iva-plugins"]],
+    [
+      "iva-plugin-install",
+      ["plugin", "install-menu", "antigravity@iva-plugins"],
+    ],
   ]);
 
   // Recover path: tapping "Open demo" from a standalone post-install message

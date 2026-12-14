@@ -223,8 +223,7 @@ type TurnSpec =
       readonly secrets: Secret[];
     }
   | {
-      readonly kind:
-        "throw" | "failed" | "cancelled" | "noMessage";
+      readonly kind: "throw" | "failed" | "cancelled" | "noMessage";
     };
 
 const turnSpec: fc.Arbitrary<TurnSpec> = fc.oneof(
@@ -666,7 +665,7 @@ class World {
       extra = {},
     ) =>
       Promise.resolve({
-      outcome: outcomeForDouble(status, message, undefined, undefined),
+        outcome: outcomeForDouble(status, message, undefined, undefined),
         status,
         message,
         feedback: () => Promise.resolve(),

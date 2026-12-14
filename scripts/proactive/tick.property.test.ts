@@ -149,7 +149,12 @@ class World {
         // brief.test.ts и insight.test.ts).
         if (prompt.startsWith("Brief:") || prompt.startsWith("Insight:"))
           return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, "QUIET", undefined, undefined),
+            outcome: outcomeForDouble(
+              "completed" as const,
+              "QUIET",
+              undefined,
+              undefined,
+            ),
             status: "completed" as const,
             message: "QUIET",
             feedback: () => Promise.resolve(),
@@ -160,7 +165,12 @@ class World {
         current = { at, keys, sent: false };
         this.turns.push(current);
         return Promise.resolve({
-      outcome: outcomeForDouble("completed" as const, this.quietReply ? "QUIET" : "Сообщение", undefined, undefined),
+          outcome: outcomeForDouble(
+            "completed" as const,
+            this.quietReply ? "QUIET" : "Сообщение",
+            undefined,
+            undefined,
+          ),
           status: "completed" as const,
           message: this.quietReply ? "QUIET" : "Сообщение",
           feedback: () => Promise.resolve(),

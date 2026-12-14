@@ -41,7 +41,10 @@ import {
   tool,
 } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { classifyModelCallError, createToolLoopHarness } from "eve/core/tool-loop";
+import {
+  classifyModelCallError,
+  createToolLoopHarness,
+} from "eve/core/tool-loop";
 
 // Свой TMPDIR на файл: тест «временная папка уходит раньше» считает папки iva-claude-* в
 // tmpdir(), а pre-push гоняет файлы параллельно — чужой ход с тем же префиксом в общем /tmp
@@ -2015,7 +2018,11 @@ test("обрыв до первой части ответа: eve просит ш�
         tools: [],
         modelReference: { id: "test/model" },
       },
-      compaction: { threshold: 100_000, recentWindowTokens: 100, summaryMaxOutputTokens: 400 },
+      compaction: {
+        threshold: 100_000,
+        recentWindowTokens: 100,
+        summaryMaxOutputTokens: 400,
+      },
       continuationToken: "test",
       sessionId: "test",
       history: [],

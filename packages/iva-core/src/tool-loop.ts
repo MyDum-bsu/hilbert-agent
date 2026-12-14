@@ -1,6 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { jsonSchema, streamText, type LanguageModel, type ModelMessage, type ToolSet } from "ai";
+import {
+  jsonSchema,
+  streamText,
+  type LanguageModel,
+  type ModelMessage,
+  type ToolSet,
+} from "ai";
 import {
   buildCheckpointMessages,
   compactMessages,
@@ -20,7 +26,10 @@ export interface ActiveBrokerEnv {
   readonly sessionId: string;
   readonly turnId: string;
   readonly compactionEpoch: number;
-  readonly onProgress?: (label: string, phase: "started" | "completed" | "failed") => void;
+  readonly onProgress?: (
+    label: string,
+    phase: "started" | "completed" | "failed",
+  ) => void;
 }
 
 export const activeBrokerStorage = new AsyncLocalStorage<ActiveBrokerEnv>();
@@ -116,7 +125,10 @@ export interface RunToolLoopInput {
   readonly emit: (event: MessageStreamEvent) => void;
   readonly onSaveState?: () => void;
   readonly isSessionActive?: () => boolean;
-  readonly onProgress?: (label: string, phase: "started" | "completed" | "failed") => void;
+  readonly onProgress?: (
+    label: string,
+    phase: "started" | "completed" | "failed",
+  ) => void;
 }
 
 export interface PendingToolInputCall {
@@ -203,14 +215,20 @@ function walkErrorChain(error: unknown): unknown[] {
 
 function readErrorName(error: unknown): string | undefined {
   if (error instanceof Error) return error.name;
-  if (typeof error === "object" && error !== null && typeof (error as { name?: unknown }).name === "string") {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as { name?: unknown }).name === "string"
+  ) {
     return (error as { name: string }).name;
   }
   return undefined;
 }
 
 function isNoOutputGeneratedError(error: unknown): boolean {
-  return walkErrorChain(error).some((link) => readErrorName(link) === "AI_NoOutputGeneratedError");
+  return walkErrorChain(error).some(
+    (link) => readErrorName(link) === "AI_NoOutputGeneratedError",
+  );
 }
 
 function hasToolExecutedError(error: unknown): boolean {
@@ -222,14 +240,32 @@ function hasToolExecutedError(error: unknown): boolean {
   );
 }
 
-function semanticErrorFor(error: unknown): { readonly id: string; readonly message?: string } | undefined {
+function semanticErrorFor(
+  error: unknown,
+): { readonly id: string; readonly message?: string } | undefined {
   for (const link of walkErrorChain(error)) {
     const name = readErrorName(link);
-    if (link instanceof EmptyModelResponseError || name === "EmptyModelResponseError" || name === "AI_NoOutputGeneratedError") {
-      return { id: "empty-model-response", message: "The model did not return a response. Please try again." };
+    if (
+      link instanceof EmptyModelResponseError ||
+      name === "EmptyModelResponseError" ||
+      name === "AI_NoOutputGeneratedError"
+    ) {
+      return {
+        id: "empty-model-response",
+        message: "The model did not return a response. Please try again.",
+      };
     }
-    const msg = link instanceof Error ? link.message : typeof (link as { message?: unknown })?.message === "string" ? (link as { message: string }).message : "";
-    if (name === "LoadAPIKeyError" || name === "AI_LoadAPIKeyError" || /API key is missing/iu.test(msg)) {
+    const msg =
+      link instanceof Error
+        ? link.message
+        : typeof (link as { message?: unknown })?.message === "string"
+          ? (link as { message: string }).message
+          : "";
+    if (
+      name === "LoadAPIKeyError" ||
+      name === "AI_LoadAPIKeyError" ||
+      /API key is missing/iu.test(msg)
+    ) {
       return { id: "model-provider-api-key-missing" };
     }
     if (name === "AI_UnsupportedFunctionalityError") {
@@ -240,12 +276,20 @@ function semanticErrorFor(error: unknown): { readonly id: string; readonly messa
 }
 
 function extractBodyMessage(raw: unknown): string | undefined {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    return undefined;
   const obj = raw as Record<string, unknown>;
-  const nested = typeof obj.error === "object" && obj.error !== null && !Array.isArray(obj.error)
-    ? (obj.error as Record<string, unknown>)
-    : undefined;
-  for (const candidate of [nested?.message, obj.message, obj.error_description]) {
+  const nested =
+    typeof obj.error === "object" &&
+    obj.error !== null &&
+    !Array.isArray(obj.error)
+      ? (obj.error as Record<string, unknown>)
+      : undefined;
+  for (const candidate of [
+    nested?.message,
+    obj.message,
+    obj.error_description,
+  ]) {
     if (typeof candidate === "string" && candidate.trim().length > 0) {
       return candidate.length > API_ERROR_SUMMARY_LIMIT
         ? `${candidate.slice(0, API_ERROR_SUMMARY_LIMIT - 1)}…`
@@ -289,7 +333,11 @@ export function buildModelFailurePayload(error: unknown): ModelFailurePayload {
     if (typeof link !== "object" || link === null) continue;
     const rec = link as Record<string, unknown>;
     if (attemptMeta === undefined) attemptMeta = modelCallAttemptMeta.get(link);
-    if (errCode === undefined && typeof rec.code === "string" && rec.code.length > 0) {
+    if (
+      errCode === undefined &&
+      typeof rec.code === "string" &&
+      rec.code.length > 0
+    ) {
       errCode = rec.code;
     }
     const linkStatus =
@@ -298,25 +346,45 @@ export function buildModelFailurePayload(error: unknown): ModelFailurePayload {
         : typeof rec.status === "number"
           ? rec.status
           : undefined;
-    if (statusCode === undefined && linkStatus !== undefined) statusCode = linkStatus;
-    if (upstreamStatusCode === undefined && typeof rec.upstreamStatusCode === "number") {
+    if (statusCode === undefined && linkStatus !== undefined)
+      statusCode = linkStatus;
+    if (
+      upstreamStatusCode === undefined &&
+      typeof rec.upstreamStatusCode === "number"
+    ) {
       upstreamStatusCode = rec.upstreamStatusCode;
     }
     const isUpstreamApi =
       readErrorName(link) === "AI_APICallError" ||
       typeof rec.responseBody === "string" ||
       (typeof rec.data === "object" && rec.data !== null) ||
-      (typeof rec.requestBodyValues === "object" && rec.requestBodyValues !== null);
-    if (isUpstreamApi && upstreamStatusCode === undefined && linkStatus !== undefined) {
+      (typeof rec.requestBodyValues === "object" &&
+        rec.requestBodyValues !== null);
+    if (
+      isUpstreamApi &&
+      upstreamStatusCode === undefined &&
+      linkStatus !== undefined
+    ) {
       upstreamStatusCode = linkStatus;
     }
-    if (apiErrorMessage === undefined && typeof rec.apiErrorMessage === "string" && rec.apiErrorMessage.length > 0) {
+    if (
+      apiErrorMessage === undefined &&
+      typeof rec.apiErrorMessage === "string" &&
+      rec.apiErrorMessage.length > 0
+    ) {
       apiErrorMessage = rec.apiErrorMessage;
     }
-    if (upstreamMessage === undefined && typeof rec.upstreamMessage === "string" && rec.upstreamMessage.length > 0) {
+    if (
+      upstreamMessage === undefined &&
+      typeof rec.upstreamMessage === "string" &&
+      rec.upstreamMessage.length > 0
+    ) {
       upstreamMessage = rec.upstreamMessage;
     }
-    if (isUpstreamApi && (apiErrorMessage === undefined || upstreamMessage === undefined)) {
+    if (
+      isUpstreamApi &&
+      (apiErrorMessage === undefined || upstreamMessage === undefined)
+    ) {
       const bodyMsg = readApiBodyMessage(rec);
       if (bodyMsg !== undefined) {
         apiErrorMessage ??= bodyMsg;
@@ -325,9 +393,11 @@ export function buildModelFailurePayload(error: unknown): ModelFailurePayload {
     }
   }
 
-  if (statusCode === undefined && upstreamStatusCode !== undefined) statusCode = upstreamStatusCode;
+  if (statusCode === undefined && upstreamStatusCode !== undefined)
+    statusCode = upstreamStatusCode;
   if (statusCode !== undefined) details.statusCode = statusCode;
-  if (upstreamStatusCode !== undefined) details.upstreamStatusCode = upstreamStatusCode;
+  if (upstreamStatusCode !== undefined)
+    details.upstreamStatusCode = upstreamStatusCode;
   if (apiErrorMessage !== undefined) details.apiErrorMessage = apiErrorMessage;
   if (upstreamMessage !== undefined) details.upstreamMessage = upstreamMessage;
   if (errCode !== undefined) details.code = errCode;
@@ -345,16 +415,25 @@ export function buildModelFailurePayload(error: unknown): ModelFailurePayload {
   };
 }
 
-function hasStepContent(stepText: string, responseMessages: readonly ModelMessage[]): boolean {
+function hasStepContent(
+  stepText: string,
+  responseMessages: readonly ModelMessage[],
+): boolean {
   if (stepText.trim().length > 0) return true;
   for (const msg of responseMessages) {
-    if (typeof msg.content === "string" && msg.content.trim().length > 0) return true;
+    if (typeof msg.content === "string" && msg.content.trim().length > 0)
+      return true;
     if (Array.isArray(msg.content)) {
       for (const part of msg.content) {
         if (!part || typeof part !== "object") continue;
         const p = part as { type?: unknown; text?: unknown };
         if (p.type === "tool-call" || p.type === "tool-result") return true;
-        if (p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0) return true;
+        if (
+          p.type === "text" &&
+          typeof p.text === "string" &&
+          p.text.trim().length > 0
+        )
+          return true;
       }
     }
   }
@@ -368,7 +447,11 @@ export function classifyModelCallError(
   if (!(error instanceof Error)) return "recoverable";
   if (seen.has(error)) return "recoverable";
   seen.add(error);
-  if (error instanceof EmptyModelResponseError || error.name === "EmptyModelResponseError" || error.name === "AI_NoOutputGeneratedError") {
+  if (
+    error instanceof EmptyModelResponseError ||
+    error.name === "EmptyModelResponseError" ||
+    error.name === "AI_NoOutputGeneratedError"
+  ) {
     return "recoverable";
   }
   if (
@@ -393,10 +476,15 @@ export function classifyModelCallError(
   if (anyErr.fatal === true) return "terminal";
   if (typeof status === "number") {
     if (status === 408 || status === 429 || status >= 500) return "retry";
-    if (status === 401 || status === 402 || status === 403 || status === 404) return "recoverable";
+    if (status === 401 || status === 402 || status === 403 || status === 404)
+      return "recoverable";
     if (status === 400) return "terminal";
   }
-  if (/ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|terminated|fetch failed|rate limit|overloaded/iu.test(error.message)) {
+  if (
+    /ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|terminated|fetch failed|rate limit|overloaded/iu.test(
+      error.message,
+    )
+  ) {
     return "retry";
   }
   const nestedErr = anyErr.cause ?? anyErr.lastError;
@@ -414,7 +502,11 @@ function isRetryableError(error: unknown): boolean {
 function buildAiSdkToolSet(
   broker: ToolBroker,
   grant: TurnBrokerGrant,
-  specs: readonly { name: string; description: string; inputSchema: Record<string, unknown> }[],
+  specs: readonly {
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }[],
 ): ToolSet {
   const toolSet: ToolSet = {};
   for (const spec of specs) {
@@ -431,7 +523,12 @@ function buildAiSdkToolSet(
         : {
             ...base,
             execute: async (input: unknown, opts: { toolCallId?: string }) => {
-              const res = await broker.executeTool(grant, spec.name, input, opts?.toolCallId);
+              const res = await broker.executeTool(
+                grant,
+                spec.name,
+                input,
+                opts?.toolCallId,
+              );
               return res.output;
             },
           };
@@ -444,7 +541,9 @@ function parseAskInput(raw: unknown): Record<string, unknown> {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw) as unknown;
-      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      return typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed)
         ? (parsed as Record<string, unknown>)
         : {};
     } catch {
@@ -466,7 +565,9 @@ function askOptions(raw: unknown): readonly InputOption[] | undefined {
     options.push({
       id: rec.id,
       label: rec.label,
-      ...(typeof rec.description === "string" ? { description: rec.description } : {}),
+      ...(typeof rec.description === "string"
+        ? { description: rec.description }
+        : {}),
     });
   }
   return options.length > 0 ? options : undefined;
@@ -478,12 +579,14 @@ export function extractAskQuestionCalls(
 ): readonly PendingToolInputCall[] {
   const calls: PendingToolInputCall[] = [];
   for (const message of responseMessages) {
-    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    if (message.role !== "assistant" || !Array.isArray(message.content))
+      continue;
     for (const part of message.content) {
       if (typeof part !== "object" || part === null) continue;
       const rec = part as Record<string, unknown>;
       if (rec.type !== "tool-call" || rec.toolName !== "ask_question") continue;
-      const callId = typeof rec.toolCallId === "string" ? rec.toolCallId : randomUUID();
+      const callId =
+        typeof rec.toolCallId === "string" ? rec.toolCallId : randomUUID();
       const input = parseAskInput(rec.input ?? rec.args);
       const prompt =
         typeof input.prompt === "string"
@@ -507,7 +610,9 @@ export function extractAskQuestionCalls(
   return calls;
 }
 
-export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopResult> {
+export async function runToolLoop(
+  input: RunToolLoopInput,
+): Promise<RunToolLoopResult> {
   const {
     sessionId,
     turnId,
@@ -530,16 +635,32 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
   let preStepCompactionFailed = false;
 
   // Apply any precomputed background compaction checkpoint before step 0
-  messages = applyPendingBackgroundCheckpoint(messages, compaction, onSaveState);
+  messages = applyPendingBackgroundCheckpoint(
+    messages,
+    compaction,
+    onSaveState,
+  );
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex++) {
     if (grant.abortController.signal.aborted) {
-      return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
+      return {
+        messages,
+        finalText,
+        steps,
+        finishReason: "cancelled",
+        cancelled: true,
+      };
     }
 
     const stepModel = await resolveStepModel(stepIndex);
     if (grant.abortController.signal.aborted) {
-      return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
+      return {
+        messages,
+        finalText,
+        steps,
+        finishReason: "cancelled",
+        cancelled: true,
+      };
     }
 
     // Universal pre-step auto-compaction guard (Goal 3):
@@ -567,18 +688,33 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
     // wait for the in-flight pass to settle (respecting abortSignal) and apply it.
     if (
       compaction.manualRequested === true &&
-      (compaction.backgroundInFlight === true || activeBackgroundCompactions.has(sessionId))
+      (compaction.backgroundInFlight === true ||
+        activeBackgroundCompactions.has(sessionId))
     ) {
-      await waitForInFlightBackgroundCompaction(sessionId, grant.abortController.signal);
+      await waitForInFlightBackgroundCompaction(
+        sessionId,
+        grant.abortController.signal,
+      );
       if (grant.abortController.signal.aborted) {
-        return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
+        return {
+          messages,
+          finalText,
+          steps,
+          finishReason: "cancelled",
+          cancelled: true,
+        };
       }
-      messages = applyPendingBackgroundCheckpoint(messages, compaction, onSaveState);
+      messages = applyPendingBackgroundCheckpoint(
+        messages,
+        compaction,
+        onSaveState,
+      );
     }
 
     const hasPriorAssistantTurn = messages.some((m) => m.role === "assistant");
     const bgActive =
-      compaction.backgroundInFlight === true || activeBackgroundCompactions.has(sessionId);
+      compaction.backgroundInFlight === true ||
+      activeBackgroundCompactions.has(sessionId);
     if (
       (hasPriorAssistantTurn || compaction.manualRequested === true) &&
       !bgActive &&
@@ -607,7 +743,13 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
         });
       } catch (err) {
         if (grant.abortController.signal.aborted) {
-          return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
+          return {
+            messages,
+            finalText,
+            steps,
+            finishReason: "cancelled",
+            cancelled: true,
+          };
         }
         console.error(
           `[iva-core] pre-step compaction failed for ${sessionId}; keeping history:`,
@@ -615,7 +757,13 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
         );
       }
       if (grant.abortController.signal.aborted) {
-        return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
+        return {
+          messages,
+          finalText,
+          steps,
+          finishReason: "cancelled",
+          cancelled: true,
+        };
       }
       if (compacted && compacted.compactedMessageCount > 0) {
         messages = compacted.messages;
@@ -658,7 +806,9 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
 
     // Last allowed step: no tools, and a call-only note asks for the summary that names the ceiling.
     const lastStep = stepIndex + 1 >= maxSteps;
-    const toolSpecs = lastStep ? [] : await broker.listTools({ grant, compact: false });
+    const toolSpecs = lastStep
+      ? []
+      : await broker.listTools({ grant, compact: false });
     const aiTools = buildAiSdkToolSet(broker, grant, toolSpecs);
     const callMessages: ModelMessage[] = lastStep
       ? [...messages, { role: "user", content: stepLimitNote(stepIndex + 1) }]
@@ -677,7 +827,13 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
 
     for (let attempt = 0; attempt < 3; attempt++) {
       if (grant.abortController.signal.aborted) {
-        return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
+        return {
+          messages,
+          finalText,
+          steps,
+          finishReason: "cancelled",
+          cancelled: true,
+        };
       }
       stepText = "";
       attemptError = null;
@@ -713,16 +869,19 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
                 const msg =
                   typeof streamErr === "string"
                     ? streamErr
-                    : typeof (streamErr as { message?: unknown } | null)?.message === "string"
+                    : typeof (streamErr as { message?: unknown } | null)
+                          ?.message === "string"
                       ? (streamErr as { message: string }).message
                       : "Model stream error";
                 throw new Error(msg, { cause: streamErr });
               }
               if (part.type === "text-delta") {
                 const delta =
-                  typeof (part as unknown as { text?: string }).text === "string"
+                  typeof (part as unknown as { text?: string }).text ===
+                  "string"
                     ? (part as unknown as { text: string }).text
-                    : typeof (part as unknown as { textDelta?: string }).textDelta === "string"
+                    : typeof (part as unknown as { textDelta?: string })
+                          .textDelta === "string"
                       ? (part as unknown as { textDelta: string }).textDelta
                       : "";
                 if (delta) {
@@ -754,7 +913,8 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
               stream.response,
             ]);
             stepFinishReason = String(resFinish ?? "stop");
-            const u = resUsage as unknown as Record<string, number | undefined> | undefined;
+            const u = resUsage as unknown as
+              Record<string, number | undefined> | undefined;
             stepUsage = {
               inputTokens: u?.inputTokens ?? u?.promptTokens ?? 0,
               outputTokens: u?.outputTokens ?? u?.completionTokens ?? 0,
@@ -777,7 +937,9 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
           ? new EmptyModelResponseError({ cause: err })
           : err instanceof Error
             ? err
-            : new Error(typeof err === "string" ? err : "Model step failed", { cause: err });
+            : new Error(typeof err === "string" ? err : "Model step failed", {
+                cause: err,
+              });
         const executedTool =
           toolExecuted ||
           grant.executedToolCalls > toolCallsBeforeAttempt ||
@@ -788,7 +950,12 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
           toolExecuted: executedTool,
         });
         attemptError = normalized;
-        if (grant.abortController.signal.aborted || attempt === 2 || executedTool || !isRetryableError(normalized)) {
+        if (
+          grant.abortController.signal.aborted ||
+          attempt === 2 ||
+          executedTool ||
+          !isRetryableError(normalized)
+        ) {
           throw normalized;
         }
         // «Стоп» или steer в паузе между повторами завершают ход сразу, таймер снимается (I-76).
@@ -808,7 +975,11 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
     if (attemptError != null) {
       throw attemptError instanceof Error
         ? attemptError
-        : new Error(typeof attemptError === "string" ? attemptError : "Model step failed");
+        : new Error(
+            typeof attemptError === "string"
+              ? attemptError
+              : "Model step failed",
+          );
     }
 
     steps += 1;
@@ -824,7 +995,10 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
     const estimatedNow = estimateTokens(messages) + systemTokens;
     compaction.lastKnownInputTokens =
       stepUsage.inputTokens > 0
-        ? Math.min(stepUsage.inputTokens, Math.max(estimatedNow * 2, stepModel.contextWindowTokens))
+        ? Math.min(
+            stepUsage.inputTokens,
+            Math.max(estimatedNow * 2, stepModel.contextWindowTokens),
+          )
         : estimatedNow;
     compaction.lastKnownPromptMessageCount = messages.length;
     compaction.lastKnownSystemTokens = systemTokens;
@@ -858,9 +1032,18 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
 
     finishReason = stepFinishReason;
     const inputCalls =
-      stepFinishReason === "tool-calls" && broker.allows(grant, "ask_question") ? extractAskQuestionCalls(responseMessages, stepIndex) : [];
+      stepFinishReason === "tool-calls" && broker.allows(grant, "ask_question")
+        ? extractAskQuestionCalls(responseMessages, stepIndex)
+        : [];
     if (inputCalls.length > 0) {
-      return { messages, finalText, steps, finishReason, cancelled: false, inputCalls };
+      return {
+        messages,
+        finalText,
+        steps,
+        finishReason,
+        cancelled: false,
+        inputCalls,
+      };
     }
     if (stepFinishReason !== "tool-calls") {
       // Schedule non-blocking background compaction when approaching 80% of threshold
@@ -940,7 +1123,14 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
     }
   }
 
-  return { messages, finalText, steps, finishReason, cancelled: false, stepLimit: steps >= maxSteps };
+  return {
+    messages,
+    finalText,
+    steps,
+    finishReason,
+    cancelled: false,
+    stepLimit: steps >= maxSteps,
+  };
 }
 
 function stepLimitNote(steps: number): string {
@@ -990,7 +1180,9 @@ export async function emitRecoverableFailedTurn(
       },
       recoverable: true,
       outcome: failedTurnOutcome(msg),
-      ...(errorInfo?.continuationToken ? { continuationToken: errorInfo.continuationToken } : {}),
+      ...(errorInfo?.continuationToken
+        ? { continuationToken: errorInfo.continuationToken }
+        : {}),
       ...(input.details ? { details: input.details } : {}),
     },
   });
@@ -1045,7 +1237,9 @@ export function createToolLoopHarness(config: {
     };
     const messages: ModelMessage[] = [
       ...(session.history ?? []),
-      ...(input.message ? [{ role: "user" as const, content: input.message }] : []),
+      ...(input.message
+        ? [{ role: "user" as const, content: input.message }]
+        : []),
     ];
     try {
       const res = await runToolLoop({

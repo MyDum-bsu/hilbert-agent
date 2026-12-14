@@ -197,8 +197,14 @@ export interface Session {
   }): Promise<CancelTurnResult>;
   clear?(options?: { readonly reason?: string }): Promise<ClearSessionResult>;
   reset(options?: { readonly reason?: string }): Promise<ResetSessionResult>;
-  compact?(options?: { readonly reason?: string }): Promise<CompactSessionResult>;
-  getEventStream?(opts?: { readonly startIndex?: number }): Promise<ReadableStream<MessageStreamEvent>> | AsyncIterable<MessageStreamEvent>;
+  compact?(options?: {
+    readonly reason?: string;
+  }): Promise<CompactSessionResult>;
+  getEventStream?(opts?: {
+    readonly startIndex?: number;
+  }):
+    | Promise<ReadableStream<MessageStreamEvent>>
+    | AsyncIterable<MessageStreamEvent>;
   getStreamTailIndex?(): Promise<number>;
   snapshot?(): Promise<{
     readonly events: readonly MessageStreamEvent[];
@@ -226,7 +232,9 @@ export interface ChannelSource<TState = unknown> {
     responses: readonly InputResponse[],
     options: SessionRespondOptions & { readonly state?: TState },
   ): Promise<ChannelRespondResult>;
-  compact(options?: { readonly reason?: string }): Promise<CompactSessionResult>;
+  compact(options?: {
+    readonly reason?: string;
+  }): Promise<CompactSessionResult>;
   clear(options?: { readonly reason?: string }): Promise<ClearSessionResult>;
   reset(options?: { readonly reason?: string }): Promise<ResetSessionResult>;
   cancel(options?: {
@@ -235,8 +243,12 @@ export interface ChannelSource<TState = unknown> {
   }): Promise<CancelTurnResult>;
 }
 
-export type ChannelFrom<TState = unknown> = (token: string) => ChannelSource<TState>;
-export type ChannelResolveSession = (token: string) => Promise<Session | undefined>;
+export type ChannelFrom<TState = unknown> = (
+  token: string,
+) => ChannelSource<TState>;
+export type ChannelResolveSession = (
+  token: string,
+) => Promise<Session | undefined>;
 export type AttachSessionFn = (sessionId: string) => Session;
 
 export interface RouteHandlerArgs<TState = unknown> {
@@ -266,8 +278,7 @@ export interface WebSocketRouteDefinition {
 }
 
 export type RouteDefinition<TState = unknown> =
-  | HttpRouteDefinition<TState>
-  | WebSocketRouteDefinition;
+  HttpRouteDefinition<TState> | WebSocketRouteDefinition;
 
 export interface InputResolution {
   readonly requestId: string;
@@ -296,7 +307,8 @@ export interface ActionResultItem {
   readonly status?: string;
   readonly isError?: boolean;
   readonly output?: unknown;
-  readonly error?: string | { readonly code?: string; readonly message?: string };
+  readonly error?:
+    string | { readonly code?: string; readonly message?: string };
 }
 
 export interface StepUsage {
@@ -338,7 +350,13 @@ export interface ChannelEventMap {
     readonly sessionId?: string;
     readonly code?: string;
     readonly message: string;
-    readonly error?: string | { readonly code?: string; readonly message?: string; readonly retryable?: boolean };
+    readonly error?:
+      | string
+      | {
+          readonly code?: string;
+          readonly message?: string;
+          readonly retryable?: boolean;
+        };
     readonly details?: Readonly<Record<string, unknown>>;
     readonly recoverable?: boolean;
     readonly outcome?: TurnOutcome;
@@ -360,7 +378,13 @@ export interface ChannelEventMap {
     readonly turnId?: string;
     readonly code?: string;
     readonly message: string;
-    readonly error?: string | { readonly code?: string; readonly message?: string; readonly retryable?: boolean };
+    readonly error?:
+      | string
+      | {
+          readonly code?: string;
+          readonly message?: string;
+          readonly retryable?: boolean;
+        };
     readonly details?: Readonly<Record<string, unknown>>;
   };
   readonly "session.compacted": {
@@ -410,7 +434,7 @@ export interface ChannelEventMap {
     readonly turnId?: string;
     readonly message?: string;
   };
-  readonly "reasoning": {
+  readonly reasoning: {
     readonly turnId?: string;
     readonly stepIndex?: number;
     readonly text?: string;
@@ -446,7 +470,8 @@ export interface ChannelEventMap {
     readonly isError?: boolean;
     readonly result: ActionResultItem;
     readonly output?: unknown;
-    readonly error?: string | { readonly code?: string; readonly message?: string };
+    readonly error?:
+      string | { readonly code?: string; readonly message?: string };
   };
   readonly "input.requested": {
     readonly turnId: string;
@@ -475,7 +500,7 @@ export interface ChannelEventMap {
     readonly compactionEpoch?: number;
     readonly summary?: string;
   };
-  readonly "error": {
+  readonly error: {
     readonly turnId?: string;
     readonly message?: string;
     readonly error?: unknown;
@@ -520,7 +545,9 @@ export interface ChannelDefinition<
   readonly turnPolicy?: TurnPolicy;
   readonly state?: TState;
   readonly metadata?: (state: TState) => TMetadata;
-  readonly fetchFile?: (url: string) => Promise<{ data: Uint8Array; mediaType: string }>;
+  readonly fetchFile?: (
+    url: string,
+  ) => Promise<{ data: Uint8Array; mediaType: string }>;
   readonly context?: (state: TState, session: SessionHandle) => TContext;
   readonly routes?: readonly RouteDefinition<TState>[];
   readonly receive?: (
@@ -544,16 +571,30 @@ export interface Channel<
   readonly routes: readonly RouteDefinition<TState>[];
   readonly adapter: {
     readonly state?: TState;
-    readonly createAdapterContext: (base: { state: TState; session?: SessionHandle; ctx?: unknown }) => TContext;
-    deliver: (payload: unknown, channelCtx?: unknown, explicitCtx?: unknown) => Promise<unknown>;
+    readonly createAdapterContext: (base: {
+      state: TState;
+      session?: SessionHandle;
+      ctx?: unknown;
+    }) => TContext;
+    deliver: (
+      payload: unknown,
+      channelCtx?: unknown,
+      explicitCtx?: unknown,
+    ) => Promise<unknown>;
     readonly [eventName: string]: unknown;
   };
 }
 
 export interface SandboxHandleLike {
-  readonly exec: (cmd: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
-  readonly runCommand: (cmd: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
-  readonly readTextFile: (input: string | { readonly path: string }) => Promise<string | null>;
+  readonly exec: (
+    cmd: string,
+  ) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  readonly runCommand: (
+    cmd: string,
+  ) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  readonly readTextFile: (
+    input: string | { readonly path: string },
+  ) => Promise<string | null>;
   readonly writeTextFile: (
     input: string | { readonly path: string; readonly content: string },
     content?: string,
@@ -588,7 +629,13 @@ export type UnstampedMessageStreamEvent = MessageStreamEvent;
 export interface DynamicResolver<TResult = unknown> {
   readonly __eveKind: "dynamic";
   readonly events: Readonly<
-    Record<string, (event: Partial<MessageStreamEvent> | null | undefined, ctx: HookContext) => TResult | Promise<TResult>>
+    Record<
+      string,
+      (
+        event: Partial<MessageStreamEvent> | null | undefined,
+        ctx: HookContext,
+      ) => TResult | Promise<TResult>
+    >
   >;
 }
 
@@ -607,7 +654,10 @@ export interface TurnScope {
 
 export interface AgentConfig {
   readonly tools?: Readonly<Record<string, ToolDefinition>>;
-  readonly turnScope?: (kind: string, auth: SessionAuthContext | null) => TurnScope | null | undefined;
+  readonly turnScope?: (
+    kind: string,
+    auth: SessionAuthContext | null,
+  ) => TurnScope | null | undefined;
   readonly model: LanguageModel | DynamicResolver<unknown>;
   readonly reasoning?: string | boolean;
   readonly compaction?: {
@@ -636,7 +686,9 @@ export interface SkillDefinition {
 export interface ScheduleDefinition {
   readonly __eveKind: "schedule";
   readonly cron: string;
-  readonly run: (ctx: { waitUntil: (p: Promise<unknown>) => void }) => void | Promise<void>;
+  readonly run: (ctx: {
+    waitUntil: (p: Promise<unknown>) => void;
+  }) => void | Promise<void>;
 }
 
 /** A header of an MCP connection: a string, or a function read at each request. */
@@ -660,8 +712,5 @@ export interface McpConnectionDefinition {
    * a single warning without 10-minute repeats until the connection becomes configured.
    */
   readonly unconfiguredReason?: () =>
-    | string
-    | null
-    | undefined
-    | Promise<string | null | undefined>;
+    string | null | undefined | Promise<string | null | undefined>;
 }

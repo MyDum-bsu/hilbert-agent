@@ -180,7 +180,12 @@ test("--key: the maximum-length key still delivers once through the Reminder dis
       },
       runTurn: () =>
         Promise.resolve({
-      outcome: outcomeForDouble("completed", "Погода изменилась", undefined, undefined),
+          outcome: outcomeForDouble(
+            "completed",
+            "Погода изменилась",
+            undefined,
+            undefined,
+          ),
           status: "completed",
           message: "Погода изменилась",
           feedback: () => Promise.resolve(),
@@ -399,7 +404,12 @@ test("a Signal with a group TELEGRAM_DIGEST_CHAT_ID set goes to the owner's priv
     },
     runTurn: () =>
       Promise.resolve({
-      outcome: outcomeForDouble("completed", "Пришла гроза", undefined, undefined),
+        outcome: outcomeForDouble(
+          "completed",
+          "Пришла гроза",
+          undefined,
+          undefined,
+        ),
         status: "completed",
         message: "Пришла гроза",
         feedback: () => Promise.resolve(undefined),
@@ -453,7 +463,7 @@ async function fireSignal(
 
 const turnOf = (status: "completed" | "failed", message?: string) => () =>
   Promise.resolve({
-      outcome: outcomeForDouble(status, message, undefined, undefined),
+    outcome: outcomeForDouble(status, message, undefined, undefined),
     status,
     message,
     feedback: () => Promise.resolve(undefined),

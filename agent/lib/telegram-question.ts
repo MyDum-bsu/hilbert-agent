@@ -58,10 +58,7 @@ export function transport(tg: Pick<Handle, "request">, deadline?: number) {
     let response: Awaited<ReturnType<TelegramHandle["request"]>>;
     try {
       response = await Promise.race([
-        tg.request(
-          method,
-          body,
-        ),
+        tg.request(method, body),
         new Promise<never>((_, reject) => {
           if (deadline !== undefined)
             timer = setTimeout(

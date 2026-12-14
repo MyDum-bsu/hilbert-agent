@@ -4,12 +4,7 @@
 // поэтому имя файла и замка известно только пакету: страж ниже краснеет на литерале вне него.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -38,9 +33,8 @@ test("alert-state path literals live only inside packages/alert-state", () => {
 const dir = mkdtempSync(join(tmpdir(), "iva-alert-state-"));
 process.env.ASSISTANT_DATA_DIR = dir;
 const { clearCommandAlert } = await import("../agent/lib/reminder-store.ts");
-const { readAlertState, recordAlert } = await import(
-  "../packages/alert-state/index.ts"
-);
+const { readAlertState, recordAlert } =
+  await import("../packages/alert-state/index.ts");
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 test("clearCommandAlert drops only the schedule-<id> record", (t) => {

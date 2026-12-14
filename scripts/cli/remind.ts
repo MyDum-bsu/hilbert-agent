@@ -50,7 +50,8 @@ function targetOf(env: NodeJS.ProcessEnv): {
 
 /** Причина, по которой от хода не пришло текста. */
 function noTextCause(turn: ReminderTurn | undefined): string {
-  if (turn?.outcome.kind === "failed") return `status "failed": ${turn.outcome.reason}`;
+  if (turn?.outcome.kind === "failed")
+    return `status "failed": ${turn.outcome.reason}`;
   if (turn?.outcome.kind === "none") return "the turn ended with iva:none";
   return `no text (status "${turn?.status}")`;
 }

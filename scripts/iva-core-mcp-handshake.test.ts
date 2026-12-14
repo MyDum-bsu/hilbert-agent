@@ -96,18 +96,16 @@ async function startProxyLike(t: TestContext) {
       });
       const http = isInitializeRequest(body) ? await openSession() : session;
       if (!http) {
-        response
-          .writeHead(400, { "content-type": "application/json" })
-          .end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              error: {
-                code: -32000,
-                message: "Bad Request: Server not initialized",
-              },
-              id: null,
-            }),
-          );
+        response.writeHead(400, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: "Bad Request: Server not initialized",
+            },
+            id: null,
+          }),
+        );
         return;
       }
       await http.handleRequest(request, response, body);

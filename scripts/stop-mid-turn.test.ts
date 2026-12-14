@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { Socket } from "node:net";
 import { randomBytes } from "node:crypto";
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -203,10 +210,7 @@ async function readTurnEvents(dir: string): Promise<TurnEvent[]> {
   return lines.map((line) => JSON.parse(line) as TurnEvent);
 }
 
-function assertCancelledNotFailed(
-  events: TurnEvent[],
-  turnId: string,
-): void {
+function assertCancelledNotFailed(events: TurnEvent[], turnId: string): void {
   assert.ok(
     events.some((e) => e.event === "turn.cancelled" && e.turnId === turnId),
     `ожидали turn.cancelled для ${turnId}, журнал: ${JSON.stringify(events)}`,
@@ -283,9 +287,10 @@ void test(
     process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN = TG_SECRET;
     process.env.TELEGRAM_ALLOWED_USER_IDS = String(OWNER.id);
     process.env.TELEGRAM_BOT_TOKEN = "1:test-token";
-    const { handleControl } = (await import("./poller/control.ts")) as unknown as {
-      handleControl: HandleControl;
-    };
+    const { handleControl } =
+      (await import("./poller/control.ts")) as unknown as {
+        handleControl: HandleControl;
+      };
     // Telegram-IO моста (answerCallbackQuery, ответы в чат) в hermetic-прогоне глушим;
     // они не часть пути отмены.
     const deps: BridgeDeps = {
@@ -374,18 +379,18 @@ void test(
       // Ход доехал до терминала ОТМЕНЫ: не completed и не failed — журнал событий
       // привязан к turnId этого хода. Запись в idle — следствие того же события.
       await waitForIdle(join(app, "data"));
-      assertCancelledNotFailed(await readTurnEvents(join(app, "data")), turnA.turnId);
+      assertCancelledNotFailed(
+        await readTurnEvents(join(app, "data")),
+        turnA.turnId,
+      );
       t.diagnostic("turn A reached turn.cancelled, record idle");
       await sleep(3_000); // workflow уходит на парковку ожидания следующей доставки
 
       // Чат не завис: следующее сообщение — новый ход, провайдер отвечает. Провод —
       // штатный роут сессии eve (тот же dispatch, что и у webhook-доставки моста).
-      const next = await post(
-        port,
-        bearer,
-        `/eve/v1/session/${sessionId}`,
-        { message: "after stop" },
-      );
+      const next = await post(port, bearer, `/eve/v1/session/${sessionId}`, {
+        message: "after stop",
+      });
       assert.equal(next.status, 202);
       try {
         await inTime("next turn's model request", provider.waitRequests(2));
@@ -432,7 +437,10 @@ void test(
       assert.equal(await stopCommand(), true);
       await inTime("turn B aborted", provider.waitAborted(2));
       await waitForIdle(join(app, "data"));
-      assertCancelledNotFailed(await readTurnEvents(join(app, "data")), turnB.turnId);
+      assertCancelledNotFailed(
+        await readTurnEvents(join(app, "data")),
+        turnB.turnId,
+      );
       t.diagnostic("turn B aborted via /stop command");
     };
     await scenario();

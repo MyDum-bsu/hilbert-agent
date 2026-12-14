@@ -33,11 +33,18 @@ interface LoggedEvent {
 interface SessionSnapshot {
   readonly id: string;
   readonly status: string;
-  readonly messages: ReadonlyArray<{ readonly role: string; readonly content: unknown }>;
-  readonly pendingTurns?: ReadonlyArray<{ readonly id: string; readonly message: unknown }>;
+  readonly messages: ReadonlyArray<{
+    readonly role: string;
+    readonly content: unknown;
+  }>;
+  readonly pendingTurns?: ReadonlyArray<{
+    readonly id: string;
+    readonly message: unknown;
+  }>;
 }
 
-const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number): Promise<void> =>
+  new Promise((r) => setTimeout(r, ms));
 
 function readNdjson<T>(file: string): T[] {
   if (!existsSync(file)) return [];
@@ -47,7 +54,11 @@ function readNdjson<T>(file: string): T[] {
     .map((line) => JSON.parse(line) as T);
 }
 
-async function waitUntil(what: string, cond: () => boolean, ms = 8000): Promise<void> {
+async function waitUntil(
+  what: string,
+  cond: () => boolean,
+  ms = 8000,
+): Promise<void> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (cond()) return;
@@ -59,7 +70,10 @@ async function waitUntil(what: string, cond: () => boolean, ms = 8000): Promise<
 function makeFixtureApp(firstDelayMs: number, nextDelayMs = 20): string {
   const appDir = mkdtempSync(join(tmpdir(), "iva-restart-inbox-"));
   mkdirSync(join(appDir, "agent", "channels"), { recursive: true });
-  symlinkSync(join(process.cwd(), "node_modules"), join(appDir, "node_modules"));
+  symlinkSync(
+    join(process.cwd(), "node_modules"),
+    join(appDir, "node_modules"),
+  );
   const file = (name: string) => JSON.stringify(join(appDir, name));
 
   writeFileSync(
@@ -306,10 +320,16 @@ test("P1: message accepted behind active turn survives SIGKILL and runs once aft
       1,
       "m2 completes once",
     );
-    assert.equal(afterResume.pendingTurns, undefined, "pendingTurns cleared after resume");
+    assert.equal(
+      afterResume.pendingTurns,
+      undefined,
+      "pendingTurns cleared after resume",
+    );
     assert.match(
       proc.stdout(),
-      new RegExp(`\\[iva-core\\] resumed 1 pending turn\\(s\\) for session ${sessionId} after restart`),
+      new RegExp(
+        `\\[iva-core\\] resumed 1 pending turn\\(s\\) for session ${sessionId} after restart`,
+      ),
     );
   } finally {
     await proc?.killHard();

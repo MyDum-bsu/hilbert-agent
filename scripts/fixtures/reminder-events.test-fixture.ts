@@ -37,7 +37,7 @@ export function failedModelEvents(code = "STEP_LIMIT_REACHED") {
   const data = {
     code,
     message: "upstream failure",
-      };
+  };
   return [
     {
       type: "turn.failed",

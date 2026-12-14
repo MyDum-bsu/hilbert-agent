@@ -13,7 +13,11 @@ export interface ConnectedMcpServer {
   readonly name: string;
   readonly definition: McpConnectionDefinition;
   listTools(): Promise<readonly McpToolMetadata[]>;
-  callTool(toolName: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+  callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
 }
 
 /** Revision offered in `initialize`; the server may answer with another it supports, and that one is used. */
@@ -74,7 +78,8 @@ async function post(
 /** JSON-RPC messages of a reply: a JSON body, or the `data:` of each SSE event. */
 function replyMessages(text: string): unknown[] {
   const trimmed = text.trimStart();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return [JSON.parse(trimmed) as unknown].flat();
+  if (trimmed.startsWith("{") || trimmed.startsWith("["))
+    return [JSON.parse(trimmed) as unknown].flat();
   const out: unknown[] = [];
   for (const event of text.split(/\r?\n\r?\n/u)) {
     const data = event
@@ -94,14 +99,23 @@ function replyMessages(text: string): unknown[] {
 
 function readResult(text: string, id: number, method: string): unknown {
   const messages = replyMessages(text).filter(
-    (m): m is { id?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown } } =>
-      typeof m === "object" && m !== null,
+    (
+      m,
+    ): m is {
+      id?: unknown;
+      result?: unknown;
+      error?: { code?: unknown; message?: unknown };
+    } => typeof m === "object" && m !== null,
   );
-  const reply = messages.find((m) => m.id === id) ?? messages.find((m) => m.error !== undefined);
+  const reply =
+    messages.find((m) => m.id === id) ??
+    messages.find((m) => m.error !== undefined);
   if (!reply) throw new Error(`MCP ${method}: no reply to request ${id}`);
   if (reply.error) {
-    const code = typeof reply.error.code === "number" ? ` ${reply.error.code}` : "";
-    const message = typeof reply.error.message === "string" ? reply.error.message : "error";
+    const code =
+      typeof reply.error.code === "number" ? ` ${reply.error.code}` : "";
+    const message =
+      typeof reply.error.message === "string" ? reply.error.message : "error";
     throw new Error(`MCP ${method} error${code}: ${message}`);
   }
   return reply.result;
@@ -112,13 +126,22 @@ function readResult(text: string, id: number, method: string): unknown {
  * not initialized» from `services/mcp-proxy/proxy.ts` after a restart.
  */
 function isSessionLost(error: unknown): boolean {
-  return error instanceof McpHttpError && (error.status === 404 || error.status === 400);
+  return (
+    error instanceof McpHttpError &&
+    (error.status === 404 || error.status === 400)
+  );
 }
 
 function describeError(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
-  const cause = error.cause as { code?: unknown; message?: unknown } | undefined;
-  const why = typeof cause?.code === "string" ? cause.code : typeof cause?.message === "string" ? cause.message : "";
+  const cause = error.cause as
+    { code?: unknown; message?: unknown } | undefined;
+  const why =
+    typeof cause?.code === "string"
+      ? cause.code
+      : typeof cause?.message === "string"
+        ? cause.message
+        : "";
   return why ? `${error.message} (${why})` : error.message;
 }
 
@@ -148,7 +171,10 @@ export function createMcpConnectionClient(
   }
 
   /** `initialize` → `notifications/initialized`, as the MCP lifecycle requires before any other request. */
-  async function handshake(url: string, headers: Record<string, string>): Promise<McpSession> {
+  async function handshake(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<McpSession> {
     const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const id = nextId++;
     const opened = await post(
@@ -166,17 +192,29 @@ export function createMcpConnectionClient(
       headers,
       signal,
     );
-    const result = readResult(opened.text, id, "initialize") as { protocolVersion?: unknown } | undefined;
+    const result = readResult(opened.text, id, "initialize") as
+      { protocolVersion?: unknown } | undefined;
     const opening: McpSession = {
       id: opened.sessionId,
-      protocolVersion: typeof result?.protocolVersion === "string" ? result.protocolVersion : MCP_PROTOCOL_VERSION,
+      protocolVersion:
+        typeof result?.protocolVersion === "string"
+          ? result.protocolVersion
+          : MCP_PROTOCOL_VERSION,
     };
-    await post(url, { jsonrpc: "2.0", method: "notifications/initialized" }, { ...headers, ...sessionHeaders(opening) }, signal);
+    await post(
+      url,
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { ...headers, ...sessionHeaders(opening) },
+      signal,
+    );
     return opening;
   }
 
   /** One session per connection; concurrent callers share the handshake, a failed one is forgotten. */
-  function openSession(url: string, headers: Record<string, string>): Promise<McpSession> {
+  function openSession(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<McpSession> {
     if (session) return session;
     const pending = handshake(url, headers);
     session = pending;
@@ -219,9 +257,15 @@ export function createMcpConnectionClient(
   function reportListFailure(error: unknown): void {
     const text = describeError(error);
     const now = Date.now();
-    if (lastFailure?.text === text && now - lastFailure.at < FAILURE_LOG_INTERVAL_MS) return;
+    if (
+      lastFailure?.text === text &&
+      now - lastFailure.at < FAILURE_LOG_INTERVAL_MS
+    )
+      return;
     lastFailure = { text, at: now };
-    console.error(`[iva-core] MCP connection "${name}": tools/list failed: ${text}`);
+    console.error(
+      `[iva-core] MCP connection "${name}": tools/list failed: ${text}`,
+    );
   }
 
   return {
@@ -243,14 +287,25 @@ export function createMcpConnectionClient(
         return [];
       }
       warnedUnconfigured = null;
-      if (cachedTools && Date.now() - cachedAt < TOOLS_CACHE_MS) return cachedTools;
+      if (cachedTools && Date.now() - cachedAt < TOOLS_CACHE_MS)
+        return cachedTools;
       try {
         const res = (await request(url, "tools/list", {})) as {
-          tools?: Array<{ name?: string; description?: string; inputSchema?: Record<string, unknown> }>;
+          tools?: Array<{
+            name?: string;
+            description?: string;
+            inputSchema?: Record<string, unknown>;
+          }>;
         };
         const tools = (res?.tools ?? [])
-          .filter((t): t is { name: string; description?: string; inputSchema?: Record<string, unknown> } =>
-            typeof t.name === "string" && t.name.length > 0,
+          .filter(
+            (
+              t,
+            ): t is {
+              name: string;
+              description?: string;
+              inputSchema?: Record<string, unknown>;
+            } => typeof t.name === "string" && t.name.length > 0,
           )
           .map((t) => ({
             connectionName: name,
@@ -272,13 +327,19 @@ export function createMcpConnectionClient(
     async callTool(toolName, args, signal) {
       if (!definition.url) throw new Error(`MCP connection ${name} has no URL`);
       const unconfigured = await definition.unconfiguredReason?.();
-      if (unconfigured) throw new Error(`MCP connection "${name}": ${unconfigured}`);
+      if (unconfigured)
+        throw new Error(`MCP connection "${name}": ${unconfigured}`);
       // Validate the full advertised contract even if discovery sent the
       // model a compact projection of the schema.
       const tool = cachedTools?.find((item) => item.toolName === toolName);
       if (tool) await validateJsonValue(tool.inputSchema, args);
       signal?.throwIfAborted();
-      return request(definition.url, "tools/call", { name: toolName, arguments: args }, signal);
+      return request(
+        definition.url,
+        "tools/call",
+        { name: toolName, arguments: args },
+        signal,
+      );
     },
   };
 }

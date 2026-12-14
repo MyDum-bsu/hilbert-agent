@@ -236,9 +236,14 @@ async function scenario(
     runTurn: async (prompt) => {
       prompts.push(prompt);
       return Promise.resolve({
-      outcome: outcomeForDouble("completed", (await read()).items
+        outcome: outcomeForDouble(
+          "completed",
+          (await read()).items
             .map((item) => `<!-- iva:item ${item.key} -->\n${item.name}`)
-            .join("\n<!-- iva:next -->\n") || "QUIET", undefined, undefined),
+            .join("\n<!-- iva:next -->\n") || "QUIET",
+          undefined,
+          undefined,
+        ),
         status: "completed",
         message:
           (await read()).items

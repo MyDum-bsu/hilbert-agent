@@ -40,20 +40,20 @@ node specs/repro/session-inbox-repro.ts        # или F1 … F4, H1 … H3 п�
 
 ## Что значит каждая конфигурация
 
-| Конфигурация | Группа | Ожидание | Что это |
-|---|---|---|---|
-| `SessionInbox` | код | без ошибок | iva-core на коммите сверки: «Очередь» и «Перебивать», `/stop`, `/new`, `/compact`, отложенный перезапуск |
-| `SessionInbox-eve` | eve | без ошибок | опорная семантика eve: склейка, умолчание `steer`, durable-ящик, сбой в любой момент; все 8 инвариантов |
-| `SessionInbox-crash` | находка F1 | `NoLoss` | перезапуск процесса теряет сообщение, ждущее за ходом |
-| `SessionInbox-coalesce` | находка F2 | `Coalesced` | два сообщения за ход — два хода |
-| `SessionInbox-steer` | находка F3 | `SteerPreempts` | `steer` не перебивает ход, ждущий в цепочке |
-| `SessionInbox-nopolicy` | находка F4 | `SteerCancelsActive` | без `turnPolicy` ход не перебивается |
-| `SessionInbox-nochain` | свидетель | `OneAtATime` | без цепочки `sessionQueues` |
-| `SessionInbox-steerjump` | свидетель | `FifoOrder` | `steer` в голову цепочки |
-| `SessionInbox-pushlate` | свидетель | `NoLoss` | сообщение в истории только после хода |
-| `SessionInbox-restart-busy` | свидетель | `NoLoss` | отложенный перезапуск не ждёт свободный чат |
-| `SessionInbox-requeue` | свидетель | `NoDoubleTurn` | отменённый ход возвращает сообщение в цепочку |
-| `SessionInbox-nosteer` | свидетель | `SteerCancelsActive` | `steer` не отменяет идущий ход |
+| Конфигурация                | Группа     | Ожидание             | Что это                                                                                                  |
+| --------------------------- | ---------- | -------------------- | -------------------------------------------------------------------------------------------------------- |
+| `SessionInbox`              | код        | без ошибок           | iva-core на коммите сверки: «Очередь» и «Перебивать», `/stop`, `/new`, `/compact`, отложенный перезапуск |
+| `SessionInbox-eve`          | eve        | без ошибок           | опорная семантика eve: склейка, умолчание `steer`, durable-ящик, сбой в любой момент; все 8 инвариантов  |
+| `SessionInbox-crash`        | находка F1 | `NoLoss`             | перезапуск процесса теряет сообщение, ждущее за ходом                                                    |
+| `SessionInbox-coalesce`     | находка F2 | `Coalesced`          | два сообщения за ход — два хода                                                                          |
+| `SessionInbox-steer`        | находка F3 | `SteerPreempts`      | `steer` не перебивает ход, ждущий в цепочке                                                              |
+| `SessionInbox-nopolicy`     | находка F4 | `SteerCancelsActive` | без `turnPolicy` ход не перебивается                                                                     |
+| `SessionInbox-nochain`      | свидетель  | `OneAtATime`         | без цепочки `sessionQueues`                                                                              |
+| `SessionInbox-steerjump`    | свидетель  | `FifoOrder`          | `steer` в голову цепочки                                                                                 |
+| `SessionInbox-pushlate`     | свидетель  | `NoLoss`             | сообщение в истории только после хода                                                                    |
+| `SessionInbox-restart-busy` | свидетель  | `NoLoss`             | отложенный перезапуск не ждёт свободный чат                                                              |
+| `SessionInbox-requeue`      | свидетель  | `NoDoubleTurn`       | отменённый ход возвращает сообщение в цепочку                                                            |
+| `SessionInbox-nosteer`      | свидетель  | `SteerCancelsActive` | `steer` не отменяет идущий ход                                                                           |
 
 Инварианты (`specs/SessionInbox.tla`, конец файла): `OneAtATime`, `FifoOrder`, `NoLoss`,
 `NoDoubleTurn`, `SteerCancelsActive` — код держит; `Coalesced`, `SteerPreempts` — код не держит
@@ -65,19 +65,19 @@ node specs/repro/session-inbox-repro.ts        # или F1 … F4, H1 … H3 п�
 `c3835f97`). Шапка `specs/SessionInbox.tla` даёт каждому действию модели файл:строку на этом
 коммите.
 
-| Файл | Функции и строки на `75548b70` | Действие модели |
-|---|---|---|
-| `packages/iva-core/src/server.ts` | `runSessionTurn` 454-662 (пролог 459-489, исходы 564-659) | `Accept` при пустой цепочке, `Advance`, `FinishTurn` |
-| | `sessionQueues`, `enqueueSessionOp` 664-679 | `Accept`, `Advance`, `Quiet` |
-| | `enqueueSessionTurn` 681-694 (отмена при `steer` 686-688) | `Accept`, `ImplCancels` |
-| | `compactSessionNow` 703-712 | `Compact`, `Advance`, `FinishCompact` |
-| | `makeSessionApi` 862-879, `makeRouteArgs` 881-933, HTTP 1009, 1029, 1149 | `Accept`, `Cancel`, `Reset`, `Compact` |
-| `packages/iva-core/src/sessions.ts` | `get` 76-99 (холодная загрузка 84-88), `beginTurn` 196-208, `endTurn` 210-220, `cancelTurn` 222-233, `reset` 243-259 | `Restart`, `Advance`, `Cancel`, `Reset` |
-| `packages/iva-core/src/tool-loop.ts` | `runToolLoop`: копия истории 222, проверки отмены 231-232, 264-265, 339-340, 418-419 | исходы `FinishTurn` |
-| `packages/iva-core/src/telegram.ts` | прямой webhook 975-981 (без `turnPolicy`) | `Accept("none")` |
-| `agent/lib/telegram-acceptance.ts` | обёртка `send` 662-682, ledger и 204 — 792-828 | граница модели: «принято» |
-| `agent/lib/telegram-acceptance-wire.ts` | `telegramTurnPolicy` 24-28 | `Policies` |
-| `scripts/poller/routing.ts` | `routeMessageUpdate`: решение маршрута 373-396 (ответ боту мимо очереди 381-385, `mustQueue` 390-395) | когда сообщение приходит во время хода |
+| Файл                                    | Функции и строки на `75548b70`                                                                                       | Действие модели                                      |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `packages/iva-core/src/server.ts`       | `runSessionTurn` 454-662 (пролог 459-489, исходы 564-659)                                                            | `Accept` при пустой цепочке, `Advance`, `FinishTurn` |
+|                                         | `sessionQueues`, `enqueueSessionOp` 664-679                                                                          | `Accept`, `Advance`, `Quiet`                         |
+|                                         | `enqueueSessionTurn` 681-694 (отмена при `steer` 686-688)                                                            | `Accept`, `ImplCancels`                              |
+|                                         | `compactSessionNow` 703-712                                                                                          | `Compact`, `Advance`, `FinishCompact`                |
+|                                         | `makeSessionApi` 862-879, `makeRouteArgs` 881-933, HTTP 1009, 1029, 1149                                             | `Accept`, `Cancel`, `Reset`, `Compact`               |
+| `packages/iva-core/src/sessions.ts`     | `get` 76-99 (холодная загрузка 84-88), `beginTurn` 196-208, `endTurn` 210-220, `cancelTurn` 222-233, `reset` 243-259 | `Restart`, `Advance`, `Cancel`, `Reset`              |
+| `packages/iva-core/src/tool-loop.ts`    | `runToolLoop`: копия истории 222, проверки отмены 231-232, 264-265, 339-340, 418-419                                 | исходы `FinishTurn`                                  |
+| `packages/iva-core/src/telegram.ts`     | прямой webhook 975-981 (без `turnPolicy`)                                                                            | `Accept("none")`                                     |
+| `agent/lib/telegram-acceptance.ts`      | обёртка `send` 662-682, ledger и 204 — 792-828                                                                       | граница модели: «принято»                            |
+| `agent/lib/telegram-acceptance-wire.ts` | `telegramTurnPolicy` 24-28                                                                                           | `Policies`                                           |
+| `scripts/poller/routing.ts`             | `routeMessageUpdate`: решение маршрута 373-396 (ответ боту мимо очереди 381-385, `mustQueue` 390-395)                | когда сообщение приходит во время хода               |
 
 Задевает ли правка охват:
 

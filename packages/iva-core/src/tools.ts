@@ -8,9 +8,16 @@ function toolSchema(schema: unknown) {
   return jsonSchema(extractJsonSchema(schema), {
     async validate(input: unknown) {
       try {
-        return { success: true as const, value: await validateToolInput(schema, input) };
+        return {
+          success: true as const,
+          value: await validateToolInput(schema, input),
+        };
       } catch (error) {
-        return { success: false as const, error: error instanceof Error ? error : new Error("Invalid tool value") };
+        return {
+          success: false as const,
+          error:
+            error instanceof Error ? error : new Error("Invalid tool value"),
+        };
       }
     },
   });

@@ -9,7 +9,14 @@
 // action.result, по которому идёт живой подсчёт на c1 (~/iva/data/sessions/*.json).
 import "./lib/ts-esm-hooks.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -22,7 +29,13 @@ function write(root: string, rel: string, text: string): void {
   writeFileSync(path, text, "utf8");
 }
 
-const CALLS = ["reply-format", "promise-trap", "viewer", "static-pack", "security-defense"] as const;
+const CALLS = [
+  "reply-format",
+  "promise-trap",
+  "viewer",
+  "static-pack",
+  "security-defense",
+] as const;
 
 test("iva-core: load_skill returns instruction text for live owner, plugin and static skills (T2368)", async () => {
   const app = mkdtempSync(join(tmpdir(), "iva-core-skill-load-"));
@@ -115,7 +128,11 @@ export default eveChannel({ auth: () => ({ authenticator: "test", attributes: {}
     "custom/agent/skills/reply-format/SKILL.md",
     "---\nname: reply-format\ndescription: How to format replies.\n---\n\n# Reply format\n\nShort paragraphs, no tables in Telegram.\n",
   );
-  write(data, "custom/agent/skills/reply-format/references/examples.md", "# examples\n");
+  write(
+    data,
+    "custom/agent/skills/reply-format/references/examples.md",
+    "# examples\n",
+  );
   write(
     data,
     "custom/agent/skills/promise-trap.md",
@@ -133,7 +150,11 @@ export default eveChannel({ auth: () => ({ authenticator: "test", attributes: {}
     "custom/plugins/trace/skills/viewer/SKILL.md",
     "---\nname: viewer\ndescription: Show one turn.\n---\n\nOpen the trace.\n",
   );
-  write(data, "custom/plugins/trace/skills/viewer/references/format.md", "# format\n");
+  write(
+    data,
+    "custom/plugins/trace/skills/viewer/references/format.md",
+    "# format\n",
+  );
   await writePluginsState(data, {
     marketplaces: [],
     plugins: [
@@ -155,7 +176,11 @@ export default eveChannel({ auth: () => ({ authenticator: "test", attributes: {}
   process.env.ASSISTANT_DATA_DIR = data;
   process.env.IVA_HEALTH_PROBE = "1";
 
-  const srv = await startIvaServer({ rootDir: app, host: "127.0.0.1", port: 0 });
+  const srv = await startIvaServer({
+    rootDir: app,
+    host: "127.0.0.1",
+    port: 0,
+  });
   try {
     const base = `http://127.0.0.1:${String(srv.port)}`;
     const created = await fetch(`${base}/eve/v1/session`, {
@@ -165,19 +190,26 @@ export default eveChannel({ auth: () => ({ authenticator: "test", attributes: {}
     });
     assert.equal(created.status, 200);
     const { sessionId } = (await created.json()) as { sessionId: string };
-    const stream = await fetch(`${base}/eve/v1/session/${encodeURIComponent(sessionId)}/stream`);
+    const stream = await fetch(
+      `${base}/eve/v1/session/${encodeURIComponent(sessionId)}/stream`,
+    );
     assert.equal(stream.status, 200);
     const events = (await stream.text())
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
+      .map(
+        (line) =>
+          JSON.parse(line) as { type: string; data: Record<string, unknown> },
+      );
 
     const results = new Map<string, unknown>();
     for (const ev of events) {
-      if (ev.type !== "action.result" || ev.data.toolName !== "load_skill") continue;
+      if (ev.type !== "action.result" || ev.data.toolName !== "load_skill")
+        continue;
       results.set(String(ev.data.callId), ev.data.output);
     }
-    const out = (name: (typeof CALLS)[number]) => results.get(`call-${String(CALLS.indexOf(name))}`);
+    const out = (name: (typeof CALLS)[number]) =>
+      results.get(`call-${String(CALLS.indexOf(name))}`);
 
     // Живой скилл владельца, пакет: текст без frontmatter и файлы пакета.
     assert.deepEqual(out("reply-format"), {
@@ -219,7 +251,9 @@ export default eveChannel({ auth: () => ({ authenticator: "test", attributes: {}
     }>;
     const system = prompt
       .filter((m) => m.role === "system")
-      .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+      .map((m) =>
+        typeof m.content === "string" ? m.content : JSON.stringify(m.content),
+      )
       .join("\n");
     for (const line of [
       "- promise-trap: Catch promises.",
@@ -254,13 +288,15 @@ test("iva-core: normalizeSkillDefinition brings {markdown} to {content} and keep
   assert.deepEqual(
     normalizeSkillDefinition("own", {
       description: "From resolver.",
-      markdown: "---\nname: own\ndescription: From header.\n---\n\n# Own\n\nDo it.\n",
+      markdown:
+        "---\nname: own\ndescription: From header.\n---\n\n# Own\n\nDo it.\n",
       files,
       __eveKind: "skill",
     }),
     {
       description: "From resolver.",
-      markdown: "---\nname: own\ndescription: From header.\n---\n\n# Own\n\nDo it.\n",
+      markdown:
+        "---\nname: own\ndescription: From header.\n---\n\n# Own\n\nDo it.\n",
       files,
       __eveKind: "skill",
       content: "# Own\n\nDo it.",
@@ -268,17 +304,25 @@ test("iva-core: normalizeSkillDefinition brings {markdown} to {content} and keep
   );
   // Без описания у резолвера — из шапки; без шапки — весь текст и имя.
   assert.equal(
-    normalizeSkillDefinition("h", { markdown: "---\ndescription: Header.\n---\nText\n" })?.description,
+    normalizeSkillDefinition("h", {
+      markdown: "---\ndescription: Header.\n---\nText\n",
+    })?.description,
     "Header.",
   );
-  assert.deepEqual(normalizeSkillDefinition("flat", { markdown: "  Plain text.  " }), {
-    markdown: "  Plain text.  ",
-    description: "flat",
-    content: "Plain text.",
-  });
+  assert.deepEqual(
+    normalizeSkillDefinition("flat", { markdown: "  Plain text.  " }),
+    {
+      markdown: "  Plain text.  ",
+      description: "flat",
+      content: "Plain text.",
+    },
+  );
 
   // Без текста скилл не годен.
-  assert.equal(normalizeSkillDefinition("x", { description: "No text." }), null);
+  assert.equal(
+    normalizeSkillDefinition("x", { description: "No text." }),
+    null,
+  );
   assert.equal(normalizeSkillDefinition("x", null), null);
   assert.equal(normalizeSkillDefinition("x", "text"), null);
 });

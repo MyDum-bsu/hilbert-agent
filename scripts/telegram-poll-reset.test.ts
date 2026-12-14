@@ -491,7 +491,10 @@ test("ResetEpoch ExactCut: recovery clears the queue through the recorded update
         privateUpdate(800, 603, "before /new"),
         // Принятое под живым намерением: промоут ставит эпоху намерения,
         // и правило >= границы оставляет такой элемент.
-        { ...privateUpdate(802, 603, "after /new"), resetFence: intent.requestedAt },
+        {
+          ...privateUpdate(802, 603, "after /new"),
+          resetFence: intent.requestedAt,
+        },
       ],
     },
   });

@@ -457,7 +457,9 @@ test("sendColleagueAssignment + claimInboundPeerAssignment send at most one owne
           fetchImpl: fetchOrder1,
         });
         assert.equal(claimed.duplicate, false);
-        await completeInboundPeerAssignment(claimed.assignmentId, { storeFile });
+        await completeInboundPeerAssignment(claimed.assignmentId, {
+          storeFile,
+        });
       }
       return new Response(
         JSON.stringify({ ok: true, result: { message_id: myMsgId } }),
@@ -618,7 +620,9 @@ test("owner notice uses the owner's private chat instead of digest chat, includi
           fetchImpl,
         });
         assert.equal(claimed.duplicate, false);
-        await completeInboundPeerAssignment(claimed.assignmentId, { storeFile });
+        await completeInboundPeerAssignment(claimed.assignmentId, {
+          storeFile,
+        });
       }
       return new Response(
         JSON.stringify({ ok: true, result: { message_id: messageId } }),
@@ -1016,7 +1020,8 @@ test("colleagueExecuteAsync delegate defaults owner notice to the configured own
       TELEGRAM_ALLOWED_USER_IDS: "42,43",
       TELEGRAM_DIGEST_CHAT_ID: "-100998",
     };
-    const calls: Array<{ readonly token: string; readonly chatId: string }> = [];
+    const calls: Array<{ readonly token: string; readonly chatId: string }> =
+      [];
     const fetchImpl: typeof fetch = (input, init) => {
       const url =
         typeof input === "string"

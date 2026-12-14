@@ -60,13 +60,13 @@ input-question-check: 7 ok, 0 failed
 
 ## Правила
 
-| Правило | Одно предложение |
-|---|---|
-| `NoGuessWhenAsking` | Ход, которому нужен выбор владельца, не кончается итогом без вопроса. |
-| `AnswerNotLost` | Нажатие или reply на открытый вопрос, принятые каналом, не пропадают молча. |
-| `AnswerOnce` | Вопрос отвечен не больше одного раза. |
-| `NoLiveButtonsAfterAnswer` | Живые кнопки висят только у открытого вопроса. |
-| `ReplyIsAnswer` | Reply на открытый вопрос — ответ на него, а не новое сообщение, закрывающее вопрос пропуском. |
+| Правило                    | Одно предложение                                                                              |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| `NoGuessWhenAsking`        | Ход, которому нужен выбор владельца, не кончается итогом без вопроса.                         |
+| `AnswerNotLost`            | Нажатие или reply на открытый вопрос, принятые каналом, не пропадают молча.                   |
+| `AnswerOnce`               | Вопрос отвечен не больше одного раза.                                                         |
+| `NoLiveButtonsAfterAnswer` | Живые кнопки висят только у открытого вопроса.                                                |
+| `ReplyIsAnswer`            | Reply на открытый вопрос — ответ на него, а не новое сообщение, закрывающее вопрос пропуском. |
 
 ## Охват: код → модель
 
@@ -77,18 +77,18 @@ iva-core и совпадает по константам с `InputQuestion-eve.c
 `-no-mirror` — проверка устойчивости: без зеркала run-status обычный текст всё равно становится
 freeform-ответом в iva-core.
 
-| Код (коммит сверки) | В модели | Если изменилось |
-|---|---|---|
-| `packages/iva-core/src/tool-broker.ts` `listTools` (встроенный `ask_question`), `dispatchTool` ветка для ACP; `packages/iva-core/src/tool-loop.ts` `extractAskQuestionCalls` | `AskParks`, шаги `Ask`, `Finish` | инструмент исчез или ход не паркуется → `AskParks = FALSE` в мутанте/новой находке |
-| `packages/iva-core/src/server.ts` `registerPendingInputCalls`, эпилог `input-required`, `resumePendingInputs` | `AskParks`; `Finish` | открытый вопрос не durable или не переживает перезапуск → править модель/добавить шаг рестарта |
-| `packages/iva-core/src/server.ts` `acceptInputResponses`, `makeSessionApi.respond`, `makeRouteArgs.from().respond` | `RespondDelivers`; `DeliverTap`, `Reply`; исторические F2, F4 | ответы не доходят до сессии → `RespondDelivers = FALSE` в мутанте/новой находке |
-| `packages/iva-core/src/telegram.ts` колбэк `eve:`, reply, `renderTelegramInputRequest`, `registerTelegramFreeformPrompt`, `resolveTelegramInputResponses`; очистка mappings в `server.ts` | `MapFromSession`; `Tap`, `DeliverTap`, `PostQuestion`; историческая F3 | сопоставление не идёт по состоянию сессии/не съедается → `MapFromSession = FALSE` в мутанте/новой находке |
-| `agent/channels/telegram.ts` обработчики `input.requested` (`:616-634`) и `input.resolved` (`:635-655`) | `PostQuestion`, `Settle`; `SettleOnResolved` | `input.resolved` больше не снимает кнопки → `SettleOnResolved = FALSE` во всех конфигурациях, кроме мутантов |
-| `agent/lib/telegram-question.ts` `postTelegramQuestion` (`:312-337`), `dropCallbacks`/`settleTelegramQuestions` (`:349-388`) | `PostQuestion`, `Settle` | то же |
-| `agent/hooks/trace.ts` `createTelegramPendingInputObserver` (`:221-237`, вызов `:533`); `agent/lib/run-status.ts` `hasTelegramPendingInputRequests` (`:580-589`), `updateTelegramPendingInputRequests` (`:591-630`) | `MirrorStatus`, `statusPending` | run-status перестал помнить открытый запрос → `MirrorStatus = FALSE`; это не должно терять ответ, потому что `server.ts` принимает обычный текст как freeform |
-| `agent/lib/telegram-acceptance.ts` обёртка `respond` (`:683-769`) | `Reply` | порядок «нет открытого запроса → новое сообщение, есть → `active.respond`» изменился → переписать `Reply` |
-| `scripts/poller/control.ts` колбэки eve мимо моста (`:284-290`, `:764`, `:796`, `:805-807`); `scripts/poller/deliver.ts` маршрут (`:73-75`) | `Tap` | колбэк `eve:` больше не доходит до `/eve/v1/telegram` → переписать `Tap` |
-| eve `951deb0c`: `harness/tools.ts:61-70`, `harness/tool-loop.ts:2840-2892`, `:643-660`, `:915-935`, `harness/hitl/question-input-requests.ts:40-87`, `public/channels/telegram/telegramChannel.ts:703-723`, `:746-762`, `public/channels/telegram/hitl.ts:132-158`, `channel/channel-address.ts:124-127`, `:169-174` | обещание: `InputQuestion-eve.cfg`, `RemovePending`, `StaleToMessage` | eve вендорный и не меняется; при новом выпуске eve — сверить заново |
+| Код (коммит сверки)                                                                                                                                                                                                                                                                                                  | В модели                                                               | Если изменилось                                                                                                                                               |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/iva-core/src/tool-broker.ts` `listTools` (встроенный `ask_question`), `dispatchTool` ветка для ACP; `packages/iva-core/src/tool-loop.ts` `extractAskQuestionCalls`                                                                                                                                         | `AskParks`, шаги `Ask`, `Finish`                                       | инструмент исчез или ход не паркуется → `AskParks = FALSE` в мутанте/новой находке                                                                            |
+| `packages/iva-core/src/server.ts` `registerPendingInputCalls`, эпилог `input-required`, `resumePendingInputs`                                                                                                                                                                                                        | `AskParks`; `Finish`                                                   | открытый вопрос не durable или не переживает перезапуск → править модель/добавить шаг рестарта                                                                |
+| `packages/iva-core/src/server.ts` `acceptInputResponses`, `makeSessionApi.respond`, `makeRouteArgs.from().respond`                                                                                                                                                                                                   | `RespondDelivers`; `DeliverTap`, `Reply`; исторические F2, F4          | ответы не доходят до сессии → `RespondDelivers = FALSE` в мутанте/новой находке                                                                               |
+| `packages/iva-core/src/telegram.ts` колбэк `eve:`, reply, `renderTelegramInputRequest`, `registerTelegramFreeformPrompt`, `resolveTelegramInputResponses`; очистка mappings в `server.ts`                                                                                                                            | `MapFromSession`; `Tap`, `DeliverTap`, `PostQuestion`; историческая F3 | сопоставление не идёт по состоянию сессии/не съедается → `MapFromSession = FALSE` в мутанте/новой находке                                                     |
+| `agent/channels/telegram.ts` обработчики `input.requested` (`:616-634`) и `input.resolved` (`:635-655`)                                                                                                                                                                                                              | `PostQuestion`, `Settle`; `SettleOnResolved`                           | `input.resolved` больше не снимает кнопки → `SettleOnResolved = FALSE` во всех конфигурациях, кроме мутантов                                                  |
+| `agent/lib/telegram-question.ts` `postTelegramQuestion` (`:312-337`), `dropCallbacks`/`settleTelegramQuestions` (`:349-388`)                                                                                                                                                                                         | `PostQuestion`, `Settle`                                               | то же                                                                                                                                                         |
+| `agent/hooks/trace.ts` `createTelegramPendingInputObserver` (`:221-237`, вызов `:533`); `agent/lib/run-status.ts` `hasTelegramPendingInputRequests` (`:580-589`), `updateTelegramPendingInputRequests` (`:591-630`)                                                                                                  | `MirrorStatus`, `statusPending`                                        | run-status перестал помнить открытый запрос → `MirrorStatus = FALSE`; это не должно терять ответ, потому что `server.ts` принимает обычный текст как freeform |
+| `agent/lib/telegram-acceptance.ts` обёртка `respond` (`:683-769`)                                                                                                                                                                                                                                                    | `Reply`                                                                | порядок «нет открытого запроса → новое сообщение, есть → `active.respond`» изменился → переписать `Reply`                                                     |
+| `scripts/poller/control.ts` колбэки eve мимо моста (`:284-290`, `:764`, `:796`, `:805-807`); `scripts/poller/deliver.ts` маршрут (`:73-75`)                                                                                                                                                                          | `Tap`                                                                  | колбэк `eve:` больше не доходит до `/eve/v1/telegram` → переписать `Tap`                                                                                      |
+| eve `951deb0c`: `harness/tools.ts:61-70`, `harness/tool-loop.ts:2840-2892`, `:643-660`, `:915-935`, `harness/hitl/question-input-requests.ts:40-87`, `public/channels/telegram/telegramChannel.ts:703-723`, `:746-762`, `public/channels/telegram/hitl.ts:132-158`, `channel/channel-address.ts:124-127`, `:169-174` | обещание: `InputQuestion-eve.cfg`, `RemovePending`, `StaleToMessage`   | eve вендорный и не меняется; при новом выпуске eve — сверить заново                                                                                           |
 
 Тронута ли правкой эта подсистема:
 
@@ -118,8 +118,6 @@ diff и сверь с таблицей.
    - `REPRODUCED Fx` в проигрыше — историческая находка вернулась в код: правь код. `GONE` —
      ожидаемое зелёное состояние.
 4. Не ослабляй правило и не убирай шаг, чтобы стало зелёно.
-
-
 
 ## Чего проверка не покрывает
 

@@ -16,14 +16,19 @@ export interface CliVersionCheck {
   readonly warning?: string;
 }
 
-function parseSemver(raw: string | null | undefined): [number, number, number] | null {
+function parseSemver(
+  raw: string | null | undefined,
+): [number, number, number] | null {
   if (!raw) return null;
   const m = /(\d+)\.(\d+)\.(\d+)/u.exec(raw);
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
-function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+function compareSemver(
+  a: [number, number, number],
+  b: [number, number, number],
+): number {
   for (let i = 0; i < 3; i++) {
     if (a[i] !== b[i]) return a[i] - b[i];
   }

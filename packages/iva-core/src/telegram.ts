@@ -75,12 +75,16 @@ export interface TelegramCallbackQuery {
 }
 
 export type TelegramUpdate =
-  | { readonly kind: "callback_query"; readonly callbackQuery: TelegramCallbackQuery }
+  | {
+      readonly kind: "callback_query";
+      readonly callbackQuery: TelegramCallbackQuery;
+    }
   | { readonly kind: "message"; readonly message: TelegramMessage };
 
 export type TelegramBotToken = string | (() => string | Promise<string>);
 export type TelegramFetch = typeof fetch;
-export type TelegramWebhookSecretToken = string | (() => string | Promise<string>);
+export type TelegramWebhookSecretToken =
+  string | (() => string | Promise<string>);
 export type TelegramWebhookVerifier = (
   request: Request,
   body: string,
@@ -155,14 +159,19 @@ export interface TelegramHandle {
   readonly chatType: TelegramChatType | undefined;
   readonly conversationId: string | undefined;
   readonly messageThreadId: number | undefined;
-  request(method: string, body?: Record<string, unknown>): Promise<TelegramApiResponse>;
+  request(
+    method: string,
+    body?: Record<string, unknown>,
+  ): Promise<TelegramApiResponse>;
   post(message: string | TelegramMessageBody): Promise<TelegramMessageResult>;
   postEphemeral(
     userId: number | string,
     message: string | TelegramMessageBody,
     options?: { readonly callbackQueryId?: string },
   ): Promise<TelegramMessageResult>;
-  sendMessage(message: string | TelegramMessageBody): Promise<TelegramMessageResult>;
+  sendMessage(
+    message: string | TelegramMessageBody,
+  ): Promise<TelegramMessageResult>;
   startTyping(action?: string): Promise<void>;
   answerCallbackQuery(input: {
     readonly callbackQueryId: string;
@@ -199,8 +208,7 @@ export interface TelegramInboundResultObject {
 
 export type TelegramInboundResult = TelegramInboundResultObject | null;
 export type TelegramInboundResultOrPromise =
-  | TelegramInboundResult
-  | Promise<TelegramInboundResult>;
+  TelegramInboundResult | Promise<TelegramInboundResult>;
 
 export interface TelegramReceiveTarget {
   readonly chatId: number | string;
@@ -209,7 +217,10 @@ export interface TelegramReceiveTarget {
   readonly messageThreadId?: number;
 }
 
-export interface TelegramInstrumentationMetadata extends Record<string, unknown> {
+export interface TelegramInstrumentationMetadata extends Record<
+  string,
+  unknown
+> {
   readonly audience: "direct" | "group" | "unknown";
   readonly chatId: string | null;
   readonly chatType: TelegramChatType | null;
@@ -271,7 +282,8 @@ function numStr(v: unknown): string | undefined {
 }
 
 function parseChatType(v: unknown): TelegramChatType | null {
-  if (v === "private" || v === "group" || v === "supergroup" || v === "channel") return v;
+  if (v === "private" || v === "group" || v === "supergroup" || v === "channel")
+    return v;
   return null;
 }
 
@@ -285,7 +297,8 @@ function parseUser(v: unknown): TelegramUser | undefined {
     firstName: typeof v.first_name === "string" ? v.first_name : undefined,
     lastName: typeof v.last_name === "string" ? v.last_name : undefined,
     username: typeof v.username === "string" ? v.username : undefined,
-    languageCode: typeof v.language_code === "string" ? v.language_code : undefined,
+    languageCode:
+      typeof v.language_code === "string" ? v.language_code : undefined,
   };
 }
 
@@ -311,7 +324,8 @@ function parseMsgRef(v: unknown): TelegramMessageReference | undefined {
     chat,
     messageId,
     from: parseUser(v.from),
-    messageThreadId: typeof v.message_thread_id === "number" ? v.message_thread_id : undefined,
+    messageThreadId:
+      typeof v.message_thread_id === "number" ? v.message_thread_id : undefined,
   };
 }
 
@@ -322,25 +336,51 @@ function parseAttachments(v: Record<string, unknown>): TelegramAttachment[] {
       .filter(isObj)
       .map((p) => ({
         fileId: typeof p.file_id === "string" ? p.file_id : "",
-        fileUniqueId: typeof p.file_unique_id === "string" ? p.file_unique_id : undefined,
+        fileUniqueId:
+          typeof p.file_unique_id === "string" ? p.file_unique_id : undefined,
         width: typeof p.width === "number" ? p.width : undefined,
         height: typeof p.height === "number" ? p.height : undefined,
         size: typeof p.file_size === "number" ? p.file_size : undefined,
       }))
       .filter((p) => p.fileId.length > 0)
-      .sort((a, b) => (b.size ?? (b.width ?? 0) * (b.height ?? 0)) - (a.size ?? (a.width ?? 0) * (a.height ?? 0)));
+      .sort(
+        (a, b) =>
+          (b.size ?? (b.width ?? 0) * (b.height ?? 0)) -
+          (a.size ?? (a.width ?? 0) * (a.height ?? 0)),
+      );
     if (photos[0]) {
-      out.push({ ...photos[0], kind: "photo", fileName: "photo.jpg", mediaType: "image/jpeg" });
+      out.push({
+        ...photos[0],
+        kind: "photo",
+        fileName: "photo.jpg",
+        mediaType: "image/jpeg",
+      });
     }
   }
-  if (isObj(v.document) && typeof v.document.file_id === "string" && v.document.file_id.length > 0) {
+  if (
+    isObj(v.document) &&
+    typeof v.document.file_id === "string" &&
+    v.document.file_id.length > 0
+  ) {
     out.push({
       kind: "document",
       fileId: v.document.file_id,
-      fileUniqueId: typeof v.document.file_unique_id === "string" ? v.document.file_unique_id : undefined,
-      fileName: typeof v.document.file_name === "string" ? v.document.file_name : undefined,
-      mediaType: typeof v.document.mime_type === "string" ? v.document.mime_type : undefined,
-      size: typeof v.document.file_size === "number" ? v.document.file_size : undefined,
+      fileUniqueId:
+        typeof v.document.file_unique_id === "string"
+          ? v.document.file_unique_id
+          : undefined,
+      fileName:
+        typeof v.document.file_name === "string"
+          ? v.document.file_name
+          : undefined,
+      mediaType:
+        typeof v.document.mime_type === "string"
+          ? v.document.mime_type
+          : undefined,
+      size:
+        typeof v.document.file_size === "number"
+          ? v.document.file_size
+          : undefined,
     });
   }
   return out;
@@ -363,15 +403,23 @@ export function parseTelegramUpdate(value: unknown): TelegramUpdate | null {
               ? value.message.message_thread_id
               : undefined,
           replyToMessage: parseMsgRef(value.message.reply_to_message),
-          text: typeof value.message.text === "string" ? value.message.text : "",
-          caption: typeof value.message.caption === "string" ? value.message.caption : "",
+          text:
+            typeof value.message.text === "string" ? value.message.text : "",
+          caption:
+            typeof value.message.caption === "string"
+              ? value.message.caption
+              : "",
           attachments: parseAttachments(value.message),
           raw: value.message,
         },
       };
     }
   }
-  if (isObj(value.callback_query) && typeof value.callback_query.id === "string" && value.callback_query.id.length > 0) {
+  if (
+    isObj(value.callback_query) &&
+    typeof value.callback_query.id === "string" &&
+    value.callback_query.id.length > 0
+  ) {
     const from = parseUser(value.callback_query.from);
     if (from) {
       return {
@@ -379,7 +427,10 @@ export function parseTelegramUpdate(value: unknown): TelegramUpdate | null {
         callbackQuery: {
           id: value.callback_query.id,
           from,
-          data: typeof value.callback_query.data === "string" ? value.callback_query.data : undefined,
+          data:
+            typeof value.callback_query.data === "string"
+              ? value.callback_query.data
+              : undefined,
           message: parseMsgRef(value.callback_query.message),
           raw: value.callback_query,
         },
@@ -394,8 +445,10 @@ export function telegramContinuationToken(input: {
   readonly conversationId?: number | string;
   readonly messageThreadId?: number;
 }): string {
-  const thread = input.messageThreadId === undefined ? "" : String(input.messageThreadId);
-  const conversation = input.conversationId === undefined ? "" : String(input.conversationId);
+  const thread =
+    input.messageThreadId === undefined ? "" : String(input.messageThreadId);
+  const conversation =
+    input.conversationId === undefined ? "" : String(input.conversationId);
   return `${String(input.chatId)}:${thread}:${conversation}`;
 }
 
@@ -408,7 +461,8 @@ export function splitTelegramMessageText(
   let rest = text;
   while (rest.length > maxLength) {
     let split = rest.lastIndexOf("\n", maxLength);
-    if (split < Math.floor(maxLength * 0.5)) split = rest.lastIndexOf(" ", maxLength);
+    if (split < Math.floor(maxLength * 0.5))
+      split = rest.lastIndexOf(" ", maxLength);
     if (split <= 0) split = maxLength;
     chunks.push(rest.slice(0, split));
     rest = rest.slice(split).replace(/^\n/u, "");
@@ -417,7 +471,9 @@ export function splitTelegramMessageText(
   return chunks;
 }
 
-export async function resolveTelegramBotToken(token?: TelegramBotToken): Promise<string> {
+export async function resolveTelegramBotToken(
+  token?: TelegramBotToken,
+): Promise<string> {
   const source = token ?? process.env.TELEGRAM_BOT_TOKEN;
   if (!source) throw new Error("TELEGRAM_BOT_TOKEN is required.");
   return typeof source === "function" ? await source() : source;
@@ -438,12 +494,20 @@ export async function verifyTelegramRequest(
   const body = await request.text();
   if (options.webhookVerifier !== undefined) {
     const result = await options.webhookVerifier(request, body);
-    if (!result) throw new Error("telegramChannel: inbound webhook verifier rejected the request.");
+    if (!result)
+      throw new Error(
+        "telegramChannel: inbound webhook verifier rejected the request.",
+      );
     return typeof result === "string" ? result : body;
   }
-  const secretToken = await resolveTelegramWebhookSecretToken(options.secretToken);
+  const secretToken = await resolveTelegramWebhookSecretToken(
+    options.secretToken,
+  );
   const header = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
-  if (!header) throw new Error("telegramChannel: inbound request missing Telegram secret-token header.");
+  if (!header)
+    throw new Error(
+      "telegramChannel: inbound request missing Telegram secret-token header.",
+    );
   const a = Buffer.from(secretToken);
   const b = Buffer.from(header);
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
@@ -505,7 +569,10 @@ function toMessageResult(body: unknown): TelegramMessageResult {
 }
 
 export async function sendTelegramMessage(
-  input: TelegramApiOptions & { readonly body: TelegramMessageBody; readonly chatId: number | string },
+  input: TelegramApiOptions & {
+    readonly body: TelegramMessageBody;
+    readonly chatId: number | string;
+  },
 ): Promise<TelegramMessageResult> {
   const response = await callTelegramApi({
     apiBaseUrl: input.apiBaseUrl,
@@ -515,32 +582,50 @@ export async function sendTelegramMessage(
     body: { ...(input.body as unknown as JsonObject), chat_id: input.chatId },
   });
   if (!response.ok) {
-    throw new Error(`Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+    throw new Error(
+      `Telegram sendMessage failed with HTTP ${response.status}: ${JSON.stringify(response.body)}`,
+    );
   }
   return toMessageResult(response.body);
 }
 
 export async function sendTelegramChatAction(
-  input: TelegramApiOptions & { readonly action: string; readonly chatId: number | string; readonly messageThreadId?: number },
+  input: TelegramApiOptions & {
+    readonly action: string;
+    readonly chatId: number | string;
+    readonly messageThreadId?: number;
+  },
 ): Promise<TelegramApiResponse> {
   return callTelegramApi({
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
     method: "sendChatAction",
-    body: { chat_id: input.chatId, action: input.action, message_thread_id: input.messageThreadId },
+    body: {
+      chat_id: input.chatId,
+      action: input.action,
+      message_thread_id: input.messageThreadId,
+    },
   });
 }
 
 export async function answerTelegramCallbackQuery(
-  input: TelegramApiOptions & { readonly callbackQueryId: string; readonly showAlert?: boolean; readonly text?: string },
+  input: TelegramApiOptions & {
+    readonly callbackQueryId: string;
+    readonly showAlert?: boolean;
+    readonly text?: string;
+  },
 ): Promise<TelegramApiResponse> {
   return callTelegramApi({
     apiBaseUrl: input.apiBaseUrl,
     botToken: input.credentials?.botToken,
     fetch: input.fetch,
     method: "answerCallbackQuery",
-    body: { callback_query_id: input.callbackQueryId, show_alert: input.showAlert, text: input.text },
+    body: {
+      callback_query_id: input.callbackQueryId,
+      show_alert: input.showAlert,
+      text: input.text,
+    },
   });
 }
 
@@ -605,10 +690,14 @@ export function renderTelegramInputRequest(
         ...state.hitlCallbacks,
         [callbackData]: { optionId: option.id, requestId: request.requestId },
       };
-      return { callback_data: callbackData, text: truncateText(option.label, 64) };
+      return {
+        callback_data: callbackData,
+        text: truncateText(option.label, 64),
+      };
     });
     const rows: Array<Array<{ callback_data: string; text: string }>> = [];
-    for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+    for (let i = 0; i < buttons.length; i += 2)
+      rows.push(buttons.slice(i, i + 2));
     return {
       replyMarkup: { inline_keyboard: rows },
       text: truncateText(request.prompt, 4000),
@@ -635,7 +724,9 @@ export function registerTelegramFreeformPrompt(
   };
 }
 
-export function telegramCallbackInputResponse(callbackData: string): ValidatedInputResponse {
+export function telegramCallbackInputResponse(
+  callbackData: string,
+): ValidatedInputResponse {
   return {
     optionId: "selected",
     requestId: `${TELEGRAM_CALLBACK_RESPONSE_PREFIX}${callbackData}`,
@@ -666,7 +757,9 @@ export function resolveTelegramInputResponses(
   const resolved: InputResponse[] = [];
   for (const response of responses) {
     if (response.requestId.startsWith(TELEGRAM_CALLBACK_RESPONSE_PREFIX)) {
-      const callbackData = response.requestId.slice(TELEGRAM_CALLBACK_RESPONSE_PREFIX.length);
+      const callbackData = response.requestId.slice(
+        TELEGRAM_CALLBACK_RESPONSE_PREFIX.length,
+      );
       const mapped = state.hitlCallbacks?.[callbackData];
       if (mapped !== undefined) {
         resolved.push(mapped);
@@ -675,7 +768,9 @@ export function resolveTelegramInputResponses(
       continue;
     }
     if (response.requestId.startsWith(TELEGRAM_REPLY_RESPONSE_PREFIX)) {
-      const messageId = response.requestId.slice(TELEGRAM_REPLY_RESPONSE_PREFIX.length);
+      const messageId = response.requestId.slice(
+        TELEGRAM_REPLY_RESPONSE_PREFIX.length,
+      );
       const requestId = state.pendingFreeformReplies?.[messageId];
       if (requestId !== undefined && response.text !== undefined) {
         resolved.push({ requestId, text: response.text });
@@ -706,16 +801,22 @@ export function formatTelegramContextBlock(context: {
     `chat_type: ${context.chatType}`,
     ...(context.chatTitle ? [`chat_title: ${context.chatTitle}`] : []),
     `message_id: ${context.messageId}`,
-    ...(context.messageThreadId !== undefined ? [`message_thread_id: ${context.messageThreadId}`] : []),
+    ...(context.messageThreadId !== undefined
+      ? [`message_thread_id: ${context.messageThreadId}`]
+      : []),
     ...(context.userId ? [`user_id: ${context.userId}`] : []),
     ...(context.username ? [`username: ${context.username}`] : []),
     ...(context.botUsername ? [`bot_username: ${context.botUsername}`] : []),
-    ...(context.isMentioned !== undefined ? [`is_mentioned: ${context.isMentioned}`] : []),
+    ...(context.isMentioned !== undefined
+      ? [`is_mentioned: ${context.isMentioned}`]
+      : []),
     "</telegram_context>",
   ].join("\n");
 }
 
-export function defaultTelegramAuth(message: TelegramMessage): SessionAuthContext {
+export function defaultTelegramAuth(
+  message: TelegramMessage,
+): SessionAuthContext {
   const principal = {
     authenticator: "telegram-webhook",
     principalId: message.from?.id ?? message.chat.id,
@@ -753,8 +854,11 @@ function buildHandle(
 ): TelegramHandle {
   const api = config.api;
   const credentials = config.credentials;
-  const sendBody = async (msg: string | TelegramMessageBody): Promise<TelegramMessageResult> => {
-    const body: TelegramMessageBody = typeof msg === "string" ? { text: msg } : msg;
+  const sendBody = async (
+    msg: string | TelegramMessageBody,
+  ): Promise<TelegramMessageResult> => {
+    const body: TelegramMessageBody =
+      typeof msg === "string" ? { text: msg } : msg;
     const parts = splitTelegramMessageText(body.text);
     let first: TelegramMessageResult | null = null;
     for (const part of parts) {
@@ -766,11 +870,16 @@ function buildHandle(
         body: {
           ...body,
           text: part,
-          message_thread_id: body.message_thread_id ?? state.messageThreadId ?? undefined,
+          message_thread_id:
+            body.message_thread_id ?? state.messageThreadId ?? undefined,
         },
       });
       if (!first) first = posted;
-      if (posted.id && (state.chatType === "group" || state.chatType === "supergroup") && state.chatId) {
+      if (
+        posted.id &&
+        (state.chatType === "group" || state.chatType === "supergroup") &&
+        state.chatId
+      ) {
         state.conversationId = posted.id;
         session?.continuation?.rekey(
           telegramContinuationToken({
@@ -800,12 +909,15 @@ function buildHandle(
     post: sendBody,
     sendMessage: sendBody,
     postEphemeral: (userId, msg, opts) => {
-      const body: TelegramMessageBody = typeof msg === "string" ? { text: msg } : msg;
+      const body: TelegramMessageBody =
+        typeof msg === "string" ? { text: msg } : msg;
       return sendBody({
         ...body,
         ephemeral_message_parameters: {
           receiver_user_id: userId,
-          ...(opts?.callbackQueryId ? { callback_query_id: opts.callbackQueryId } : {}),
+          ...(opts?.callbackQueryId
+            ? { callback_query_id: opts.callbackQueryId }
+            : {}),
         },
       });
     },
@@ -853,7 +965,9 @@ function isBotMentioned(msg: TelegramMessage, botUsername?: string): boolean {
   return text.includes(handle);
 }
 
-export function telegramChannel(config: TelegramChannelConfig = {}): TelegramChannel {
+export function telegramChannel(
+  config: TelegramChannelConfig = {},
+): TelegramChannel {
   const onMessage: NonNullable<TelegramChannelConfig["onMessage"]> =
     config.onMessage ??
     ((_ctx, message) => ({ auth: defaultTelegramAuth(message) }));
@@ -957,7 +1071,8 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
               const replyInputResponses =
                 inbound.inputResponses && inbound.inputResponses.length > 0
                   ? inbound.inputResponses
-                  : msg.replyToMessage?.from?.isBot === true && replyText.trim().length > 0
+                  : msg.replyToMessage?.from?.isBot === true &&
+                      replyText.trim().length > 0
                     ? [
                         telegramReplyInputResponse({
                           messageId: msg.replyToMessage.messageId,
@@ -971,7 +1086,11 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                   context: fullContext,
                   state: mergedState,
                 });
-                if (result.status !== "ignored" && result.status !== "no_active_session") return;
+                if (
+                  result.status !== "ignored" &&
+                  result.status !== "no_active_session"
+                )
+                  return;
               }
               const outboundMessage = inbound.message ?? replyText;
               await from(token).send(outboundMessage, {
@@ -993,26 +1112,36 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
             chatId: chat?.id ?? null,
             chatType: chat?.type ?? null,
             conversationId:
-              chat?.type === "private" ? null : (query.message?.messageId ?? null),
+              chat?.type === "private"
+                ? null
+                : (query.message?.messageId ?? null),
             messageThreadId: query.message?.messageThreadId ?? null,
             triggeringUserId: query.from.id,
           };
           const tg = buildHandle(config, state);
           const dispatchCb = async () => {
-            if (query.data?.startsWith(TELEGRAM_HITL_CALLBACK_PREFIX) && state.chatId) {
+            if (
+              query.data?.startsWith(TELEGRAM_HITL_CALLBACK_PREFIX) &&
+              state.chatId
+            ) {
               const token = telegramContinuationToken({
                 chatId: state.chatId,
                 conversationId: state.conversationId ?? undefined,
                 messageThreadId: state.messageThreadId ?? undefined,
               });
-              await tg.answerCallbackQuery({ callbackQueryId: query.id }).catch(() => undefined);
-              await from(token).respond([telegramCallbackInputResponse(query.data)], {
-                state: {
-                  ...state,
-                  callbackMessageId: query.message?.messageId,
-                  callbackIsBot: query.from.isBot,
+              await tg
+                .answerCallbackQuery({ callbackQueryId: query.id })
+                .catch(() => undefined);
+              await from(token).respond(
+                [telegramCallbackInputResponse(query.data)],
+                {
+                  state: {
+                    ...state,
+                    callbackMessageId: query.message?.messageId,
+                    callbackIsBot: query.from.isBot,
+                  },
                 },
-              });
+              );
               return;
             }
             if (config.onCallbackQuery) {

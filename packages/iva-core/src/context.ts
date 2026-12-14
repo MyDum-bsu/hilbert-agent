@@ -31,4 +31,5 @@ export const AuthKey = createContextKey<unknown>("auth");
 export const SessionKey = createContextKey<unknown>("session");
 export const InitiatorAuthKey = createContextKey<unknown>("initiatorAuth");
 export const ParentSessionKey = createContextKey<unknown>("parentSession");
-export const ConnectionRegistryKey = createContextKey<unknown>("connectionRegistry");
+export const ConnectionRegistryKey =
+  createContextKey<unknown>("connectionRegistry");

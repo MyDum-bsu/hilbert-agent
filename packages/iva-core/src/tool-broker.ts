@@ -1,5 +1,11 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { ConnectedMcpServer, McpToolMetadata } from "./mcp-client.ts";
 import { rankConnectionTools } from "./mcp-client.ts";
@@ -67,7 +73,10 @@ export interface TurnBrokerGrant {
   readonly onProgress?: (progress: BrokerProgressEvent) => void;
   readonly onAskQuestion?: (input: {
     readonly prompt: string;
-    readonly options?: readonly { readonly id: string; readonly label: string }[];
+    readonly options?: readonly {
+      readonly id: string;
+      readonly label: string;
+    }[];
     readonly input: Record<string, unknown>;
     readonly callId: string;
   }) => Promise<unknown>;
@@ -149,12 +158,23 @@ function compactSchemaNode(node: unknown): unknown {
   return out;
 }
 
-export function extractJsonSchema(schema: unknown, compact = false): Record<string, unknown> {
+export function extractJsonSchema(
+  schema: unknown,
+  compact = false,
+): Record<string, unknown> {
   let raw: Record<string, unknown> = { type: "object", properties: {} };
   if (isRecord(schema)) {
     const std = schema["~standard"];
-    if (isRecord(std) && isRecord(std.jsonSchema) && typeof std.jsonSchema.input === "function") {
-      raw = (std.jsonSchema.input as (opts: { target: string }) => Record<string, unknown>)({
+    if (
+      isRecord(std) &&
+      isRecord(std.jsonSchema) &&
+      typeof std.jsonSchema.input === "function"
+    ) {
+      raw = (
+        std.jsonSchema.input as (opts: {
+          target: string;
+        }) => Record<string, unknown>
+      )({
         target: "draft-2020-12",
       });
     } else if (!isRecord(std)) {
@@ -164,13 +184,19 @@ export function extractJsonSchema(schema: unknown, compact = false): Record<stri
   return compact ? (compactSchemaNode(raw) as Record<string, unknown>) : raw;
 }
 
-export async function validateToolInput(schema: unknown, input: unknown): Promise<unknown> {
+export async function validateToolInput(
+  schema: unknown,
+  input: unknown,
+): Promise<unknown> {
   if (isRecord(schema)) {
     const std = schema["~standard"];
     if (isRecord(std) && typeof std.validate === "function") {
-      const res = (await (std.validate as (v: unknown) => Promise<{ value?: unknown; issues?: readonly { message: string }[] }>)(
-        input,
-      ));
+      const res = await (
+        std.validate as (v: unknown) => Promise<{
+          value?: unknown;
+          issues?: readonly { message: string }[];
+        }>
+      )(input);
       if (res.issues && res.issues.length > 0) {
         throw new Error(res.issues.map((i) => i.message).join("; "));
       }
@@ -189,10 +215,15 @@ export async function validateToolInput(schema: unknown, input: unknown): Promis
  */
 export function capToolOutputWithSpill(
   value: unknown,
-  options: { readonly spillDir: string; readonly toolName: string; readonly maxBytes?: number },
+  options: {
+    readonly spillDir: string;
+    readonly toolName: string;
+    readonly maxBytes?: number;
+  },
 ): unknown {
   const maxBytes = options.maxBytes ?? MAX_INLINE_TOOL_OUTPUT_BYTES;
-  const serialized = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  const serialized =
+    typeof value === "string" ? value : JSON.stringify(value, null, 2);
   if (serialized === undefined) return value;
   const bytes = Buffer.byteLength(serialized, "utf8");
   if (bytes <= maxBytes) return value;
@@ -200,7 +231,10 @@ export function capToolOutputWithSpill(
   try {
     mkdirSync(options.spillDir, { recursive: true });
     const safeTool = options.toolName.replace(/[^a-zA-Z0-9_-]/gu, "_");
-    const filePath = join(options.spillDir, `${safeTool}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`);
+    const filePath = join(
+      options.spillDir,
+      `${safeTool}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`,
+    );
     writeFileSync(filePath, serialized, "utf8");
     const head = serialized.slice(0, SPILL_HEAD_CHARS);
     const tail = serialized.slice(-SPILL_TAIL_CHARS);
@@ -219,7 +253,8 @@ export function capToolOutputWithSpill(
 
 function parseOutputObject(output: unknown): Record<string, unknown> | null {
   if (isRecord(output)) return output;
-  if (typeof output !== "string" || !output.trimStart().startsWith("{")) return null;
+  if (typeof output !== "string" || !output.trimStart().startsWith("{"))
+    return null;
   try {
     const parsed = JSON.parse(output) as unknown;
     return isRecord(parsed) ? parsed : null;
@@ -243,7 +278,9 @@ function readOutputError(
   return null;
 }
 
-export function createActionResultEvent<TResult extends Record<string, unknown>>(input: {
+export function createActionResultEvent<
+  TResult extends Record<string, unknown>,
+>(input: {
   readonly result: TResult;
   readonly sequence: number;
   readonly stepIndex: number;
@@ -304,7 +341,10 @@ export class ToolBroker {
 
   private cleanupSpillOutputs(): void {
     const removed = cleanupToolOutputSpills(this.spillDir);
-    if (removed > 0) console.log(`[iva-core] tool-output spill cleanup removed ${removed} stale file(s)`);
+    if (removed > 0)
+      console.log(
+        `[iva-core] tool-output spill cleanup removed ${removed} stale file(s)`,
+      );
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -317,7 +357,10 @@ export class ToolBroker {
   }
 
   issueGrant(
-    input: Omit<TurnBrokerGrant, "token" | "todos" | "executedToolCalls" | "expiresAt"> & { readonly ttlMs?: number },
+    input: Omit<
+      TurnBrokerGrant,
+      "token" | "todos" | "executedToolCalls" | "expiresAt"
+    > & { readonly ttlMs?: number },
   ): TurnBrokerGrant {
     const token = randomBytes(24).toString("base64url");
     const grant: TurnBrokerGrant = {
@@ -357,11 +400,19 @@ export class ToolBroker {
   }
 
   allows(grant: TurnBrokerGrant, name: string): boolean {
-    if (grant.abortController.signal.aborted || grant.expiresAt <= Date.now() || this.grants.get(grant.token) !== grant) {
+    if (
+      grant.abortController.signal.aborted ||
+      grant.expiresAt <= Date.now() ||
+      this.grants.get(grant.token) !== grant
+    ) {
       return false;
     }
     if (!grant.allowsTool) return true;
-    return !name.startsWith("connection__") && name !== "connection_search" && grant.allowsTool(name);
+    return (
+      !name.startsWith("connection__") &&
+      name !== "connection_search" &&
+      grant.allowsTool(name)
+    );
   }
 
   async listTools(
@@ -378,7 +429,9 @@ export class ToolBroker {
       ? new Set(["bash", "read_file", "write_file", "glob", "grep"])
       : new Set<string>();
     const excludedConnections = new Set(
-      (options.excludeConnections ?? []).map((name) => name.trim()).filter(Boolean),
+      (options.excludeConnections ?? [])
+        .map((name) => name.trim())
+        .filter(Boolean),
     );
     const maxNameLen =
       typeof options.maxToolNameLength === "number" &&
@@ -396,7 +449,8 @@ export class ToolBroker {
       specs.push({
         name,
         description: compact
-          ? (COMPACT_DESCRIPTIONS[name] ?? (tool.description ?? "").slice(0, 180))
+          ? (COMPACT_DESCRIPTIONS[name] ??
+            (tool.description ?? "").slice(0, 180))
           : (tool.description ?? ""),
         inputSchema: extractJsonSchema(tool.inputSchema, compact),
       });
@@ -420,7 +474,17 @@ export class ToolBroker {
           type: "object",
           properties: {
             action: { type: "string", enum: ["list", "set", "add", "done"] },
-            items: { type: "array", items: { type: "object", properties: { id: { type: "string" }, text: { type: "string" }, status: { type: "string" } } } },
+            items: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  text: { type: "string" },
+                  status: { type: "string" },
+                },
+              },
+            },
             text: { type: "string" },
             id: { type: "string" },
           },
@@ -480,7 +544,9 @@ export class ToolBroker {
         specs.push({
           name: mt.qualifiedName,
           description: compact ? mt.description.slice(0, 180) : mt.description,
-          inputSchema: compact ? (compactSchemaNode(mt.inputSchema) as Record<string, unknown>) : mt.inputSchema,
+          inputSchema: compact
+            ? (compactSchemaNode(mt.inputSchema) as Record<string, unknown>)
+            : mt.inputSchema,
         });
       }
     }
@@ -498,7 +564,10 @@ export class ToolBroker {
       return { output: { error: "Turn was cancelled" }, isError: true };
     }
     if (!this.allows(grant, toolName)) {
-      return { output: { error: "Tool unavailable in this turn" }, isError: true };
+      return {
+        output: { error: "Tool unavailable in this turn" },
+        isError: true,
+      };
     }
     grant.executedToolCalls += 1;
 
@@ -515,7 +584,9 @@ export class ToolBroker {
             name: toolName,
             toolName,
             input:
-              typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)
+              typeof rawArgs === "object" &&
+              rawArgs !== null &&
+              !Array.isArray(rawArgs)
                 ? (rawArgs as Record<string, unknown>)
                 : { value: rawArgs },
           },
@@ -530,12 +601,15 @@ export class ToolBroker {
       output = await this.dispatchTool(grant, toolName, rawArgs, callId);
     } catch (error) {
       threw = true;
-      output = { error: error instanceof Error ? error.message : String(error) };
+      output = {
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
 
     const rawOutObj = parseOutputObject(output);
     const rawOutputError = readOutputError(rawOutObj);
-    const isError = threw || rawOutObj?.isError === true || rawOutputError !== null;
+    const isError =
+      threw || rawOutObj?.isError === true || rawOutputError !== null;
 
     this.cleanupSpillOutputs();
     const boundedOutput = capToolOutputWithSpill(output, {
@@ -559,7 +633,10 @@ export class ToolBroker {
     });
     const spillError =
       rawOutputError !== null && boundedOutput !== output
-        ? { code: rawOutputError.code, message: rawOutputError.message.slice(0, 1024) }
+        ? {
+            code: rawOutputError.code,
+            message: rawOutputError.message.slice(0, 1024),
+          }
         : undefined;
     grant.emit({
       ...event,
@@ -613,7 +690,10 @@ export class ToolBroker {
         for (const item of args.items) {
           if (!isRecord(item) || typeof item.text !== "string") continue;
           grant.todos.push({
-            id: typeof item.id === "string" ? item.id : String(grant.todos.length + 1),
+            id:
+              typeof item.id === "string"
+                ? item.id
+                : String(grant.todos.length + 1),
             text: item.text,
             status: typeof item.status === "string" ? item.status : "pending",
           });
@@ -634,7 +714,10 @@ export class ToolBroker {
     if (toolName === "connection_search") {
       const args = isRecord(rawArgs) ? rawArgs : {};
       const query = typeof args.query === "string" ? args.query : "";
-      const limit = typeof args.limit === "number" ? Math.min(25, Math.max(1, args.limit)) : 10;
+      const limit =
+        typeof args.limit === "number"
+          ? Math.min(25, Math.max(1, args.limit))
+          : 10;
       const all: McpToolMetadata[] = [];
       for (const srv of this.mcpServers.values()) {
         all.push(...(await srv.listTools()));
@@ -658,15 +741,25 @@ export class ToolBroker {
           : typeof args.question === "string"
             ? args.question
             : "";
-      if (prompt.trim().length === 0) return { error: "ask_question requires a non-empty prompt" };
+      if (prompt.trim().length === 0)
+        return { error: "ask_question requires a non-empty prompt" };
       const options = Array.isArray(args.options)
         ? args.options.flatMap((item) => {
-            if (!isRecord(item) || typeof item.id !== "string" || typeof item.label !== "string") return [];
-            return [{
-              id: item.id,
-              label: item.label,
-              ...(typeof item.description === "string" ? { description: item.description } : {}),
-            }];
+            if (
+              !isRecord(item) ||
+              typeof item.id !== "string" ||
+              typeof item.label !== "string"
+            )
+              return [];
+            return [
+              {
+                id: item.id,
+                label: item.label,
+                ...(typeof item.description === "string"
+                  ? { description: item.description }
+                  : {}),
+              },
+            ];
           })
         : undefined;
       return grant.onAskQuestion({
@@ -680,7 +773,8 @@ export class ToolBroker {
     // Connected MCP tool: connection__<server>__<tool>
     const mcpTarget = await this.resolveMcpTool(toolName);
     if (mcpTarget) {
-      if (!isRecord(rawArgs)) throw new Error("MCP tool arguments must be an object");
+      if (!isRecord(rawArgs))
+        throw new Error("MCP tool arguments must be an object");
       return mcpTarget.server.callTool(
         mcpTarget.remoteTool,
         rawArgs,
@@ -705,12 +799,16 @@ export class ToolBroker {
     return tool.execute(validated, ctx);
   }
 
-  private async resolveMcpTool(
-    toolName: string,
-  ): Promise<{ readonly server: ConnectedMcpServer; readonly remoteTool: string } | null> {
+  private async resolveMcpTool(toolName: string): Promise<{
+    readonly server: ConnectedMcpServer;
+    readonly remoteTool: string;
+  } | null> {
     if (!toolName.startsWith("connection__")) return null;
     const rest = toolName.slice("connection__".length);
-    const candidates: Array<{ readonly server: ConnectedMcpServer; readonly remoteTool: string }> = [];
+    const candidates: Array<{
+      readonly server: ConnectedMcpServer;
+      readonly remoteTool: string;
+    }> = [];
     for (const [serverName, server] of this.mcpServers.entries()) {
       if (serverName.length === 0) continue;
       const prefix = `${serverName}__`;
@@ -724,14 +822,17 @@ export class ToolBroker {
       candidates.sort((a, b) => b.server.name.length - a.server.name.length);
       for (const candidate of candidates) {
         const tools = await candidate.server.listTools().catch(() => []);
-        if (tools.some((t) => t.toolName === candidate.remoteTool)) return candidate;
+        if (tools.some((t) => t.toolName === candidate.remoteTool))
+          return candidate;
       }
       return candidates[0] ?? first;
     }
     if (this.tools.has(toolName)) return null;
     const sep = rest.indexOf("__");
     if (sep > 0 && sep + 2 < rest.length) {
-      throw new Error(`MCP connection "${rest.slice(0, sep)}" is not configured`);
+      throw new Error(
+        `MCP connection "${rest.slice(0, sep)}" is not configured`,
+      );
     }
     return null;
   }

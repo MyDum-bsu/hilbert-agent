@@ -68,7 +68,12 @@ function harness(t: test.TestContext) {
     runTurn: async () => {
       h.turns++;
       return {
-      outcome: outcomeForDouble("completed", `<!-- iva:item ${KEY} -->\nQuestion`, undefined, undefined),
+        outcome: outcomeForDouble(
+          "completed",
+          `<!-- iva:item ${KEY} -->\nQuestion`,
+          undefined,
+          undefined,
+        ),
         status: "completed",
         message: `<!-- iva:item ${KEY} -->\nQuestion`,
         feedback: async () => {},
@@ -180,7 +185,12 @@ test("I5 partial send keeps confirmed IDs and stops at an UNKNOWN next chunk", a
   const deps: TickDeps = {
     ...h.deps,
     runTurn: async () => ({
-      outcome: outcomeForDouble("completed", `<!-- iva:item ${KEY} -->\n${"Question\n".repeat(1000)}`, undefined, undefined),
+      outcome: outcomeForDouble(
+        "completed",
+        `<!-- iva:item ${KEY} -->\n${"Question\n".repeat(1000)}`,
+        undefined,
+        undefined,
+      ),
       status: "completed",
       message: `<!-- iva:item ${KEY} -->\n${"Question\n".repeat(1000)}`,
       feedback: async () => {},
@@ -344,7 +354,7 @@ test("unmarked and mixed-chat parts cannot bypass the live recheck", async (t) =
     const code = await runProactiveTick(NOW, {
       ...h.deps,
       runTurn: async () => ({
-      outcome: outcomeForDouble("completed", message, undefined, undefined),
+        outcome: outcomeForDouble("completed", message, undefined, undefined),
         status: "completed",
         message,
         feedback: async () => {},
@@ -362,7 +372,12 @@ test("all parts of a signal retain their message ids", async (t) => {
   const deps = {
     ...h.deps,
     runTurn: async () => ({
-      outcome: outcomeForDouble("completed" as const, message, undefined, undefined),
+      outcome: outcomeForDouble(
+        "completed" as const,
+        message,
+        undefined,
+        undefined,
+      ),
       status: "completed" as const,
       message,
       feedback: async () => {},
@@ -383,7 +398,12 @@ test("all parts of a signal retain their message ids", async (t) => {
 test("an unknown outcome of one part does not hold the others; a lost receipt still aborts", async (t) => {
   const message = `<!-- iva:item ${KEY} -->one\n<!-- iva:next -->\n<!-- iva:item ${KEY} -->two\n<!-- iva:next -->\n<!-- iva:item ${KEY} -->three`;
   const runTurn = async () => ({
-      outcome: outcomeForDouble("completed" as const, message, undefined, undefined),
+    outcome: outcomeForDouble(
+      "completed" as const,
+      message,
+      undefined,
+      undefined,
+    ),
     status: "completed" as const,
     message,
     feedback: async () => {},

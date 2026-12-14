@@ -26,8 +26,11 @@ registerHooks({
 });
 // Импорт после хука: tool-loop.ts и compaction.ts должны получить заглушку `ai`.
 const { runToolLoop } = await import("../packages/iva-core/src/tool-loop.ts");
-const { compactMessages, COMPACTION_CHECKPOINT_MARKER, COMPACTION_RESUMPTION_MESSAGE } =
-  await import("../packages/iva-core/src/compaction.ts");
+const {
+  compactMessages,
+  COMPACTION_CHECKPOINT_MARKER,
+  COMPACTION_RESUMPTION_MESSAGE,
+} = await import("../packages/iva-core/src/compaction.ts");
 
 const report = (ok: boolean, id: string, words: string) =>
   console.log(`${ok ? "HOLDS" : "FINDING"} ${id}: ${words}`);
@@ -311,7 +314,11 @@ async function promptOf(messages: ModelMessage[]) {
   summaries.push(() => Promise.resolve({ text: "BG-UNIFIED-SUMMARY" }));
   replies.push({ text: "ok1", finishReason: "stop" });
   await s.turn(big("UT1"));
-  for (let i = 0; i < 50 && (s.compaction.backgroundInFlight || !s.compaction.pendingSummary); i++) {
+  for (
+    let i = 0;
+    i < 50 && (s.compaction.backgroundInFlight || !s.compaction.pendingSummary);
+    i++
+  ) {
     await tick();
   }
   replies.push({ text: "ok2", finishReason: "stop" });

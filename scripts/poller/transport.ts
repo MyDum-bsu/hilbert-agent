@@ -25,9 +25,31 @@ type Reader = {
   cancel: () => Promise<unknown>;
 };
 type StreamBody = { getReader: () => Reader };
-type ErrorLike = { message?: unknown };
+type ErrorLike = {
+  message?: unknown;
+  code?: unknown;
+  cause?: { code?: unknown; message?: unknown };
+};
 
-const errorMessage = (error: unknown) => (error as ErrorLike).message;
+const errorMessage = (error: unknown) => {
+  const err = error as ErrorLike | null | undefined;
+  const base = typeof err?.message === "string" ? err.message : String(error);
+  const causeCode =
+    typeof err?.cause?.code === "string"
+      ? err.cause.code
+      : typeof err?.code === "string"
+        ? err.code
+        : "";
+  const causeMsg =
+    typeof err?.cause?.message === "string" ? err.cause.message : "";
+  if (causeCode && !base.includes(causeCode)) {
+    return `${base} (${causeCode})`;
+  }
+  if (causeMsg && !base.includes(causeMsg)) {
+    return `${base} (${causeMsg})`;
+  }
+  return base;
+};
 
 // Every Bot API call carries a deadline — a hung response must never stall the single polling loop.
 // The default suits normal calls; getUpdates overrides it to sit above its own long-poll window.

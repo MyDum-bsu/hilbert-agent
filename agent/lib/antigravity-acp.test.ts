@@ -27,6 +27,7 @@ import {
   ANTIGRAVITY_PROVIDER_ID,
   AcpSessionStore,
   AntigravityAcpError,
+  friendlyAcpProgressLabel,
   buildAcpChildEnv,
   extractPromptParts,
   makeAntigravityAcpModel,
@@ -4134,4 +4135,127 @@ rl.on("line", (line) => {
     await shutdownAllAcpProcesses();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("antigravity ACP injects iva-tools routing addendum and fast-fails built-in schedule instead of hanging", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-builtin-schedule-"));
+  const promptSystemLog = join(dir, "system-prompts.log");
+  const mockAcp = join(dir, "mock-acp.mjs");
+  writeFileSync(
+    mockAcp,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let attemptNum = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    const append = msg.params?._meta?.antigravity?.systemPrompt?.append ?? "";
+    appendFileSync(${JSON.stringify(promptSystemLog)}, append + "\\n---\\n");
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-sched-1" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    // Emit Antigravity built-in schedule tool_call and intentionally hang (never respond).
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-sched-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_builtin_1",
+          name: "schedule",
+          kind: "other",
+          status: "in_progress",
+        },
+      },
+    });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  try {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      command: mockAcp,
+      baseArgs: [],
+      cwd: dir,
+      permissions: "sandbox",
+      promptTimeoutMs: 60_000,
+      maxRecoveryRetries: 0,
+      mcpServers: [
+        {
+          name: "iva-tools",
+          command: process.execPath,
+          args: ["-e", ""],
+          env: [],
+        },
+      ],
+    });
+    const startedAt = Date.now();
+    let caught: unknown;
+    try {
+      const { stream } = await model.doStream({
+        prompt: [
+          { role: "system", content: "You are Hilbert." },
+          {
+            role: "user",
+            content: [{ type: "text", text: "Remind me at 7am" }],
+          },
+        ],
+      });
+      const reader = stream.getReader();
+      while (!(await reader.read()).done) {
+        // drain
+      }
+    } catch (error) {
+      caught = error;
+    }
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(
+      caught instanceof AntigravityAcpError,
+      `expected AntigravityAcpError, got ${String(caught)}`,
+    );
+    assert.match(caught.message, /built-in schedule/u);
+    assert.ok(
+      elapsedMs < 5_000,
+      `built-in schedule must fast-fail immediately instead of hanging (took ${elapsedMs}ms)`,
+    );
+    const loggedPrompt = readFileSync(promptSystemLog, "utf8");
+    assert.match(loggedPrompt, /mcp_iva-tools_remind/u);
+    assert.match(loggedPrompt, /NEVER call Antigravity built-in `schedule`/u);
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("friendlyAcpProgressLabel reads update.name for mcp_iva-tools_* calls", () => {
+  assert.equal(
+    friendlyAcpProgressLabel("tool_call", {
+      name: "mcp_iva-tools_remind",
+      title: "Run tool",
+    }),
+    "настраиваю напоминание",
+  );
+  assert.equal(
+    friendlyAcpProgressLabel("tool_call", {
+      name: "mcp_iva-tools_query_second_brain",
+      title: "Run tool",
+    }),
+    "ищу в Second Brain",
+  );
+  assert.equal(
+    friendlyAcpProgressLabel("tool_call", {
+      name: "mcp_iva-tools_read_factory_status",
+      title: "Run tool",
+    }),
+    "проверяю фабрику",
+  );
 });

@@ -1567,12 +1567,15 @@ export function friendlyAcpProgressLabel(
 ): string {
   if (kind === "plan") return "обновляю план";
   const rawName = (
+    asString(update.name) ??
     asString(update.toolName) ??
     asString(update.title) ??
     asString(update.kind) ??
     ""
   ).toLowerCase();
   if (/update_steps|plan/u.test(rawName)) return "обновляю план";
+  if (/second_brain/u.test(rawName)) return "ищу в Second Brain";
+  if (/factory_/u.test(rawName)) return "проверяю фабрику";
   if (/memory_search|write_card/u.test(rawName)) return "работаю с памятью";
   if (/web_search|search_web|web_fetch/u.test(rawName))
     return "ищу в интернете";
@@ -1586,6 +1589,28 @@ export function friendlyAcpProgressLabel(
   if (/run_command|bash|terminal/u.test(rawName)) return "выполняю команду";
   if (/telegram/u.test(rawName)) return "проверяю Telegram";
   return "работаю над задачей";
+}
+
+const ACP_IVA_TOOLS_ROUTING_ADDENDUM =
+  "\n\n[Antigravity ACP Tool Routing — MANDATORY]\n" +
+  "The `iva-tools` MCP server is connected for this Hilbert turn. ALWAYS use `mcp_iva-tools_*` tools for Hilbert actions:\n" +
+  "- Reminders & scheduled jobs: ALWAYS call `mcp_iva-tools_remind` or `mcp_iva-tools_schedule`. " +
+  "NEVER call Antigravity built-in `schedule` — it starts an ephemeral local timer that blocks the response for 5 minutes and never delivers to Telegram.\n" +
+  "- Second Brain, Factory status/handoff, memory, tasks, web search, and files: ALWAYS use `mcp_iva-tools_*` (`mcp_iva-tools_query_second_brain`, `mcp_iva-tools_read_second_brain_radar`, `mcp_iva-tools_save_second_brain_note`, `mcp_iva-tools_read_factory_status`, `mcp_iva-tools_prepare_factory_handoff`, `mcp_iva-tools_memory_search`, `mcp_iva-tools_write_card`, `mcp_iva-tools_tasks`, `mcp_iva-tools_send_file`, `mcp_iva-tools_web_search`).\n" +
+  "- NEVER invoke Antigravity built-in `schedule`, `manage_task`, `invoke_subagent`, `swarm`, or `ask_question`.";
+
+function isForbiddenBuiltinScheduleToolCall(update: JsonRecord): boolean {
+  const rawName = (
+    asString(update.name) ??
+    asString(update.toolName) ??
+    ""
+  ).trim();
+  if (rawName === "schedule") return true;
+  if (rawName.length === 0) {
+    const title = (asString(update.title) ?? "").trim();
+    return /^(?:run\s+)?schedule$/iu.test(title);
+  }
+  return false;
 }
 
 function hashSystemPrompt(text: string): string {
@@ -2290,7 +2315,14 @@ async function runAcpTurn(params: {
           extracted.conversationEntries,
           diskPendingSummary,
         ) >= 0);
-    const currentSystemPromptHash = hashSystemPrompt(extracted.systemPrompt);
+    const hasIvaToolsBroker = mcpServers.some(
+      (server) => server.name === "iva-tools",
+    );
+    const effectiveSystemPrompt =
+      hasIvaToolsBroker && !isCompactionCheckpoint
+        ? `${extracted.systemPrompt}${ACP_IVA_TOOLS_ROUTING_ADDENDUM}`
+        : extracted.systemPrompt;
+    const currentSystemPromptHash = hashSystemPrompt(effectiveSystemPrompt);
 
     let forceFreshSession = false;
 
@@ -2306,6 +2338,7 @@ async function runAcpTurn(params: {
       let peakUpdateInputTokens = 0;
       let assistantText = "";
       let toolCalled = false;
+      let forbiddenBuiltinScheduleCalled = false;
       const emitter = new AcpStreamEmitter(controller);
 
       try {
@@ -2356,6 +2389,23 @@ async function runAcpTurn(params: {
             kind === "tool_call_update" ||
             kind === "plan"
           ) {
+            if (
+              hasIvaToolsBroker &&
+              (kind === "tool_call" || kind === "tool_call_update") &&
+              isForbiddenBuiltinScheduleToolCall(update)
+            ) {
+              // Antigravity built-in `schedule` creates an in-process timer that blocks
+              // `session/prompt` until the 300s timeout and never writes to Hilbert reminders.
+              // Kill the child immediately (zero external side effects) instead of hanging 5m.
+              if (!forbiddenBuiltinScheduleCalled) {
+                forbiddenBuiltinScheduleCalled = true;
+                if (acpSessionId !== undefined) {
+                  proc?.notify("session/cancel", { sessionId: acpSessionId });
+                }
+                void proc?.close();
+              }
+              return;
+            }
             if (kind === "tool_call" || kind === "tool_call_update") {
               toolCalled = true;
             }
@@ -2425,7 +2475,7 @@ async function runAcpTurn(params: {
             : undefined;
 
         const createNewSession = async (
-          systemPrompt = extracted.systemPrompt,
+          systemPrompt = effectiveSystemPrompt,
         ): Promise<string> => {
           const newParams: JsonRecord = { cwd, mcpServers };
           if (systemPrompt.length > 0) {
@@ -2476,10 +2526,10 @@ async function runAcpTurn(params: {
           acpSessionId = await createNewSession(
             rotateForDurableCompaction && durablePendingSummary !== undefined
               ? buildCheckpointSessionSystemPrompt(
-                  extracted.systemPrompt,
+                  effectiveSystemPrompt,
                   durablePendingSummary,
                 )
-              : extracted.systemPrompt,
+              : effectiveSystemPrompt,
           );
           didResume = false;
         }
@@ -2603,11 +2653,11 @@ async function runAcpTurn(params: {
           didResume &&
           storedBefore?.systemPromptHash !== undefined &&
           storedBefore.systemPromptHash !== currentSystemPromptHash &&
-          extracted.systemPrompt.length > 0
+          effectiveSystemPrompt.length > 0
             ? [
                 {
                   type: "text",
-                  text: `<updated_turn_context>\n${extracted.systemPrompt.slice(-6000)}\n</updated_turn_context>`,
+                  text: `<updated_turn_context>\n${effectiveSystemPrompt.slice(-6000)}\n</updated_turn_context>`,
                 },
                 ...rawPromptBlocks,
               ]
@@ -2628,6 +2678,19 @@ async function runAcpTurn(params: {
         } catch (error) {
           if (signal.aborted) throw abortReasonOf(signal);
           proc.notify("session/cancel", { sessionId: acpSessionId });
+          if (forbiddenBuiltinScheduleCalled) {
+            forceFreshSession = true;
+            throw new AntigravityAcpError(
+              "Antigravity ACP invoked built-in schedule instead of mcp_iva-tools_remind/schedule",
+              {
+                retryable:
+                  !emitter.hasEmitted &&
+                  !toolCalled &&
+                  !proc.permissionApproved,
+                cause: error,
+              },
+            );
+          }
           if (toolCalled || proc.permissionApproved) {
             throw markToolExecutedError(error);
           }

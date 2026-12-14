@@ -5,7 +5,10 @@ import { launchIvaCommand } from "./update-flow.ts";
 import { real } from "../lib/version-layout.ts";
 import { createHelperOutcomeScan } from "./helper-outcomes.ts";
 import { join } from "node:path";
+import { setDefaultResultOrder } from "node:dns";
 import { fileURLToPath } from "node:url";
+
+setDefaultResultOrder("ipv4first");
 import { isColleaguesEnabled, parseColleaguesConfig } from "#lib/colleagues.ts";
 import { readSettings } from "#lib/settings.ts";
 

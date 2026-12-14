@@ -24,7 +24,7 @@ const (
 )
 
 var units = [...]string{server, poll, proxyUnit}
-var inputs = [...]string{deploy, wrapper, "scripts/iva-broker-stdio.ts", launcher, ".output/server/index.mjs", "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts",
+var inputs = [...]string{deploy, wrapper, "package.json", "scripts/iva-broker-stdio.ts", launcher, ".output/server/index.mjs", "scripts/telegram-poll.mjs", "scripts/second-brain-proxy.ts",
 	"prompts/hilbert-soul.md", "src/hilbert/knowledge-packs.json"}
 
 func inspect(path string, dir bool, mode uint32) (*syscall.Stat_t, error) {

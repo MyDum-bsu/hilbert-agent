@@ -155,7 +155,16 @@ export function lockedAcpLaunch(
     true,
   );
   const mcpServers = options.brokerTools ? lockedAcpServers() : [];
-  const grants = [cli, ...mcpServers.flatMap((server) => server.args)];
+  // Node 24 native TypeScript execution walks up to RELEASE/package.json to check
+  // `"type": "module"` before running scripts/iva-broker-stdio.ts; without this
+  // read-only grant Landlock aborts the MCP broker on startup (ERR_INVALID_PACKAGE_CONFIG).
+  const grants = [
+    cli,
+    ...mcpServers.flatMap((server) => server.args),
+    ...(mcpServers.length > 0
+      ? [checkedCode(join(RELEASE, "package.json"))]
+      : []),
+  ];
   return {
     command: wrapper,
     args: [

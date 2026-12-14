@@ -1605,12 +1605,7 @@ function isForbiddenBuiltinScheduleToolCall(update: JsonRecord): boolean {
     asString(update.toolName) ??
     ""
   ).trim();
-  if (rawName === "schedule") return true;
-  if (rawName.length === 0) {
-    const title = (asString(update.title) ?? "").trim();
-    return /^(?:run\s+)?schedule$/iu.test(title);
-  }
-  return false;
+  return rawName === "schedule";
 }
 
 function hashSystemPrompt(text: string): string {
@@ -2399,10 +2394,10 @@ async function runAcpTurn(params: {
               // Kill the child immediately (zero external side effects) instead of hanging 5m.
               if (!forbiddenBuiltinScheduleCalled) {
                 forbiddenBuiltinScheduleCalled = true;
-                if (acpSessionId !== undefined) {
-                  proc?.notify("session/cancel", { sessionId: acpSessionId });
+                if (acpSessionId !== undefined && proc && !proc.isExited) {
+                  proc.notify("session/cancel", { sessionId: acpSessionId });
                 }
-                void proc?.close();
+                void proc?.close().catch(() => undefined);
               }
               return;
             }
@@ -2677,7 +2672,6 @@ async function runAcpTurn(params: {
           );
         } catch (error) {
           if (signal.aborted) throw abortReasonOf(signal);
-          proc.notify("session/cancel", { sessionId: acpSessionId });
           if (forbiddenBuiltinScheduleCalled) {
             forceFreshSession = true;
             throw new AntigravityAcpError(
@@ -2691,6 +2685,7 @@ async function runAcpTurn(params: {
               },
             );
           }
+          proc.notify("session/cancel", { sessionId: acpSessionId });
           if (toolCalled || proc.permissionApproved) {
             throw markToolExecutedError(error);
           }

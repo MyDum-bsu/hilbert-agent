@@ -28,25 +28,22 @@ type StreamBody = { getReader: () => Reader };
 type ErrorLike = {
   message?: unknown;
   code?: unknown;
-  cause?: { code?: unknown; message?: unknown };
+  cause?: { code?: unknown };
 };
+
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,39}$/u;
 
 const errorMessage = (error: unknown) => {
   const err = error as ErrorLike | null | undefined;
   const base = typeof err?.message === "string" ? err.message : String(error);
-  const causeCode =
+  const rawCode =
     typeof err?.cause?.code === "string"
       ? err.cause.code
       : typeof err?.code === "string"
         ? err.code
         : "";
-  const causeMsg =
-    typeof err?.cause?.message === "string" ? err.cause.message : "";
-  if (causeCode && !base.includes(causeCode)) {
-    return `${base} (${causeCode})`;
-  }
-  if (causeMsg && !base.includes(causeMsg)) {
-    return `${base} (${causeMsg})`;
+  if (SAFE_ERROR_CODE_RE.test(rawCode) && !base.includes(rawCode)) {
+    return `${base} (${rawCode})`;
   }
   return base;
 };

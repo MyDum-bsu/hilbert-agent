@@ -4259,3 +4259,105 @@ test("friendlyAcpProgressLabel reads update.name for mcp_iva-tools_* calls", () 
     "проверяю фабрику",
   );
 });
+
+test("legitimate mcp_iva-tools_schedule with nameless title=Schedule update is never falsely aborted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-mcp-schedule-ok-"));
+  const mockAcp = join(dir, "mock-acp.mjs");
+  writeFileSync(
+    mockAcp,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-mcp-ok" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-mcp-ok",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_mcp_1",
+          name: "mcp_iva-tools_schedule",
+          kind: "other",
+          status: "in_progress",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-mcp-ok",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_mcp_1",
+          title: "Schedule",
+          status: "completed",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-mcp-ok",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Reminder saved." },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  try {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      command: mockAcp,
+      baseArgs: [],
+      cwd: dir,
+      permissions: "sandbox",
+      promptTimeoutMs: 15_000,
+      maxRecoveryRetries: 0,
+      mcpServers: [
+        {
+          name: "iva-tools",
+          command: process.execPath,
+          args: ["-e", ""],
+          env: [],
+        },
+      ],
+    });
+    const { stream } = await model.doStream({
+      prompt: [
+        { role: "system", content: "You are Hilbert." },
+        { role: "user", content: [{ type: "text", text: "Remind me at 7am" }] },
+      ],
+    });
+    let text = "";
+    const reader = stream.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta") text += value.delta;
+    }
+    assert.equal(text, "Reminder saved.");
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

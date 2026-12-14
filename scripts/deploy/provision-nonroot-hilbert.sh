@@ -41,7 +41,7 @@ for private in .env data vault scopes .eve/.workflow-data; do
   absent "$app/$private" || die "unexpected state in release: $private"
 done
 for entry in package.json .output/server/index.mjs packages/iva-core/src/server.ts node_modules/eve/bin/eve.js prompts/hilbert-soul.md scripts/landlock/hilbert-landlock scripts/{telegram-poll.mjs,second-brain-proxy.ts,iva-broker-stdio.ts,deploy/shadow-runtime.mjs} .output/hilbert-deploy; do
-  [[ -f $app/$entry ]] || die "missing release input: $entry"
+  [[ -f $app/$entry && ! -L $app/$entry ]] || die "missing or symlinked release input: $entry"
 done
 [[ -x $app/scripts/deploy/poll-bin/agy && ! -L $app/scripts/deploy/poll-bin/agy ]] || die 'missing executable poller wrapper'
 

@@ -4446,3 +4446,99 @@ rl.on("line", (line) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("built-in schedule after prior MCP tool_call preserves toolExecuted=true and retryable=false", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-side-effect-sched-"));
+  const mockAcp = join(dir, "mock-acp.mjs");
+  writeFileSync(
+    mockAcp,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-se-1" } });
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-se-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_mcp_prior",
+          name: "mcp_iva-tools_write_card",
+          kind: "other",
+          status: "completed",
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-se-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_builtin_after",
+          name: "schedule",
+          kind: "other",
+          status: "in_progress",
+        },
+      },
+    });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+  try {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      command: mockAcp,
+      baseArgs: [],
+      cwd: dir,
+      permissions: "sandbox",
+      promptTimeoutMs: 15_000,
+      maxRecoveryRetries: 2,
+      mcpServers: [
+        {
+          name: "iva-tools",
+          command: process.execPath,
+          args: ["-e", ""],
+          env: [],
+        },
+      ],
+    });
+    let caught: unknown;
+    try {
+      const { stream } = await model.doStream({
+        prompt: [
+          { role: "system", content: "You are Hilbert." },
+          {
+            role: "user",
+            content: [{ type: "text", text: "Save and remind" }],
+          },
+        ],
+      });
+      const reader = stream.getReader();
+      while (!(await reader.read()).done) {
+        // drain
+      }
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof AntigravityAcpError);
+    assert.equal(caught.toolExecuted, true);
+    assert.equal(caught.isRetryable, false);
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

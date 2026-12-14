@@ -36,7 +36,7 @@ import {
 } from "./io.ts";
 
 const exec = promisify(execFile);
-const FAST_MS = 1400;
+const FAST_MS = 6000;
 const MAX_RADAR = 256 * 1024;
 type Request = BrainQuery | RadarTopic;
 type Source = "second-brain" | "vaultsvc" | "mirror" | "tg-vault" | "ssh";

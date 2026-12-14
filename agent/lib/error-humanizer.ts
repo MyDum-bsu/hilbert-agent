@@ -374,12 +374,21 @@ const RULES: readonly Rule[] = [
     say: providerSideText,
   },
   { when: ({ evidence }) => CONNECTION.test(evidence), say: connectionText },
+  {
+    when: ({ details, evidence }) =>
+      details.semanticErrorId === "empty-model-response" ||
+      /did not return a response/iu.test(evidence),
+    say: ({ name }) => ({
+      en: `${name.en} finished the turn without a reply. Write again; if it repeats, /new starts over.`,
+      ru: `${name.nom} завершил ход пустым ответом. Напиши ещё раз; если повторится, /new начнёт заново.`,
+    }),
+  },
 ];
 
 function unknownText({ name }: Situation): ProviderErrorText {
   return {
     en: `I could not answer: ${name.en} returned something I could not read. Write again; if it repeats, /new starts over.`,
-    ru: `Не получилось ответить: ${name.nom} вернул ответ, который я не разобрала. Напиши ещё раз; если повторится, /new начнёт заново.`,
+    ru: `Не получилось ответить: ${name.nom} вернул ответ, который я не разобрал. Напиши ещё раз; если повторится, /new начнёт заново.`,
   };
 }
 

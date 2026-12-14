@@ -1629,6 +1629,7 @@ const ACP_IVA_TOOLS_ROUTING_ADDENDUM =
   "- Reminders & scheduled jobs: ALWAYS call `mcp_iva-tools_remind` or `mcp_iva-tools_schedule`. " +
   "NEVER call Antigravity built-in `schedule` — it starts an ephemeral local timer that blocks the response for 5 minutes and never delivers to Telegram.\n" +
   "- Second Brain, Factory status/handoff, memory, tasks, web search, and files: ALWAYS use `mcp_iva-tools_*` (`mcp_iva-tools_query_second_brain`, `mcp_iva-tools_read_second_brain_radar`, `mcp_iva-tools_save_second_brain_note`, `mcp_iva-tools_read_factory_status`, `mcp_iva-tools_prepare_factory_handoff`, `mcp_iva-tools_memory_search`, `mcp_iva-tools_write_card`, `mcp_iva-tools_tasks`, `mcp_iva-tools_send_file`, `mcp_iva-tools_web_search`).\n" +
+  "- Built-in shell & filesystem tools (`run_command`, `write_file`, `edit_file`, `read_file`) are blocked by Hilbert sandbox policy and abort the turn if attempted. NEVER call `run_command` or built-in file tools — use `mcp_iva-tools_*` only.\n" +
   "- NEVER invoke Antigravity built-in `schedule`, `manage_task`, `invoke_subagent`, `swarm`, or `ask_question`.";
 
 function isForbiddenBuiltinScheduleToolCall(update: JsonRecord): boolean {
@@ -2773,6 +2774,71 @@ async function runAcpTurn(params: {
               toolExecuted: executedPriorTool,
             },
           );
+        }
+
+        if (
+          !isCompactionCheckpoint &&
+          !proc.isExited &&
+          assistantText.trim().length === 0 &&
+          proc.permissionDenials > 0
+        ) {
+          streamingActive = true;
+          try {
+            rawPromptResult = await proc.request(
+              "session/prompt",
+              {
+                sessionId: acpSessionId,
+                prompt: [
+                  {
+                    type: "text",
+                    text:
+                      "The previous built-in tool call was blocked by Hilbert sandbox policy. " +
+                      "Do not call run_command or any built-in shell/file/schedule tool. " +
+                      "Answer the user directly using only what was already gathered or mcp_iva-tools_*.",
+                  },
+                ],
+              },
+              Math.min(promptTimeoutMs, 60_000),
+              { resetOnActivity: true },
+            );
+          } catch (error) {
+            if (signal.aborted) throw abortReasonOf(signal);
+            if (forbiddenBuiltinScheduleCalled) {
+              const executedPriorTool = toolCalled || proc.permissionApproved;
+              forceFreshSession = true;
+              throw new AntigravityAcpError(
+                "Antigravity ACP invoked built-in schedule instead of mcp_iva-tools_remind/schedule",
+                {
+                  retryable: !emitter.hasEmitted && !executedPriorTool,
+                  toolExecuted: executedPriorTool,
+                  cause: error,
+                },
+              );
+            }
+            proc.notify("session/cancel", { sessionId: acpSessionId });
+            if (toolCalled || proc.permissionApproved) {
+              throw markToolExecutedError(error);
+            }
+            throw error;
+          } finally {
+            streamingActive = false;
+            if (cancelGraceTimer !== undefined) {
+              clearTimeout(cancelGraceTimer);
+              cancelGraceTimer = undefined;
+            }
+          }
+          if (signal.aborted) throw abortReasonOf(signal);
+          if (forbiddenBuiltinScheduleCalled) {
+            const executedPriorTool = toolCalled || proc.permissionApproved;
+            forceFreshSession = true;
+            throw new AntigravityAcpError(
+              "Antigravity ACP invoked built-in schedule instead of mcp_iva-tools_remind/schedule",
+              {
+                retryable: !emitter.hasEmitted && !executedPriorTool,
+                toolExecuted: executedPriorTool,
+              },
+            );
+          }
         }
 
         const rawStopReason =

@@ -4542,3 +4542,86 @@ rl.on("line", (line) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("recovers in one follow-up prompt when sandbox permission denial ends turn with empty text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acp-perm-recover-"));
+  try {
+    const fakeScript = join(dir, "fake-acp.mjs");
+    writeFileSync(
+      fakeScript,
+      [
+        "import readline from \"node:readline\";",
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        "let promptCount = 0;",
+        "let pendingPromptId = null;",
+        "function send(msg) { process.stdout.write(JSON.stringify(msg) + \"\\n\"); }",
+        "rl.on(\"line\", (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === \"initialize\") {",
+        "    send({ jsonrpc: \"2.0\", id: msg.id, result: { protocolVersion: 1 } });",
+        "  } else if (msg.method === \"session/new\") {",
+        "    send({ jsonrpc: \"2.0\", id: msg.id, result: { sessionId: \"sess-perm-1\" } });",
+        "  } else if (msg.method === \"session/set_config_option\") {",
+        "    send({ jsonrpc: \"2.0\", id: msg.id, result: {} });",
+        "  } else if (msg.method === \"session/prompt\") {",
+        "    promptCount += 1;",
+        "    if (promptCount === 1) {",
+        "      pendingPromptId = msg.id;",
+        "      send({",
+        "        jsonrpc: \"2.0\",",
+        "        id: \"perm-1\",",
+        "        method: \"session/request_permission\",",
+        "        params: {",
+        "          sessionId: \"sess-perm-1\",",
+        "          toolCall: { kind: \"execute\", name: \"run_command\" },",
+        "          options: [",
+        "            { optionId: \"allow_once\", kind: \"allow_once\" },",
+        "            { optionId: \"reject_once\", kind: \"reject_once\" },",
+        "          ],",
+        "        },",
+        "      });",
+        "    } else {",
+        "      send({",
+        "        jsonrpc: \"2.0\",",
+        "        method: \"session/update\",",
+        "        params: {",
+        "          sessionId: \"sess-perm-1\",",
+        "          update: {",
+        "            sessionUpdate: \"agent_message_chunk\",",
+        "            content: { type: \"text\", text: \"Восстановленный ответ без run_command\" },",
+        "          },",
+        "        },",
+        "      });",
+        "      send({ jsonrpc: \"2.0\", id: msg.id, result: { stopReason: \"end_turn\" } });",
+        "    }",
+        "  } else if (msg.id === \"perm-1\" && pendingPromptId !== null) {",
+        "    const id = pendingPromptId;",
+        "    pendingPromptId = null;",
+        "    send({ jsonrpc: \"2.0\", id, result: { stopReason: \"end_turn\" } });",
+        "  } else if (msg.method === \"session/close\") {",
+        "    send({ jsonrpc: \"2.0\", id: msg.id, result: {} });",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      permissions: "sandbox",
+      command: process.execPath,
+      baseArgs: [fakeScript],
+      cwd: dir,
+      dataDir: dir,
+    });
+    const out = await model.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "найди скрины" }] }],
+    });
+    const text = out.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("");
+    assert.equal(text, "Восстановленный ответ без run_command");
+  } finally {
+    await shutdownAllAcpProcesses();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

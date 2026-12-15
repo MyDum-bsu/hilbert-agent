@@ -203,13 +203,26 @@ function cleanEvidence(
   return [{ source, url, title, excerpt }];
 }
 
-const groundingModel = "gemini-4-neon";
+export const INTERACTIVE_SEARCH_DEADLINE_MS = 10_000;
+export const BACKGROUND_SEARCH_DEADLINE_MS = 18_000;
+export const DEFAULT_GROUNDING_MODEL = "gemini-3.5-flash-lite";
+export const ALLOWED_GROUNDING_MODELS = new Set<string>([
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-4-neon",
+]);
+
+export function resolveGroundingModel(env: Env): string | undefined {
+  const raw = env.HILBERT_SEARCH_MODEL;
+  if (raw === undefined || raw === "") return DEFAULT_GROUNDING_MODEL;
+  const trimmed = raw.trim();
+  return ALLOWED_GROUNDING_MODELS.has(trimmed) ? trimmed : undefined;
+}
 
 export function webProvider(env: Env): Provider | undefined {
   const configured = env.HILBERT_WEB_PROVIDER;
   if (env.GEMINI_API_KEY && (!configured || configured === "google")) {
-    if (env.HILBERT_SEARCH_MODEL && env.HILBERT_SEARCH_MODEL !== groundingModel)
-      return undefined;
+    if (!resolveGroundingModel(env)) return undefined;
     return "google";
   }
   if (env.BRAVE_API_KEY && (!configured || configured === "brave"))
@@ -310,10 +323,23 @@ async function requestRows(
     });
   switch (provider) {
     case "brain": {
-      const reply = await queryBrain(
-        { query, limit, mode: options.background ? "hybrid" : "fts" },
+      const preferHybrid = options.role === "owner";
+      let reply = await queryBrain(
+        { query, limit, mode: preferHybrid ? "hybrid" : "fts" },
         { ...options, signal },
       );
+      if (
+        preferHybrid &&
+        !signal.aborted &&
+        ((!reply.ok && reply.reason === "unavailable") ||
+          (reply.ok && reply.data.length === 0))
+      ) {
+        const fallback = await queryBrain(
+          { query, limit, mode: "fts" },
+          { ...options, signal },
+        );
+        if (fallback.ok || !reply.ok) reply = fallback;
+      }
       if (!reply.ok) throw new Error("Second Brain unavailable");
       return reply.data.map((h) => ({
         title: h.title || h.source_slug || h.source || h.id,
@@ -420,11 +446,13 @@ async function requestRows(
         : [];
     }
     case "google": {
+      const model = resolveGroundingModel(env);
+      if (!model) throw new Error("Unsupported grounding model");
       const response = await post(
         "https://generativelanguage.googleapis.com/v1beta/interactions",
         { "x-goog-api-key": env.GEMINI_API_KEY!, "Api-Revision": "2026-05-20" },
         {
-          model: groundingModel,
+          model,
           input: query,
           store: false,
           tools: [{ type: "google_search" }],
@@ -457,7 +485,12 @@ export async function unifiedSearch(
       hits: [] as Evidence[],
       unavailable: requested,
     };
-  const signal = deadline(options.background ? 10_000 : 2250, options.signal);
+  const signal = deadline(
+    options.background
+      ? BACKGROUND_SEARCH_DEADLINE_MS
+      : INTERACTIVE_SEARCH_DEADLINE_MS,
+    options.signal,
+  );
   const secrets = credentials(env);
   const rows = await Promise.all(
     requested.map(async (source) => {

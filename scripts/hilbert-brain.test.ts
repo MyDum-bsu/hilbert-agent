@@ -886,7 +886,7 @@ void test("index-only v4 evidence stays local through deduplication, verificatio
   );
   assert.deepEqual(
     server.calls.map((c) => (c.arguments as { mode: string }).mode),
-    ["fast", "deep"],
+    ["deep", "deep"],
   );
   assert.ok(report.lines.some((l) => l.text.includes(record.id) && !l.url));
 });

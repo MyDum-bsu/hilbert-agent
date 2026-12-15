@@ -24,7 +24,7 @@ export {
 
 const exec = promisify(execFile);
 const BODY_LIMIT = 8 * 1024;
-const SEARCH_DEADLINE_MS = 5_000;
+export const SEARCH_DEADLINE_MS = 8_000;
 const MAX_TG_VAULT_CHILDREN = 4;
 let activeTgVaultChildren = 0;
 type Credential = { value: string; hash: Buffer };

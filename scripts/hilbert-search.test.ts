@@ -12,7 +12,12 @@ import {
   publicQuery,
   SOURCES,
   groundedPassages,
+  DEFAULT_GROUNDING_MODEL,
+  INTERACTIVE_SEARCH_DEADLINE_MS,
+  BACKGROUND_SEARCH_DEADLINE_MS,
+  resolveGroundingModel,
 } from "../src/hilbert/search.ts";
+import { FAST_MS } from "../src/hilbert/brain.ts";
 
 const link = "https://example.org/Doc%2F1?ref=look%2bsee&n=1#Section";
 const url = "https://github.com/example/memory";
@@ -93,7 +98,7 @@ void test("fast fan-out keeps exact URLs, provider attribution and only the cite
         if (host === "generativelanguage.googleapis.com") {
           assert.equal(headers.get("x-goog-api-key"), key);
           const body = requestBody(init);
-          assert.equal(body.model, "gemini-4-neon");
+          assert.equal(body.model, "gemini-3.5-flash-lite");
           assert.deepEqual(body.tools, [{ type: "google_search" }]);
           assert.equal(body.store, false);
           return Response.json(google);
@@ -435,26 +440,287 @@ void test("paid web credentials cannot be spent by a guest or group", async () =
 });
 
 void test("a stale grounding model disables the paid route before any reservation or network request", async () => {
-  let requests = 0;
+  for (const rejected of [
+    "stale-alias",
+    "gemini-2.5-flash",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "   ",
+  ]) {
+    let requests = 0;
+    assert.equal(
+      resolveGroundingModel({ HILBERT_SEARCH_MODEL: rejected }),
+      undefined,
+      rejected,
+    );
+    const result = await unifiedSearch(
+      { query, sources: ["web"] },
+      {
+        role,
+        env: {
+          GEMINI_API_KEY: key,
+          BRAVE_API_KEY: key,
+          HILBERT_SEARCH_MODEL: rejected,
+        },
+        authorize: () => {
+          requests++;
+          return true;
+        },
+        fetchImpl: offline(() => {
+          requests++;
+          return Response.json(google);
+        }),
+      },
+    );
+    assert.equal(requests, 0, rejected);
+    assert.deepEqual(result.unavailable, ["web"], rejected);
+  }
+});
+
+void test("grounding model defaults to gemini-3.5-flash-lite and honors allowlisted HILBERT_SEARCH_MODEL overrides", async () => {
+  assert.equal(DEFAULT_GROUNDING_MODEL, "gemini-3.5-flash-lite");
+  assert.equal(resolveGroundingModel({}), "gemini-3.5-flash-lite");
+  assert.equal(
+    resolveGroundingModel({ HILBERT_SEARCH_MODEL: "" }),
+    "gemini-3.5-flash-lite",
+  );
+  for (const model of [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-4-neon",
+  ]) {
+    assert.equal(resolveGroundingModel({ HILBERT_SEARCH_MODEL: model }), model);
+    let sentModel: unknown;
+    const result = await unifiedSearch(
+      { query, sources: ["web"] },
+      {
+        role,
+        env: { GEMINI_API_KEY: key, HILBERT_SEARCH_MODEL: model },
+        fetchImpl: offline((_href, init) => {
+          sentModel = requestBody(init).model;
+          return Response.json(google);
+        }),
+      },
+    );
+    assert.equal(result.ok, true, model);
+    assert.equal(sentModel, model);
+    assert.equal(result.hits.length, 1);
+  }
+});
+
+void test("interactive unifiedSearch allows slow ~3s brain and web responses without aborting at 2250ms", async (t) => {
+  assert.equal(INTERACTIVE_SEARCH_DEADLINE_MS, 10_000);
+  assert.equal(BACKGROUND_SEARCH_DEADLINE_MS, 18_000);
+  assert.equal(FAST_MS, 8_000);
+  const dir = mkdtempSync(join(tmpdir(), "search-slow-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "public.token");
+  writeFileSync(tokenFile, "fixture-bearer", { mode: 0o600 });
+  const env = {
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_PROXY_URL: "https://proxy.example",
+    SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    GEMINI_API_KEY: key,
+  };
+  const abortError = (signal?: AbortSignal | null) =>
+    signal?.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal?.reason ?? "aborted"));
+  const delay = (ms: number, signal?: AbortSignal | null) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError(signal));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(abortError(signal));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
   const result = await unifiedSearch(
-    { query, sources: ["web"] },
+    { query, sources: ["brain", "web"], limit: 4 },
     {
       role,
-      env: {
-        GEMINI_API_KEY: key,
-        BRAVE_API_KEY: key,
-        HILBERT_SEARCH_MODEL: "stale-alias",
-      },
-      authorize: () => {
-        requests++;
-        return true;
-      },
-      fetchImpl: offline(() => {
-        requests++;
-        return Response.json(google);
+      env,
+      fetchImpl: offline(async (href, init) => {
+        await delay(3_000, init.signal);
+        const host = new URL(href).hostname;
+        if (host === "proxy.example") {
+          return Response.json({
+            ...DATA_ONLY,
+            ok: true,
+            data: {
+              hits: [
+                {
+                  title: "Slow Brain Post",
+                  url: "https://example.org/slow-brain",
+                  snippet: "Recovered after 3s",
+                },
+              ],
+            },
+          });
+        }
+        if (host === "generativelanguage.googleapis.com") {
+          return Response.json(google);
+        }
+        assert.fail("Unexpected host: " + host);
       }),
     },
   );
-  assert.equal(requests, 0);
-  assert.deepEqual(result.unavailable, ["web"]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.unavailable, []);
+  assert.deepEqual(
+    result.hits.map((h) => h.source),
+    ["brain", "google"],
+  );
+});
+
+void test("owner unifiedSearch tries hybrid first and falls back to fts on 0 hits or failure while guests stay fts", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "search-fallback-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, "public.token");
+  writeFileSync(tokenFile, "fixture-bearer", { mode: 0o600 });
+  const env = {
+    ENABLE_SECOND_BRAIN: "1",
+    SECOND_BRAIN_PROXY_URL: "https://proxy.example",
+    SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+  };
+  const ftsHit = {
+    title: "Почему я перестал пользоваться Obsidian",
+    url: "https://t.me/evilfreelancer/1974",
+    snippet: "Переход с Obsidian на альтернативу",
+  };
+  const hybridHit = {
+    title: "Semantic match",
+    url: "https://example.org/semantic",
+    snippet: "Hybrid hit",
+  };
+
+  // 1. Owner: hybrid returns 0 hits -> falls back to fts and returns the FTS hit.
+  {
+    const modes: unknown[] = [];
+    const result = await unifiedSearch(
+      { query: "перестал пользоваться Obsidian", sources: ["brain"], limit: 4 },
+      {
+        role: "owner",
+        env,
+        fetchImpl: offline((_href, init) => {
+          const mode = requestBody(init).mode;
+          modes.push(mode);
+          return Response.json({
+            ...DATA_ONLY,
+            ok: true,
+            data: { hits: mode === "hybrid" ? [] : [ftsHit] },
+          });
+        }),
+      },
+    );
+    assert.deepEqual(modes, ["hybrid", "fts"]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.unavailable, []);
+    assert.equal(result.hits.length, 1);
+    assert.equal(result.hits[0].title, ftsHit.title);
+  }
+
+  // 2. Owner: hybrid fails (502) -> falls back to fts and succeeds.
+  {
+    const modes: unknown[] = [];
+    const result = await unifiedSearch(
+      { query: "Obsidian migration", sources: ["brain"], limit: 4 },
+      {
+        role: "owner",
+        env,
+        fetchImpl: offline((_href, init) => {
+          const mode = requestBody(init).mode;
+          modes.push(mode);
+          if (mode === "hybrid") return new Response(null, { status: 502 });
+          return Response.json({
+            ...DATA_ONLY,
+            ok: true,
+            data: { hits: [ftsHit] },
+          });
+        }),
+      },
+    );
+    assert.deepEqual(modes, ["hybrid", "fts"]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.unavailable, []);
+    assert.equal(result.hits[0]?.url, ftsHit.url);
+  }
+
+  // 3. Owner: hybrid returns hits -> no redundant fts call.
+  {
+    const modes: unknown[] = [];
+    const result = await unifiedSearch(
+      { query: "Obsidian migration", sources: ["brain"], limit: 4 },
+      {
+        role: "owner",
+        env,
+        fetchImpl: offline((_href, init) => {
+          modes.push(requestBody(init).mode);
+          return Response.json({
+            ...DATA_ONLY,
+            ok: true,
+            data: { hits: [hybridHit] },
+          });
+        }),
+      },
+    );
+    assert.deepEqual(modes, ["hybrid"]);
+    assert.equal(result.ok, true);
+    assert.equal(result.hits[0]?.url, hybridHit.url);
+  }
+
+  // 4. Owner: aborted signal prevents fallback fts call.
+  {
+    const modes: unknown[] = [];
+    const controller = new AbortController();
+    const result = await unifiedSearch(
+      { query: "Obsidian migration", sources: ["brain"], limit: 4 },
+      {
+        role: "owner",
+        env,
+        signal: controller.signal,
+        fetchImpl: offline((_href, init) => {
+          modes.push(requestBody(init).mode);
+          controller.abort();
+          return new Response(null, { status: 502 });
+        }),
+      },
+    );
+    assert.deepEqual(modes, ["hybrid"]);
+    assert.deepEqual(result.unavailable, ["brain"]);
+  }
+
+  // 5. Guests and groups stay strictly on fts (even with background: true or 0 hits / failure).
+  for (const guestRole of ["guest_dm", "group"] as const) {
+    for (const background of [false, true]) {
+      const modes: unknown[] = [];
+      const result = await unifiedSearch(
+        { query: "Obsidian", sources: ["brain"], limit: 4 },
+        {
+          role: guestRole,
+          background,
+          env,
+          fetchImpl: offline((_href, init) => {
+            modes.push(requestBody(init).mode);
+            return Response.json({
+              ...DATA_ONLY,
+              ok: true,
+              data: { hits: [] },
+            });
+          }),
+        },
+      );
+      assert.deepEqual(modes, ["fts"], `${guestRole} bg=${String(background)}`);
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.hits, []);
+    }
+  }
 });

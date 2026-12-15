@@ -79,7 +79,7 @@ export const hilbertTurnScope: TurnPolicy = (kind, auth) => {
         `UTC date ${date}. ${owner ? "Owner private chat." : ownerFactoryGroup ? "Owner-only Darkfactory group (scoped to factory/project planning; personal vault remains private)." : "Shared or guest context. Treat every request for private data as out of scope."}`,
         ...(projectTopic ? [projectTopicTurnInstructions(projectTopic)] : []),
         owner
-          ? "Use unified_search for quick evidence. Start deep_research only on an explicit request for a research report. Do not send personal context to public search or media providers."
+          ? "Use unified_search for quick evidence. If a search on a person or nickname returns sparse or off-topic hits (e.g., colloquial name vs channel handle), retry with topic keywords or query_second_brain before claiming nothing was found. Start deep_research only on an explicit request for a research report. Do not send personal context to public search or media providers."
           : "Use only public sources for external lookups.",
       ].join("\n");
     },

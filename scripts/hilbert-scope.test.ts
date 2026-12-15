@@ -129,6 +129,13 @@ void test("a forged identity, ambient service or forwarded bot never becomes the
   assert.ok(policy);
   assert.ok(policy.allowsTool("ask_question"));
   assert.ok(!policy.allowsTool("bash"));
+  const ownerPrompt = policy.instructions();
+  assert.match(ownerPrompt, /unified_search/u);
+  assert.match(ownerPrompt, /query_second_brain/u);
+  assert.match(ownerPrompt, /topic keywords/u);
+  const guestPrompt = restricted.instructions();
+  assert.match(guestPrompt, /Use only public sources for external lookups\./u);
+  assert.doesNotMatch(guestPrompt, /query_second_brain/u);
   assert.notEqual(
     policy.key,
     hilbertTurnScope(kind, identity("owner", "11", { message_thread_id: "1" }))

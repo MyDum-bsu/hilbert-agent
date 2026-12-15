@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SEARCH_DEADLINE_MS } from "./second-brain-proxy.ts";
 
 const ownerHome = "/" + "home" + "/" + "demo";
 const executable = fileURLToPath(
@@ -201,9 +202,9 @@ function http(
         port,
         method,
         path,
-        // Outlast the server's five-second search bound so a real failure
+        // Outlast the server's eight-second search bound so a real failure
         // is reported as a proxy response rather than a local client abort.
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.timeout(11_000),
         headers: {
           ...(token && { Authorization: `Bearer ${token}` }),
           ...(role && { "X-Iva-Scope-Role": role }),
@@ -276,6 +277,7 @@ function ownerOnly(res: Reply) {
 }
 
 await test("Second Brain proxy HTTP contract", async (t) => {
+  assert.equal(SEARCH_DEADLINE_MS, 8_000);
   assert.ok(
     existsSync(executable),
     "missing expected executable: scripts/second-brain-proxy.ts",

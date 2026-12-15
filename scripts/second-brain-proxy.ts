@@ -170,6 +170,9 @@ async function serve(
     /* Malformed request; never echo input or parser errors. */
   }
   if (!args) return fail(400, "invalid_query");
+  const parsedModeIndex = args.indexOf("--mode");
+  if (!isOwnerScope && args[parsedModeIndex + 1] !== "fts")
+    return fail(400, "invalid_query");
   if (res.destroyed) return;
   if (activeTgVaultChildren >= MAX_TG_VAULT_CHILDREN)
     return fail(429, "too_many_requests");

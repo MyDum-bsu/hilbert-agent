@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -20,6 +21,7 @@ import { scopeEpoch, telegramScope } from "./telegram-scope.ts";
 import {
   AUTH_EXPIRED_REPEAT_MS,
   MEM_GUARD_COOLDOWN_MS,
+  STAFF_ALERT_KEY_PATTERN,
   STAFF_ALERTS_STATE_FILE,
   classifyAuthExpiryTier,
   createStaffAlertDispatcher,
@@ -30,6 +32,7 @@ import {
   parseDf3StaffSignals,
   readLocalOAuthExpiryMs,
   readStaffAlertState,
+  sanitizeDf3StatusForTool,
   tickStaffAlerts,
 } from "./staff-alerts.ts";
 import { tickHilbertStaffAlerts } from "../../scripts/poller/hilbert.ts";
@@ -332,7 +335,8 @@ test("mem-guard crit fires alert with cooldown deduplication, ignores warn/ok, a
     sent[0],
     /Гильберт · Штаб \[mem-guard CRIT\]: на cloud-worker критическая нехватка памяти \(RAM 96%, свободно 420 МБ, слотов на паузе: 2\)\./u,
   );
-  assert.match(sent[0], /Я зафиксировал срабатывание mem-guard:/u);
+  assert.match(sent[0], /Я зафиксировал срабатывание mem-guard — /u);
+  assert.equal(sent[0].includes("paused 2 heavy slots to prevent OOM"), false);
   assert.match(sent[0], /Что сделать: проверь память на cloud-worker/u);
   assert.doesNotMatch(sent[0], /Ива|Ивы|Иве/u);
 
@@ -574,24 +578,27 @@ test("read-only local OAuth inspection reads expires_at and JWT exp, refuses sym
     fakeRefreshToken,
     codexFile,
     agyFile,
+    "run login with",
+    "check host",
   ]) {
     assert.equal(
       allSent.includes(forbidden),
       false,
-      `leaked secret/path in alert: ${forbidden.slice(0, 12)}`,
+      `leaked secret/path/prose in alert: ${forbidden.slice(0, 12)}`,
     );
     assert.equal(
       persistedState.includes(forbidden),
       false,
-      `leaked secret/path in persisted state: ${forbidden.slice(0, 12)}`,
+      `leaked secret/path/prose in persisted state: ${forbidden.slice(0, 12)}`,
     );
     assert.equal(
       summaryJson.includes(forbidden),
       false,
-      `leaked secret/path in summary: ${forbidden.slice(0, 12)}`,
+      `leaked secret/path/prose in summary: ${forbidden.slice(0, 12)}`,
     );
   }
-  assert.match(allSent, /\[REDACTED/u);
+  assert.match(allSent, /codex login/u);
+  assert.match(allSent, /проверь память на cloud-worker/u);
 
   // Refresh local Codex JWT to +72h -> resets local alert cleanly
   const freshJwt = makeFakeJwt(Math.floor((now + 72 * HOUR_MS) / 1000));
@@ -862,4 +869,403 @@ test("pure evaluateStaffAlerts handles tier classification, partial refresh jump
   });
   await Promise.all([dispatch(), dispatch()]);
   assert.equal(calls, 2);
+});
+
+test("P1-1: strict allowlist drops oauth_token and diagnostic prose, anonymizes account emails in alerts/state/summary, and rejects argv transport", async (t) => {
+  const dir = makeTempDir(t);
+  const now = Date.UTC(2026, 11, 15, 23, 0, 0);
+  const opaqueToken = "opaqueFixtureValue123";
+  const emailAlice = "alice@example.invalid";
+  const emailBob = "bob@example.invalid";
+  const externalAuthProse = "arbitrary auth prose do-not-emit";
+  const externalMemProse = "arbitrary mem prose do-not-emit";
+
+  const rawStatus: Record<string, unknown> = {
+    ok: true,
+    writable: true,
+    oauth_token: opaqueToken,
+    raw_debug: "internal debug trace",
+    projects: [
+      {
+        id: "darkfactory",
+        slots: 2,
+        paused: false,
+        oauth_token: opaqueToken,
+        secret_note: "never-pass-through",
+      },
+    ],
+    auth_warnings: [
+      {
+        provider: "codex",
+        account: emailAlice,
+        remaining_sec: 1800,
+        oauth_token: opaqueToken,
+        fix_hint: externalAuthProse,
+      },
+      {
+        provider: "codex",
+        account: emailBob,
+        remaining_sec: 7200,
+        oauth_token: opaqueToken,
+      },
+    ],
+    mem_guards: [
+      {
+        host: emailAlice,
+        level: "crit",
+        used_pct: 97,
+        avail_mb: 310,
+        paused_slots: 2,
+        oauth_token: opaqueToken,
+        detail: externalMemProse,
+        fix_hint: externalMemProse,
+      },
+    ],
+  };
+
+  const sanitized = sanitizeDf3StatusForTool(rawStatus, now);
+  const sanitizedJson = JSON.stringify(sanitized);
+  assert.equal(sanitized.ok, true);
+  assert.equal(sanitized.writable, true);
+  assert.deepEqual(sanitized.projects, [
+    { id: "darkfactory", slots: 2, paused: false },
+  ]);
+  const sanitizedAuth = sanitized.auth_warnings as Array<
+    Record<string, unknown>
+  >;
+  assert.equal(sanitizedAuth.length, 2);
+  assert.match(String(sanitizedAuth[0]?.account), /^codex#[a-f0-9]{8}$/u);
+  assert.match(String(sanitizedAuth[1]?.account), /^codex#[a-f0-9]{8}$/u);
+  assert.notEqual(sanitizedAuth[0]?.account, sanitizedAuth[1]?.account);
+  const sanitizedMem = sanitized.mem_guards as Array<Record<string, unknown>>;
+  assert.match(String(sanitizedMem[0]?.host), /^node-[a-f0-9]{8}$/u);
+
+  const sent: string[] = [];
+  const tick = await tickStaffAlerts({
+    dir,
+    now: () => now,
+    localAuthSources: [],
+    status: rawStatus,
+    send: (text) => {
+      sent.push(text);
+      return Promise.resolve(true);
+    },
+  });
+  assert.equal(tick.sent, 3);
+
+  const summary = inspectStaffAlertSummary({
+    dir,
+    now,
+    localAuthSources: [],
+    status: rawStatus,
+  });
+  const stateRaw = readFileSync(join(dir, STAFF_ALERTS_STATE_FILE), "utf8");
+  const allSurfaces = [
+    sanitizedJson,
+    sent.join("\n"),
+    stateRaw,
+    JSON.stringify(summary),
+  ].join("\n---\n");
+
+  for (const forbidden of [
+    opaqueToken,
+    "oauth_token",
+    "raw_debug",
+    "secret_note",
+    emailAlice,
+    emailBob,
+    "alice",
+    "bob",
+    "example.invalid",
+    externalAuthProse,
+    externalMemProse,
+  ]) {
+    assert.equal(
+      allSurfaces.includes(forbidden),
+      false,
+      `P1-1 leak detected: ${forbidden}`,
+    );
+  }
+
+  // Persisted keys use anonymized hash suffixes and strictly match STAFF_ALERT_KEY_PATTERN.
+  const stateKeys = Object.keys(readStaffAlertState(dir).entries);
+  assert.equal(stateKeys.length, 3);
+  for (const key of stateKeys) {
+    assert.match(key, STAFF_ALERT_KEY_PATTERN);
+  }
+  assert.equal(
+    stateKeys.filter((k) => /^auth:codex:[a-f0-9]{12}$/u.test(k)).length,
+    2,
+  );
+  assert.equal(
+    stateKeys.filter((k) => /^mem-guard:node-[a-f0-9]{8}$/u.test(k)).length,
+    1,
+  );
+
+  // scripts/staff-alert-send.ts MUST fail closed when given alert text via argv (ps leak guard).
+  const scriptPath = join(process.cwd(), "scripts/staff-alert-send.ts");
+  const argvExit = await new Promise<number | null>((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      [scriptPath, "should-be-rejected-from-argv"],
+      {
+        stdio: ["pipe", "ignore", "ignore"],
+        env: {
+          ...process.env,
+          OWNER_USER_ID: "900000",
+          TELEGRAM_ALLOWED_USER_IDS: "900000",
+          TELEGRAM_BOT_TOKEN: "sandbox-token",
+        },
+      },
+    );
+    child.stdin.end();
+    child.on("error", reject);
+    child.on("close", resolve);
+  });
+  assert.equal(argvExit, 1);
+});
+
+test("P1-3: status expired without absolute timestamp strictly enforces 12h cooldown at 61m and resets on active/ok", () => {
+  const t0 = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const eval1 = evaluateStaffAlerts({
+    state: emptyStaffAlertState(),
+    now: t0,
+    df3: {
+      available: true,
+      hasAuthWarningsField: true,
+      hasMemGuardsField: false,
+      authSignals: parseDf3StaffSignals(
+        {
+          auth_warnings: [
+            { provider: "codex", status: "expired" },
+            { provider: "agy", remaining_sec: 0 },
+          ],
+        },
+        t0,
+      ).authSignals,
+      memGuards: [],
+    },
+  });
+  assert.equal(eval1.notifications.length, 2);
+  assert.equal(eval1.nextState.entries["auth:codex"]?.kind, "auth");
+  if (eval1.nextState.entries["auth:codex"]?.kind === "auth") {
+    assert.equal(eval1.nextState.entries["auth:codex"].expiresAtMs, null);
+  }
+
+  // 61 minutes later: expired -> expired without confirmed refresh MUST NOT re-alert!
+  const t61m = t0 + 61 * MIN_MS;
+  const eval2 = evaluateStaffAlerts({
+    state: eval1.nextState,
+    now: t61m,
+    df3: {
+      available: true,
+      hasAuthWarningsField: true,
+      hasMemGuardsField: false,
+      authSignals: parseDf3StaffSignals(
+        {
+          auth_warnings: [
+            { provider: "codex", status: "expired" },
+            { provider: "agy", remaining_sec: 0 },
+          ],
+        },
+        t61m,
+      ).authSignals,
+      memGuards: [],
+    },
+  });
+  assert.equal(eval2.notifications.length, 0);
+
+  // 12 hours later: AUTH_EXPIRED_REPEAT_MS reached -> re-alerts cleanly.
+  const t12h = t0 + AUTH_EXPIRED_REPEAT_MS;
+  const eval3 = evaluateStaffAlerts({
+    state: eval2.nextState,
+    now: t12h,
+    df3: {
+      available: true,
+      hasAuthWarningsField: true,
+      hasMemGuardsField: false,
+      authSignals: parseDf3StaffSignals(
+        { auth_warnings: [{ provider: "codex", status: "expired" }] },
+        t12h,
+      ).authSignals,
+      memGuards: [],
+    },
+  });
+  assert.equal(eval3.notifications.length, 1);
+
+  // Transition to active/ok resets cooldown so a subsequent expiry alerts immediately.
+  const tActive = t12h + 5 * MIN_MS;
+  const evalActive = evaluateStaffAlerts({
+    state: eval3.nextState,
+    now: tActive,
+    df3: {
+      available: true,
+      hasAuthWarningsField: true,
+      hasMemGuardsField: false,
+      authSignals: parseDf3StaffSignals(
+        { auth_warnings: [{ provider: "codex", status: "active" }] },
+        tActive,
+      ).authSignals,
+      memGuards: [],
+    },
+  });
+  assert.equal(evalActive.notifications.length, 0);
+  assert.equal(evalActive.nextState.entries["auth:codex"], undefined);
+
+  const tExpiredAgain = tActive + MIN_MS;
+  const evalAgain = evaluateStaffAlerts({
+    state: evalActive.nextState,
+    now: tExpiredAgain,
+    df3: {
+      available: true,
+      hasAuthWarningsField: true,
+      hasMemGuardsField: false,
+      authSignals: parseDf3StaffSignals(
+        { auth_warnings: [{ provider: "codex", status: "expired" }] },
+        tExpiredAgain,
+      ).authSignals,
+      memGuards: [],
+    },
+  });
+  assert.equal(evalAgain.notifications.length, 1);
+});
+
+test("P2-4: dedup state is persisted atomically after each delivered alert so mid-batch failure never re-sends earlier alerts", async (t) => {
+  const dir = makeTempDir(t);
+  const now = Date.UTC(2026, 11, 15, 11, 0, 0);
+  const status = {
+    ok: true,
+    auth_warnings: [
+      { provider: "codex", remaining_sec: 1800 },
+      { provider: "agy", remaining_sec: 1800 },
+    ],
+  };
+  let observedFirstPersistedBeforeSecondFinished = false;
+  let calls = 0;
+
+  const firstTick = await tickStaffAlerts({
+    dir,
+    now: () => now,
+    localAuthSources: [],
+    status,
+    send: () => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve(true);
+      // Before alert #2 completes, alert #1 MUST already be durably persisted on disk.
+      const midState = readStaffAlertState(dir).entries;
+      observedFirstPersistedBeforeSecondFinished =
+        midState["auth:codex"] !== undefined &&
+        midState["auth:agy"] === undefined;
+      return Promise.reject(new Error("simulated mid-batch crash"));
+    },
+  });
+  assert.equal(observedFirstPersistedBeforeSecondFinished, true);
+  assert.equal(firstTick.sent, 1);
+  assert.equal(firstTick.failed, 1);
+
+  // Next tick after recovery sends ONLY alert #2 (never re-sends alert #1).
+  const secondSent: string[] = [];
+  const secondTick = await tickStaffAlerts({
+    dir,
+    now: () => now + MIN_MS,
+    localAuthSources: [],
+    status,
+    send: (text) => {
+      secondSent.push(text);
+      return Promise.resolve(true);
+    },
+  });
+  assert.equal(secondTick.sent, 1);
+  assert.equal(secondSent.length, 1);
+  assert.match(secondSent[0], /AGY/u);
+  assert.doesNotMatch(secondSent[0], /Codex/u);
+});
+
+test("P2-5: long provider/account/host dedup keys stay bounded and survive state reload without duplicate spam", async (t) => {
+  const dir = makeTempDir(t);
+  const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const longProvider = "provider_" + "p".repeat(15); // 24 chars (max valid custom provider)
+  const longAccount = "a".repeat(200) + "@example.invalid";
+  const maxHost = "worker-" + "h".repeat(41); // 48 chars
+  const overlongHost = "worker-" + "x".repeat(150);
+
+  const status = {
+    ok: true,
+    auth_warnings: [
+      { provider: longProvider, account: longAccount, remaining_sec: 1800 },
+    ],
+    mem_guards: [
+      { host: maxHost, level: "crit", used_pct: 95 },
+      { host: overlongHost, level: "crit", used_pct: 96 },
+    ],
+  };
+
+  const first = await tickStaffAlerts({
+    dir,
+    now: () => now,
+    localAuthSources: [],
+    status,
+    send: () => Promise.resolve(true),
+  });
+  assert.equal(first.sent, 3);
+
+  const reloaded = readStaffAlertState(dir).entries;
+  const keys = Object.keys(reloaded);
+  assert.equal(keys.length, 3);
+  for (const key of keys) {
+    assert.match(key, STAFF_ALERT_KEY_PATTERN);
+  }
+
+  // Immediate next tick MUST NOT re-send any of the 3 alerts.
+  const second = await tickStaffAlerts({
+    dir,
+    now: () => now + MIN_MS,
+    localAuthSources: [],
+    status,
+    send: () => Promise.resolve(true),
+  });
+  assert.equal(second.sent, 0);
+});
+
+test("P2-6: out-of-range timestamps never throw RangeError in summary, sanitization, or tick", async (t) => {
+  const dir = makeTempDir(t);
+  const now = Date.UTC(2026, 11, 15, 13, 0, 0);
+  const extremeStatus: Record<string, unknown> = {
+    ok: true,
+    auth_warnings: [
+      { provider: "codex", remaining_ms: -1e16 },
+      { provider: "agy", remaining_sec: 1e15 },
+      { provider: "devin", expires_at: 9e15 },
+      { provider: "claude", remaining_sec: 1e308 },
+    ],
+  };
+
+  const parsed = parseDf3StaffSignals(extremeStatus, now);
+  const codex = parsed.authSignals.find((s) => s.provider === "codex");
+  assert.ok(codex);
+  assert.equal(codex.tier, "expired");
+  assert.equal(codex.expiresAtMs, null);
+
+  const sanitized = sanitizeDf3StatusForTool(extremeStatus, now);
+  assert.ok(Array.isArray(sanitized.auth_warnings));
+
+  const summary = inspectStaffAlertSummary({
+    dir,
+    now,
+    localAuthSources: [],
+    status: extremeStatus,
+  });
+  assert.equal(summary.auth_warnings.length, 1);
+  assert.equal(summary.auth_warnings[0]?.provider, "codex");
+  assert.equal(summary.auth_warnings[0]?.tier, "expired");
+  assert.equal(summary.auth_warnings[0]?.expires_at, undefined);
+
+  const tick = await tickStaffAlerts({
+    dir,
+    now: () => now,
+    localAuthSources: [],
+    status: extremeStatus,
+    send: () => Promise.resolve(true),
+  });
+  assert.equal(tick.sent, 1);
 });

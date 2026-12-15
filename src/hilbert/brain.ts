@@ -62,7 +62,8 @@ async function viaProxy(
 ) {
   const radar = typeof request === "string";
   if (!radar && request.kind !== "post") throw new Error("Posts only");
-  const ownerRequired = radar || !!request.source || !!request.corpus;
+  const ownerRequired =
+    radar || !!request.source || !!request.corpus || request.mode === "hybrid";
   if (ownerRequired && role !== "owner") throw new Error("Owner only");
   const url = serviceUrl(env.SECOND_BRAIN_PROXY_URL ?? "");
   url.pathname =

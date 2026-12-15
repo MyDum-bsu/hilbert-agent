@@ -209,16 +209,36 @@ export function hilbertTools(): Record<string, ToolDefinition> {
   };
   if (process.env.ENABLE_SECOND_BRAIN === "1") {
     tools.query_second_brain = scopedTool(
-      "Read Second Brain without public web egress. Guests can search posts only. Source and corpus filters require owner access.",
+      "Read Second Brain without public web egress. Guests can search posts in FTS mode only. Hybrid mode, source and corpus filters require owner access.",
       brain,
-      (input, { scope, signal }) =>
-        queryBrain(
-          {
-            ...input,
-            mode: input.mode ?? (scope.role === "owner" ? "hybrid" : "fts"),
-          },
+      async (input, { scope, signal }) => {
+        if (
+          scope.role !== "owner" &&
+          input.mode !== undefined &&
+          input.mode !== "fts"
+        ) {
+          return { ...DATA_ONLY, ok: false, reason: "invalid" };
+        }
+        const mode = scope.role === "owner" ? (input.mode ?? "hybrid") : "fts";
+        const reply = await queryBrain(
+          { ...input, mode },
           { role: scope.role, signal },
-        ),
+        );
+        if (
+          scope.role === "owner" &&
+          input.mode === undefined &&
+          !signal.aborted &&
+          ((!reply.ok && reply.reason === "unavailable") ||
+            (reply.ok && reply.data.length === 0))
+        ) {
+          const fallback = await queryBrain(
+            { ...input, mode: "fts" },
+            { role: scope.role, signal },
+          );
+          if (fallback.ok || !reply.ok) return fallback;
+        }
+        return reply;
+      },
       false,
     );
     tools.build_owner_digest = scopedTool(

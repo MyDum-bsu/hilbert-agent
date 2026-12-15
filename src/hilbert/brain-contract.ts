@@ -109,6 +109,7 @@ export function parseBrainQuery(
   )
     return null;
   if (mode !== "fts" && mode !== "hybrid") return null;
+  if (!owner && mode !== "fts") return null;
   const acceptedKind = BRAIN_KINDS.find((k) => k === kind);
   if (!acceptedKind || ((!owner || postsOnly) && acceptedKind !== "post"))
     return null;

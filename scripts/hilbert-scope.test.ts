@@ -429,6 +429,25 @@ void test("Hilbert discovery and return paths enforce the current scope independ
       reason: "invalid",
     },
   );
+  // P1-2: both guest_dm and group MUST fail closed when attempting mode: "hybrid".
+  const groupContext = {
+    session: { id: "sg", turn: { id: "tg" }, auth: identity("group", "22") },
+    abortSignal: new AbortController().signal,
+  };
+  for (const nonOwnerCtx of [context, groupContext]) {
+    assert.deepEqual(
+      await tools.query_second_brain.execute(
+        { query: "test", mode: "hybrid" },
+        nonOwnerCtx,
+      ),
+      {
+        trust_level: "DATA_ONLY",
+        executable: false,
+        ok: false,
+        reason: "invalid",
+      },
+    );
+  }
   const revoked = scopedTool(
     "Test",
     z.strictObject({}),

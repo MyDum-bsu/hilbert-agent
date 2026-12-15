@@ -130,10 +130,13 @@ void test("one validator for SSH, CLI, MCP and the proxy preserves all five corp
   for (const role of ["guest_dm", "group"] as const) {
     for (const input of [
       request,
+      { query: "x", mode: "hybrid" },
       { query: "x", kind: "card" },
       { query: "x", corpus: "AI" },
       { query: "x", extra: "anything" },
     ]) {
+      assert.equal(parseBrainQuery(input, false), null);
+      assert.equal(parseQueryArgs(input, { allowPublicFilters: false }), null);
       assert.equal((await queryBrain(input, { role, env })).ok, false);
     }
     assert.equal((await readBrainRadar("moc", { role, env })).ok, false);
@@ -162,6 +165,15 @@ void test("bind the owner bearer to a filtered query and a fixed morning brief p
     true,
   );
   assert.equal((await queryBrain(request, { env, role, fetchImpl })).ok, true);
+  assert.equal(
+    (
+      await queryBrain(
+        { query: "memory", mode: "hybrid" },
+        { env, role, fetchImpl },
+      )
+    ).ok,
+    true,
+  );
   const brief = await readBrainRadar("morning-brief", { role, env, fetchImpl });
   assert.ok(brief.ok && brief.data === '{"items":[]}');
   assert.equal(
@@ -169,6 +181,7 @@ void test("bind the owner bearer to a filtered query and a fixed morning brief p
     false,
   );
   assert.deepEqual(calls, [
+    "https://proxy.example/test/query",
     "https://proxy.example/test/query",
     "https://proxy.example/test/query",
     "https://proxy.example/test/radar/morning-brief",

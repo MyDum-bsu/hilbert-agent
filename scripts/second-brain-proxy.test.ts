@@ -452,16 +452,18 @@ await test("Second Brain proxy HTTP contract", async (t) => {
   );
 
   await t.test(
-    "hybrid search falls back once to fts and child PATH includes /usr/local/bin",
+    "hybrid search falls back once to fts for owner and child PATH includes /usr/local/bin",
     async (t) => {
       const f = fixture(t);
       f.writeBin(`const argv = process.argv.slice(2);
 require('node:fs').appendFileSync(${JSON.stringify(join(f.root, "argv.jsonl"))}, JSON.stringify(argv) + '\\n');
 if (argv.includes('hybrid')) process.exit(42);
 console.log(JSON.stringify({hits: [{title: 'offline fts hit', snippet: process.env.PATH}]}));`);
-      const port = await start(t, f);
+      const port = await start(t, f, {
+        SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE: f.ownerFile,
+      });
       assert.ok(port);
-      const hit = await http(port, "POST", "/query", guest, undefined, {
+      const hit = await http(port, "POST", "/query", owner, "owner", {
         query: "offline embedding",
         mode: "hybrid",
       });
@@ -814,11 +816,12 @@ console.log(JSON.stringify({ count: hits.length, hits }));`);
         assert.equal(payload(res).error, "invalid_query");
       }
 
-      // Owner bearer WITHOUT owner role header MUST reject source and corpus.
+      // Owner bearer WITHOUT owner role header MUST reject source, corpus, and hybrid mode.
       for (const role of [undefined, "guest_dm", "group"]) {
         for (const filtered of [
           { query: "notes", source: "handbook/ml" },
           { query: "notes", corpus: "yandex_handbook" },
+          { query: "notes", mode: "hybrid" },
         ]) {
           const res = await http(port, "POST", "/query", owner, role, filtered);
           denied(res, 400);
@@ -826,11 +829,12 @@ console.log(JSON.stringify({ count: hits.length, hits }));`);
         }
       }
 
-      // Guest bearer (even with forged owner role header) MUST reject source and corpus.
+      // Guest bearer (even with forged owner role header) MUST reject source, corpus, and hybrid mode.
       for (const role of [undefined, "guest_dm", "group", "owner"]) {
         for (const filtered of [
           { query: "notes", source: "shad-open/ai_agents_course" },
           { query: "notes", corpus: "shad_video" },
+          { query: "notes", mode: "hybrid" },
         ]) {
           const res = await http(port, "POST", "/query", guest, role, filtered);
           denied(res, 400);

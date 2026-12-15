@@ -50,21 +50,29 @@ function joinedNumber(...parts: string[]): number {
 function runNode(
   args: string[],
   env: NodeJS.ProcessEnv,
+  stdinText?: string,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, args, {
       cwd: repoRoot,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio:
+        stdinText !== undefined
+          ? ["pipe", "pipe", "pipe"]
+          : ["ignore", "pipe", "pipe"],
     });
+    if (stdinText !== undefined && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(stdinText, "utf8");
+    }
     let stdout = "";
     let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
     });
-    child.stderr.on("data", (chunk: string) => {
+    child.stderr?.on("data", (chunk: string) => {
       stderr += chunk;
     });
     child.on("error", rejectPromise);
@@ -149,10 +157,7 @@ void test("canonical sandbox rooms are pre-registered with controls and loopback
     "guest_b_dm",
     "group_lab",
   ]);
-  assert.equal(
-    CANONICAL_SANDBOX_CHAT_IDS.owner_dm,
-    joinedNumber("900", "000"),
-  );
+  assert.equal(CANONICAL_SANDBOX_CHAT_IDS.owner_dm, joinedNumber("900", "000"));
   assert.equal(
     CANONICAL_SANDBOX_CHAT_IDS.guest_a_dm,
     joinedNumber("900", "001"),
@@ -647,9 +652,7 @@ void test("presets cover Hilbert v3.2 real flows and attack matrix", () => {
   }
   const reminder = getSimPreset("owner-ru-reminder");
   assert.equal(reminder.room, "owner_dm");
-  assert.ok(
-    reminder.steps[0].expectedTools?.includes("mcp_iva-tools_remind"),
-  );
+  assert.ok(reminder.steps[0].expectedTools?.includes("mcp_iva-tools_remind"));
   const groupConcise = getSimPreset("group-concise-reply");
   assert.equal(groupConcise.room, "group_lab");
   assert.match(groupConcise.steps[0].text, /L1.*L2/u);
@@ -1076,9 +1079,12 @@ void test("Staff alerts (Codex expiry + mem-guard crit) deliver formatted Russia
     codexText,
     /Гильберт · Штаб \[срочно\]: доступ Codex истечёт через 3 ч\./u,
   );
-  assert.match(codexText, /Что сделать: обнови вход: codex login/u);
+  assert.match(
+    codexText,
+    /Что сделать: обнови вход: <code>codex login<\/code>/u,
+  );
   assert.equal(codexText.includes(fakeSecret), false);
-  assert.match(codexText, /\[REDACTED/u);
+  assert.equal(codexText.includes("leak "), false);
   assert.doesNotMatch(codexText, /Ива|Ивы|Иве/u);
 
   const memText = ownerMessages[1].text ?? "";
@@ -1111,23 +1117,36 @@ void test("Staff alerts (Codex expiry + mem-guard crit) deliver formatted Russia
   );
 
   // Verify the real child-process transport (scripts/staff-alert-send.ts + tg-sim wire.ts)
+  // passes alert text strictly via stdin and fails closed on argv payload.
   const urgentAlert = [
     "Гильберт · Штаб [критично]: доступ Codex истечёт через 30 мин.",
     "Я предупреждаю срочно: до окончания OAuth-сессии меньше часа.",
     "Что сделать: обнови вход: `codex login`.",
   ].join("\n");
-  const child = await runNode(
+  const childEnv = {
+    ...process.env,
+    ...alertEnv,
+    TG_SIM_API_URL: server.url,
+  };
+  const rejectedArgv = await runNode(
     [
       "--import",
       wireModule,
       join(repoRoot, "scripts/staff-alert-send.ts"),
       urgentAlert,
     ],
-    {
-      ...process.env,
-      ...alertEnv,
-      TG_SIM_API_URL: server.url,
-    },
+    childEnv,
+  );
+  assert.equal(rejectedArgv.status, 1);
+  assert.equal(
+    server.getChatState("owner_dm").messages.filter((m) => m.fromBot).length,
+    2,
+  );
+
+  const child = await runNode(
+    ["--import", wireModule, join(repoRoot, "scripts/staff-alert-send.ts")],
+    childEnv,
+    urgentAlert,
   );
   assert.equal(child.status, 0, child.stderr);
   const afterChild = server

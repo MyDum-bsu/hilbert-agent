@@ -5,12 +5,14 @@
 // - Strictly read-only inspection of optional local OAuth files (`O_RDONLY | O_NOFOLLOW`),
 //   extracting ONLY numeric expiry timestamps (`expires_at` / JWT `exp`). Raw tokens,
 //   credentials, file paths, and parse diagnostics are NEVER logged, persisted, or sent.
-// - Every external string from df3 (`account`, `host`, `detail`, `fix_hint`) and every
-//   rendered Telegram alert passes strict secret redaction before output.
-// - Cross-process async lock + atomic 0600 state file prevent duplicate alerts across
-//   the Eve minute scheduler and the Telegram poller worker.
+// - Every external df3 status payload passes a strict allowlist projection; account
+//   identifiers are SHA-256 anonymized, arbitrary diagnostic prose is excluded from
+//   Telegram alerts, and child transport sends message text strictly over stdin.
+// - Cross-process async lock + per-delivery atomic 0600 state persistence prevent
+//   duplicate alerts across the Eve minute scheduler and the Telegram poller worker.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -44,8 +46,21 @@ export const MEM_GUARD_COOLDOWN_MS = 30 * 60_000;
 
 const MAX_LOCAL_AUTH_FILE_BYTES = 256 * 1024;
 const MAX_DF3_SIGNAL_ITEMS = 32;
+const MAX_DF3_COLLECTION_ITEMS = 64;
 const STAFF_LOCK_TIMEOUT_MS = 2_000;
 const STAFF_LOCK_STALE_MS = 60_000;
+const MAX_VALID_DATE_MS = 8.64e15;
+const ACCOUNT_KEY_HASH_LEN = 12;
+const ACCOUNT_DISPLAY_HASH_LEN = 8;
+
+export const STAFF_ALERT_KEY_PATTERN =
+  /^(?:auth|mem-guard):[a-z0-9._:-]{1,96}$/u;
+const SAFE_PROVIDER_SLUG_PATTERN = /^[a-z][a-z0-9_-]{1,23}$/u;
+const SAFE_HOST_LABEL_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/u;
+const SAFE_PROJECT_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
+const SAFE_STATUS_WORD_PATTERN = /^[a-z0-9][a-z0-9_ -]{0,31}$/iu;
+const SAFE_BRANCH_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,95}$/iu;
+const SAFE_COUNT_KEY_PATTERN = /^[a-z0-9_]{1,32}$/u;
 
 export type StaffAuthTier = "lt24h" | "lt4h" | "lt1h" | "expired";
 export type StaffMemGuardLevel = "ok" | "warn" | "crit";
@@ -55,18 +70,16 @@ export type LocalAuthSource = {
   readonly provider: string;
   readonly path: string;
   readonly account?: string;
-  readonly fixHint?: string;
 };
 
 export type AuthWarningSignal = {
   readonly key: string;
   readonly provider: string;
   readonly account?: string;
-  readonly expiresAtMs: number;
+  readonly expiresAtMs: number | null;
   readonly remainingMs: number;
   readonly tier: StaffAuthTier | null;
   readonly source: StaffAlertSource;
-  readonly fixHint?: string;
 };
 
 export type MemGuardSignal = {
@@ -77,14 +90,12 @@ export type MemGuardSignal = {
   readonly availMb?: number;
   readonly totalMb?: number;
   readonly pausedSlots?: number;
-  readonly detail?: string;
-  readonly fixHint?: string;
 };
 
 export type StaffAuthAlertStateEntry = {
   readonly kind: "auth";
   readonly tier: StaffAuthTier;
-  readonly expiresAtMs: number;
+  readonly expiresAtMs: number | null;
   readonly lastSentAt: number;
   readonly source: StaffAlertSource;
 };
@@ -156,7 +167,7 @@ export type StaffAlertSummary = {
     readonly account?: string;
     readonly tier: StaffAuthTier;
     readonly remaining_sec: number;
-    readonly expires_at: string;
+    readonly expires_at?: string;
     readonly source: StaffAlertSource;
     readonly fix_hint: string;
   }>;
@@ -165,8 +176,8 @@ export type StaffAlertSummary = {
     readonly level: StaffMemGuardLevel;
     readonly used_pct?: number;
     readonly avail_mb?: number;
+    readonly total_mb?: number;
     readonly paused_slots?: number;
-    readonly detail?: string;
     readonly fix_hint?: string;
   }>;
   readonly alerts: readonly string[];
@@ -257,39 +268,55 @@ export function redactStaffAlertText(value: string): string {
   return scanOutbound(inbound, true).text;
 }
 
-function sanitizeSingleLine(
-  value: unknown,
-  maxChars: number,
-): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const redacted = redactStaffAlertText(value)
-    .replace(/[\r\n\t]+/gu, " ")
-    .replace(/[\p{Cc}\p{Cf}]+/gu, "")
-    .replace(/\s+/gu, " ")
-    .trim();
-  if (!redacted) return undefined;
-  return [...redacted].slice(0, maxChars).join("");
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
-function normalizeSlug(raw: string, fallback: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 48);
-  return cleaned || fallback;
+export function isValidDateMs(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= MAX_VALID_DATE_MS;
+}
+
+function toSafeIsoString(ts: number | null): string | undefined {
+  if (ts === null || !isValidDateMs(ts)) return undefined;
+  return new Date(ts).toISOString();
+}
+
+function anonymizeAccount(
+  provider: string,
+  raw: unknown,
+): { readonly label: string; readonly keyHash: string } | undefined {
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return undefined;
+  const digest = sha256Hex(normalized);
+  return {
+    label: `${provider}#${digest.slice(0, ACCOUNT_DISPLAY_HASH_LEN)}`,
+    keyHash: digest.slice(0, ACCOUNT_KEY_HASH_LEN),
+  };
+}
+
+function normalizeSafeHost(raw: unknown): string {
+  if (typeof raw !== "string") return "factory";
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "factory";
+  if (
+    SAFE_HOST_LABEL_PATTERN.test(trimmed) &&
+    redactStaffAlertText(trimmed) === trimmed
+  ) {
+    return trimmed;
+  }
+  return `node-${sha256Hex(trimmed).slice(0, ACCOUNT_DISPLAY_HASH_LEN)}`;
 }
 
 export function normalizeAuthProvider(raw: unknown): string | null {
-  const clean = sanitizeSingleLine(raw, 48);
-  if (!clean) return null;
-  if (clean.includes("[REDACTED")) return null;
-  const lowered = clean.toLowerCase();
-  if (Object.hasOwn(PROVIDER_ALIASES, lowered)) {
-    return PROVIDER_ALIASES[lowered];
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 64) return null;
+  if (redactStaffAlertText(trimmed) !== trimmed) return null;
+  if (Object.hasOwn(PROVIDER_ALIASES, trimmed)) {
+    return PROVIDER_ALIASES[trimmed];
   }
-  const slug = normalizeSlug(lowered, "");
-  return slug || null;
+  return SAFE_PROVIDER_SLUG_PATTERN.test(trimmed) ? trimmed : null;
 }
 
 function providerLabel(provider: string): string {
@@ -333,7 +360,8 @@ export function classifyAuthExpiryTier(
 function parseTimestampMs(value: unknown): number | null {
   if (typeof value === "number") {
     if (!Number.isFinite(value) || value <= 0) return null;
-    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+    const ms = value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+    return isValidDateMs(ms) && ms > 0 ? ms : null;
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -341,10 +369,12 @@ function parseTimestampMs(value: unknown): number | null {
     if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
       const numeric = Number(trimmed);
       if (!Number.isFinite(numeric) || numeric <= 0) return null;
-      return numeric < 1e12 ? Math.round(numeric * 1000) : Math.round(numeric);
+      const ms =
+        numeric < 1e12 ? Math.round(numeric * 1000) : Math.round(numeric);
+      return isValidDateMs(ms) && ms > 0 ? ms : null;
     }
     const parsed = Date.parse(trimmed);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    return isValidDateMs(parsed) && parsed > 0 ? parsed : null;
   }
   return null;
 }
@@ -372,7 +402,8 @@ export function parseJwtExpMs(token: string): number | null {
     if (!isPlainObject(decoded)) return null;
     const exp = parseFiniteNumber(decoded.exp);
     if (exp === undefined || exp <= 0) return null;
-    return exp < 1e12 ? Math.round(exp * 1000) : Math.round(exp);
+    const ms = exp < 1e12 ? Math.round(exp * 1000) : Math.round(exp);
+    return isValidDateMs(ms) && ms > 0 ? ms : null;
   } catch {
     return null;
   }
@@ -448,13 +479,13 @@ export function readLocalOAuthExpiryMs(filePath: string): number | null {
   }
 }
 
-function authAlertKey(provider: string, account?: string): string {
-  if (!account) return `auth:${provider}`;
-  return `auth:${provider}:${normalizeSlug(account, "default")}`;
+function authAlertKey(provider: string, accountKeyHash?: string): string {
+  if (!accountKeyHash) return `auth:${provider}`;
+  return `auth:${provider}:${accountKeyHash}`;
 }
 
 function memGuardAlertKey(host: string): string {
-  return `mem-guard:${normalizeSlug(host, "factory")}`;
+  return `mem-guard:${normalizeSafeHost(host)}`;
 }
 
 export function resolveLocalAuthSources(
@@ -534,18 +565,16 @@ export function inspectLocalAuthExpiries(
     if (!provider) continue;
     const expiresAtMs = readLocalOAuthExpiryMs(source.path);
     if (expiresAtMs === null) continue;
-    const account = sanitizeSingleLine(source.account, 64);
-    const fixHint = sanitizeSingleLine(source.fixHint, 200);
+    const account = anonymizeAccount(provider, source.account);
     const remainingMs = expiresAtMs - now;
     results.push({
-      key: authAlertKey(provider, account),
+      key: authAlertKey(provider, account?.keyHash),
       provider,
-      ...(account ? { account } : {}),
+      ...(account ? { account: account.label } : {}),
       expiresAtMs,
       remainingMs,
       tier: classifyAuthExpiryTier(remainingMs),
       source: "local",
-      ...(fixHint ? { fixHint } : {}),
     });
   }
 
@@ -606,13 +635,9 @@ export function parseDf3StaffSignals(
         rawItem.provider ?? rawItem.service ?? rawItem.name ?? rawItem.kind,
       );
       if (!provider) continue;
-      const account = sanitizeSingleLine(
+      const account = anonymizeAccount(
+        provider,
         rawItem.account ?? rawItem.profile ?? rawItem.host ?? rawItem.label,
-        64,
-      );
-      const fixHint = sanitizeSingleLine(
-        rawItem.fix_hint ?? rawItem.fixHint ?? rawItem.hint ?? rawItem.action,
-        200,
       );
       const statusText =
         typeof (rawItem.status ?? rawItem.level ?? rawItem.severity) ===
@@ -622,7 +647,7 @@ export function parseDf3StaffSignals(
               .toLowerCase()
           : "";
 
-      let expiresAtMs =
+      let expiresAtMs: number | null =
         parseTimestampMs(
           rawItem.expires_at ??
             rawItem.expiresAt ??
@@ -640,7 +665,10 @@ export function parseDf3StaffSignals(
         );
         if (remMs !== undefined) {
           remainingMs = remMs;
-          expiresAtMs = now + remMs;
+          if (remMs > 0) {
+            const candidate = now + remMs;
+            expiresAtMs = isValidDateMs(candidate) ? candidate : null;
+          }
         } else {
           const remSec = parseFiniteNumber(
             rawItem.remaining_sec ??
@@ -652,8 +680,14 @@ export function parseDf3StaffSignals(
               rawItem.ttl_seconds,
           );
           if (remSec !== undefined) {
-            remainingMs = remSec * 1000;
-            expiresAtMs = now + remainingMs;
+            const computed = remSec * 1000;
+            if (Number.isFinite(computed)) {
+              remainingMs = computed;
+              if (computed > 0) {
+                const candidate = now + computed;
+                expiresAtMs = isValidDateMs(candidate) ? candidate : null;
+              }
+            }
           }
         }
       }
@@ -661,30 +695,35 @@ export function parseDf3StaffSignals(
       if (remainingMs === null) {
         if (statusText === "expired") {
           remainingMs = 0;
-          expiresAtMs = now;
-        } else if (statusText === "ok" || statusText === "healthy") {
+          expiresAtMs = null;
+        } else if (
+          statusText === "ok" ||
+          statusText === "healthy" ||
+          statusText === "active"
+        ) {
           remainingMs = AUTH_TIER_24H_MS + 60_000;
-          expiresAtMs = now + remainingMs;
+          expiresAtMs = null;
         } else {
           continue;
         }
       }
 
       const tier =
-        (statusText === "ok" || statusText === "healthy") &&
+        (statusText === "ok" ||
+          statusText === "healthy" ||
+          statusText === "active") &&
         remainingMs >= AUTH_TIER_24H_MS
           ? null
           : classifyAuthExpiryTier(remainingMs);
 
       authSignals.push({
-        key: authAlertKey(provider, account),
+        key: authAlertKey(provider, account?.keyHash),
         provider,
-        ...(account ? { account } : {}),
-        expiresAtMs: expiresAtMs ?? now + remainingMs,
+        ...(account ? { account: account.label } : {}),
+        expiresAtMs,
         remainingMs,
         tier,
         source: "df3",
-        ...(fixHint ? { fixHint } : {}),
       });
     }
   }
@@ -697,15 +736,13 @@ export function parseDf3StaffSignals(
       if (!isPlainObject(rawItem)) continue;
       const level = parseMemGuardLevel(rawItem);
       if (level === null) continue;
-      const host =
-        sanitizeSingleLine(
-          rawItem.host ??
-            rawItem.node ??
-            rawItem.worker ??
-            rawItem.target ??
-            rawItem.machine,
-          64,
-        ) ?? "factory";
+      const host = normalizeSafeHost(
+        rawItem.host ??
+          rawItem.node ??
+          rawItem.worker ??
+          rawItem.target ??
+          rawItem.machine,
+      );
       const usedPct = parseFiniteNumber(
         rawItem.used_pct ??
           rawItem.usedPct ??
@@ -731,18 +768,6 @@ export function parseDf3StaffSignals(
         pausedSlotsRaw >= 0
           ? pausedSlotsRaw
           : undefined;
-      const detail = sanitizeSingleLine(
-        rawItem.detail ??
-          rawItem.reason ??
-          rawItem.message ??
-          rawItem.action_taken ??
-          rawItem.actionTaken,
-        200,
-      );
-      const fixHint = sanitizeSingleLine(
-        rawItem.fix_hint ?? rawItem.fixHint ?? rawItem.hint,
-        200,
-      );
 
       memGuards.push({
         key: memGuardAlertKey(host),
@@ -754,8 +779,6 @@ export function parseDf3StaffSignals(
         ...(availMb !== undefined && availMb >= 0 ? { availMb } : {}),
         ...(totalMb !== undefined && totalMb > 0 ? { totalMb } : {}),
         ...(pausedSlots !== undefined ? { pausedSlots } : {}),
-        ...(detail ? { detail } : {}),
-        ...(fixHint ? { fixHint } : {}),
       });
     }
   }
@@ -785,7 +808,7 @@ export function formatAuthExpiryAlert(
   const name = providerLabel(signal.provider);
   const scope = signal.account ? ` (${signal.account})` : "";
   const duration = formatRussianDuration(signal.remainingMs);
-  const hint = signal.fixHint ?? defaultAuthFixHint(signal.provider);
+  const hint = defaultAuthFixHint(signal.provider);
 
   let header: string;
   let contextLine: string;
@@ -811,7 +834,8 @@ export function formatAuthExpiryAlert(
 }
 
 export function formatMemGuardAlert(signal: MemGuardSignal): string {
-  const target = signal.host === "factory" ? "узле фабрики" : signal.host;
+  const safeHost = normalizeSafeHost(signal.host);
+  const target = safeHost === "factory" ? "узле фабрики" : safeHost;
   const metrics: string[] = [];
   if (signal.usedPct !== undefined) {
     const pct = Number.isInteger(signal.usedPct)
@@ -827,10 +851,9 @@ export function formatMemGuardAlert(signal: MemGuardSignal): string {
   }
   const metricsSuffix = metrics.length > 0 ? ` (${metrics.join(", ")})` : "";
   const header = `Гильберт · Штаб [mem-guard CRIT]: на ${target} критическая нехватка памяти${metricsSuffix}.`;
-  const contextLine = signal.detail
-    ? `Я зафиксировал срабатывание mem-guard: ${signal.detail.replace(/\.+$/u, "")}.`
-    : "Я зафиксировал срабатывание mem-guard — фабрика может поставить слоты на паузу или получить OOM.";
-  const hint = signal.fixHint ?? defaultMemGuardFixHint(signal.host);
+  const contextLine =
+    "Я зафиксировал срабатывание mem-guard — фабрика может поставить слоты на паузу или получить OOM.";
+  const hint = defaultMemGuardFixHint(safeHost);
   const fixLine = `Что сделать: ${hint.replace(/\.+$/u, "")}.`;
   return redactStaffAlertText([header, contextLine, fixLine].join("\n"));
 }
@@ -858,23 +881,28 @@ export function readStaffAlertState(dir: string): StaffAlertState {
     }
     const entries: Record<string, StaffAlertStateEntry> = {};
     for (const [key, raw] of Object.entries(parsed.entries)) {
-      if (!/^(?:auth|mem-guard):[a-z0-9._:-]{1,96}$/u.test(key)) continue;
+      if (!STAFF_ALERT_KEY_PATTERN.test(key)) continue;
       if (!isPlainObject(raw)) continue;
       const lastSentAt = raw.lastSentAt;
-      if (typeof lastSentAt !== "number" || !Number.isFinite(lastSentAt)) {
+      if (typeof lastSentAt !== "number" || !isValidDateMs(lastSentAt)) {
         continue;
       }
+      const expiresAtMs =
+        raw.expiresAtMs === null
+          ? null
+          : typeof raw.expiresAtMs === "number" && isValidDateMs(raw.expiresAtMs)
+            ? raw.expiresAtMs
+            : undefined;
       if (
         raw.kind === "auth" &&
         isValidTier(raw.tier) &&
-        typeof raw.expiresAtMs === "number" &&
-        Number.isFinite(raw.expiresAtMs) &&
+        expiresAtMs !== undefined &&
         (raw.source === "df3" || raw.source === "local")
       ) {
         entries[key] = {
           kind: "auth",
           tier: raw.tier,
-          expiresAtMs: raw.expiresAtMs,
+          expiresAtMs,
           lastSentAt,
           source: raw.source,
         };
@@ -934,10 +962,11 @@ function mergeAuthSignals(
       signal.remainingMs < existing.remainingMs
         ? { ...signal, tier: signal.tier }
         : existing;
-    const fixHint = moreUrgent.fixHint ?? existing.fixHint ?? signal.fixHint;
+    const expiresAtMs =
+      moreUrgent.expiresAtMs ?? existing.expiresAtMs ?? signal.expiresAtMs;
     activeByKey.set(signal.key, {
       ...moreUrgent,
-      ...(fixHint ? { fixHint } : {}),
+      expiresAtMs,
     });
   }
 
@@ -955,24 +984,25 @@ function shouldEmitAuthAlert(
   expiredRepeatMs: number,
 ): boolean {
   if (!prev || prev.kind !== "auth") return true;
-  // Significant forward jump in expiresAtMs indicates a refreshed token cycle.
-  if (signal.expiresAtMs > prev.expiresAtMs + AUTH_REFRESH_JUMP_MS) {
-    return true;
-  }
   const prevRank = AUTH_TIER_RANK[prev.tier];
   const nextRank = AUTH_TIER_RANK[signal.tier];
   if (nextRank > prevRank) return true;
   if (nextRank < prevRank) {
-    // De-escalation implies token refresh even if expiresAtMs wasn't shifted by >1h.
+    // De-escalation confirms a refreshed token cycle.
     return true;
   }
+  const confirmedRefreshJump =
+    signal.expiresAtMs !== null &&
+    prev.expiresAtMs !== null &&
+    signal.expiresAtMs > prev.expiresAtMs + AUTH_REFRESH_JUMP_MS;
   // Same tier:
   if (signal.tier === "expired") {
+    if (confirmedRefreshJump) return true;
     const elapsed = now - prev.lastSentAt;
     return elapsed >= expiredRepeatMs || elapsed < 0;
   }
-  // For lt24h / lt4h / lt1h: emit at most once per tier per token expiry cycle.
-  return false;
+  // For lt24h / lt4h / lt1h: emit again only on a confirmed newer token expiry cycle.
+  return confirmedRefreshJump;
 }
 
 export function evaluateStaffAlerts(
@@ -1087,67 +1117,177 @@ export function evaluateStaffAlerts(
   };
 }
 
-const SENSITIVE_STATUS_KEYS = new Set([
-  "token",
-  "access_token",
-  "accesstoken",
-  "refresh_token",
-  "refreshtoken",
-  "id_token",
-  "idtoken",
-  "secret",
-  "client_secret",
-  "clientsecret",
-  "api_key",
-  "apikey",
-  "password",
-  "passwd",
-  "authorization",
-  "cookie",
-  "private_key",
-  "privatekey",
-]);
+function safePatternString(
+  value: unknown,
+  pattern: RegExp,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || !pattern.test(trimmed)) return undefined;
+  return redactStaffAlertText(trimmed) === trimmed ? trimmed : undefined;
+}
 
-function sanitizeStatusEntry(value: unknown, depth = 0): unknown {
-  if (depth > 4) return undefined;
-  if (typeof value === "string") return redactStaffAlertText(value);
-  if (Array.isArray(value)) {
-    return value
-      .slice(0, MAX_DF3_SIGNAL_ITEMS)
-      .map((item) => sanitizeStatusEntry(item, depth + 1));
-  }
-  if (!isPlainObject(value)) return value;
+function safeNonNegativeNumber(value: unknown): number | undefined {
+  const num = parseFiniteNumber(value);
+  return num !== undefined && num >= 0 ? num : undefined;
+}
+
+function sanitizeProjectEntry(
+  raw: unknown,
+): Record<string, unknown> | undefined {
+  if (!isPlainObject(raw)) return undefined;
   const out: Record<string, unknown> = {};
-  for (const [key, entryValue] of Object.entries(value)) {
-    if (SENSITIVE_STATUS_KEYS.has(key.toLowerCase())) continue;
-    out[key] = sanitizeStatusEntry(entryValue, depth + 1);
+  const id = safePatternString(raw.id, SAFE_PROJECT_SLUG_PATTERN);
+  if (id) out.id = id;
+  const name = safePatternString(raw.name, SAFE_PROJECT_SLUG_PATTERN);
+  if (name) out.name = name;
+  for (const key of [
+    "slots",
+    "max_slots",
+    "active_slots",
+    "queued",
+    "running",
+  ] as const) {
+    const num = safeNonNegativeNumber(raw[key]);
+    if (num !== undefined) out[key] = num;
   }
+  if (typeof raw.paused === "boolean") out.paused = raw.paused;
+  for (const key of ["status", "state"] as const) {
+    const word = safePatternString(raw[key], SAFE_STATUS_WORD_PATTERN);
+    if (word) out[key] = word;
+  }
+  const branch = safePatternString(raw.branch, SAFE_BRANCH_PATTERN);
+  if (branch && !branch.includes("..")) out.branch = branch;
+  const priorityNum = parseFiniteNumber(raw.priority);
+  if (priorityNum !== undefined) {
+    out.priority = priorityNum;
+  } else {
+    const priorityWord = safePatternString(
+      raw.priority,
+      SAFE_STATUS_WORD_PATTERN,
+    );
+    if (priorityWord) out.priority = priorityWord;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeRequestEntry(
+  raw: unknown,
+): Record<string, unknown> | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const key of ["id", "project", "target_topic", "kind"] as const) {
+    const slug = safePatternString(raw[key], SAFE_PROJECT_SLUG_PATTERN);
+    if (slug) out[key] = slug;
+  }
+  for (const key of ["status", "state"] as const) {
+    const word = safePatternString(raw[key], SAFE_STATUS_WORD_PATTERN);
+    if (word) out[key] = word;
+  }
+  const priorityNum = parseFiniteNumber(raw.priority);
+  if (priorityNum !== undefined) {
+    out.priority = priorityNum;
+  } else {
+    const priorityWord = safePatternString(
+      raw.priority,
+      SAFE_STATUS_WORD_PATTERN,
+    );
+    if (priorityWord) out.priority = priorityWord;
+  }
+  for (const key of ["created_at", "updated_at"] as const) {
+    const iso = toSafeIsoString(parseTimestampMs(raw[key]));
+    if (iso) out[key] = iso;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Strictly allowlists safe scalar and structural fields of a df3 `/api/factory-status`
+ * payload before returning DATA_ONLY tool output. Drops unknown keys (e.g., `oauth_token`,
+ * raw credentials, arbitrary diagnostic prose) and anonymizes account identifiers.
+ */
+export function sanitizeDf3StatusForTool(
+  status: Record<string, unknown>,
+  now: number = Date.now(),
+): Record<string, unknown> {
+  if (!isPlainObject(status)) return {};
+  const out: Record<string, unknown> = {};
+
+  if (typeof status.ok === "boolean") out.ok = status.ok;
+  if (typeof status.writable === "boolean") out.writable = status.writable;
+  const queued = safeNonNegativeNumber(status.queued);
+  if (queued !== undefined) out.queued = queued;
+  const projectFilter = safePatternString(
+    status.project_filter,
+    SAFE_PROJECT_SLUG_PATTERN,
+  );
+  if (projectFilter) out.project_filter = projectFilter;
+
+  if (isPlainObject(status.counts)) {
+    const counts: Record<string, number> = {};
+    for (const [key, value] of Object.entries(status.counts).slice(0, 32)) {
+      if (!SAFE_COUNT_KEY_PATTERN.test(key)) continue;
+      const num = safeNonNegativeNumber(value);
+      if (num !== undefined) counts[key] = num;
+    }
+    if (Object.keys(counts).length > 0) out.counts = counts;
+  }
+
+  if (Array.isArray(status.projects)) {
+    out.projects = status.projects
+      .slice(0, MAX_DF3_COLLECTION_ITEMS)
+      .map(sanitizeProjectEntry)
+      .filter((entry): entry is Record<string, unknown> => entry !== undefined);
+  }
+
+  if (Array.isArray(status.requests)) {
+    out.requests = status.requests
+      .slice(0, MAX_DF3_COLLECTION_ITEMS)
+      .map(sanitizeRequestEntry)
+      .filter((entry): entry is Record<string, unknown> => entry !== undefined);
+  }
+
+  for (const key of ["generated_at", "timestamp", "updated_at"] as const) {
+    const iso = toSafeIsoString(parseTimestampMs(status[key]));
+    if (iso) out[key] = iso;
+  }
+
+  const parsedSignals = parseDf3StaffSignals(status, now);
+  if (Object.hasOwn(status, "auth_warnings")) {
+    out.auth_warnings = parsedSignals.authSignals.map((signal) => {
+      const expiresAt = toSafeIsoString(signal.expiresAtMs);
+      return {
+        provider: signal.provider,
+        ...(signal.account ? { account: signal.account } : {}),
+        tier: signal.tier ?? "ok",
+        remaining_sec: Math.max(
+          0,
+          Math.min(
+            Number.MAX_SAFE_INTEGER,
+            Math.round(signal.remainingMs / 1000),
+          ),
+        ),
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
+      };
+    });
+  }
+  if (Object.hasOwn(status, "mem_guards")) {
+    out.mem_guards = parsedSignals.memGuards.map((mg) => ({
+      host: mg.host,
+      level: mg.level,
+      ...(mg.usedPct !== undefined ? { used_pct: mg.usedPct } : {}),
+      ...(mg.availMb !== undefined ? { avail_mb: mg.availMb } : {}),
+      ...(mg.totalMb !== undefined ? { total_mb: mg.totalMb } : {}),
+      ...(mg.pausedSlots !== undefined ? { paused_slots: mg.pausedSlots } : {}),
+    }));
+  }
+
   return out;
 }
 
 /**
- * Redacts any accidental secret-bearing strings or raw token keys inside `auth_warnings`
- * and `mem_guards` of a df3 `/api/factory-status` payload before returning DATA_ONLY output.
- * Leaves legacy payloads without those fields untouched.
- */
-export function sanitizeDf3StatusForTool(
-  status: Record<string, unknown>,
-): Record<string, unknown> {
-  const hasAuth = Object.hasOwn(status, "auth_warnings");
-  const hasMem = Object.hasOwn(status, "mem_guards");
-  if (!hasAuth && !hasMem) return status;
-  return {
-    ...status,
-    ...(hasAuth
-      ? { auth_warnings: sanitizeStatusEntry(status.auth_warnings) }
-      : {}),
-    ...(hasMem ? { mem_guards: sanitizeStatusEntry(status.mem_guards) } : {}),
-  };
-}
-
-/**
  * Strictly read-only summary for `read_factory_status` (DATA_ONLY).
- * Never mutates cooldown state or sends notifications; redacts every field.
+ * Never mutates cooldown state or sends notifications; emits only allowlisted fields.
  */
 export function inspectStaffAlertSummary(
   options: {
@@ -1172,33 +1312,37 @@ export function inspectStaffAlertSummary(
   const alerts: string[] = [];
 
   for (const signal of activeByKey.values()) {
-    const fixHint = signal.fixHint ?? defaultAuthFixHint(signal.provider);
+    const expiresAt = toSafeIsoString(signal.expiresAtMs);
     authWarnings.push({
       provider: signal.provider,
       ...(signal.account ? { account: signal.account } : {}),
       tier: signal.tier,
-      remaining_sec: Math.max(0, Math.round(signal.remainingMs / 1000)),
-      expires_at: new Date(signal.expiresAtMs).toISOString(),
+      remaining_sec: Math.max(
+        0,
+        Math.min(
+          Number.MAX_SAFE_INTEGER,
+          Math.round(signal.remainingMs / 1000),
+        ),
+      ),
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
       source: signal.source,
-      fix_hint: redactStaffAlertText(fixHint),
+      fix_hint: defaultAuthFixHint(signal.provider),
     });
     alerts.push(formatAuthExpiryAlert(signal));
   }
 
   const memGuards: StaffAlertSummary["mem_guards"][number][] = [];
   for (const mg of parsedDf3.memGuards) {
-    const fixHint =
-      mg.level === "crit"
-        ? (mg.fixHint ?? defaultMemGuardFixHint(mg.host))
-        : mg.fixHint;
     memGuards.push({
       host: mg.host,
       level: mg.level,
       ...(mg.usedPct !== undefined ? { used_pct: mg.usedPct } : {}),
       ...(mg.availMb !== undefined ? { avail_mb: mg.availMb } : {}),
+      ...(mg.totalMb !== undefined ? { total_mb: mg.totalMb } : {}),
       ...(mg.pausedSlots !== undefined ? { paused_slots: mg.pausedSlots } : {}),
-      ...(mg.detail ? { detail: mg.detail } : {}),
-      ...(fixHint ? { fix_hint: redactStaffAlertText(fixHint) } : {}),
+      ...(mg.level === "crit"
+        ? { fix_hint: defaultMemGuardFixHint(mg.host) }
+        : {}),
     });
     if (mg.level === "crit") {
       alerts.push(formatMemGuardAlert(mg));
@@ -1214,14 +1358,24 @@ export function inspectStaffAlertSummary(
 }
 
 // The child process is transport only (authored tree cannot import scripts/ directly).
+// Alert text is passed strictly over stdin (never argv) so ps cannot inspect it.
 function sendStaffAlertViaChild(text: string): Promise<boolean> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       process.execPath,
-      ["scripts/staff-alert-send.ts", text],
+      ["scripts/staff-alert-send.ts"],
       { cwd: process.cwd(), timeout: 30_000, maxBuffer: 64 * 1024 },
       (error) => resolve(error === null),
     );
+    if (!child.stdin) {
+      child.kill("SIGKILL");
+      resolve(false);
+      return;
+    }
+    child.stdin.on("error", () => {
+      /* ignore EPIPE if child exits before consuming stdin */
+    });
+    child.stdin.end(text, "utf8");
   });
 }
 
@@ -1302,12 +1456,15 @@ export async function tickStaffAlerts(
     const persistedEntries: Record<string, StaffAlertStateEntry> = {
       ...currentState.entries,
     };
-    let dirty = false;
+    let resetsDirty = false;
     for (const key of evaluated.resetKeys) {
       if (Object.hasOwn(persistedEntries, key)) {
         delete persistedEntries[key];
-        dirty = true;
+        resetsDirty = true;
       }
+    }
+    if (resetsDirty) {
+      writeStaffAlertState(dir, { version: 1, entries: persistedEntries });
     }
 
     let sent = 0;
@@ -1323,16 +1480,14 @@ export async function tickStaffAlerts(
       }
       if (ok) {
         persistedEntries[notification.key] = notification.nextEntry;
-        dirty = true;
+        // Persist atomically after EACH confirmed delivery so a mid-batch crash
+        // never re-sends already-delivered notifications on the next tick.
+        writeStaffAlertState(dir, { version: 1, entries: persistedEntries });
         sent += 1;
         deliveredAlerts.push(notification.text);
       } else {
         failed += 1;
       }
-    }
-
-    if (dirty) {
-      writeStaffAlertState(dir, { version: 1, entries: persistedEntries });
     }
 
     return {

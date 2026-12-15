@@ -515,11 +515,15 @@ void test("interactive unifiedSearch allows slow ~3s brain and web responses wit
   const dir = mkdtempSync(join(tmpdir(), "search-slow-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const tokenFile = join(dir, "public.token");
+  const ownerTokenFile = join(dir, "owner.token");
+  const ownerToken = "a".repeat(64);
   writeFileSync(tokenFile, "fixture-bearer", { mode: 0o600 });
+  writeFileSync(ownerTokenFile, ownerToken, { mode: 0o600 });
   const env = {
     ENABLE_SECOND_BRAIN: "1",
     SECOND_BRAIN_PROXY_URL: "https://proxy.example",
     SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
     GEMINI_API_KEY: key,
   };
   const abortError = (signal?: AbortSignal | null) =>
@@ -585,11 +589,15 @@ void test("owner unifiedSearch tries hybrid first and falls back to fts on 0 hit
   const dir = mkdtempSync(join(tmpdir(), "search-fallback-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const tokenFile = join(dir, "public.token");
+  const ownerTokenFile = join(dir, "owner.token");
+  const ownerToken = "b".repeat(64);
   writeFileSync(tokenFile, "fixture-bearer", { mode: 0o600 });
+  writeFileSync(ownerTokenFile, ownerToken, { mode: 0o600 });
   const env = {
     ENABLE_SECOND_BRAIN: "1",
     SECOND_BRAIN_PROXY_URL: "https://proxy.example",
     SECOND_BRAIN_PROXY_TOKEN_FILE: tokenFile,
+    OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: ownerTokenFile,
   };
   const ftsHit = {
     title: "Почему я перестал пользоваться Obsidian",

@@ -458,6 +458,7 @@ async function callBotApi(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
     },
   );
   const body = (await response.json()) as unknown;

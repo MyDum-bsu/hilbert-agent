@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parseRegressionSession } from "./eval-export.ts";
 import { createTgSimWebServer, type TgSimWebServer } from "./server.ts";
@@ -484,4 +485,11 @@ void test("web server start and stop are idempotent and a restart rebinds loopba
     await server.stop();
     await server.stop();
   }
+});
+
+void test("ui/app.d.ts declares the sanitized HTML helpers exported by ui/app.js", () => {
+  const dts = readFileSync(new URL("./ui/app.d.ts", import.meta.url), "utf8");
+  assert.match(dts, /export function escapeHtml\(/u);
+  assert.match(dts, /export function sanitizeTelegramHtml\(/u);
+  assert.match(dts, /export const renderTelegramHtml\b/u);
 });

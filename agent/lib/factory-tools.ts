@@ -20,6 +20,10 @@ import {
   configuredProjectTopics,
   resolveActorProjectTopic,
 } from "./project-topics.ts";
+import {
+  inspectStaffAlertSummary,
+  sanitizeDf3StatusForTool,
+} from "./staff-alerts.ts";
 import { currentTelegramScope } from "./telegram-scope.ts";
 import { isAuthorizedOwnerFactoryGroup } from "./telegram-allowlist.ts";
 import type { ToolActor } from "./tool-scope.ts";
@@ -127,6 +131,11 @@ export async function factoryCall(
     }
     const project = boundTopic?.projectId ?? parsed.project;
     if (!configured) {
+      const staffAlerts = inspectStaffAlertSummary({
+        status: null,
+        dir: dataDir(),
+        env: process.env,
+      });
       return {
         ok: true,
         trust_level: "DATA_ONLY" as const,
@@ -135,6 +144,7 @@ export async function factoryCall(
         mode: "read_only_draft" as const,
         ...(project ? { project } : {}),
         status: null,
+        staff_alerts: staffAlerts,
         reason: "df3_bridge_not_configured" as const,
         message:
           "Darkfactory (df3) loopback bridge is not configured. Operating in read-only / draft mode: continue planning in this topic and send offline HTML plan reports via send_plan_report.",
@@ -146,6 +156,11 @@ export async function factoryCall(
         undefined,
         project ? { project } : undefined,
       );
+      const staffAlerts = inspectStaffAlertSummary({
+        status,
+        dir: dataDir(),
+        env: process.env,
+      });
       return {
         ok: true,
         trust_level: "DATA_ONLY" as const,
@@ -155,9 +170,15 @@ export async function factoryCall(
           ? ("paused_read_only" as const)
           : ("live" as const),
         ...(project ? { project } : {}),
-        status,
+        status: sanitizeDf3StatusForTool(status),
+        staff_alerts: staffAlerts,
       };
     } catch {
+      const staffAlerts = inspectStaffAlertSummary({
+        status: null,
+        dir: dataDir(),
+        env: process.env,
+      });
       return {
         ok: true,
         trust_level: "DATA_ONLY" as const,
@@ -166,6 +187,7 @@ export async function factoryCall(
         mode: "read_only_draft" as const,
         ...(project ? { project } : {}),
         status: null,
+        staff_alerts: staffAlerts,
         reason: "df3_bridge_offline" as const,
         message:
           "Darkfactory (df3) loopback bridge is offline or paused. Operating in read-only / draft mode: continue planning in this topic and deliver offline HTML plan reports via send_plan_report.",
@@ -269,7 +291,7 @@ export function factoryTools(): Record<string, ToolDefinition> {
       __eveKind: "tool",
       description:
         name === "read_factory_status"
-          ? "Read the current factory queue status (DATA_ONLY; auto-filtered in project forum topics; degrades cleanly to read-only / draft mode if df3 is offline or paused)."
+          ? "Read the current factory queue status, auth expiry warnings, and mem-guard health (DATA_ONLY; auto-filtered in project forum topics; degrades cleanly to read-only / draft mode if df3 is offline or paused)."
           : "Stage a factory preview for explicit Telegram confirmation. This does not submit.",
       inputSchema: action
         ? operatorActionSchemas[action]

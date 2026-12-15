@@ -302,6 +302,7 @@ function showError(error) {
 async function apiJson(path, options = {}) {
   const response = await fetch(path, {
     ...options,
+    signal: options.signal ?? AbortSignal.timeout(120_000),
     headers: {
       "content-type": "application/json",
       ...(options.headers ?? {}),

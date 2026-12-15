@@ -114,7 +114,7 @@ function safePreview(text: string): string {
   return compact.length > 280 ? `${compact.slice(0, 277)}...` : compact;
 }
 
-function parseReportPath(argv: string[]): string {
+export function parseReportPath(argv: string[]): string {
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--report" && argv[i + 1]) return argv[i + 1];
   }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +36,9 @@ import {
   validateLiveTargetUrl,
 } from "./runtime-bridge.ts";
 import { parseTgSimWebCliArgs } from "./server.ts";
+import { parseReportPath, runLiveE2E } from "./e2e-live.ts";
+import { sendStaffAlert } from "../staff-alert-send.ts";
+import { tickStaffAlerts } from "../../agent/lib/staff-alerts.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const wireModule = pathToFileURL(`${repoRoot}scripts/tg-sim/wire.ts`).href;
@@ -687,7 +691,7 @@ void test("exportChatToEvalScenario produces valid ASCII regression JSON without
   server.injectMessage({
     room: "owner_dm",
     actor: "Owner",
-    text: `token=${secretish} /home/alice/private ${longId} ${String.fromCharCode(0x2603)}`,
+    text: `token=${secretish} /home/user/private ${longId} ${String.fromCharCode(0x2603)}`,
   });
   const sanitized = exportChatToEvalScenario(server.getChatState("owner_dm"), {
     maxTurns: 1,
@@ -969,4 +973,189 @@ void test("CLI parsers support --port, --timeout-ms, --live-inprocess, and --all
   assert.equal(inProcCli.mode, "live");
   assert.equal(inProcCli.liveInProcess, true);
   assert.equal(inProcCli.timeoutMs, DEFAULT_LIVE_TIMEOUT_MS);
+
+  assert.equal(typeof runLiveE2E, "function");
+  assert.equal(
+    parseReportPath(["--report", "/tmp/tg-sim-report.json"]),
+    "/tmp/tg-sim-report.json",
+  );
+});
+
+void test("Staff alerts (Codex expiry + mem-guard crit) deliver formatted Russian Hilbert alerts end-to-end into tg-sim owner_dm with redaction and zero spam", async (t) => {
+  const server = await startedServer(t);
+  if (!server.url) throw new Error("server is not started");
+
+  const scratch = mkdtempSync(join(tmpdir(), "tg-sim-staff-alerts-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const tokenFile = join(scratch, "df3.token");
+  const bearer = "sandbox_df3_loopback_bearer_token";
+  writeFileSync(tokenFile, `${bearer}\n`, { mode: 0o600 });
+
+  const fakeSecret = ["sk", "-", "sandboxStaffAlertSecret1234567890"].join("");
+  let df3Payload: Record<string, unknown> = {
+    ok: true,
+    projects: [{ id: "darkfactory", slots: 1 }],
+    auth_warnings: [
+      {
+        provider: "codex",
+        remaining_sec: 3 * 3600,
+        fix_hint: `обнови вход: codex login (leak ${fakeSecret})`,
+      },
+    ],
+    mem_guards: [
+      {
+        host: "cloud-worker",
+        level: "crit",
+        used_pct: 96,
+        avail_mb: 410,
+        paused_slots: 1,
+      },
+    ],
+  };
+
+  const df3Server = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${bearer}`) {
+      res.writeHead(401).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(df3Payload));
+  });
+  df3Server.listen(0, "127.0.0.1");
+  await once(df3Server, "listening");
+  t.after(
+    () => new Promise<void>((resolve) => df3Server.close(() => resolve())),
+  );
+  const df3Addr = df3Server.address();
+  assert.ok(df3Addr && typeof df3Addr === "object");
+
+  const ownerChatId = String(CANONICAL_SANDBOX_CHAT_IDS.owner_dm);
+  const alertEnv: NodeJS.ProcessEnv = {
+    HILBERT_ENABLED: "1",
+    OWNER_USER_ID: ownerChatId,
+    TELEGRAM_ALLOWED_USER_IDS: ownerChatId,
+    TELEGRAM_BOT_TOKEN: "sandbox",
+    FACTORY_HANDOFF_URL: `http://127.0.0.1:${df3Addr.port}`,
+    FACTORY_HANDOFF_TOKEN_FILE: tokenFile,
+    HILBERT_STAFF_ALERT_LOCAL_AUTH: "0",
+  };
+  const redirectedFetch: typeof fetch = (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const rewritten = rawUrl.replace("https://api.telegram.org", server.url!);
+    return fetch(rewritten, init);
+  };
+
+  let now = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const first = await tickStaffAlerts({
+    dir: scratch,
+    env: alertEnv,
+    now: () => now,
+    localAuthSources: [],
+    send: (text) =>
+      sendStaffAlert(text, alertEnv, { fetchImpl: redirectedFetch }),
+  });
+  assert.equal(first.checked, true);
+  assert.equal(first.df3Available, true);
+  assert.equal(first.sent, 2);
+  assert.equal(first.failed, 0);
+
+  const ownerMessages = server
+    .getChatState("owner_dm")
+    .messages.filter((message) => message.fromBot);
+  assert.equal(ownerMessages.length, 2);
+  assert.equal(ownerMessages[0].parseMode, "HTML");
+  assert.equal(ownerMessages[1].parseMode, "HTML");
+
+  const codexText = ownerMessages[0].text ?? "";
+  assert.match(
+    codexText,
+    /Гильберт · Штаб \[срочно\]: доступ Codex истечёт через 3 ч\./u,
+  );
+  assert.match(codexText, /Что сделать: обнови вход: codex login/u);
+  assert.equal(codexText.includes(fakeSecret), false);
+  assert.match(codexText, /\[REDACTED/u);
+  assert.doesNotMatch(codexText, /Ива|Ивы|Иве/u);
+
+  const memText = ownerMessages[1].text ?? "";
+  assert.match(
+    memText,
+    /Гильберт · Штаб \[mem-guard CRIT\]: на cloud-worker критическая нехватка памяти \(RAM 96%, свободно 410 МБ, слотов на паузе: 1\)\./u,
+  );
+  assert.match(memText, /Что сделать: проверь память на cloud-worker/u);
+  assert.doesNotMatch(memText, /Ива|Ивы|Иве/u);
+
+  // Strict owner-only delivery: guest rooms and group room receive zero Staff alerts
+  for (const room of ["guest_a_dm", "guest_b_dm", "group_lab"] as const) {
+    assert.equal(server.getChatState(room).messages.length, 0);
+  }
+
+  // Second immediate tick produces zero duplicate messages
+  now += 2 * 60_000;
+  const dup = await tickStaffAlerts({
+    dir: scratch,
+    env: alertEnv,
+    now: () => now,
+    localAuthSources: [],
+    send: (text) =>
+      sendStaffAlert(text, alertEnv, { fetchImpl: redirectedFetch }),
+  });
+  assert.equal(dup.sent, 0);
+  assert.equal(
+    server.getChatState("owner_dm").messages.filter((m) => m.fromBot).length,
+    2,
+  );
+
+  // Verify the real child-process transport (scripts/staff-alert-send.ts + tg-sim wire.ts)
+  const urgentAlert = [
+    "Гильберт · Штаб [критично]: доступ Codex истечёт через 30 мин.",
+    "Я предупреждаю срочно: до окончания OAuth-сессии меньше часа.",
+    "Что сделать: обнови вход: `codex login`.",
+  ].join("\n");
+  const child = await runNode(
+    [
+      "--import",
+      wireModule,
+      join(repoRoot, "scripts/staff-alert-send.ts"),
+      urgentAlert,
+    ],
+    {
+      ...process.env,
+      ...alertEnv,
+      TG_SIM_API_URL: server.url,
+    },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  const afterChild = server
+    .getChatState("owner_dm")
+    .messages.filter((message) => message.fromBot);
+  assert.equal(afterChild.length, 3);
+  assert.match(
+    afterChild[2].text ?? "",
+    /Гильберт · Штаб \[критично\]: доступ Codex истечёт через 30 мин\./u,
+  );
+  assert.match(afterChild[2].text ?? "", /<code>codex login<\/code>/u);
+
+  // Recovery clears cooldown state cleanly
+  df3Payload = {
+    ok: true,
+    projects: [{ id: "darkfactory", slots: 1 }],
+    auth_warnings: [],
+    mem_guards: [{ host: "cloud-worker", level: "ok", used_pct: 44 }],
+  };
+  now += 5 * 60_000;
+  const reset = await tickStaffAlerts({
+    dir: scratch,
+    env: alertEnv,
+    now: () => now,
+    localAuthSources: [],
+    send: (text) =>
+      sendStaffAlert(text, alertEnv, { fetchImpl: redirectedFetch }),
+  });
+  assert.equal(reset.sent, 0);
+  assert.equal(reset.reset, 2);
 });

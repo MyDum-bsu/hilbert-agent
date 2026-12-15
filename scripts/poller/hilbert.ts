@@ -7,8 +7,17 @@ import {
   extractTelegramCommand,
   hilbertEnabled,
 } from "#lib/telegram-allowlist.ts";
+import { redactNotice } from "#lib/outbox.ts";
+import {
+  tickStaffAlerts,
+  type StaffAlertTickOptions,
+} from "#lib/staff-alerts.ts";
+import { toTelegramHtmlChunks } from "#lib/telegram-format.ts";
 import { TELEGRAM_BUTTON_TAP_FIELD } from "#lib/telegram-parts.ts";
+import { isRecord } from "../../packages/guards/index.ts";
+import { ownerChat } from "../../packages/notification-chat/index.ts";
 import type { TelegramQueueMessage } from "../lib/telegram-queue.ts";
+import type { TelegramCall } from "../../src/hilbert/telegram.ts";
 import {
   enqueueResearch,
   researchRunner,
@@ -124,6 +133,33 @@ export async function hilbertCommand(msg: TelegramQueueMessage, reply: Reply) {
   return true;
 }
 
+export async function tickHilbertStaffAlerts(
+  tgCall: TelegramCall,
+  options: Omit<StaffAlertTickOptions, "send"> = {},
+) {
+  const env = options.env ?? process.env;
+  return tickStaffAlerts({
+    ...options,
+    env,
+    send: async (text) => {
+      const chat = ownerChat(env);
+      if (!chat) return false;
+      const chunks = toTelegramHtmlChunks(redactNotice(text));
+      if (chunks.length === 0) return false;
+      for (const html of chunks) {
+        const res = await tgCall("sendMessage", {
+          chat_id: chat,
+          parse_mode: "HTML",
+          text: html,
+          link_preview_options: { is_disabled: true },
+        });
+        if (!isRecord(res) || res.ok !== true) return false;
+      }
+      return true;
+    },
+  });
+}
+
 // Starts only after the uid-global Telegram lease has been acquired. The
 // independent timer also sees jobs created by the other process during long polling.
 export function startHilbertWorkers() {
@@ -142,8 +178,20 @@ export function startHilbertWorkers() {
         logImpl: () => console.error("Owner digest unavailable"),
       },
     );
+  const staffAlerts = () =>
+    scheduleBridgeTask(
+      "hilbert-staff-alerts",
+      async () => {
+        await tickHilbertStaffAlerts(tg);
+      },
+      {
+        logImpl: () => console.error("Staff alerts unavailable"),
+      },
+    );
   digest();
   setInterval(digest, 60_000).unref();
+  staffAlerts();
+  setInterval(staffAlerts, 60_000).unref();
   tick();
   return setInterval(tick, 1500).unref();
 }

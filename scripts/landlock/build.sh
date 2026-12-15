@@ -2,6 +2,9 @@
 # No package manager or network access is needed for this single Linux binary.
 set -eu
 if [ "$(uname -s)" != Linux ]; then exit 0; fi
+if ! command -v rustc >/dev/null 2>&1 && [ -x "${HOME:-}/.cargo/bin/rustc" ]; then
+  PATH="$HOME/.cargo/bin:$PATH"
+fi
 umask 022
 cd "$(dirname "$0")"
 tmp=$(mktemp -d ./.build.XXXXXXXX)

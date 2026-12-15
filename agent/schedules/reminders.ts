@@ -10,6 +10,7 @@ import { runReminderTick } from "../lib/reminder-tick.js";
 import { runHelperTick } from "../lib/helper-tick.js";
 
 import { dispatchModelAuth } from "../lib/model-auth-dispatch.js";
+import { dispatchStaffAlerts } from "../lib/staff-alerts.js";
 
 let lastMaintenanceMinute: number | null = null;
 let helperStep: Promise<void> | null = null;
@@ -24,6 +25,7 @@ export default defineSchedule({
     // Maintenance must not hold Nitro's scheduled task while a Telegram Alert waits.
     // Both operations own their existing serialization and run only once per minute.
     void dispatchModelAuth();
+    void dispatchStaffAlerts();
     void runReminderTick({ command: true, dispatchOnly: true }).catch((error) =>
       console.error("command tick:", error),
     );

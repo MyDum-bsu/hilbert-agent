@@ -1269,3 +1269,112 @@ test("P2-6: out-of-range timestamps never throw RangeError in summary, sanitizat
   });
   assert.equal(tick.sent, 1);
 });
+
+test("P1-1 R3: sanitizeDf3StatusForTool uses explicit counts allowlist and rejects numeric strings", () => {
+  const sanitized = sanitizeDf3StatusForTool({
+    counts: {
+      oauth_token: "123456",
+      secret_count: 42,
+      running: 2,
+      queued: "5",
+      projects: 3,
+      requests: 1,
+      waiting_owner: 0,
+      open_questions: 1,
+      verified_releases: 4,
+      failed: -1,
+    },
+  });
+  assert.deepEqual(sanitized, {
+    counts: {
+      running: 2,
+      projects: 3,
+      requests: 1,
+      waiting_owner: 0,
+      open_questions: 1,
+      verified_releases: 4,
+    },
+  });
+
+  // Exact minimal L2 R2 repro payload:
+  assert.deepEqual(
+    sanitizeDf3StatusForTool({
+      counts: { oauth_token: "123456", secret_count: 42, running: 2 },
+    }),
+    { counts: { running: 2 } },
+  );
+  assert.deepEqual(
+    sanitizeDf3StatusForTool({
+      counts: { oauth_token: "123456" },
+    }),
+    {},
+  );
+});
+
+test("P1-3 R3: mergeAuthSignals preserves expiresAtMs null on winning expired signal and enforces 12h cooldown at T+61m", () => {
+  const t0 = Date.UTC(2026, 11, 15, 14, 0, 0);
+  const t61m = t0 + 61 * MIN_MS;
+  const t12h = t0 + AUTH_EXPIRED_REPEAT_MS;
+
+  for (const payload of [
+    {
+      auth_warnings: [
+        { provider: "codex", status: "expired" },
+        { provider: "codex", remaining_sec: 300 },
+      ],
+    },
+    {
+      auth_warnings: [
+        { provider: "codex", remaining_sec: 300 },
+        { provider: "codex", status: "expired" },
+      ],
+    },
+  ]) {
+    const eval0 = evaluateStaffAlerts({
+      state: emptyStaffAlertState(),
+      now: t0,
+      df3: {
+        available: true,
+        hasAuthWarningsField: true,
+        hasMemGuardsField: false,
+        authSignals: parseDf3StaffSignals(payload, t0).authSignals,
+        memGuards: [],
+      },
+    });
+    assert.equal(eval0.notifications.length, 1);
+    const entry = eval0.nextState.entries["auth:codex"];
+    assert.equal(entry?.kind, "auth");
+    if (entry?.kind === "auth") {
+      assert.equal(entry.tier, "expired");
+      assert.equal(entry.expiresAtMs, null);
+    }
+
+    // T+61m with identical payload MUST emit 0 alerts (12h cooldown holds).
+    const eval61m = evaluateStaffAlerts({
+      state: eval0.nextState,
+      now: t61m,
+      df3: {
+        available: true,
+        hasAuthWarningsField: true,
+        hasMemGuardsField: false,
+        authSignals: parseDf3StaffSignals(payload, t61m).authSignals,
+        memGuards: [],
+      },
+    });
+    assert.equal(eval61m.notifications.length, 0);
+
+    // T+12h repeats cleanly.
+    const eval12h = evaluateStaffAlerts({
+      state: eval61m.nextState,
+      now: t12h,
+      df3: {
+        available: true,
+        hasAuthWarningsField: true,
+        hasMemGuardsField: false,
+        authSignals: parseDf3StaffSignals(payload, t12h).authSignals,
+        memGuards: [],
+      },
+    });
+    assert.equal(eval12h.notifications.length, 1);
+  }
+});

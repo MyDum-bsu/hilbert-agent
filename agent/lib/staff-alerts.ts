@@ -60,7 +60,46 @@ const SAFE_HOST_LABEL_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/u;
 const SAFE_PROJECT_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 const SAFE_STATUS_WORD_PATTERN = /^[a-z0-9][a-z0-9_ -]{0,31}$/iu;
 const SAFE_BRANCH_PATTERN = /^[a-z0-9][a-z0-9._/-]{0,95}$/iu;
-const SAFE_COUNT_KEY_PATTERN = /^[a-z0-9_]{1,32}$/u;
+const ALLOWED_DF3_COUNT_KEYS = new Set<string>([
+  "projects",
+  "requests",
+  "queued",
+  "running",
+  "waiting_owner",
+  "done",
+  "open_questions",
+  "verified_releases",
+  "total",
+  "active",
+  "ready",
+  "pending",
+  "blocked",
+  "failed",
+  "completed",
+  "succeeded",
+  "canceled",
+  "cancelled",
+  "paused",
+  "waiting",
+  "retrying",
+  "review",
+  "approved",
+  "rejected",
+  "open",
+  "closed",
+  "tasks",
+  "runs",
+  "jobs",
+  "workers",
+  "leases",
+  "warnings",
+  "errors",
+  "healthy",
+  "degraded",
+  "crit",
+  "warn",
+  "ok",
+]);
 
 export type StaffAuthTier = "lt24h" | "lt4h" | "lt1h" | "expired";
 export type StaffMemGuardLevel = "ok" | "warn" | "crit";
@@ -890,7 +929,8 @@ export function readStaffAlertState(dir: string): StaffAlertState {
       const expiresAtMs =
         raw.expiresAtMs === null
           ? null
-          : typeof raw.expiresAtMs === "number" && isValidDateMs(raw.expiresAtMs)
+          : typeof raw.expiresAtMs === "number" &&
+              isValidDateMs(raw.expiresAtMs)
             ? raw.expiresAtMs
             : undefined;
       if (
@@ -962,8 +1002,15 @@ function mergeAuthSignals(
       signal.remainingMs < existing.remainingMs
         ? { ...signal, tier: signal.tier }
         : existing;
+    const lessUrgent = moreUrgent === existing ? signal : existing;
+    // Never borrow a synthetic expiresAtMs from a non-expired signal onto a winning
+    // expired signal; otherwise a relative remaining_sec signal shifts every tick
+    // and bypasses the 12h expired cooldown.
     const expiresAtMs =
-      moreUrgent.expiresAtMs ?? existing.expiresAtMs ?? signal.expiresAtMs;
+      moreUrgent.tier === "expired"
+        ? (moreUrgent.expiresAtMs ??
+          (lessUrgent.tier === "expired" ? lessUrgent.expiresAtMs : null))
+        : (moreUrgent.expiresAtMs ?? lessUrgent.expiresAtMs);
     activeByKey.set(signal.key, {
       ...moreUrgent,
       expiresAtMs,
@@ -1225,10 +1272,11 @@ export function sanitizeDf3StatusForTool(
 
   if (isPlainObject(status.counts)) {
     const counts: Record<string, number> = {};
-    for (const [key, value] of Object.entries(status.counts).slice(0, 32)) {
-      if (!SAFE_COUNT_KEY_PATTERN.test(key)) continue;
-      const num = safeNonNegativeNumber(value);
-      if (num !== undefined) counts[key] = num;
+    for (const [key, value] of Object.entries(status.counts)) {
+      if (!ALLOWED_DF3_COUNT_KEYS.has(key)) continue;
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        counts[key] = value;
+      }
     }
     if (Object.keys(counts).length > 0) out.counts = counts;
   }

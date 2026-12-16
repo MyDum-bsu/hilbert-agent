@@ -11,10 +11,11 @@ import {
   type CompactionResult,
 } from "./compaction.ts";
 import type { ToolBroker, TurnBrokerGrant } from "./tool-broker.ts";
-import { failedTurnOutcome } from "./turn-outcome.ts";
+import { failedTurnOutcome, type TurnOutcome } from "./turn-outcome.ts";
 import type { InputOption, MessageStreamEvent } from "./types.ts";
 
 export interface ActiveBrokerEnv {
+  readonly observers?: TurnBrokerGrant["observers"];
   readonly brokerUrl: string;
   readonly brokerToken: string;
   readonly sessionId: string;
@@ -130,6 +131,7 @@ export interface PendingToolInputCall {
 }
 
 export interface RunToolLoopResult {
+  readonly outcome?: TurnOutcome;
   readonly messages: ModelMessage[];
   readonly finalText: string;
   readonly steps: number;
@@ -525,6 +527,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
 
   let messages = [...input.messages];
   let finalText = "";
+  let outcome: TurnOutcome | undefined;
   let finishReason = "stop";
   let steps = 0;
   let preStepCompactionFailed = false;
@@ -537,6 +540,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
       return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
     }
 
+    broker.checkBoundary(grant, [input.systemPrompt, messages], "model_input");
     const stepModel = await resolveStepModel(stepIndex);
     if (grant.abortController.signal.aborted) {
       return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
@@ -618,6 +622,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
         return { messages, finalText, steps, finishReason: "cancelled", cancelled: true };
       }
       if (compacted && compacted.compactedMessageCount > 0) {
+        broker.checkBoundary(grant, compacted.messages, "model_output");
         messages = compacted.messages;
         compaction.compactionEpoch += 1;
         compaction.manualRequested = false;
@@ -689,12 +694,14 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
           {
             brokerUrl,
             brokerToken: grant.token,
+            observers: grant.observers,
             sessionId,
             turnId,
             compactionEpoch: compaction.compactionEpoch,
             onProgress,
           },
           async () => {
+            broker.checkBoundary(grant, [input.systemPrompt, callMessages], "model_input");
             const stream = streamText({
               model: stepModel.model,
               system: input.systemPrompt,
@@ -728,6 +735,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
                 if (delta) {
                   answerStarted = true;
                   stepText += delta;
+                  if (broker.filter) continue;
                   emit({
                     type: "message.appended",
                     timestamp: new Date().toISOString(),
@@ -739,7 +747,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
                   typeof (part as { text?: string }).text === "string"
                     ? (part as { text: string }).text
                     : "";
-                if (delta) {
+                if (delta && !broker.filter?.leaks(delta)) {
                   emit({
                     type: "reasoning.appended",
                     timestamp: new Date().toISOString(),
@@ -762,9 +770,14 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
               cacheWriteTokens: u?.cacheWriteTokens ?? 0,
             };
             responseMessages = resResp?.messages ?? [];
+            broker.checkBoundary(grant, [stepText, responseMessages], "model_output");
+            if (broker.filter && stepFinishReason === "other") {
+              grant.abortController.abort(new Error("Turn cancelled"));
+            }
             if (
               !grant.abortController.signal.aborted &&
               stepFinishReason !== "tool-calls" &&
+              grant.executedToolCalls === toolCallsBeforeAttempt &&
               !hasStepContent(stepText, responseMessages)
             ) {
               throw new EmptyModelResponseError();
@@ -811,6 +824,38 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
         : new Error(typeof attemptError === "string" ? attemptError : "Model step failed");
     }
 
+    if (broker.filter && grant.abortController.signal.aborted)
+      return { messages, finalText: "", steps, finishReason: "cancelled", cancelled: true };
+    if (broker.filter && stepFinishReason === "tool-calls") {
+      // Native SDK questions bypass executeTool. Bind both sides of the
+      // pending request to a fresh ID before storing the assistant message.
+      const filter = broker.filter;
+      responseMessages = responseMessages.map((message) => {
+        if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
+        return {
+          ...message,
+          content: message.content.map((part) => {
+            if (part.type !== "tool-call" || part.toolName !== "ask_question") return part;
+            const input = parseAskInput(part.input);
+            const prompt = input.prompt ?? input.question;
+            return {
+              ...part,
+              toolCallId: "exec_" + randomUUID(),
+              input: filter.question(
+                typeof prompt === "string" ? prompt : "",
+                askOptions(input.options),
+              ),
+            };
+          }),
+        };
+      });
+    }
+    if (broker.filter && stepFinishReason !== "tool-calls") {
+      outcome = broker.filter.outcome(stepText, [...grant.toolCalls.values()]);
+      stepText = outcome.kind === "text" ? outcome.text : "";
+      responseMessages = [];
+      finalText = stepText;
+    }
     steps += 1;
     if (responseMessages.length > 0) {
       messages = [...messages, ...responseMessages];
@@ -842,7 +887,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
       },
     });
 
-    if (stepText) {
+    if (stepText && !broker.filter) {
       finalText = stepText;
       emit({
         type: "message.completed",
@@ -896,6 +941,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
           .then((bg) => {
             if (compaction.compactionEpoch !== bgEpoch) return;
             if (isSessionActive && !isSessionActive()) return;
+            if (broker.filter?.leaks(bg.summary)) return;
             if (bg.compactedMessageCount > 0 && bg.summary) {
               compaction.pendingSummary = bg.summary;
               compaction.pendingCompactedCount = bg.compactedMessageCount;
@@ -940,7 +986,15 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
     }
   }
 
-  return { messages, finalText, steps, finishReason, cancelled: false, stepLimit: steps >= maxSteps };
+  return {
+    messages,
+    finalText,
+    outcome,
+    steps,
+    finishReason,
+    cancelled: false,
+    stepLimit: steps >= maxSteps,
+  };
 }
 
 function stepLimitNote(steps: number): string {

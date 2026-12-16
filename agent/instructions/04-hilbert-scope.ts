@@ -1,22 +1,21 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { defineDynamic, defineInstructions } from "eve/instructions";
 import { resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
 
-let cachedSoul: string | null = null;
+let cachedSoul: { path: string; mtimeMs: number; text: string } | undefined;
 
-export function loadHilbertSoul(): string {
-  if (cachedSoul !== null) return cachedSoul;
+export function loadHilbertSoul(
+  path = join(import.meta.dirname, "../../prompts/hilbert-soul.md"),
+): string {
   try {
-    cachedSoul = readFileSync(
-      join(import.meta.dirname, "../../prompts/hilbert-soul.md"),
-      "utf8",
-    ).trim();
+    const { mtimeMs } = statSync(path);
+    if (cachedSoul?.path !== path || cachedSoul.mtimeMs !== mtimeMs)
+      cachedSoul = { path, mtimeMs, text: readFileSync(path, "utf8").trim() };
+    return cachedSoul.text;
   } catch {
-    cachedSoul =
-      "# Гильберт\nТы — Гильберт, умный и краткий Telegram-ассистент.";
+    return "# Гильберт\nТы — Гильберт, умный и краткий Telegram-ассистент.";
   }
-  return cachedSoul;
 }
 
 export default defineDynamic({

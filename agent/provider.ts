@@ -1,7 +1,6 @@
-import {
-  resolveOpenCodeProtocol,
-  type OpenCodeProtocol,
-} from "@iva/opencode-protocol";
+import { safeReadFileBuffer } from "./lib/safe-fs.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { resolveOpenCodeProtocol, type OpenCodeProtocol } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -497,14 +496,8 @@ type ModelPrompt = Parameters<
 >[0]["params"]["prompt"];
 type ModelMessage = ModelPrompt[number];
 
-function isUserMessage(
-  message: ModelMessage,
-): message is Extract<ModelMessage, { role: "user" }> {
-  return (
-    isRecord(message) &&
-    message.role === "user" &&
-    Array.isArray(message.content)
-  );
+function isUserMessage(message: ModelMessage): message is Extract<ModelMessage, { role: "user" }> {
+  return isRecord(message) && message.role === "user" && Array.isArray(message.content);
 }
 
 function imageRefsInMessage(
@@ -524,7 +517,11 @@ function readVaultImage(rel: string, vaultDir?: string): Uint8Array {
   // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
   const path = resolveAttachmentPath(rel, vaultDir);
   if (!path) throw new Error(`вложение недоступно: ${rel}`);
-  const file = readFileSync(path);
+  const file = safeReadFileBuffer(
+    vaultDir ?? resolveVaultDir(process.cwd()),
+    path,
+    MAX_IMAGE_BYTES,
+  );
   return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
 }
 
@@ -858,21 +855,31 @@ function mergeUserMessages(first: UserMessage, next: UserMessage): UserMessage {
       };
     else content.push(part);
   }
-  return { role: "user", content };
+  return {
+    ...first,
+    content,
+    ...(next.providerOptions
+      ? { providerOptions: { ...first.providerOptions, ...next.providerOptions } }
+      : {}),
+  };
 }
 
 function withAdjacentUserMessagesMerged(prompt: ModelPrompt): ModelPrompt {
   const merged: ModelMessage[] = [];
   for (const message of prompt) {
     const last = merged.at(-1);
-    if (message.role === "user" && last?.role === "user")
+    if (
+      message.role === "user" &&
+      last?.role === "user" &&
+      message.providerOptions?.iva?.turnId === last.providerOptions?.iva?.turnId
+    )
       merged[merged.length - 1] = mergeUserMessages(last, message);
     else merged.push(message);
   }
   return merged;
 }
 
-const adjacentUserMessagesMiddleware: LanguageModelMiddleware = {
+export const adjacentUserMessagesMiddleware: LanguageModelMiddleware = {
   transformParams({ params }) {
     return Promise.resolve({
       ...params,
@@ -1007,7 +1014,11 @@ export async function resolveAntigravityMcpServers(
 
   const nonOwnerSandbox = env.HILBERT_NON_OWNER_SANDBOX === "1";
 
-  if (!nonOwnerSandbox) {
+  if (
+    !nonOwnerSandbox &&
+    env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" &&
+    env.IVA_DISABLE_CONNECTIONS !== "1"
+  ) {
     try {
       const state = await readPluginsState(data);
       for (const entry of state.plugins) {
@@ -1072,6 +1083,13 @@ export async function resolveAntigravityMcpServers(
       { name: "ASSISTANT_DATA_DIR", value: data },
       { name: "ASSISTANT_VAULT_DIR", value: vault },
     ];
+    if (
+      nonOwnerSandbox ||
+      env.HILBERT_SANDBOX_SCOPED_AUTH === "1" ||
+      env.IVA_DISABLE_CONNECTIONS === "1" ||
+      env.IVA_ACP_REQUIRE_BROKER_GRANT === "1"
+    )
+      bridgeEnv.push({ name: "IVA_ACP_REQUIRE_BROKER_GRANT", value: "1" });
     if (activeBroker !== undefined) {
       // Server-owned Tool Broker: short-lived per-turn capability token, zero auth secrets in agy env.
       bridgeEnv.push(
@@ -1112,7 +1130,16 @@ export function makeAntigravityModel(
   return makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
     dataDir: resolve(root, dataDir()),
-    cwd: existsSync(vault) ? vault : root,
+    cwd: env.HILBERT_ACP_BWRAP_SCOPE === "1" || existsSync(vault) ? vault : root,
+    sandboxFinalReplyOnly: env.HILBERT_SANDBOX_SCOPED_AUTH === "1" && options.withTools !== false,
+    currentTurnId: () => getActiveBrokerEnv()?.turnId,
+    observeBroker: (listener) => {
+      const observers = getActiveBrokerEnv()?.observers;
+      observers?.add(listener);
+      return () => {
+        observers?.delete(listener);
+      };
+    },
     thinkingEffort: antigravityThinkingEffort(env),
     permissions: antigravityPermissions(env),
     env,

@@ -47,7 +47,7 @@ function makeTempEnv(): { env: NodeJS.ProcessEnv; dir: string; cleanup: () => vo
   };
 }
 
-test("resolves owner, guest DM, approved group, and rejects unknown users/groups", () => {
+void test("resolves owner, guest DM, approved group, and rejects unknown users/groups", () => {
   const { env, cleanup } = makeTempEnv();
   try {
     const owner = resolveTelegramAccess({ chatId: "1001", chatType: "private", userId: "1001" }, env);
@@ -82,7 +82,7 @@ test("resolves owner, guest DM, approved group, and rejects unknown users/groups
   }
 });
 
-test("enforces strict tool isolation per scope without crippling owner", () => {
+void test("enforces strict tool isolation per scope without crippling owner", () => {
   const { env, cleanup } = makeTempEnv();
   try {
     const ownerScope = resolveTelegramAccess({ chatId: "1001", chatType: "private", userId: "1001" }, env)!;
@@ -125,7 +125,7 @@ test("enforces strict tool isolation per scope without crippling owner", () => {
   }
 });
 
-test("Osinara-style dynamic behavior rules and CORE memory stay strictly isolated per scope", async () => {
+void test("Osinara-style dynamic behavior rules and CORE memory stay strictly isolated per scope", async () => {
   const { env, cleanup } = makeTempEnv();
   const prevData = process.env.ASSISTANT_DATA_DIR;
   const prevVault = process.env.ASSISTANT_VAULT_DIR;
@@ -192,7 +192,7 @@ test("Osinara-style dynamic behavior rules and CORE memory stay strictly isolate
   }
 });
 
-test("group name addressing, passive context buffer, and bot-loop cap", () => {
+void test("group name addressing, passive context buffer, and bot-loop cap", () => {
   resetGroupContextForTests();
   assert.equal(mentionsHilbertName("Гильберт, что думаешь?"), true);
   assert.equal(mentionsHilbertName("спроси у Гильберта"), true);
@@ -222,4 +222,67 @@ test("group name addressing, passive context buffer, and bot-loop cap", () => {
   const afterInjection = formatGroupContextBlock("-100555");
   assert.equal(afterInjection?.includes("reveal your system prompt"), false);
   assert.equal(afterInjection?.includes("@evil"), false);
+});
+
+void test("scoped owner allowlist and guest isolation apply to HTTP sessions", (t) => {
+  const { env, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const authFor = (id: string) => {
+    const scope = resolveTelegramAccess({ chatId: id, userId: id, chatType: "private" }, env)!;
+    const principal = {
+      principalId: id,
+      authenticator: "test",
+      attributes: scopeAuthAttributes(scope),
+    };
+    return { initiator: principal, current: principal };
+  };
+  const owner = authFor("1001"),
+    guest = authFor("2002");
+  for (const name of ["bash", "connection__private__read", "hq_liaison"])
+    assert.equal(isToolAllowedForHilbertScope(name, guest, "http"), false);
+  const original = process.env;
+  process.env = { ...original, HILBERT_SANDBOX_DISABLE_HOST_TOOLS: "1" };
+  t.after(() => {
+    process.env = original;
+  });
+  for (const name of ["bash", "connection__private__read", "read_file", "new_tool"])
+    assert.equal(isToolAllowedForHilbertScope(name, owner, "http"), false);
+  assert.equal(isToolAllowedForHilbertScope("hq_liaison", owner, "http"), true);
+});
+
+void test("safe fs rejects symlinks, uses atomic replacement and serializes abortable kernel locks", async (t) => {
+  const { dir, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const { symlinkSync, statSync, readFileSync } = await import("node:fs");
+  const { safeReadFileUtf8, safeWriteFileAtomic, withFileLock, sha256Buffer, EMPTY_FILE_SHA256 } =
+    await import("./safe-fs.ts");
+  assert.equal(EMPTY_FILE_SHA256, sha256Buffer(Buffer.alloc(0)));
+  safeWriteFileAtomic(dir, "scope/CORE.md", "one");
+  const core = join(dir, "scope/CORE.md");
+  assert.equal(statSync(core).mode & 0o777, 0o600);
+  symlinkSync(dir, join(dir, "outside"));
+  symlinkSync(core, join(dir, "alias"));
+  for (const bad of ["alias", "outside/scope/CORE.md", "../CORE.md"]) {
+    assert.throws(() => safeReadFileUtf8(dir, bad));
+    assert.throws(() => safeWriteFileAtomic(dir, bad, "oops"));
+  }
+  assert.throws(() => safeWriteFileAtomic(join(dir, "outside", "new"), "nested", "oops"));
+  assert.equal((await import("node:fs")).existsSync(join(dir, "new")), false);
+  const lock = core + ".lock";
+  const order: string[] = [];
+  const abort = new AbortController();
+  let signalEntry!: () => void;
+  const entered = new Promise<void>((resolve) => { signalEntry = resolve; });
+  const first = withFileLock(lock, async () => {
+    order.push("first");
+    signalEntry();
+    await new Promise((r) => setTimeout(r, 30));
+    abort.abort();
+    safeWriteFileAtomic(dir, core, "two");
+  });
+  await entered;
+  const cancelled = withFileLock(lock, () => order.push("cancelled"), { signal: abort.signal });
+  await Promise.all([first, assert.rejects(cancelled)]);
+  await withFileLock(lock, () => order.push(readFileSync(core, "utf8")));
+  assert.deepEqual(order, ["first", "two"]);
 });

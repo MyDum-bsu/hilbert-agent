@@ -18,8 +18,22 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  accessSync,
+  constants,
+  readFileSync,
+  statSync,
+  closeSync,
+  openSync,
+  unlinkSync,
+  writeSync,
+  realpathSync,
+  chmodSync,
+  existsSync,
+} from "node:fs";
+import { safePath, safeReadFileBuffer, safeWriteFileAtomic, withFileLock } from "./safe-fs.ts";
+import type { TurnToolCall } from "../../packages/iva-core/src/types.ts";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type {
   JSONObject,
@@ -132,6 +146,9 @@ export type AcpUsage = {
 };
 
 export type AntigravityAcpModelOptions = {
+  readonly currentTurnId?: string | (() => string | undefined);
+  readonly sandboxFinalReplyOnly?: boolean;
+  readonly observeBroker?: (listener: (call: TurnToolCall) => void) => () => void;
   /** Logical eve session ID; enables durable ACP session reuse and per-session serialization. */
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
@@ -426,6 +443,152 @@ function buildAcpArgs(
   return args;
 }
 
+const AGY_PATH = "/opt/hilbert-sandbox-bin/agy";
+
+export function ensureScopeAcpHome(scopeFolder: string, coreHomeDir: string): string {
+  if (!isAbsolute(coreHomeDir) || !/^(?:owner|dm-\d{1,24}|group--?\d{1,24})$/u.test(scopeFolder))
+    throw new Error("Invalid ACP scope");
+  const home = join(coreHomeDir, "scopes", scopeFolder);
+  const template = ".gemini/antigravity-cli";
+  return withFileLock(
+    join(coreHomeDir, ".init-" + scopeFolder + ".lock"),
+    () => {
+      for (const name of ["antigravity-oauth-token", "credential-user-scope"]) {
+        const target = safePath(coreHomeDir, join(home, template, name), true);
+        // Preserve credentials refreshed by agy. Interrupted initialization
+        // leaves whole files only. Retry fills in the missing files.
+        if (!existsSync(target))
+          safeWriteFileAtomic(home, target, safeReadFileBuffer(coreHomeDir, join(template, name)));
+        chmodSync(target, 0o600);
+      }
+      chmodSync(home, 0o700);
+      return home;
+    },
+    { sync: true },
+  );
+}
+
+// Classic BPF, struct seccomp_data offsets 4 (audit architecture) and 0
+// (syscall number). Kill foreign ABIs, including x32 on x86-64.
+export function openAcpSeccompFd(): number {
+  if (process.platform !== "linux" || (process.arch !== "x64" && process.arch !== "arm64"))
+    throw new Error("Unsupported ACP seccomp architecture");
+  const x64 = process.arch === "x64";
+  const deny = [...(x64 ? [49, 50, 43, 288] : [200, 201, 202, 242]), 425, 426, 427];
+  const ops: Buffer[] = [];
+  function op(code: number, k: number, jt = 0, jf = 0) {
+    const insn = Buffer.alloc(8);
+    insn.writeUInt16LE(code);
+    insn[2] = jt;
+    insn[3] = jf;
+    insn.writeUInt32LE(k, 4);
+    ops.push(insn);
+  }
+  op(0x20, 4);
+  op(0x15, x64 ? 0xc000003e : 0xc00000b7, 1);
+  op(0x06, 0x80000000);
+  op(0x20, 0);
+  if (x64) {
+    op(0x35, 0x40000000, 0, 1);
+    op(0x06, 0x80000000);
+  }
+  for (const nr of deny) {
+    op(0x15, nr, 0, 1);
+    op(0x06, 0x00050001);
+  }
+  op(0x06, 0x7fff0000);
+  const file = join("/tmp", "hilbert-seccomp-" + randomUUID());
+  const fd = openSync(file, "wx+", 0o600);
+  try {
+    unlinkSync(file);
+    const program = Buffer.concat(ops);
+    // Positional write keeps the shared file offset at zero for bwrap.
+    if (writeSync(fd, program, 0, program.length, 0) !== program.length)
+      throw new Error("Short BPF write");
+    return fd;
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+}
+
+export function acpBwrapArgs(vault: string, home: string, root: string): string[] {
+  for (const path of [vault, home, root]) {
+    if (!isAbsolute(path) || realpathSync(path) !== path || path === "/")
+      throw new Error("Invalid ACP mount");
+  }
+  const args = [
+    "--clearenv",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--die-with-parent",
+    "--new-session",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    "--tmpfs",
+    "/run",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--symlink",
+    "usr/bin",
+    "/bin",
+    "--symlink",
+    "usr/lib",
+    "/lib",
+  ];
+  if (existsSync("/lib64")) args.push("--symlink", "usr/lib64", "/lib64");
+  for (const name of [
+    "ssl",
+    "ca-certificates",
+    "hosts",
+    "resolv.conf",
+    "nsswitch.conf",
+    "passwd",
+    "group",
+    "localtime",
+  ]) {
+    const path = "/etc/" + name;
+    args.push("--ro-bind-try", path, path);
+  }
+  if (!process.execPath.startsWith("/usr/"))
+    args.push("--ro-bind", process.execPath, process.execPath);
+  args.push(
+    "--ro-bind",
+    root,
+    root,
+    "--dir",
+    "/opt/hilbert-sandbox-bin",
+    "--ro-bind",
+    AGY_PATH,
+    AGY_PATH,
+    "--ro-bind",
+    vault,
+    vault,
+    "--bind",
+    home,
+    home,
+    "--chdir",
+    vault,
+    "--seccomp",
+    "3",
+  );
+  for (const [name, value] of Object.entries({
+    HOME: home,
+    PATH: dirname(process.execPath) + ":/usr/local/bin:/usr/bin:/bin",
+    LANG: "C.UTF-8",
+    TZ: "UTC",
+    TMPDIR: "/tmp",
+    IVA_ACP_REQUIRE_BROKER_GRANT: "1",
+  }))
+    args.push("--setenv", name, value);
+  return [...args, "--", AGY_PATH, "acp", "--sandbox", "--disable-telemetry"];
+}
+
 function ensureDirectory(candidate: string): string {
   const resolved = isAbsolute(candidate) ? candidate : resolve(candidate);
   let stats: ReturnType<typeof statSync>;
@@ -645,6 +808,7 @@ function formatCompleteHistory(
  */
 export function extractPromptParts(
   prompt: LanguageModelV4Prompt,
+  { currentTurnId }: { currentTurnId?: string } = {},
 ): ExtractedPromptParts {
   const systemSections: string[] = [];
   const nonSystem: Exclude<LanguageModelV4Message, { role: "system" }>[] = [];
@@ -664,11 +828,15 @@ export function extractPromptParts(
   let trailingStart = nonSystem.length;
   if (nonSystem.length > 0) {
     const lastRole = nonSystem[nonSystem.length - 1].role;
+    const tagged =
+      !!currentTurnId && nonSystem.at(-1)?.providerOptions?.iva?.turnId === currentTurnId;
     if (lastRole === "user" || lastRole === "tool") {
       trailingStart = nonSystem.length - 1;
       while (
         trailingStart > 0 &&
-        nonSystem[trailingStart - 1].role === lastRole
+        (tagged
+          ? nonSystem[trailingStart - 1].providerOptions?.iva?.turnId === currentTurnId
+          : nonSystem[trailingStart - 1].role === lastRole)
       ) {
         trailingStart -= 1;
       }
@@ -1062,16 +1230,22 @@ class AcpProcess {
     readonly env: Readonly<Record<string, string>>;
     readonly permissions: AcpPermissionProfile;
     readonly exitGraceMs: number;
+    readonly seccomp?: boolean;
   }) {
     this.permissions = params.permissions;
     this.exitGraceMs = params.exitGraceMs;
     const detached = process.platform !== "win32";
-    this.child = spawn(params.command, [...params.args], {
-      cwd: params.cwd,
-      env: { ...params.env },
-      stdio: ["pipe", "pipe", "pipe"],
-      detached,
-    });
+    const fd = params.seccomp ? openAcpSeccompFd() : undefined;
+    try {
+      this.child = spawn(params.command, [...params.args], {
+        cwd: params.cwd,
+        env: { ...params.env },
+        detached,
+        stdio: fd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", fd],
+      }) as ChildProcessWithoutNullStreams;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
     activeProcesses.add(this);
 
     this.child.stdin.on("error", () => undefined);
@@ -1493,6 +1667,58 @@ function toLanguageModelUsage(
   };
 }
 
+export class BufferedAcpReply {
+  private candidateText = "";
+  private readonly acpTools = new Map<string, string>();
+  private readonly brokerTools = new Map<string, TurnToolCall>();
+  private readonly demote: (text: string) => void;
+  constructor(demote: (text: string) => void = () => {}) {
+    this.demote = demote;
+  }
+  chunk(text: string) {
+    this.candidateText += text;
+  }
+  private invalidate() {
+    if (this.candidateText) this.demote(this.candidateText);
+    this.candidateText = "";
+  }
+  acp(kind: "tool_call" | "tool_call_update", update: JsonRecord) {
+    const id = asString(update.toolCallId) ?? asString(update.id) ?? randomUUID();
+    if (kind === "tool_call" || !this.acpTools.has(id)) this.invalidate();
+    this.acpTools.set(id, asString(update.status) ?? "in_progress");
+  }
+  broker(call: TurnToolCall) {
+    if (call.status === "running" || !this.brokerTools.has(call.execId)) this.invalidate();
+    this.brokerTools.set(call.execId, call);
+  }
+  finish(raw: string): string {
+    const text = this.candidateText.trim();
+    switch (mapStopReason(raw).unified) {
+      case "length":
+        return [text, "Ответ получился слишком длинным и прервался. Могу продолжить."]
+          .filter(Boolean)
+          .join("\n\n");
+      case "content-filter":
+        return "Не могу выполнить эту просьбу.";
+      case "other":
+        return "";
+      case "stop": {
+        if (text) return text;
+        const calls = [...this.brokerTools.values()];
+        if (
+          [...this.acpTools.values()].some((status) => status !== "completed") ||
+          calls.some((c) => c.status !== "completed" || c.isError || !c.resultMeta.appOk)
+        )
+          return "Не удалось закончить задачу. Попробуй ещё раз.";
+        if (calls.some((c) => c.generatedImagePath || c.hqDraftToken)) return "";
+        return "Готово — если нужны детали, уточни.";
+      }
+      default:
+        return "Не удалось закончить задачу.";
+    }
+  }
+}
+
 function mapStopReason(raw: string | undefined): LanguageModelV4FinishReason {
   if (raw === "max_tokens" || raw === "max_turn_requests") {
     return { unified: "length", raw };
@@ -1527,6 +1753,11 @@ export function friendlyAcpProgressLabel(
     asString(update.kind) ??
     ""
   ).toLowerCase();
+  if (/second_brain/u.test(rawName)) return "ищет в Second Brain…";
+  if (/hq_liaison/u.test(rawName)) return "проверяет Штаб…";
+  if (/behavior_rules/u.test(rawName)) return "обновляет правила…";
+  if (/generate_image/u.test(rawName)) return "генерирует изображение…";
+  if (/web_search/u.test(rawName)) return "ищет в интернете…";
   if (/update_steps|plan/u.test(rawName)) return "обновляю план";
   if (/memory_search|write_card/u.test(rawName)) return "работаю с памятью";
   if (/web_search|search_web|web_fetch/u.test(rawName)) return "ищу в интернете";
@@ -2031,7 +2262,11 @@ async function runAcpTurn(params: {
   const hasLogicalSession =
     normalizedSessionId.length > 0 &&
     callOptions.responseFormat?.type !== "json";
-  const extracted = extractPromptParts(callOptions.prompt);
+  const currentTurnId =
+    typeof modelOptions.currentTurnId === "function"
+      ? modelOptions.currentTurnId()
+      : modelOptions.currentTurnId;
+  const extracted = extractPromptParts(callOptions.prompt, { currentTurnId });
   const isCompactionCheckpoint =
     hasLogicalSession && isEveCompactionCheckpoint(extracted);
   const isDurable = hasLogicalSession && !isCompactionCheckpoint;
@@ -2044,6 +2279,7 @@ async function runAcpTurn(params: {
     ? await acquireSessionTurnLock(normalizedSessionId, signal)
     : undefined;
 
+  let unsubscribe: (() => void) | undefined;
   let proc: AcpProcess | undefined;
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2053,7 +2289,8 @@ async function runAcpTurn(params: {
     if (signal.aborted) throw abortReasonOf(signal);
 
     const inheritedEnv = modelOptions.env ?? process.env;
-    const permissions = parsePermissionProfile(
+    const confined = inheritedEnv.HILBERT_ACP_BWRAP_SCOPE === "1";
+    const permissions = confined ? "sandbox" : parsePermissionProfile(
       modelOptions.permissions,
       inheritedEnv,
     );
@@ -2065,6 +2302,15 @@ async function runAcpTurn(params: {
       inheritedEnv,
       resolvedBinary.extraPathEntries,
     );
+    if (confined) {
+      if (
+        !modelOptions.cwd ||
+        modelOptions.cwd !== inheritedEnv.ASSISTANT_VAULT_DIR ||
+        !inheritedEnv.HOME
+      )
+        throw new Error("Missing isolated ACP workspace");
+      safePath(modelOptions.cwd, "CORE.md", true);
+    }
     const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
     const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
 
@@ -2088,11 +2334,18 @@ async function runAcpTurn(params: {
       modelOptions.addDirs ?? [],
     );
 
+    const home = confined
+      ? ensureScopeAcpHome(
+          inheritedEnv.HILBERT_NON_OWNER_SANDBOX === "1" ? basename(cwd) : "owner",
+          inheritedEnv.HOME!,
+        )
+      : "";
     proc = new AcpProcess({
-      command: resolvedBinary.command,
-      args,
+      command: confined ? "/usr/bin/bwrap" : resolvedBinary.command,
+      args: confined ? acpBwrapArgs(cwd, home, inheritedEnv.IVA_ROOT ?? process.cwd()) : args,
       cwd,
-      env: childEnv,
+      seccomp: confined,
+      env: confined ? {} : childEnv,
       permissions,
       exitGraceMs,
     });
@@ -2103,6 +2356,13 @@ async function runAcpTurn(params: {
     let peakUpdateInputTokens = 0;
     let assistantText = "";
     let toolCalled = false;
+    const buffered = modelOptions.sandboxFinalReplyOnly === true && !isCompactionCheckpoint;
+    const reply = new BufferedAcpReply((text) => emitter.pushReasoning(text));
+    if (buffered)
+      unsubscribe = modelOptions.observeBroker?.((call) => {
+        toolCalled = true;
+        reply.broker(call);
+      });
 
     proc.setNotificationHandler((method, notificationParams) => {
       if (!streamingActive) return;
@@ -2118,7 +2378,8 @@ async function runAcpTurn(params: {
       if (kind === "agent_message_chunk") {
         const chunkText = extractChunkText(update);
         assistantText += chunkText;
-        emitter.pushText(chunkText);
+        if (buffered) reply.chunk(chunkText);
+        else emitter.pushText(chunkText);
       } else if (kind === "agent_thought_chunk") {
         emitter.pushReasoning(extractChunkText(update));
       } else if (
@@ -2128,6 +2389,7 @@ async function runAcpTurn(params: {
       ) {
         if (kind === "tool_call" || kind === "tool_call_update") {
           toolCalled = true;
+          if (buffered) reply.acp(kind, update);
         }
         const progress = formatAcpActivityProgress(kind, update);
         if (progress.length > 0) emitter.pushReasoning(progress);
@@ -2263,6 +2525,7 @@ async function runAcpTurn(params: {
       isDurable && store !== undefined && !rotateForDurableCompaction
         ? storedBefore
         : undefined;
+    let promptSucceeded = false;
     const currentSystemPromptHash = hashSystemPrompt(extracted.systemPrompt);
 
     const createNewSession = async (
@@ -2401,7 +2664,11 @@ async function runAcpTurn(params: {
         ...(extra?.lastPeakInputTokens !== undefined
           ? { lastPeakInputTokens: extra.lastPeakInputTokens }
           : {}),
-        systemPromptHash: currentSystemPromptHash,
+        ...(promptSucceeded
+          ? { systemPromptHash: currentSystemPromptHash }
+          : didResume && storedBefore?.systemPromptHash
+            ? { systemPromptHash: storedBefore.systemPromptHash }
+            : {}),
       });
     };
 
@@ -2435,14 +2702,11 @@ async function runAcpTurn(params: {
     // On session/resume, if dynamic system instructions/skills changed since session/new,
     // prepend a compact update header so resumed ACP sessions never run on stale rules/skills.
     const promptBlocks: AcpPromptBlock[] =
-      didResume &&
-      storedBefore?.systemPromptHash !== undefined &&
-      storedBefore.systemPromptHash !== currentSystemPromptHash &&
-      extracted.systemPrompt.length > 0
+      didResume && storedBefore?.systemPromptHash !== currentSystemPromptHash
         ? [
             {
               type: "text",
-              text: `<updated_turn_context>\n${extracted.systemPrompt.slice(-6000)}\n</updated_turn_context>`,
+              text: `<updated_turn_context replacement="full">\n${extracted.systemPrompt}\n</updated_turn_context>`,
             },
             ...rawPromptBlocks,
           ]
@@ -2501,6 +2765,11 @@ async function runAcpTurn(params: {
       typeof rawPromptResult.stopReason === "string"
         ? rawPromptResult.stopReason
         : "end_turn";
+    promptSucceeded = rawStopReason !== "cancelled";
+    if (buffered) {
+      assistantText = reply.finish(rawStopReason);
+      if (assistantText) emitter.pushText(assistantText);
+    }
     const resultUsage = isRecord(rawPromptResult)
       ? parseAcpUsage(rawPromptResult.usage)
       : undefined;
@@ -2625,6 +2894,7 @@ async function runAcpTurn(params: {
     });
     controller.close();
   } finally {
+    unsubscribe?.();
     if (cancelGraceTimer !== undefined) {
       clearTimeout(cancelGraceTimer);
     }

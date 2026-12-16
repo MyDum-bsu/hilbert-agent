@@ -1,8 +1,22 @@
+import type { TurnToolCall } from "./types.ts";
+
 /** Единый итог хода: текст, явное молчание `iva:none` или провал с причиной. */
 export type TurnOutcome =
   | { readonly kind: "text"; readonly text: string }
   | { readonly kind: "none"; readonly note: string }
   | { readonly kind: "failed"; readonly reason: string; readonly cancelled?: boolean };
+
+/** Classify an already filtered sandbox reply without storing control markup. */
+export function sandboxTurnOutcome(
+  text: string, calls: readonly TurnToolCall[], silent: boolean,
+): TurnOutcome {
+  if (silent) return {kind:"none",note:"silent"};
+  if (text) return {kind:"text",text};
+  const artifacts = calls.filter(c => c.status === "completed" && c.resultMeta.appOk && !c.isError);
+  if (artifacts.some(c=>c.generatedImagePath)) return {kind:"none",note:"media_only"};
+  if (artifacts.some(c=>c.hqDraftToken)) return {kind:"none",note:"hq_card_only"};
+  return {kind:"text",text:"Не удалось показать ответ. Попробуй ещё раз."};
+}
 
 const NONE_MARKER = /^<!-- iva:none -->(?:\r?\n|$)/u;
 /** Семантический итог финального текста хода; пустой ответ — провал. */

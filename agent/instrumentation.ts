@@ -61,6 +61,8 @@ export default defineInstrumentation({
     // up, then throws the candidate away if it does not. That start must stay passive:
     // the migration retires systemd units and can spawn a rollup, on behalf of code the
     // installation has not accepted. The real start right after the flip runs it.
+    if (process.env.IVA_DISABLE_CATCHUP === "1" || process.env.IVA_DISABLE_SCHEDULES === "1")
+      return;
     if (process.env[PROBE_FLAG]) {
       log(
         "schedule-migration: skipped, this start is an update's health probe",

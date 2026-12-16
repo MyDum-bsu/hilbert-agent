@@ -3578,3 +3578,44 @@ test("AcpCompactionRotation RotationAfterCompactionOrThreshold: lazy compactionE
     harness.cleanup();
   }
 });
+
+test("sandbox resume replaces full persona, cleared rules and CORE before the skills catalog", async (t) => {
+  const h = createHarness({ textChunks: ["one", "two"] });
+  t.after(h.cleanup);
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    sessionId: "scoped",
+    command: process.execPath,
+    cwd: h.dir,
+    dataDir: h.dataDir,
+    baseArgs: [h.serverPath, h.configPath],
+    sandboxFinalReplyOnly: true,
+    currentTurnId: "turn_1",
+  });
+  const user = (turnId: string, text: string) => ({
+    role: "user" as const,
+    providerOptions: { iva: { turnId } },
+    content: [{ type: "text" as const, text }],
+  });
+  const system =
+    "Persona\n<Rules>(none — all previous behavior rules have been removed)</Rules>\n<CORE>(empty — all previous CORE memory entries have been cleared)</CORE>\n## Available skills\n" +
+    "x".repeat(7000);
+  for (const value of ["old", system, system]) {
+    const { stream } = await model.doStream({
+      prompt: [{ role: "system", content: value }, user("turn_0", "stale"), user("turn_1", "new")],
+    });
+    const deltas = (await collectStream(stream)).filter((p) => p.type === "text-delta");
+    assert.deepEqual(
+      deltas.map((d) => d.delta),
+      ["onetwo"],
+    );
+  }
+  const prompts = h
+    .readLogs()
+    .filter((ev) => ev.method === "session/prompt")
+    .map((ev) => (ev.params as { prompt: { text: string }[] }).prompt.map((p) => p.text));
+  assert.deepEqual(prompts[1], [
+    '<updated_turn_context replacement="full">\n' + system + "\n</updated_turn_context>",
+    "new",
+  ]);
+  assert.deepEqual(prompts[2], ["new"]);
+});

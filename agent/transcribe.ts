@@ -58,7 +58,10 @@ function keytermQuery(raw: string | undefined): string {
   return kept.map((term) => `&keyterm=${encodeURIComponent(term)}`).join("");
 }
 
-const TRANSCRIBE_TIMEOUT_MS = 120_000;
+export function transcribeTimeoutMs(): number {
+  const n = Number(process.env.TRANSCRIBE_TIMEOUT_MS?.trim() || 120_000);
+  return Number.isFinite(n) ? Math.min(300_000, Math.max(5_000, Math.trunc(n))) : 120_000;
+}
 
 async function transcribeViaLocalAsr(
   audio: ArrayBuffer,
@@ -144,12 +147,20 @@ async function transcribeViaGemini(
   );
 }
 
-export async function transcribe(audio: ArrayBuffer): Promise<string> {
-  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
+export async function transcribe(
+  audio: ArrayBuffer | Uint8Array,
+  options?: { signal?: AbortSignal },
+): Promise<string> {
+  if (ArrayBuffer.isView(audio)) audio = new Uint8Array(audio).buffer;
+  const timeoutMs = transcribeTimeoutMs();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  signal.throwIfAborted();
   const localUrl = (process.env.LOCAL_ASR_URL ?? "").trim();
   if (localUrl) {
     return transcribeViaLocalAsr(audio, localUrl, signal);
   }
+  if (process.env.LOCAL_ASR_ONLY === "1") throw new Error("Local ASR is not configured");
   const deepgramKey = (process.env.DEEPGRAM_API_KEY ?? "").trim();
   const geminiKey = (process.env.GEMINI_API_KEY ?? "").trim();
   if (!deepgramKey && geminiKey) {
@@ -179,11 +190,9 @@ export async function transcribe(audio: ArrayBuffer): Promise<string> {
     };
     return json.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? "";
   } catch (error) {
+    options?.signal?.throwIfAborted();
     if (signal.aborted)
-      throw new Error(
-        `Deepgram не ответил за ${TRANSCRIBE_TIMEOUT_MS / 1000} с`,
-        { cause: error },
-      );
+      throw new Error(`Deepgram не ответил за ${timeoutMs / 1000} с`, { cause: error });
     throw error;
   }
 }

@@ -9,7 +9,7 @@ import {
   evaluateOpsAlerts,
 } from "../lib/ops-alerts.ts";
 
-test("guest and group scopes cannot execute owner-only Second Brain actions", async () => {
+void test("guest and group scopes cannot execute owner-only Second Brain actions", async () => {
   for (const action of ["ask", "timeline", "contradictions", "cite", "stats"] as const) {
     const res = await callSecondBrain(
       { action, query: "test" },
@@ -22,7 +22,7 @@ test("guest and group scopes cannot execute owner-only Second Brain actions", as
   }
 });
 
-test("reports explicit diagnostic error when Second Brain MCP endpoint is unreachable", async () => {
+void test("reports explicit diagnostic error when Second Brain MCP endpoint is unreachable", async () => {
   const res = await callSecondBrain(
     { action: "search", query: "test" },
     {
@@ -35,7 +35,7 @@ test("reports explicit diagnostic error when Second Brain MCP endpoint is unreac
   assert.ok(typeof res.hint === "string" && res.hint.includes("127.0.0.1:1"));
 });
 
-test("live stdio sb-mcp search returns hits for owner and shared-only for guests", async (t) => {
+void test("live stdio sb-mcp search returns hits for owner and shared-only for guests", async (t) => {
   const localSb = join(homedir(), "projects", "personal-intel", "bin", "sb-mcp.mjs");
   if (!existsSync(localSb)) {
     t.skip("local sb-mcp.mjs not installed");
@@ -65,7 +65,7 @@ test("live stdio sb-mcp search returns hits for owner and shared-only for guests
   assert.equal(guestRes.project, "shared");
 });
 
-test("filterGuestSharedPayload is strictly fail-closed and strips private/unstructured fields", () => {
+void test("filterGuestSharedPayload is strictly fail-closed and strips private/unstructured fields", () => {
   // Unstructured text or missing hits array -> fail closed
   const textDrop = filterGuestSharedPayload({ text: "secret /home/owner/private.md" });
   assert.deepEqual(textDrop.hits, []);
@@ -103,7 +103,7 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
   assert.equal(hits[0]?.title, "Public note");
   assert.equal(hits[0]?.file_path, undefined);
   assert.equal(hits[0]?.extra_secret, undefined);
-  const snippet = String(hits[0]?.snippet ?? "");
+  const snippet = hits[0]?.snippet as string;
   for (const forbidden of [
     "example.org",
     "O'Neil",
@@ -129,7 +129,7 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     ["/home/alice/Private Notes.txt and ok", "[path] and ok"],
     ["C:\\Users\\Alice Smith\\Private Notes.txt", "[path]"],
     ["C:\\Private Notes.txt", "[path]"],
-    ["\"/home/alice/Private Folder\"", "\"[path]\""],
+    ['"/home/alice/Private Folder"', '"[path]"'],
     ["/data/report.v1.private.txt", "[path]"],
     ["C:\\Users\\Alice\\report.v1.private.txt", "[path]"],
     ["/data/John Paul Van Smith/private.txt", "[path]"],
@@ -151,7 +151,7 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
   ];
   for (const [raw, expected] of exactCases) {
     const res = filterGuestSharedPayload({ hits: [{ project: "shared", snippet: raw }] });
-    const out = String((res.hits as Array<Record<string, unknown>>)[0]?.snippet ?? "");
+    const out = (res.hits as { snippet: string }[])[0]?.snippet;
     assert.equal(out, expected, `unexpected sanitization for: ${raw}`);
   }
 
@@ -174,7 +174,7 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
   assert.ok(m4k < 15 && m8k < 15 && m16k < 15, `expected linear <15ms median, got 4k=${m4k} 8k=${m8k} 16k=${m16k}`);
 });
 
-test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {
+void test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {
   const t0 = 1_700_000_000_000;
   const sig = { key: "mem:cloud-hub", severity: "crit" as const, summary: "RAM 95%" };
 
@@ -208,4 +208,84 @@ test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () 
     nowMs: t0 + DEFAULT_OPS_ALERT_COOLDOWN_MS + 60_000,
   });
   assert.equal(muted.toSend.length, 0);
+});
+
+void test("HTTP MCP validates entity and limits and separates empty shared hits from missing project", async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const dir = mkdtempSync("/tmp/hilbert-sb-");
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(dir + "/token", "read-only");
+  const env = {
+    HILBERT_SANDBOX_SCOPED_AUTH: "1",
+    SECOND_BRAIN_MCP_URL: "http://localhost/mcp",
+    SECOND_BRAIN_MCP_TOKEN: "polluted",
+    SECOND_BRAIN_MCP_TOKEN_FILE: dir + "/token",
+  };
+  const args: Record<string, unknown>[] = [];
+  let hits: unknown[] = [];
+  globalThis.fetch = (_url, init) => {
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer read-only");
+    const req = JSON.parse(init?.body as string) as {
+      id: number;
+      method: string;
+      params: { arguments: Record<string, unknown> };
+    };
+    const result = (data: unknown) =>
+      Promise.resolve(Response.json({ jsonrpc: "2.0", id: req.id, result: data }));
+    if (req.method === "initialize")
+      return result({
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "test", version: "1" },
+      });
+    if (req.method === "tools/list")
+      return result({
+        tools: ["search", "timeline", "contradictions"].map((name) => ({
+          name: "sb_" + name,
+          inputSchema: {
+            type: "object",
+            properties: { entity: {}, limit: {}, project: {}, query: {} },
+          },
+        })),
+      });
+    if (req.method === "tools/call") {
+      args.push(req.params.arguments);
+      return result({ content: [], structuredContent: { hits } });
+    }
+    return Promise.resolve(new Response(null, { status: 202 }));
+  };
+  const owner = { env, isGuestOrGroup: false };
+  for (const action of ["timeline", "contradictions"] as const) {
+    const entity = "a".repeat(256);
+    for (const invalid of ["", entity + "b"])
+      assert.equal(
+        (await callSecondBrain({ action, entity: invalid }, owner)).error,
+        "invalid_entity",
+      );
+    assert.equal((await callSecondBrain({ action, entity, limit: 10 }, owner)).ok, true);
+    assert.equal(args.at(-1)?.entity, entity);
+    assert.equal(args.at(-1)?.limit, 10);
+  }
+  assert.equal(
+    (await callSecondBrain({ action: "contradictions", entity: "a", limit: 11 }, owner)).error,
+    "invalid_limit",
+  );
+  const search = () =>
+    callSecondBrain({ action: "search", query: "query" }, { env, isGuestOrGroup: true });
+  const empty = await search();
+  assert.equal(empty.ok, true);
+  assert.deepEqual(empty.data, { hits: [], count: 0 });
+  hits = [{ title: "missing" }];
+  assert.equal((await search()).error, "guest_payload_missing_project");
+  hits = [
+    { title: "private", project: "owner" },
+    { title: "public", project: "shared" },
+  ];
+  const shared = await search();
+  assert.equal(args.at(-1)?.project, "shared");
+  assert.deepEqual(shared.data, { hits: [{ title: "public", project: "shared" }], count: 1 });
 });

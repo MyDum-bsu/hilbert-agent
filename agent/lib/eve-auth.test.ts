@@ -261,3 +261,53 @@ test("background model choice preserves helper-only rights and requires an exact
     );
   }
 });
+
+test("scoped auth authenticates first and separates admin from complete sandbox tuples", async (t) => {
+  runningEveDev(t);
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const dir = mkdtempSync("/tmp/hilbert-auth-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(dir + "/bearer", TOKEN + "\n");
+  const list = createEveAuth({
+    EVE_DEV: "1",
+    HILBERT_SANDBOX_SCOPED_AUTH: "1",
+    ASSISTANT_BEARER_FILE: dir + "/bearer",
+    ASSISTANT_BEARER: "polluted",
+    OWNER_USER_ID: "1",
+    TELEGRAM_ALLOWED_USER_IDS: "1,2",
+    TELEGRAM_ALLOWED_GROUP_IDS: "-7",
+    ASSISTANT_DATA_DIR: dir,
+  });
+  assert.equal(list.length, 1);
+  const auth = list[0];
+  const headers = {
+    "x-hilbert-sandbox-role": "guest_dm",
+    "x-hilbert-sandbox-user-id": "2",
+    "x-hilbert-sandbox-chat-id": "2",
+    "x-hilbert-sandbox-chat-type": "private",
+  };
+  const req = (fields: Record<string, string>, route = "session", token = TOKEN) =>
+    new Request("http://localhost/eve/v1/" + route, {
+      headers: { authorization: "Bearer " + token, ...fields },
+    });
+  assert.equal(await auth(req(headers, "health", "polluted")), null);
+  await assert.rejects(async () => auth(req(headers, "health")), { status: 400 });
+  assert.equal((await auth(req({}, "health")))?.authenticator, "hilbert-sandbox-admin");
+  assert.equal((await auth(req(headers)))?.principalId, "sandbox:guest_dm:dm:2:2:2");
+  for (const remove of Object.keys(headers))
+    assert.equal(
+      await auth(req(Object.fromEntries(Object.entries(headers).filter(([k]) => k !== remove)))),
+      null,
+    );
+  for (const [key, value] of [
+    ["role", "owner"],
+    ["chat-id", "1"],
+    ["chat-type", "group"],
+    ["user-id", "42"],
+  ])
+    assert.equal(await auth(req({ ...headers, ["x-hilbert-sandbox-" + key]: value })), null);
+  for (const key of ["x-iva-turn", "x-iva-helper"])
+    assert.equal(await auth(req({ ...headers, [key]: "helper" })), null);
+  assert.equal(await auth(req({})), null);
+  assert.equal(await auth(request("localhost")), null);
+});

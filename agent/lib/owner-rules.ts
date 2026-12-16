@@ -4,7 +4,8 @@
 // не копирует (scripts/lib/authored-paths.ts: isLiveInstructionPath). Правила always-on
 // и платятся каждым ходом, отсюда общий предел: доктор предупреждает о переборе,
 // источник не режет текст молча.
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
+import { safeReadFileUtf8 } from "./safe-fs.ts";
 import { join } from "node:path";
 import { dataDir } from "./data-dir.ts";
 
@@ -41,7 +42,7 @@ export function readOwnerRules(dir: string): {
   for (const name of names) {
     let body: string;
     try {
-      body = readFileSync(join(dir, name), "utf8");
+      body = safeReadFileUtf8(dir, name);
     } catch (error) {
       if (absent(error)) continue; // файл удалён между листингом и чтением
       throw error;

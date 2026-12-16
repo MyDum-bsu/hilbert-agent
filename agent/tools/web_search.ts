@@ -400,6 +400,11 @@ export default defineTool({
       const failed = httpError(provider, res.status);
       if (failed) {
         errors.push(failed.error);
+        // Only fall back to secondary providers on transient failures (429 / 5xx);
+        // permanent client/auth errors (400/401/403/404) return immediately.
+        if (res.status !== 429 && res.status < 500) {
+          return failed;
+        }
         continue;
       }
 
@@ -411,7 +416,12 @@ export default defineTool({
         continue;
       }
 
-      return shapeAnswer(provider, provider.parse(json), n);
+      try {
+        return shapeAnswer(provider, provider.parse(json), n);
+      } catch (e) {
+        errors.push(`${provider.name}: ошибка разбора ответа (${(e as Error).message})`);
+        continue;
+      }
     }
 
     return { error: errors.join(" | ") || "web_search: all providers failed" };

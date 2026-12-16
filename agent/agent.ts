@@ -108,6 +108,7 @@ export default defineAgent({
             ...process.env,
             ASSISTANT_VAULT_DIR: scope.vaultDir,
             ANTIGRAVITY_PERMISSIONS: "sandbox",
+            HILBERT_NON_OWNER_SANDBOX: "1",
           };
         }
         return {

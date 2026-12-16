@@ -3321,3 +3321,90 @@ test("native stop is handled before admission and leaves the next turn and compa
   assert.deepEqual(replies, []);
   assert.deepEqual(acks, []);
 });
+
+test("hq:send / hq:cancel callbacks execute server-side strictly for owner in private DM", async () => {
+  const prevOwner = process.env.OWNER_USER_ID;
+  const prevGuests = process.env.HILBERT_GUEST_USER_IDS;
+  process.env.OWNER_USER_ID = String(trustedFrom.id);
+  process.env.HILBERT_GUEST_USER_IDS = "999";
+  try {
+    const token = "hf_0123456789abcdef0123456789abcdef";
+    const calls: Array<{ action: string; draftToken: string; ownerUserId: string }> = [];
+    const { acks, replies, deps } = recordingDeps();
+    const hqDeps = {
+      ...deps,
+      hqTapImpl: async (tap: { action: "send" | "cancel"; draftToken: string; ownerUserId: string }) => {
+        calls.push(tap);
+        return { ok: true, settled: true, message: `HQ ${tap.action}: ${tap.draftToken}` };
+      },
+    };
+
+    // 1. Guest DM cannot approve HQ handoff
+    const guestUpdate: ControlUpdate = {
+      update_id: 9401,
+      callback_query: {
+        id: "cq-hq-guest",
+        from: { id: 999, is_bot: false },
+        message: { message_id: 101, date: 1, chat: { id: 999, type: "private" } },
+        data: `hq:send:${token}`,
+      },
+    };
+    assert.equal(await handleControl(guestUpdate, hqDeps), true);
+    assert.equal(calls.length, 0);
+    assert.equal(replies.length, 0);
+
+    // 2. Owner in group chat cannot approve HQ handoff
+    const groupUpdate: ControlUpdate = {
+      update_id: 9402,
+      callback_query: {
+        id: "cq-hq-group",
+        from: trustedFrom,
+        message: { message_id: 102, date: 1, chat: { id: -100777, type: "supergroup" } },
+        data: `hq:send:${token}`,
+      },
+    };
+    assert.equal(await handleControl(groupUpdate, hqDeps), true);
+    assert.equal(calls.length, 0);
+
+    // 3. Owner in private DM succeeds and receives delivery receipt
+    const ownerSendUpdate: ControlUpdate = {
+      update_id: 9403,
+      callback_query: {
+        id: "cq-hq-owner-send",
+        from: trustedFrom,
+        message: { message_id: 103, date: 1, chat },
+        data: `hq:send:${token}`,
+      },
+    };
+    assert.equal(await handleControl(ownerSendUpdate, hqDeps), true);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], {
+      action: "send",
+      draftToken: token,
+      ownerUserId: String(trustedFrom.id),
+      chatId: chat.id,
+    });
+    assert.equal(replies.length, 1);
+    assert.match(String(replies[0]?.[1] ?? ""), /HQ send:/u);
+
+    // 4. Owner in private DM cancel succeeds
+    const ownerCancelUpdate: ControlUpdate = {
+      update_id: 9404,
+      callback_query: {
+        id: "cq-hq-owner-cancel",
+        from: trustedFrom,
+        message: { message_id: 104, date: 1, chat },
+        data: `hq:cancel:${token}`,
+      },
+    };
+    assert.equal(await handleControl(ownerCancelUpdate, hqDeps), true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]?.action, "cancel");
+    assert.ok(acks.length >= 4);
+  } finally {
+    if (prevOwner === undefined) delete process.env.OWNER_USER_ID;
+    else process.env.OWNER_USER_ID = prevOwner;
+    if (prevGuests === undefined) delete process.env.HILBERT_GUEST_USER_IDS;
+    else process.env.HILBERT_GUEST_USER_IDS = prevGuests;
+  }
+});

@@ -9,7 +9,7 @@
 
 1. **Multi-User & Group Isolation (`agent/lib/hilbert-scope.ts`)**
    - `OWNER_USER_ID` (or first ID in `TELEGRAM_ALLOWED_USER_IDS`) gets full Iva + Hilbert capabilities.
-   - `HILBERT_GUEST_USER_IDS` / extra `TELEGRAM_ALLOWED_USER_IDS` / dynamic `data/hilbert-access.json` get isolated `scopes/dm-<userId>/` vaults and strictly scoped safe tools (`behavior_rules`, `second_brain` shared-only, `web_search`, `web_fetch`, `send_gif`, `remind`).
+   - `HILBERT_GUEST_USER_IDS` / extra `TELEGRAM_ALLOWED_USER_IDS` / dynamic `data/hilbert-access.json` get isolated `scopes/dm-<userId>/` vaults and strictly scoped safe tools (`behavior_rules`, `second_brain` shared-only, `web_search`, `web_fetch`, `send_gif`).
    - `TELEGRAM_ALLOWED_GROUP_IDS` get isolated `scopes/group-<chatId>/` vaults, passive rolling context buffer (last 20 messages), natural Russian/English name triggers (`Гильберт` / `Hilbert`), and an anti-bot-loop cap (max 3 consecutive bot replies).
    - Non-owner turns run `antigravity-acp` with `ANTIGRAVITY_PERMISSIONS=sandbox` and `ASSISTANT_VAULT_DIR=<scopedVault>`, never write to owner `daily/` logs, and never receive owner `CORE.md`, `PERSONA.md`, open failures, or helper outcomes.
 
@@ -29,8 +29,9 @@
    - Skills: `hilbert-digest`, `hilbert-memory-style`, `hilbert-media`, `hilbert-hq-liaison` + all 22 upstream Iva skills.
 
 5. **Go HQ Coordination Center (`services/hq-relay/`) & CTO Liaison (`agent/tools/hq_liaison.ts`)**
-   - Pure Go single binary (`.output/hq-relay`, ~11 MB, loopback `127.0.0.1:18742`, Bearer auth).
-   - Bridges confirmed briefs to **both** live `df3-hilbert-bridge` (`127.0.0.1:18741`, `/api/hilbert-handoff`) **and** pinned BB threads (`bb thread tell <threadId>`) for CTO (`thr_4dtdqz6ft8`) and all `D-132` Team Leads.
+   - Pure Go single binary (`~/.local/bin/hilbert-hq-relay`, ~11 MB, loopback `127.0.0.1:18742`, Bearer auth).
+   - Server-side confirmation gate: LLM calls `prepare_brief` and emits inline buttons (`hq:send:<token>` / `hq:cancel:<token>`); dispatch executes strictly outside the LLM turn when the authenticated owner taps Confirm in private Telegram DM (`scripts/poller/control.ts`) or Desktop Sandbox (`scripts/sandbox/server.ts`).
+   - Bridges confirmed briefs to **both** live `df3-hilbert-bridge` (`127.0.0.1:18741`, `/api/hilbert-handoff`) **and** pinned BB threads (`bb thread tell <threadId>`) for CTO (`thr_4dtdqz6ft8`) and all `D-132` Team Leads, with atomic idempotency and partial-failure single-channel retry.
 
 6. **Tauri v2 Desktop Sandbox (`apps/hilbert-sandbox/` + `scripts/sandbox/server.ts`)**
    - Loopback sandbox server (`127.0.0.1:8749`) with Owner DM, Guests, Group chat, custom room creation, media attachments, live X-Ray inspector, live Rules & `CORE.md` editor, and 7 built-in regression scenarios.
@@ -42,10 +43,16 @@
 
 ### Start HQ Coordination Center (`hq-relay`)
 ```bash
-HQ_RELAY_TOKEN="<32-byte-secret>" ./.output/hq-relay \
+(cd services/hq-relay && go build -o ~/.local/bin/hilbert-hq-relay .)
+HQ_RELAY_TOKEN="<32-byte-secret>" ~/.local/bin/hilbert-hq-relay \
   --addr 127.0.0.1:18742 \
   --df3-url http://127.0.0.1:18741 \
   --df3-token-file ~/.config/df3/bridge.token
+```
+
+### Build Verified Linux `.deb` Desktop Sandbox
+```bash
+bash apps/hilbert-sandbox/src-tauri/package-linux.sh
 ```
 
 ### Start Desktop Sandbox Backend + UI

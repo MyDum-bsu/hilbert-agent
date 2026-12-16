@@ -1,4 +1,6 @@
 import { TELEGRAM_COMPACT_ROUTE } from "#lib/telegram-compact-route.ts";
+import { isOwnerUserId, resolveOwnerUserId } from "#lib/hilbert-scope.ts";
+import { approveHqDraftServerSide, executeHqLiaison } from "#tools/hq_liaison.ts";
 import { localChannelUrl } from "#lib/telegram-cancel-route.ts";
 import { botCommands, helpText, startText, tr } from "#lib/i18n.ts";
 import {
@@ -166,6 +168,21 @@ export type ControlDeps = {
   ) => Promise<boolean>;
   // Событие Bot API 9.6 `managed_bot` (найм коллеги по ссылке с подтверждением владельца).
   managedBotImpl?: (update: TelegramUpdate) => Promise<ManagedBotOutcome>;
+  // Серверное подтверждение/отмена черновика для Штаба (hq:send:<token> / hq:cancel:<token>).
+  hqTapImpl?: (tap: HqTap) => Promise<HqTapOutcome>;
+};
+
+export type HqTap = {
+  readonly action: "send" | "cancel";
+  readonly draftToken: string;
+  readonly ownerUserId: string;
+  readonly chatId: number | undefined;
+};
+
+export type HqTapOutcome = {
+  readonly ok: boolean;
+  readonly settled: boolean;
+  readonly message: string;
 };
 
 const controlTg = tg as unknown as ControlTransport;
@@ -649,6 +666,7 @@ const DEFAULT_CONTROL_IO: Omit<ControlIo, "cancelImpl"> = {
   deleteImpl: deleteGotItMessage,
   editTapImpl: editTappedMessage,
   managedBotImpl: (update) => handleManagedBotUpdate(update),
+  hqTapImpl: (tap) => executeHqCallbackTap(tap),
 };
 
 // Переданный undefined значит «по умолчанию» — как у деструктуризации с дефолтами.
@@ -686,7 +704,18 @@ function senderId(from: TelegramCallbackQuery["from"]): string {
 }
 
 function isAllowlisted(id: string): boolean {
-  return ALLOWED.size > 0 && ALLOWED.has(id);
+  if (!id) return false;
+  // When multi-user Hilbert is active (OWNER_USER_ID or HILBERT_GUEST_USER_IDS configured),
+  // poller admin commands (/restart, /model, /update, /menu) are strictly owner-only.
+  if (
+    process.env.OWNER_USER_ID?.trim() ||
+    process.env.HILBERT_GUEST_USER_IDS?.trim()
+  ) {
+    return isOwnerUserId(id, process.env);
+  }
+  const owner = resolveOwnerUserId(process.env);
+  if (ALLOWED.size > 0) return ALLOWED.has(id);
+  return owner !== null && id === owner;
 }
 
 function isTrustedSender(from: TelegramCallbackQuery["from"]): boolean {
@@ -750,7 +779,7 @@ type CallbackContext = {
   io: ControlIo;
 };
 type CallbackKind =
-  "update" | "wizard" | "menu" | "plugin" | "gotIt" | "passthrough" | "tap";
+  "update" | "wizard" | "menu" | "plugin" | "hq" | "gotIt" | "passthrough" | "tap";
 
 // Порядок важен: первое совпадение решает. Всё, что не совпало, — кнопка модели.
 const CALLBACK_KINDS: ReadonlyArray<
@@ -760,6 +789,7 @@ const CALLBACK_KINDS: ReadonlyArray<
   ["wizard", isWizardCallbackData],
   ["menu", (data) => data.startsWith("iva_menu:")],
   ["plugin", (data) => parseProposalCallback(data) !== null],
+  ["hq", (data) => parseHqCallbackData(data) !== null],
   ["gotIt", (data) => isGotItData(data, tr)],
   ["passthrough", isUnclaimedCallbackData],
 ];
@@ -791,6 +821,7 @@ const CALLBACK_HANDLERS: Record<
       true,
     ),
   plugin: handlePluginTap,
+  hq: handleHqTap,
   gotIt: handleGotItTap,
   // Колбэк eve или незнакомый iva_*: не наш, решает путь сообщения.
   passthrough: () => Promise.resolve(UNCLAIMED),
@@ -878,6 +909,132 @@ async function handleOwnerPluginTap({ update, callback, io }: CallbackContext) {
   );
   if (outcome === "started")
     settleTap(io, update, callback, tapEdit(snapshot, callback).edit);
+  return true;
+}
+
+const HQ_CALLBACK_RE = /^hq:(send|cancel):(hf_[a-f0-9]{16,64})$/u;
+
+export function parseHqCallbackData(
+  data: string,
+): { readonly action: "send" | "cancel"; readonly draftToken: string } | null {
+  const m = HQ_CALLBACK_RE.exec(data.trim());
+  if (!m) return null;
+  return {
+    action: m[1] as "send" | "cancel",
+    draftToken: m[2],
+  };
+}
+
+function stringOrFallback(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim() ? value : fallback;
+}
+
+async function executeHqCallbackTap(tap: HqTap): Promise<HqTapOutcome> {
+  const hqEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ASSISTANT_DATA_DIR: process.env.ASSISTANT_DATA_DIR ?? DATA_DIR,
+  };
+  if (tap.action === "cancel") {
+    const res = await executeHqLiaison(
+      { action: "cancel_brief", draft_token: tap.draftToken },
+      { isOwner: true, env: hqEnv },
+    );
+    return res.ok
+      ? { ok: true, settled: true, message: "Черновик для Штаба отменён." }
+      : {
+          ok: false,
+          settled: false,
+          message: `Не удалось отменить черновик: ${stringOrFallback(res.error, "не найден")}`,
+        };
+  }
+  const approved = approveHqDraftServerSide(
+    tap.draftToken,
+    tap.ownerUserId,
+    hqEnv,
+  );
+  if (!approved.ok) {
+    return {
+      ok: false,
+      settled: false,
+      message: `Не удалось подтвердить черновик: ${approved.error}`,
+    };
+  }
+  const res = await executeHqLiaison(
+    { action: "send_brief", draft_token: tap.draftToken },
+    { isOwner: true, env: hqEnv },
+  );
+  if (res.ok) {
+    const receipt = (res.receipt ?? {}) as Record<string, unknown>;
+    const target = approved.draft.target;
+    const route = approved.draft.route;
+    const df3 = (receipt.df3 ?? {}) as Record<string, unknown>;
+    const bb = (receipt.bb ?? {}) as Record<string, unknown>;
+    const parts: string[] = [];
+    if (df3.ok) parts.push("df3 ✓");
+    if (bb.ok) parts.push(`BB (${stringOrFallback(bb.thread_id, "ok")}) ✓`);
+    const detail = parts.length > 0 ? ` [${parts.join(", ")}]` : "";
+    return {
+      ok: true,
+      settled: true,
+      message: `Отправлено в Штаб → ${target} (${route})${detail}: «${approved.draft.title}»`,
+    };
+  }
+  if (res.partial === true) {
+    return {
+      ok: false,
+      settled: false,
+      message: `Частичная доставка в Штаб (${stringOrFallback(res.error, "один из каналов не ответил")}). Нажми кнопку ещё раз, чтобы доотправить только упавший канал без дублей.`,
+    };
+  }
+  return {
+    ok: false,
+    settled: false,
+    message: `Ошибка отправки в Штаб: ${stringOrFallback(res.error, "unknown error")}`,
+  };
+}
+
+// Серверное подтверждение отправки брифа в Штаб / CTO (только владелец в личке).
+// Модель не может сама подтвердить отправку — это делает только мост по тапу кнопки.
+async function handleHqTap({ update, callback, io }: CallbackContext) {
+  const uid = senderId(callback.from);
+  const ownerOk = uid !== "" && isOwnerUserId(uid, process.env);
+  if (!ownerOk || !isPrivateTelegramChat(callbackChat(callback))) {
+    await io.ackImpl(callback.id).catch(() => {});
+    log("hq handoff tap ignored: not the owner in a private chat", uid);
+    return true;
+  }
+  const parsed = parseHqCallbackData(callback.data);
+  if (!parsed) {
+    await io.ackImpl(callback.id).catch(() => {});
+    return true;
+  }
+  if (isRepeatTap(tapKey(callback), update.update_id)) {
+    await io.ackImpl(callback.id, alreadyChosenText()).catch(() => {});
+    return true;
+  }
+  const snapshot = tapTree(callback.message);
+  await io.ackImpl(callback.id).catch(() => {});
+  const chatId = callbackChat(callback)?.id;
+  const outcome = await settleLogged(
+    io.hqTapImpl({
+      action: parsed.action,
+      draftToken: parsed.draftToken,
+      ownerUserId: uid,
+      chatId,
+    }),
+    "hq handoff tap error:",
+    {
+      ok: false,
+      settled: false,
+      message: "Не удалось выполнить отправку в Штаб (внутренняя ошибка).",
+    },
+  );
+  if (outcome.settled) {
+    settleTap(io, update, callback, tapEdit(snapshot, callback).edit);
+  }
+  if (chatId !== undefined) {
+    await io.replyImpl(chatId, outcome.message).catch(() => {});
+  }
   return true;
 }
 

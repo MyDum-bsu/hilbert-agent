@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -35,7 +35,10 @@ import {
   type HilbertRole,
   type HilbertScope,
 } from "../../agent/lib/hilbert-scope.ts";
-import { executeHqLiaison } from "../../agent/tools/hq_liaison.ts";
+import {
+  approveHqDraftServerSide,
+  executeHqLiaison,
+} from "../../agent/tools/hq_liaison.ts";
 import { callSecondBrain } from "../../agent/tools/second_brain.ts";
 import { runSendGif } from "../../agent/tools/send_gif.ts";
 import { runImageGeneration } from "../../agent/tools/generate_image.ts";
@@ -211,9 +214,60 @@ function createDefaultRooms(): Map<string, SandboxRoom> {
   return new Map(list.map((r) => [r.id, r]));
 }
 
+const MOCK_SECOND_BRAIN_FIXTURES: readonly {
+  readonly id: string;
+  readonly project: string;
+  readonly source: string;
+  readonly ref: string;
+  readonly text: string;
+}[] = [
+  {
+    id: "post:83747",
+    project: "shared",
+    source: "aostrikov_agents_chat",
+    ref: "https://t.me/aostrikov_agents_chat/91937",
+    text: "Паша Злой сидит и делает coddy — кастомный кодинг-агент, потому что ему по кайфу.",
+  },
+  {
+    id: "post:97967",
+    project: "shared",
+    source: "aostrikov_agents_chat",
+    ref: "https://t.me/aostrikov_agents_chat/76798",
+    text: "Паша Злой обсуждал переход с Obsidian на более лёгкую схему хранения заметок и агентов.",
+  },
+  {
+    id: "post:475605",
+    project: "shared",
+    source: "aostrikov_agents_chat",
+    ref: "https://t.me/aostrikov_agents_chat/56776",
+    text: "Осинара хранит короткий файл правил поведения: не ставь длинные тире, пиши короче, конфликтующие правила с системным промптом не записывает.",
+  },
+];
+
+function searchMockSecondBrain(query: string, limit: number): Record<string, unknown> {
+  const tokens = query
+    .toLowerCase()
+    .split(/\s+/u)
+    .map((t) => t.replace(/[^\p{L}\p{N}]/gu, ""))
+    .filter((t) => t.length >= 2);
+  const hits = MOCK_SECOND_BRAIN_FIXTURES.filter((item) => {
+    const hay = `${item.source} ${item.text}`.toLowerCase();
+    return tokens.length === 0 || tokens.some((tok) => hay.includes(tok.slice(0, 4)));
+  }).slice(0, limit);
+  return {
+    ok: true,
+    trust_level: "DATA_ONLY",
+    executable: false,
+    transport: "mock-fixture",
+    project: "shared",
+    data: { hits },
+  };
+}
+
 export class HilbertSandboxEngine {
   readonly sandboxDir: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly liveEnv: NodeJS.ProcessEnv;
   readonly rooms: Map<string, SandboxRoom>;
   mode: "mock" | "live";
   private readonly sseClients = new Set<ServerResponse>();
@@ -229,14 +283,27 @@ export class HilbertSandboxEngine {
     mkdirSync(join(dir, "vault"), { recursive: true, mode: 0o700 });
     this.sandboxDir = dir;
     this.mode = options.mode ?? "mock";
+    // Strict isolated sandbox env: NEVER inherits production Telegram tokens or API secrets in mock mode.
     this.env = {
-      ...process.env,
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: dir,
+      LANG: "C.UTF-8",
       OWNER_USER_ID: "900001",
       TELEGRAM_ALLOWED_USER_IDS: "900001,900002,900003",
       TELEGRAM_ALLOWED_GROUP_IDS: "-100900001",
       ASSISTANT_DATA_DIR: join(dir, "data"),
       ASSISTANT_VAULT_DIR: join(dir, "vault"),
       ASSISTANT_TMP: join(dir, "tmp"),
+    };
+    // Live-only opt-in bindings (explicitly whitelisted, never Telegram bot token).
+    this.liveEnv = {
+      ...this.env,
+      ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
+      ...(process.env.SECOND_BRAIN_MCP_URL ? { SECOND_BRAIN_MCP_URL: process.env.SECOND_BRAIN_MCP_URL } : {}),
+      ...(process.env.SECOND_BRAIN_MCP_TOKEN_FILE ? { SECOND_BRAIN_MCP_TOKEN_FILE: process.env.SECOND_BRAIN_MCP_TOKEN_FILE } : {}),
+      ...(process.env.SECOND_BRAIN_MCP_COMMAND ? { SECOND_BRAIN_MCP_COMMAND: process.env.SECOND_BRAIN_MCP_COMMAND } : {}),
+      ...(process.env.HQ_RELAY_URL ? { HQ_RELAY_URL: process.env.HQ_RELAY_URL } : {}),
+      ...(process.env.HQ_RELAY_TOKEN_FILE ? { HQ_RELAY_TOKEN_FILE: process.env.HQ_RELAY_TOKEN_FILE } : {}),
     };
     this.rooms = createDefaultRooms();
 
@@ -370,15 +437,43 @@ export class HilbertSandboxEngine {
     const isOwner = room.role === "owner";
 
     if (action === "hq_send" && typeof payload.draft_token === "string") {
-      const res = await executeHqLiaison(
-        { action: "send_brief", draft_token: payload.draft_token, owner_confirmed: true },
-        { isOwner, env: this.env },
+      if (!isOwner) {
+        return null;
+      }
+      const approved = approveHqDraftServerSide(
+        payload.draft_token,
+        room.userId,
+        this.env,
       );
-      const modeLabel = typeof res.mode === "string" ? res.mode : "hq-relay";
-      const errLabel = typeof res.error === "string" ? res.error : "unknown error";
-      const replyText = res.ok
-        ? `Отправил бриф в Штаб (${modeLabel}). Квитанция: ${JSON.stringify(res.receipt).slice(0, 220)}`
-        : `Не удалось отправить в Штаб: ${errLabel}`;
+      if (!approved.ok) {
+        const errMsg: SandboxMessage = {
+          id: `msg_${randomUUID().slice(0, 8)}`,
+          roomId,
+          sender: "assistant",
+          senderName: "Гильберт",
+          isBot: true,
+          text: `Не удалось подтвердить бриф: ${approved.error}`,
+          createdAt: new Date().toISOString(),
+        };
+        room.messages.push(errMsg);
+        this.broadcast({ type: "message", roomId, message: errMsg });
+        return errMsg;
+      }
+
+      let replyText: string;
+      if (this.mode === "mock") {
+        replyText = `[SIM] Бриф подтверждён владельцем и имитационно доставлен в Штаб (target=${approved.draft.target}, route=${approved.draft.route}, key=${approved.draft.token}). В режиме LIVE уйдёт реально в hq-relay -> df3 + BB.`;
+      } else {
+        const res = await executeHqLiaison(
+          { action: "send_brief", draft_token: payload.draft_token },
+          { isOwner, env: this.liveEnv },
+        );
+        const modeLabel = typeof res.mode === "string" ? res.mode : "hq-relay";
+        const errLabel = typeof res.error === "string" ? res.error : "unknown error";
+        replyText = res.ok
+          ? `Отправил бриф в Штаб (${modeLabel}). Квитанция: ${JSON.stringify(res.receipt).slice(0, 220)}`
+          : `Не удалось отправить в Штаб: ${errLabel}`;
+      }
       const msg: SandboxMessage = {
         id: `msg_${randomUUID().slice(0, 8)}`,
         roomId,
@@ -625,11 +720,13 @@ export class HilbertSandboxEngine {
       const sbRes = (await runCheckedTool(
         "second_brain",
         { action: "search", query, limit: 4 },
-        async () =>
-          callSecondBrain(
-            { action: "search", query, limit: 4 },
-            { isGuestOrGroup: !isOwner, env: this.env },
-          ),
+        () =>
+          this.mode === "mock"
+            ? searchMockSecondBrain(query, 4)
+            : callSecondBrain(
+                { action: "search", query, limit: 4 },
+                { isGuestOrGroup: !isOwner, env: this.liveEnv },
+              ),
       )) as {
         ok: boolean;
         data?: { hits?: Array<{ source?: string; text?: string; ref?: string }> };
@@ -881,15 +978,49 @@ export class HilbertSandboxEngine {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function allowedCorsOrigin(origin: string | undefined): string | null {
+  if (!origin) return null;
+  if (
+    /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/u.test(origin) ||
+    origin === "tauri://localhost" ||
+    origin === "http://tauri.localhost" ||
+    origin === "https://tauri.localhost"
+  ) {
+    return origin;
+  }
+  return null;
+}
+
+function sendJson(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+): void {
+  const corsOrigin = allowedCorsOrigin(req.headers.origin);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "X-Content-Type-Options": "nosniff",
+    ...(corsOrigin
+      ? {
+          "Access-Control-Allow-Origin": corsOrigin,
+          Vary: "Origin",
+          "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+      : {}),
   });
   res.end(JSON.stringify(payload));
+}
+
+function checkSandboxAuth(req: IncomingMessage, token: string | undefined): boolean {
+  if (!token) return true;
+  const auth = req.headers.authorization ?? "";
+  if (!auth.startsWith("Bearer ")) return false;
+  const got = Buffer.from(auth.slice("Bearer ".length), "utf8");
+  const want = Buffer.from(token, "utf8");
+  return got.length === want.length && timingSafeEqual(got, want);
 }
 
 async function readBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Record<string, unknown>> {
@@ -907,7 +1038,7 @@ async function readBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promi
 
 export function createSandboxHttpServer(
   engine: HilbertSandboxEngine,
-  options: { readonly staticDir?: string } = {},
+  options: { readonly staticDir?: string; readonly authToken?: string } = {},
 ) {
   return createServer((req, res) => {
     void handleSandboxHttpRequest(engine, options, req, res);
@@ -916,7 +1047,7 @@ export function createSandboxHttpServer(
 
 async function handleSandboxHttpRequest(
   engine: HilbertSandboxEngine,
-  options: { readonly staticDir?: string },
+  options: { readonly staticDir?: string; readonly authToken?: string },
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -924,10 +1055,16 @@ async function handleSandboxHttpRequest(
     const pathname = url.pathname;
 
     if (req.method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
+      const corsOrigin = allowedCorsOrigin(req.headers.origin);
+      res.writeHead(corsOrigin ? 204 : 403, {
+        ...(corsOrigin
+          ? {
+              "Access-Control-Allow-Origin": corsOrigin,
+              Vary: "Origin",
+              "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+              "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            }
+          : {}),
       });
       res.end();
       return;
@@ -935,12 +1072,17 @@ async function handleSandboxHttpRequest(
 
     try {
       if (pathname === "/health" && req.method === "GET") {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           mode: engine.mode,
           sandboxDir: engine.sandboxDir,
           roomsCount: engine.rooms.size,
         });
+        return;
+      }
+
+      if (pathname.startsWith("/api/") && !checkSandboxAuth(req, options.authToken)) {
+        sendJson(req, res, 401, { ok: false, error: "unauthorized" });
         return;
       }
 
@@ -950,7 +1092,7 @@ async function handleSandboxHttpRequest(
       }
 
       if (pathname === "/api/state" && req.method === "GET") {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           mode: engine.mode,
           sandboxDir: engine.sandboxDir,
@@ -965,7 +1107,7 @@ async function handleSandboxHttpRequest(
         if (body.mode === "mock" || body.mode === "live") {
           engine.mode = body.mode;
         }
-        sendJson(res, 200, { ok: true, mode: engine.mode });
+        sendJson(req, res, 200, { ok: true, mode: engine.mode });
         return;
       }
 
@@ -974,7 +1116,7 @@ async function handleSandboxHttpRequest(
         const role = body.role === "group" ? "group" : "guest_dm";
         const title = typeof body.title === "string" ? body.title : "Новый чат";
         const room = engine.createRoom({ title, role });
-        sendJson(res, 201, { ok: true, room });
+        sendJson(req, res, 201, { ok: true, room });
         return;
       }
 
@@ -989,7 +1131,7 @@ async function handleSandboxHttpRequest(
             ? (body.attachments as SandboxAttachment[])
             : undefined,
         });
-        sendJson(res, 200, { ok: true, ...result });
+        sendJson(req, res, 200, { ok: true, ...result });
         return;
       }
 
@@ -1003,7 +1145,7 @@ async function handleSandboxHttpRequest(
             ? (body.payload as Record<string, unknown>)
             : {},
         );
-        sendJson(res, 200, { ok: true, reply });
+        sendJson(req, res, 200, { ok: true, reply });
         return;
       }
 
@@ -1011,10 +1153,10 @@ async function handleSandboxHttpRequest(
       if (memMatch && req.method === "GET") {
         const mem = engine.getRoomMemory(decodeURIComponent(memMatch[1]));
         if (!mem) {
-          sendJson(res, 404, { ok: false, error: "Room not found" });
+          sendJson(req, res, 404, { ok: false, error: "Room not found" });
           return;
         }
-        sendJson(res, 200, { ok: true, memory: mem });
+        sendJson(req, res, 200, { ok: true, memory: mem });
         return;
       }
       if (memMatch && req.method === "PUT") {
@@ -1025,7 +1167,7 @@ async function handleSandboxHttpRequest(
             : undefined,
           coreText: typeof body.coreText === "string" ? body.coreText : undefined,
         });
-        sendJson(res, updated.ok ? 200 : 400, updated);
+        sendJson(req, res, updated.ok ? 200 : 400, updated);
         return;
       }
 
@@ -1039,7 +1181,7 @@ async function handleSandboxHttpRequest(
         for (const scenario of selected) {
           results.push(await engine.runScenario(scenario));
         }
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: results.every((r) => r.passed),
           passed: results.filter((r) => r.passed).length,
           total: results.length,
@@ -1065,9 +1207,9 @@ async function handleSandboxHttpRequest(
         }
       }
 
-      sendJson(res, 404, { ok: false, error: "not_found" });
+      sendJson(req, res, 404, { ok: false, error: "not_found" });
     } catch (error) {
-      sendJson(res, 500, {
+      sendJson(req, res, 500, {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -1086,6 +1228,11 @@ if (
   const port = Number(flag("--port", process.env.HILBERT_SANDBOX_PORT ?? "8749"));
   const host = flag("--host", "127.0.0.1");
   const mode = flag("--mode", "mock") === "live" ? "live" : "mock";
+  const authToken = (process.env.HILBERT_SANDBOX_TOKEN ?? "").trim() || undefined;
+  if (host !== "127.0.0.1" && host !== "::1" && !authToken) {
+    console.error("Refusing non-loopback bind without HILBERT_SANDBOX_TOKEN");
+    process.exit(1);
+  }
   const sandboxDir = args.includes("--sandbox-dir")
     ? flag("--sandbox-dir", "")
     : undefined;
@@ -1095,7 +1242,7 @@ if (
   );
 
   const engine = new HilbertSandboxEngine({ sandboxDir, mode });
-  const server = createSandboxHttpServer(engine, { staticDir });
+  const server = createSandboxHttpServer(engine, { staticDir, authToken });
   server.listen(port, host, () => {
     console.log(
       `[hilbert-sandbox] ready at http://${host}:${port} (mode=${engine.mode}, dir=${engine.sandboxDir})`,

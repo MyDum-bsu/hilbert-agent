@@ -3,6 +3,7 @@ import { join, resolve, sep } from "node:path";
 import type { AuthPrincipal, SessionAuthContext } from "eve";
 import { resolveVaultDir } from "@iva/vault-dir";
 import { dataDir } from "./data-dir.ts";
+import { sanitizeInbound } from "./security-gate.ts";
 
 export type HilbertRole = "owner" | "guest_dm" | "group";
 
@@ -43,7 +44,6 @@ export const GUEST_DM_ALLOWED_TOOLS = new Set<string>([
   "web_search",
   "web_fetch",
   "send_gif",
-  "remind",
   "load_skill",
   "todo",
   "ask_question",
@@ -72,6 +72,15 @@ export function resolveOwnerUserId(env: NodeJS.ProcessEnv = process.env): string
   if (SAFE_ID_RE.test(explicit)) return explicit;
   const first = splitIds(env.TELEGRAM_ALLOWED_USER_IDS)[0];
   return first ?? null;
+}
+
+export function isOwnerUserId(
+  userId: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!userId) return false;
+  const owner = resolveOwnerUserId(env);
+  return owner !== null && userId === owner;
 }
 
 function registryPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -273,13 +282,13 @@ export function resolveTelegramAccess(
     if (allowedGroupChatIds(env).has(chatId)) {
       return buildHilbertScope("group", chatId, userId, env);
     }
-    // Backward compatibility: owner in a non-registered group still requires explicit group allowlist
-    // when TELEGRAM_ALLOWED_GROUP_IDS is configured; if no groups are configured, owner keeps upstream behavior.
+    // Even if no explicit groups are registered yet, group chats NEVER receive owner role
+    // (owner privileges and private vault are strictly restricted to verified owner private DM).
     const groupsConfigured =
       Boolean((env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim()) ||
       Object.keys(readAccessRegistry(env).groups).length > 0;
     if (!groupsConfigured && userId === ownerId) {
-      return buildHilbertScope("owner", chatId, userId, env);
+      return buildHilbertScope("group", chatId, userId, env);
     }
     return null;
   }
@@ -308,8 +317,24 @@ export function resolveScopeFromAuth(
 ): HilbertScope {
   const principal = auth?.current ?? auth?.initiator ?? null;
   const roleRaw = readAttr(principal, "hilbert_role");
+  const chatType = readAttr(principal, "chat_type");
+  const peerBotId = readAttr(principal, "peer_bot_id");
   const chatId = readAttr(principal, "hilbert_chat_id") ?? readAttr(principal, "chat_id");
   const userId = readAttr(principal, "hilbert_user_id") ?? readAttr(principal, "user_id");
+
+  const forcedGroup =
+    chatType === "group" ||
+    chatType === "supergroup" ||
+    Boolean(peerBotId && chatType !== "private");
+
+  if (
+    forcedGroup &&
+    chatId &&
+    SAFE_ID_RE.test(chatId)
+  ) {
+    const uid = userId && SAFE_ID_RE.test(userId) ? userId : "0";
+    return buildHilbertScope("group", chatId, uid, env);
+  }
 
   if (
     (roleRaw === "guest_dm" || roleRaw === "group") &&
@@ -333,7 +358,12 @@ export function resolveScopeFromAuth(
 export function isNonOwnerAuth(auth: SessionAuthContext | null | undefined): boolean {
   const principal = auth?.current ?? auth?.initiator ?? null;
   const role = readAttr(principal, "hilbert_role");
-  return role === "guest_dm" || role === "group";
+  const chatType = readAttr(principal, "chat_type");
+  const peerBotId = readAttr(principal, "peer_bot_id");
+  if (role === "guest_dm" || role === "group") return true;
+  if (chatType === "group" || chatType === "supergroup") return true;
+  if (peerBotId && chatType !== "private") return true;
+  return false;
 }
 
 export function isToolAllowedForHilbertScope(
@@ -346,6 +376,12 @@ export function isToolAllowedForHilbertScope(
   }
   const principal = auth?.current ?? auth?.initiator ?? null;
   const role = readAttr(principal, "hilbert_role");
+  const chatType = readAttr(principal, "chat_type");
+  const peerBotId = readAttr(principal, "peer_bot_id");
+
+  if (chatType === "group" || chatType === "supergroup" || (peerBotId && chatType !== "private")) {
+    return GROUP_ALLOWED_TOOLS.has(toolName);
+  }
   if (!role || role === "owner") return true;
   if (role === "guest_dm") return GUEST_DM_ALLOWED_TOOLS.has(toolName);
   if (role === "group") return GROUP_ALLOWED_TOOLS.has(toolName);
@@ -365,7 +401,8 @@ export function recordGroupContextMessage(
   chatId: string,
   msg: Omit<GroupContextMessage, "at">,
 ): void {
-  const cleanText = msg.text.replace(/\s+/gu, " ").trim().slice(0, MAX_GROUP_MSG_CHARS);
+  const gated = sanitizeInbound(msg.text, MAX_GROUP_MSG_CHARS);
+  const cleanText = gated.text.replace(/\s+/gu, " ").trim().slice(0, MAX_GROUP_MSG_CHARS);
   if (!cleanText) return;
   const list = groupBuffer.get(chatId) ?? [];
   list.push({

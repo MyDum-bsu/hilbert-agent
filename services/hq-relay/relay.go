@@ -79,6 +79,7 @@ type DeliveryReceipt struct {
 type StoredHandoff struct {
 	IdempotencyKey string           `json:"idempotency_key"`
 	PayloadHash    string           `json:"payload_hash"`
+	Status         string           `json:"status"` // "delivered" | "partial"
 	Target         string           `json:"target"`
 	Route          string           `json:"route"`
 	Kind           string           `json:"kind"`
@@ -92,22 +93,23 @@ type StoredHandoff struct {
 type BBNotifier func(ctx context.Context, threadID, message string) error
 
 type RelayConfig struct {
-	Token       string
-	DF3URL      string
-	DF3Token    string
-	BBBinary    string
-	StateFile   string
-	Targets     []Target
-	HTTPClient  *http.Client
-	BBNotify    BBNotifier
-	Now         func() time.Time
+	Token      string
+	DF3URL     string
+	DF3Token   string
+	BBBinary   string
+	StateFile  string
+	Targets    []Target
+	HTTPClient *http.Client
+	BBNotify   BBNotifier
+	Now        func() time.Time
 }
 
 type RelayServer struct {
-	cfg     RelayConfig
-	targets map[string]Target
-	mu      sync.Mutex
-	items   []StoredHandoff
+	cfg      RelayConfig
+	targets  map[string]Target
+	mu       sync.Mutex
+	inFlight map[string]string
+	items    []StoredHandoff
 }
 
 func NewRelayServer(cfg RelayConfig) (*RelayServer, error) {
@@ -150,8 +152,9 @@ func NewRelayServer(cfg RelayConfig) (*RelayServer, error) {
 		}
 	}
 	s := &RelayServer{
-		cfg:     cfg,
-		targets: targetMap,
+		cfg:      cfg,
+		targets:  targetMap,
+		inFlight: make(map[string]string),
 	}
 	if err := s.loadState(); err != nil {
 		return nil, err
@@ -474,34 +477,61 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	hash := payloadSHA256(req)
 
 	s.mu.Lock()
-	for _, existing := range s.items {
+	if inFlightHash, busy := s.inFlight[req.IdempotencyKey]; busy {
+		s.mu.Unlock()
+		if inFlightHash != hash {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_conflict"})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_in_progress"})
+		return
+	}
+	var existingIdx = -1
+	var existingRec StoredHandoff
+	for i, existing := range s.items {
 		if existing.IdempotencyKey == req.IdempotencyKey {
-			s.mu.Unlock()
 			if existing.PayloadHash != hash {
+				s.mu.Unlock()
 				writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_conflict"})
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":        true,
-				"duplicate": true,
-				"handoff":   existing,
-			})
-			return
+			if existing.Status == "delivered" || existing.Status == "" {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":        true,
+					"duplicate": true,
+					"handoff":   existing,
+				})
+				return
+			}
+			existingIdx = i
+			existingRec = existing
+			break
 		}
 	}
+	// Atomically claim the idempotency key BEFORE performing any external side effect.
+	s.inFlight[req.IdempotencyKey] = hash
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.inFlight, req.IdempotencyKey)
+		s.mu.Unlock()
+	}()
 
-	var df3Receipt *DeliveryReceipt
-	var bbReceipt *DeliveryReceipt
+	var df3Receipt = existingRec.DF3Receipt
+	var bbReceipt = existingRec.BBReceipt
 
-	if route == "df3" || route == "both" {
+	needDF3 := (route == "df3" || route == "both") && (df3Receipt == nil || !df3Receipt.OK)
+	needBB := (route == "bb" || route == "both") && (bbReceipt == nil || !bbReceipt.OK)
+
+	if needDF3 {
 		topic := target.DF3Topic
 		if topic == "" {
 			topic = target.Slug
 		}
 		df3Receipt = s.forwardToDF3(r.Context(), req, topic)
 	}
-	if route == "bb" || route == "both" {
+	if needBB {
 		nowStr := s.cfg.Now().UTC().Format(time.RFC3339)
 		if s.cfg.BBNotify == nil || target.BBThreadID == "" {
 			bbReceipt = &DeliveryReceipt{OK: false, ThreadID: target.BBThreadID, Error: "bb_notifier_unconfigured", Timestamp: nowStr}
@@ -515,10 +545,15 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	anySuccess := (df3Receipt != nil && df3Receipt.OK) || (bbReceipt != nil && bbReceipt.OK)
+	df3OK := df3Receipt != nil && df3Receipt.OK
+	bbOK := bbReceipt != nil && bbReceipt.OK
+	fullSuccess := (route == "df3" && df3OK) || (route == "bb" && bbOK) || (route == "both" && df3OK && bbOK)
+	partialSuccess := !fullSuccess && (df3OK || bbOK)
+
 	record := StoredHandoff{
 		IdempotencyKey: req.IdempotencyKey,
 		PayloadHash:    hash,
+		Status:         "delivered",
 		Target:         target.Slug,
 		Route:          route,
 		Kind:           req.Kind,
@@ -528,20 +563,39 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		DF3Receipt:     df3Receipt,
 		BBReceipt:      bbReceipt,
 	}
+	if !fullSuccess {
+		record.Status = "partial"
+	}
 
-	if anySuccess {
+	if fullSuccess || partialSuccess {
 		s.mu.Lock()
-		s.items = append(s.items, record)
-		_ = s.saveStateLocked()
+		if existingIdx >= 0 && existingIdx < len(s.items) {
+			s.items[existingIdx] = record
+		} else {
+			s.items = append(s.items, record)
+		}
+		saveErr := s.saveStateLocked()
 		s.mu.Unlock()
+		if saveErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"ok":      false,
+				"error":   "state_persist_failed",
+				"handoff": record,
+			})
+			return
+		}
 	}
 
-	statusCode := http.StatusOK
-	if !anySuccess {
-		statusCode = http.StatusBadGateway
+	if fullSuccess {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"handoff": record,
+		})
+		return
 	}
-	writeJSON(w, statusCode, map[string]any{
-		"ok":      anySuccess,
+	writeJSON(w, http.StatusBadGateway, map[string]any{
+		"ok":      false,
+		"partial": partialSuccess,
 		"handoff": record,
 	})
 }

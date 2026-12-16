@@ -41,8 +41,7 @@ function resolveProjectForTool(
   requestedProject: string | undefined,
   schema: Record<string, unknown> | undefined,
   isGuestOrGroup: boolean,
-): string {
-  if (isGuestOrGroup) return "shared";
+): { readonly ok: true; readonly project: string } | { readonly ok: false; readonly reason: string } {
   const props =
     schema && typeof schema.properties === "object" && schema.properties !== null
       ? (schema.properties as Record<string, Record<string, unknown>>)
@@ -51,13 +50,51 @@ function resolveProjectForTool(
   const allowedEnum = Array.isArray(projectProp?.enum)
     ? projectProp.enum.filter((v): v is string => typeof v === "string")
     : null;
-  const preferred = (requestedProject ?? process.env.SECOND_BRAIN_MCP_PROJECT ?? "shared").trim() || "shared";
-  if (allowedEnum && allowedEnum.length > 0) {
-    if (allowedEnum.includes(preferred)) return preferred;
-    if (allowedEnum.includes("shared")) return "shared";
-    return allowedEnum[0];
+
+  if (isGuestOrGroup) {
+    // Fail-closed for non-owners: the MCP tool MUST explicitly declare a project parameter
+    // that accepts "shared" (never silently drop project isolation).
+    if (!projectProp) {
+      return {
+        ok: false,
+        reason: "MCP server tool schema lacks required project isolation parameter",
+      };
+    }
+    if (projectProp.const !== undefined && projectProp.const !== "shared") {
+      return {
+        ok: false,
+        reason: "MCP server project const does not allow shared scope",
+      };
+    }
+    if (allowedEnum && !allowedEnum.includes("shared")) {
+      return {
+        ok: false,
+        reason: "MCP server project enum does not include shared scope",
+      };
+    }
+    return { ok: true, project: "shared" };
   }
-  return preferred;
+
+  const preferred =
+    (requestedProject ?? process.env.SECOND_BRAIN_MCP_PROJECT ?? "shared").trim() || "shared";
+  if (allowedEnum && allowedEnum.length > 0) {
+    if (allowedEnum.includes(preferred)) return { ok: true, project: preferred };
+    if (allowedEnum.includes("shared")) return { ok: true, project: "shared" };
+    return { ok: true, project: allowedEnum[0] };
+  }
+  return { ok: true, project: preferred };
+}
+
+function filterGuestSharedPayload(data: unknown): unknown {
+  if (typeof data !== "object" || data === null) return data;
+  const rec = data as Record<string, unknown>;
+  if (!Array.isArray(rec.hits)) return data;
+  const safeHits = rec.hits.filter((h) => {
+    if (typeof h !== "object" || h === null) return false;
+    const proj = (h as Record<string, unknown>).project;
+    return proj === undefined || proj === "shared";
+  });
+  return { ...rec, hits: safeHits };
 }
 
 function extractToolPayload(
@@ -208,26 +245,43 @@ export async function callSecondBrain(
     const remoteToolName = `sb_${input.action}`;
     const toolMeta = catalog.tools.find((t) => t.name === remoteToolName);
     if (!toolMeta) {
+      console.error(
+        `[second_brain] missing tool "${remoteToolName}"; server offers: ${catalog.tools.map((t) => t.name).join(", ")}`,
+      );
       return {
         ok: false,
         trust_level: "DATA_ONLY",
         executable: false,
-        error: `Second Brain MCP server does not expose tool "${remoteToolName}". Available: ${catalog.tools.map((t) => t.name).join(", ")}`,
+        error: options.isGuestOrGroup
+          ? "Second Brain search is temporarily unavailable."
+          : `Second Brain MCP server does not expose tool "${remoteToolName}". Available: ${catalog.tools.map((t) => t.name).join(", ")}`,
       };
     }
 
-    const project = resolveProjectForTool(
+    const resolvedProject = resolveProjectForTool(
       input.project,
       toolMeta.inputSchema,
       options.isGuestOrGroup,
     );
+    if (!resolvedProject.ok) {
+      console.error(`[second_brain] isolation check rejected call: ${resolvedProject.reason}`);
+      return {
+        ok: false,
+        trust_level: "DATA_ONLY",
+        executable: false,
+        error: options.isGuestOrGroup
+          ? "Second Brain search is unavailable in this chat scope."
+          : resolvedProject.reason,
+      };
+    }
+    const project = resolvedProject.project;
 
     const args: Record<string, unknown> = { project };
     if (input.action === "search" || input.action === "ask") {
       if (input.query !== undefined) args.query = input.query;
       args.mode = options.isGuestOrGroup ? "fast" : (input.mode ?? "fast");
       if (input.limit !== undefined) args.limit = Math.min(20, Math.max(1, input.limit));
-      if (input.source) args.source = input.source;
+      if (!options.isGuestOrGroup && input.source) args.source = input.source;
       if (input.since) args.since = input.since;
       if (input.until) args.until = input.until;
     } else if (input.action === "timeline") {
@@ -243,7 +297,8 @@ export async function callSecondBrain(
       if (input.limit !== undefined) args.limit = Math.min(20, Math.max(1, input.limit));
     }
 
-    // Strip any arg not declared in the server's input schema to avoid strict-schema rejection.
+    // Strip any optional arg not declared in the server's input schema,
+    // NEVER stripping `project` when serving non-owner scopes.
     const props =
       toolMeta.inputSchema &&
       typeof toolMeta.inputSchema === "object" &&
@@ -254,6 +309,7 @@ export async function callSecondBrain(
         : null;
     if (props) {
       for (const key of Object.keys(args)) {
+        if (key === "project" && options.isGuestOrGroup) continue;
         if (!Object.hasOwn(props, key)) delete args[key];
       }
     }
@@ -265,11 +321,14 @@ export async function callSecondBrain(
     );
     const extracted = extractToolPayload(reply);
     if (!extracted.ok) {
+      console.error(`[second_brain] tool call returned error: ${extracted.error ?? "unknown"}`);
       return {
         ok: false,
         trust_level: "DATA_ONLY",
         executable: false,
-        error: extracted.error,
+        error: options.isGuestOrGroup
+          ? "Second Brain search failed."
+          : extracted.error,
       };
     }
 
@@ -277,14 +336,24 @@ export async function callSecondBrain(
       ok: true,
       trust_level: "DATA_ONLY",
       executable: false,
-      transport: httpUrl ? "http" : "stdio",
+      ...(options.isGuestOrGroup ? {} : { transport: httpUrl ? "http" : "stdio" }),
       tool: remoteToolName,
       project,
-      data: extracted.data,
+      data: options.isGuestOrGroup
+        ? filterGuestSharedPayload(extracted.data)
+        : extracted.data,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[second_brain] ${input.action} failed: ${message}`);
+    if (options.isGuestOrGroup) {
+      return {
+        ok: false,
+        trust_level: "DATA_ONLY",
+        executable: false,
+        error: "Second Brain search is temporarily unavailable.",
+      };
+    }
     return {
       ok: false,
       trust_level: "DATA_ONLY",

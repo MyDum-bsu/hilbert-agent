@@ -103,13 +103,18 @@ test("enforces strict tool isolation per scope without crippling owner", () => {
       assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(ownerScope), "channel:telegram"), true, tool);
     }
 
-    // Guest DM gets safe scoped tools only
-    for (const tool of ["behavior_rules", "second_brain", "web_search", "web_fetch", "send_gif", "remind"]) {
+    // Guest DM gets safe scoped tools only (remind is owner-only until per-scope reminder store)
+    for (const tool of ["behavior_rules", "second_brain", "web_search", "web_fetch", "send_gif"]) {
       assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(guestScope), "channel:telegram"), true, tool);
     }
-    for (const tool of ["bash", "write_file", "read_file", "memory_search", "write_card", "hq_handoff", "send_file", "connection__telegram-userbot__send"]) {
+    for (const tool of ["remind", "bash", "write_file", "read_file", "memory_search", "write_card", "hq_handoff", "send_file", "connection__telegram-userbot__send"]) {
       assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(guestScope), "channel:telegram"), false, tool);
     }
+
+    // Group with empty group registry still enforces group role (never owner)
+    const emptyGroupEnv = { ...env, TELEGRAM_ALLOWED_GROUP_IDS: "" };
+    const ownerInGroup = resolveTelegramAccess({ chatId: "-100777", chatType: "supergroup", userId: "1001" }, emptyGroupEnv);
+    assert.equal(ownerInGroup?.role, "group");
 
     // Group gets safe group tools only (no owner tools, no remind)
     assert.equal(isToolAllowedForHilbertScope("behavior_rules", makeAuth(groupScope), "channel:telegram"), true);

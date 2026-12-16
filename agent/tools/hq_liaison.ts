@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defineTool } from "eve/tools";
@@ -8,8 +8,19 @@ import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
 
 const DRAFT_TTL_MS = 30 * 60_000;
 
+const TARGET_TO_DF3_TOPIC: Readonly<Record<string, string>> = {
+  cto: "darkfactory",
+  optimization: "optimization",
+  autoresearcher: "autoresearcher",
+  darkfactory: "darkfactory",
+  hilbert: "hilbert-agent",
+  "lh-interview-coach": "lh-interview-coach",
+  armwrestling: "armwrestling-world-model",
+};
+
 export interface HqDraft {
   readonly token: string;
+  readonly payloadSha256: string;
   readonly target: string;
   readonly route: "both" | "df3" | "bb";
   readonly kind: "idea" | "spec_draft" | "context_note" | "cto_brief";
@@ -19,7 +30,36 @@ export interface HqDraft {
   readonly source_refs?: readonly string[];
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
-  status: "pending" | "sent" | "canceled";
+  // Server-side approval stamped ONLY by an authenticated owner UI/Telegram callback
+  // (never self-approved by model tool parameters).
+  ownerApprovedAtMs?: number;
+  ownerApprovedBy?: string;
+  status: "pending" | "approved" | "partial" | "sent" | "canceled";
+}
+
+function draftPayloadHash(d: {
+  readonly target: string;
+  readonly route: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly body: string;
+  readonly source_refs?: readonly string[];
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        target: d.target,
+        route: d.route,
+        kind: d.kind,
+        title: d.title,
+        summary: d.summary,
+        body: d.body,
+        source_refs: d.source_refs ?? [],
+      }),
+      "utf8",
+    )
+    .digest("hex");
 }
 
 function draftsFile(env: NodeJS.ProcessEnv): string {
@@ -47,6 +87,30 @@ function saveDrafts(drafts: HqDraft[], env: NodeJS.ProcessEnv): void {
   const tmp = `${file}.tmp.${process.pid}`;
   writeFileSync(tmp, JSON.stringify(trimmed, null, 2) + "\n", { mode: 0o600 });
   renameSync(tmp, file);
+}
+
+/**
+ * Server-side owner confirmation gate: invoked ONLY by an authenticated owner button
+ * callback (Telegram inline button or Sandbox owner button), NEVER by the LLM model.
+ */
+export function approveHqDraftServerSide(
+  draftToken: string,
+  ownerUserId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly ok: true; readonly draft: HqDraft } | { readonly ok: false; readonly error: string } {
+  const all = loadDrafts(env);
+  const draft = all.find((d) => d.token === draftToken);
+  if (!draft) return { ok: false, error: "Draft token not found." };
+  if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
+  if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired." };
+  if (draft.payloadSha256 !== draftPayloadHash(draft)) {
+    return { ok: false, error: "Draft integrity check failed." };
+  }
+  draft.ownerApprovedAtMs = Date.now();
+  draft.ownerApprovedBy = ownerUserId;
+  if (draft.status === "pending") draft.status = "approved";
+  saveDrafts(all, env);
+  return { ok: true, draft };
 }
 
 function readToken(inlineVal: string | undefined, fileVal: string | undefined): string {
@@ -90,7 +154,6 @@ export async function executeHqLiaison(
     readonly body?: string;
     readonly source_refs?: readonly string[];
     readonly draft_token?: string;
-    readonly owner_confirmed?: boolean;
     readonly project?: string;
   },
   options: {
@@ -118,15 +181,19 @@ export async function executeHqLiaison(
       };
     }
     const now = Date.now();
-    const draft: HqDraft = {
-      token: `hf_${randomBytes(16).toString("hex")}`,
+    const core = {
       target: input.target.trim().toLowerCase(),
-      route: input.route ?? "both",
-      kind: input.kind ?? "cto_brief",
+      route: input.route ?? ("both" as const),
+      kind: input.kind ?? ("cto_brief" as const),
       title: input.title.trim().slice(0, 256),
       summary: input.summary.trim().slice(0, 2048),
       body: (input.body?.trim() || input.summary.trim()).slice(0, 16_000),
       ...(input.source_refs?.length ? { source_refs: input.source_refs.slice(0, 32) } : {}),
+    };
+    const draft: HqDraft = {
+      token: `hf_${randomBytes(16).toString("hex")}`,
+      payloadSha256: draftPayloadHash(core),
+      ...core,
       createdAtMs: now,
       expiresAtMs: now + DRAFT_TTL_MS,
       status: "pending",
@@ -144,8 +211,9 @@ export async function executeHqLiaison(
         title: draft.title,
         summary: draft.summary,
       },
+      telegram_buttons: `<tg-button-row><tg-button type="callback_data" data="hq:send:${draft.token}">Отправить в Штаб</tg-button><tg-button type="callback_data" style="danger" data="hq:cancel:${draft.token}">Отмена</tg-button></tg-button-row>`,
       next_step:
-        "Show this brief preview to the owner and ask for explicit confirmation (via ask_question buttons or reply), then call hq_liaison with action='send_brief', draft_token, and owner_confirmed=true.",
+        "Show this brief preview to the owner with the exact telegram_buttons markup above. Dispatch executes server-side ONLY when the owner taps the confirmation button in private DM (models cannot self-approve).",
     };
   }
 
@@ -159,17 +227,21 @@ export async function executeHqLiaison(
   }
 
   if (input.action === "send_brief") {
-    if (input.owner_confirmed !== true) {
-      return {
-        ok: false,
-        error: "owner_confirmed must be true after explicit owner confirmation.",
-      };
-    }
     const all = loadDrafts(env);
     const draft = all.find((d) => d.token === input.draft_token);
     if (!draft) return { ok: false, error: "Draft token not found." };
     if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
     if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired; prepare a fresh brief." };
+    if (draft.payloadSha256 !== draftPayloadHash(draft)) {
+      return { ok: false, error: "Draft integrity check failed." };
+    }
+    if (!draft.ownerApprovedAtMs) {
+      return {
+        ok: false,
+        error:
+          "Server-side owner confirmation required: brief must be approved by an authenticated owner button click before dispatch (models cannot self-approve).",
+      };
+    }
     if (endpoint.mode === "unconfigured") {
       return {
         ok: false,
@@ -177,11 +249,19 @@ export async function executeHqLiaison(
           "HQ Coordination Center is not configured (set HQ_RELAY_URL + HQ_RELAY_TOKEN, or FACTORY_HANDOFF_URL + FACTORY_HANDOFF_TOKEN_FILE).",
       };
     }
+    if (endpoint.mode === "df3-direct" && draft.route === "bb") {
+      return {
+        ok: false,
+        error:
+          "Route 'bb' requires HQ_RELAY_URL; cannot silently reroute BB-only brief to df3-direct.",
+      };
+    }
 
     const postUrl =
       endpoint.mode === "hq-relay"
         ? `${endpoint.url}/api/hq/handoff`
         : `${endpoint.url}/api/hilbert-handoff`;
+    const mappedTopic = TARGET_TO_DF3_TOPIC[draft.target] ?? draft.target;
     const body =
       endpoint.mode === "hq-relay"
         ? {
@@ -196,7 +276,7 @@ export async function executeHqLiaison(
             idempotency_key: draft.token,
           }
         : {
-            target_topic: draft.target,
+            target_topic: mappedTopic,
             kind: draft.kind,
             title: draft.title,
             summary: draft.summary,
@@ -218,8 +298,13 @@ export async function executeHqLiaison(
       });
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok || json.ok === false) {
+        if (json.partial === true) {
+          draft.status = "partial";
+          saveDrafts(all, env);
+        }
         return {
           ok: false,
+          partial: json.partial === true,
           status: res.status,
           error: `HQ dispatch failed (${res.status}): ${JSON.stringify(json).slice(0, 400)}`,
         };
@@ -273,14 +358,12 @@ export async function executeHqLiaison(
 export default defineTool({
   description:
     "Owner liaison with CTO, D-132 Project Team Leads (BB threads), and Darkfactory (df3). " +
-    "Use targets/status/recent to inspect HQ state, prepare_brief to stage a task/request after discussion, " +
-    "and send_brief ONLY after explicit owner confirmation.",
+    "Use targets/status/recent to inspect HQ state and prepare_brief to stage a task/request for owner button confirmation.",
   inputSchema: z.object({
     action: z.enum([
       "targets",
       "status",
       "prepare_brief",
-      "send_brief",
       "cancel_brief",
       "recent",
     ]),
@@ -295,7 +378,6 @@ export default defineTool({
     body: z.string().max(16_000).optional(),
     source_refs: z.array(z.string().max(512)).max(32).optional(),
     draft_token: z.string().optional().describe("Token returned by prepare_brief"),
-    owner_confirmed: z.boolean().optional(),
     project: z.string().optional().describe("Optional project filter for status"),
   }),
   async execute(input, ctx) {

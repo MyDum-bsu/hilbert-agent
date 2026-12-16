@@ -20,6 +20,7 @@ import {
   createCollector,
 } from "../lib/telegram-collect.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
+import { resolveTelegramAccess } from "#lib/hilbert-scope.ts";
 import { isColleaguesEnabled } from "#lib/colleagues.ts";
 import { ALLOWED, BOT_USERNAME, DATA_DIR, log } from "./config.ts";
 import {
@@ -167,11 +168,36 @@ function admissionPolicy(
   const sender = hasMessage
     ? update.message?.from
     : update.callback_query?.from;
-  const senderDecision = senderPolicy(sender, allowedUserIds, {
-    colleaguesEnabled: hasMessage && colleaguesEnabled,
-    peerBotIds,
-    receiverBotId,
-  });
+  const msgChat = hasMessage
+    ? update.message?.chat
+    : update.callback_query?.message?.chat;
+  const hilbertScope =
+    msgChat?.id !== undefined &&
+    typeof msgChat.type === "string" &&
+    sender?.id !== undefined &&
+    sender.is_bot !== true
+      ? resolveTelegramAccess({
+          chatId: String(msgChat.id),
+          chatType: msgChat.type,
+          userId: String(sender.id),
+          isBot: false,
+        })
+      : null;
+  // Only expand admission via Hilbert multi-user/group registry when using the live global ALLOWED set
+  // (preserves strict explicit-set isolation in unit tests passing custom allowedUserIds).
+  const hilbertAdmitted = allowedUserIds === ALLOWED && hilbertScope !== null;
+  const effectiveAllowed =
+    hilbertAdmitted && sender?.id !== undefined
+      ? new Set([...allowedUserIds, String(sender.id)])
+      : allowedUserIds;
+
+  const senderDecision = hilbertAdmitted
+    ? "allowed"
+    : senderPolicy(sender, effectiveAllowed, {
+        colleaguesEnabled: hasMessage && colleaguesEnabled,
+        peerBotIds,
+        receiverBotId,
+      });
   if (senderDecision !== "allowed") return { action: senderDecision };
 
   const key = inboxKeyFor(update);
@@ -179,7 +205,7 @@ function admissionPolicy(
   if (
     hasMessage &&
     !shouldQueueBusyUpdate(update, {
-      allowedUserIds,
+      allowedUserIds: effectiveAllowed,
       botUsername,
       colleaguesEnabled,
       peerBotIds,

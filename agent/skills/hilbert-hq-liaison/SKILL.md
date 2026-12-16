@@ -16,8 +16,8 @@ Use this skill whenever the owner says things like:
    - Pick the right `target`: `cto` (cross-project / strategy / architecture), or the specific project Team Lead (`optimization`, `autoresearcher`, `darkfactory`, `hilbert`, `lh-interview-coach`, `armwrestling`).
    - Synthesize a crystal-clear, actionable brief (`title`, `summary`, `body`, `source_refs`) capturing decisions and constraints from the discussion — never dump raw rambling transcripts.
    - Call `hq_liaison(action="prepare_brief", ...)`.
-3. **Explicit Confirmation Gate (ALWAYS before sending):**
-   - Show the owner a short preview card (Target, Route `df3 + BB`, Title, 2–3 line Summary) using `ask_question` with options:
-     - `send`: «Отправить в Штаб»
-     - `cancel`: «Отмена»
-   - Only after explicit approval, call `hq_liaison(action="send_brief", draft_token=..., owner_confirmed=true)` and report the delivery receipt (both `df3` queue status and BB thread delivery).
+3. **Explicit Server-Side Confirmation Gate (ALWAYS before sending):**
+   - `prepare_brief` returns a `draft_token`, `preview`, and exact `telegram_buttons` markup (`hq:send:<draft_token>` and `hq:cancel:<draft_token>`).
+   - Show the owner a short preview card (Target, Route `df3 + BB`, Title, 2–3 line Summary) together with the exact `telegram_buttons` markup from the tool result.
+   - **Never attempt to self-approve or dispatch directly from the model turn.** Actual dispatch (`df3` queue + BB thread delivery) executes server-side in the Telegram poller (or Desktop Sandbox) strictly when the authenticated owner clicks the confirmation button in private DM.
+   - If the owner replies in text asking to cancel the draft, call `hq_liaison(action="cancel_brief", draft_token=...)`.

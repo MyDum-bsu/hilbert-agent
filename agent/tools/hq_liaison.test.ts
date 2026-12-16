@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executeHqLiaison } from "./hq_liaison.ts";
+import { approveHqDraftServerSide, executeHqLiaison } from "./hq_liaison.ts";
 
-test("hq_liaison denies guests, stages brief, requires owner_confirmed, and dispatches to hq-relay", async () => {
+test("hq_liaison enforces server-side owner approval, route integrity, and dispatches cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hilbert-hq-test-"));
   const env: NodeJS.ProcessEnv = {
     ASSISTANT_DATA_DIR: dir,
@@ -23,6 +23,7 @@ test("hq_liaison denies guests, stages brief, requires owner_confirmed, and disp
       {
         action: "prepare_brief",
         target: "cto",
+        route: "both",
         kind: "cto_brief",
         title: "Add vector index benchmark",
         summary: "Benchmark hybrid vs FTS latency on cloud-worker",
@@ -34,17 +35,49 @@ test("hq_liaison denies guests, stages brief, requires owner_confirmed, and disp
     const token = String(prepared.draft_token);
     assert.match(token, /^hf_[0-9a-f]{32}$/u);
 
-    // Unconfirmed send must fail closed
-    const unconfirmed = await executeHqLiaison(
-      { action: "send_brief", draft_token: token, owner_confirmed: false },
+    // Model attempting send_brief BEFORE server-side owner click MUST fail closed
+    const selfApproved = await executeHqLiaison(
+      { action: "send_brief", draft_token: token },
       { isOwner: true, env },
     );
-    assert.equal(unconfirmed.ok, false);
+    assert.equal(selfApproved.ok, false);
+    assert.match(String(selfApproved.error), /server-side owner confirmation/i);
 
-    // Confirmed send dispatches cleanly
+    // Authenticated owner button click approves the draft server-side
+    const approved = approveHqDraftServerSide(token, "1001", env);
+    assert.equal(approved.ok, true);
+
+    // Direct df3 fallback refuses BB-only route
+    const bbDraft = await executeHqLiaison(
+      {
+        action: "prepare_brief",
+        target: "cto",
+        route: "bb",
+        title: "BB only",
+        summary: "BB only summary",
+      },
+      { isOwner: true, env },
+    );
+    const bbToken = String(bbDraft.draft_token);
+    approveHqDraftServerSide(bbToken, "1001", env);
+    const bbDirect = await executeHqLiaison(
+      { action: "send_brief", draft_token: bbToken },
+      {
+        isOwner: true,
+        env: {
+          ASSISTANT_DATA_DIR: dir,
+          FACTORY_HANDOFF_URL: "http://127.0.0.1:18741",
+          FACTORY_HANDOFF_TOKEN: "df3-tok",
+        },
+      },
+    );
+    assert.equal(bbDirect.ok, false);
+    assert.match(String(bbDirect.error), /HQ_RELAY_URL/u);
+
+    // Approved send dispatches cleanly to hq-relay
     let receivedBody: Record<string, unknown> | null = null;
     const sent = await executeHqLiaison(
-      { action: "send_brief", draft_token: token, owner_confirmed: true },
+      { action: "send_brief", draft_token: token },
       {
         isOwner: true,
         env,

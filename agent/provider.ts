@@ -994,55 +994,59 @@ export async function resolveAntigravityMcpServers(
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
   const vault = resolve(root, rawVault || "vault");
 
-  try {
-    const state = await readPluginsState(data);
-    for (const entry of state.plugins) {
-      if (entry.name === "antigravity" || pluginMode(entry) !== "full")
-        continue;
-      const pRoot = pluginRoot(data, entry.name);
-      if (!existsSync(pRoot)) continue;
-      const report = await readPlugin(pRoot);
-      const pData = pluginDataDir(data, entry.name);
-      const fileEnv = readPluginEnv(entry.name, data);
-      for (const [serverName, declared] of Object.entries(report.mcp)) {
-        if (declared.type !== "stdio") continue;
-        const command = declared.command.startsWith("./")
-          ? join(pRoot, declared.command)
-          : declared.command;
-        const args = (declared.args ?? []).map((a) =>
-          expandPluginPlaceholders(a, { root: pRoot, data: pData }),
-        );
-        const mergedEnv: Record<string, string> = {
-          ...fileEnv,
-          PLUGIN_ROOT: pRoot,
-          PLUGIN_DATA: pData,
-        };
-        for (const [k, v] of Object.entries(declared.env ?? {})) {
-          mergedEnv[k] = expandPluginPlaceholders(v, {
-            root: pRoot,
-            data: pData,
+  const nonOwnerSandbox = env.HILBERT_NON_OWNER_SANDBOX === "1";
+
+  if (!nonOwnerSandbox) {
+    try {
+      const state = await readPluginsState(data);
+      for (const entry of state.plugins) {
+        if (entry.name === "antigravity" || pluginMode(entry) !== "full")
+          continue;
+        const pRoot = pluginRoot(data, entry.name);
+        if (!existsSync(pRoot)) continue;
+        const report = await readPlugin(pRoot);
+        const pData = pluginDataDir(data, entry.name);
+        const fileEnv = readPluginEnv(entry.name, data);
+        for (const [serverName, declared] of Object.entries(report.mcp)) {
+          if (declared.type !== "stdio") continue;
+          const command = declared.command.startsWith("./")
+            ? join(pRoot, declared.command)
+            : declared.command;
+          const args = (declared.args ?? []).map((a) =>
+            expandPluginPlaceholders(a, { root: pRoot, data: pData }),
+          );
+          const mergedEnv: Record<string, string> = {
+            ...fileEnv,
+            PLUGIN_ROOT: pRoot,
+            PLUGIN_DATA: pData,
+          };
+          for (const [k, v] of Object.entries(declared.env ?? {})) {
+            mergedEnv[k] = expandPluginPlaceholders(v, {
+              root: pRoot,
+              data: pData,
+            });
+          }
+          pluginSpecs.push({
+            name: `plugin-${entry.name}-${serverName}`,
+            command,
+            args,
+            env: Object.entries(mergedEnv).map(([name, value]) => ({
+              name,
+              value,
+            })),
           });
-        }
-        pluginSpecs.push({
-          name: `plugin-${entry.name}-${serverName}`,
-          command,
-          args,
-          env: Object.entries(mergedEnv).map(([name, value]) => ({
-            name,
-            value,
-          })),
-        });
-        // This stdio MCP plugin is already exposed directly to ACP; tell the broker
-        // bridge to omit its generated HTTP-proxy twin (`mcp-<plugin>--<server>`).
-        const pluginPart = foldConnectionPart(entry.name);
-        const serverPart = foldConnectionPart(serverName);
-        if (pluginPart && serverPart) {
-          excludedBrokerConnections.push(`mcp-${pluginPart}--${serverPart}`);
+          // This stdio MCP plugin is already exposed directly to ACP; tell the broker
+          // bridge to omit its generated HTTP-proxy twin (`mcp-<plugin>--<server>`).
+          const pluginPart = foldConnectionPart(entry.name);
+          const serverPart = foldConnectionPart(serverName);
+          if (pluginPart && serverPart) {
+            excludedBrokerConnections.push(`mcp-${pluginPart}--${serverPart}`);
+          }
         }
       }
+    } catch {
+      // Ошибка чтения стороннего плагина не мешает основному ходу ACP.
     }
-  } catch {
-    // Ошибка чтения стороннего плагина не мешает основному ходу ACP.
   }
 
   const bridgeScript = join(

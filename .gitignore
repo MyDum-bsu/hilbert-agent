@@ -11,6 +11,7 @@ node_modules
 .nitro
 dist
 apps/hilbert-sandbox/src-tauri/target/
+apps/hilbert-sandbox/src-tauri/gen/
 apps/hilbert-sandbox/dist/
 .DS_Store
 *.tsbuildinfo

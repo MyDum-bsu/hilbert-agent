@@ -8,8 +8,9 @@
 //
 // Всё, что ходит наружу (Bot API, зрение, транскрипция), приходит эффектами:
 // шаг тестируется без eve и без сети.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve, sep } from "node:path";
 import { tr } from "./i18n.ts";
 import { redactNotice, type NoticeSend } from "./outbox.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
@@ -95,15 +96,25 @@ export async function processMediaPart(
   effects: TelegramMediaEffects,
   raw: TelegramRawMessage,
   media: TelegramRawMedia,
-  { dropSilent = false } = {},
+  {
+    dropSilent = false,
+    recordDaily = true,
+    scopedVaultDir,
+  }: {
+    dropSilent?: boolean;
+    recordDaily?: boolean;
+    scopedVaultDir?: string;
+  } = {},
 ): Promise<TelegramMediaPart> {
+  const writeToOwnerVault =
+    recordDaily && effects.botId === undefined && !scopedVaultDir;
   const tag = `[${media.tag}]`;
   const failures: string[] = [];
   const caption = readTelegramMessageText(raw, "").text.trim();
   const capSuffix = caption ? `\n\n${caption}` : "";
   try {
     let cached = null;
-    if (media.fileUniqueId) {
+    if (writeToOwnerVault && media.fileUniqueId) {
       try {
         cached = await getTelegramMediaCacheEntry(media.fileUniqueId);
       } catch (error) {
@@ -127,10 +138,10 @@ export async function processMediaPart(
     // Старое описание из кэша остаётся в силе: второй раз за ту же картинку не платим.
     const undecidedImage = isStillImage && cached?.vision === undefined;
     let chatSeesImage = false;
-    // Голос необязателен: без ключа Deepgram запись сохраняется, а модели идёт подводка
-    // «расшифровка не настроена» вместо заведомого 401 от провайдера.
     const voiceConfigured = Boolean(
-      (process.env.DEEPGRAM_API_KEY ?? "").trim(),
+      (process.env.LOCAL_ASR_URL ?? "").trim() ||
+        (process.env.DEEPGRAM_API_KEY ?? "").trim() ||
+        (process.env.GEMINI_API_KEY ?? "").trim(),
     );
     const needsTranscript =
       media.transcribe && voiceConfigured && cached?.transcript === undefined;
@@ -158,7 +169,7 @@ export async function processMediaPart(
           effects.botToken,
         );
         if (file && "tooBig" in file) {
-          if (effects.botId === undefined) {
+          if (writeToOwnerVault) {
             appendDaily(
               tag,
               `${tr("(file >20MB — Telegram won't hand it to bots)", "(файл >20MB — Telegram не отдаёт его ботам)")}${capSuffix}`,
@@ -195,13 +206,32 @@ export async function processMediaPart(
             tr("getFile/download failed", "getFile/скачивание не удалось"),
           );
         bytes = file.bytes;
-        rel = saveBlob(
-          bytes,
-          media.fileName,
-          media.tag,
-          media.mimeType,
-          localStamp(),
-        );
+        if (writeToOwnerVault) {
+          rel = saveBlob(
+            bytes,
+            media.fileName,
+            media.tag,
+            media.mimeType,
+            localStamp(),
+          );
+        } else {
+          // Non-owner media stays strictly inside the isolated scope directory (never owner vault).
+          const baseDir = scopedVaultDir
+            ? join(scopedVaultDir, "media")
+            : join(tmpdir(), "hilbert-scoped-media");
+          mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+          const safeName = basename(media.fileName || `${media.tag}.bin`).replace(
+            /[^A-Za-z0-9._-]/gu,
+            "_",
+          );
+          const scopedName = `${Date.now()}-${safeName}`;
+          const targetPath = resolve(baseDir, scopedName);
+          if (!targetPath.startsWith(resolve(baseDir) + sep)) {
+            throw new Error("Invalid scoped media path");
+          }
+          writeFileSync(targetPath, Buffer.from(bytes), { mode: 0o600 });
+          rel = `media/${scopedName}`;
+        }
       }
       if (!bytes)
         throw new Error(
@@ -217,11 +247,8 @@ export async function processMediaPart(
         at: Date.now(),
       };
       if (undecidedImage) {
-        // Модели чата отдаём только то, что провайдер точно возьмёт: известный тип
-        // картинки и размер в пределах общего потолка. heic-документ, стикер без
-        // суффикса имени файла и тяжёлое фото туда не попадают — им прежний путь
-        // через vision-модель.
         chatSeesImage =
+          writeToOwnerVault &&
           imageMediaType(rel) !== undefined &&
           bytes.byteLength > 0 &&
           bytes.byteLength <= MAX_IMAGE_BYTES &&
@@ -254,7 +281,7 @@ export async function processMediaPart(
             failures.push(sanitizeInbound(redactNotice(error.message)).text);
         }
       }
-      if (media.fileUniqueId) {
+      if (writeToOwnerVault && media.fileUniqueId) {
         try {
           await saveTelegramMediaCacheEntry(media.fileUniqueId, cacheEntry);
         } catch (error) {
@@ -264,15 +291,14 @@ export async function processMediaPart(
     }
 
     const body = vision || transcript;
-    const dailyPath =
-      effects.botId === undefined
-        ? appendDaily(
-            tag,
-            body
-              ? `![[${rel}]]\n\n${body}${capSuffix}`
-              : `![[${rel}]]${capSuffix}`,
-          )
-        : undefined;
+    const dailyPath = writeToOwnerVault
+      ? appendDaily(
+          tag,
+          body
+            ? `![[${rel}]]\n\n${body}${capSuffix}`
+            : `![[${rel}]]${capSuffix}`,
+        )
+      : undefined;
     if (
       dropSilent &&
       (media.tag === "sticker" || media.tag === "animation") &&

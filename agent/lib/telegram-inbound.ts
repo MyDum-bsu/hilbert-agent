@@ -12,6 +12,7 @@ import {
 } from "../../packages/telegram-bots/index.ts";
 import { tr } from "./i18n.ts";
 import {
+  buildHilbertScope,
   ensureScopeVault,
   formatGroupContextBlock,
   mentionsHilbertName,
@@ -587,12 +588,13 @@ function carrierTextEntries(
 async function richMediaEntries(
   effects: TelegramInboundEffects,
   reading: RichMessageReading,
+  mediaOpts: { readonly recordDaily: boolean; readonly scopedVaultDir?: string },
 ): Promise<string[]> {
   const entries: string[] = [];
   // Пустой raw не размножает статью как подпись каждого вложенного файла.
   const mediaRaw: TelegramRawMessage = {};
   for (const media of reading.media.slice(0, RICH_MEDIA_LIMIT)) {
-    const result = await processMediaPart(effects, mediaRaw, media);
+    const result = await processMediaPart(effects, mediaRaw, media, mediaOpts);
     entries.push(...result.context);
   }
   const skipped = reading.media.length - RICH_MEDIA_LIMIT;
@@ -642,6 +644,8 @@ export async function runTelegramInbound(
 
   // 1. Multi-user & group access control (owner, approved guests, approved groups, or peer colleague bot).
   const allowed = allowedTelegramUsers();
+  const isGroupMessage =
+    message.chat.type === "group" || message.chat.type === "supergroup";
   const hilbertScope =
     peerOrigin === null
       ? resolveTelegramAccess({
@@ -650,7 +654,9 @@ export async function runTelegramInbound(
           userId,
           isBot: message.from?.isBot,
         })
-      : null;
+      : isGroupMessage
+        ? buildHilbertScope("group", message.chat.id, userId ?? peerOrigin.botId)
+        : null;
   if (peerOrigin === null && hilbertScope === null) {
     await noAccessNote(message, effects, allowed.size === 0);
     return null; // дропаем апдейт
@@ -659,8 +665,6 @@ export async function runTelegramInbound(
     ensureScopeVault(hilbertScope);
   }
 
-  const isGroupMessage =
-    message.chat.type === "group" || message.chat.type === "supergroup";
   const senderLabel =
     message.from?.username
       ? `@${message.from.username}`
@@ -692,11 +696,17 @@ export async function runTelegramInbound(
   const carrierReading =
     singleReading ??
     readTelegramMessageText(raw, message.text, message.caption);
-  // Only owner messages write into the owner's daily vault log; guest/group scopes stay strictly isolated.
+  // Only verified owner private messages write into the owner's daily vault log and media vault.
   const recordDaily =
     effects.botId === undefined &&
     peerOrigin === null &&
-    (hilbertScope === null || hilbertScope.role === "owner");
+    hilbertScope?.role === "owner";
+  const mediaScopeOpts = {
+    recordDaily,
+    ...(hilbertScope && hilbertScope.role !== "owner"
+      ? { scopedVaultDir: hilbertScope.vaultDir }
+      : {}),
+  };
   const singleLocationContext =
     partsRaw.length === 1 ? telegramLocationContext(raw) : null;
   if (recordDaily) appendNonFileParts(partsRaw);
@@ -936,7 +946,7 @@ export async function runTelegramInbound(
       auth: auth(),
       context: [
         ...carrier.entries,
-        ...(await richMediaEntries(effects, singleReading.rich)),
+        ...(await richMediaEntries(effects, singleReading.rich, mediaScopeOpts)),
       ],
     });
   }
@@ -945,6 +955,7 @@ export async function runTelegramInbound(
     await startTypingIfAddressed();
     const result = await processMediaPart(effects, raw, media, {
       dropSilent: !operationalPreContext.length,
+      ...mediaScopeOpts,
     });
     if (result.kind !== "context") {
       await effects.onAbandoned();
@@ -992,12 +1003,12 @@ export async function runTelegramInbound(
         ...carrierTextEntries(reading.text, label, partRaw, recordDaily)
           .entries,
       );
-      context.push(...(await richMediaEntries(effects, reading.rich)));
+      context.push(...(await richMediaEntries(effects, reading.rich, mediaScopeOpts)));
       continue;
     }
     const partMedia = mediaFromRaw(partRaw);
     if (partMedia) {
-      const result = await processMediaPart(effects, partRaw, partMedia);
+      const result = await processMediaPart(effects, partRaw, partMedia, mediaScopeOpts);
       context.push(...result.context);
       continue;
     }

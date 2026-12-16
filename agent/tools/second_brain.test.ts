@@ -135,6 +135,11 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     ["/data/John Paul Van Smith/private.txt", "[path]"],
     ["C:\\Users\\John Paul Van Smith\\private.txt", "[path]"],
     ["/data/John Paul Van Smith.txt", "[path]"],
+    ["/data/Acme.Inc Smith/private.txt", "[path]"],
+    ["/data/John.Smith Payroll.pdf", "[path]"],
+    ["/data/Alice/private/", "[path]"],
+    ["C:\\Users\\John.Smith Payroll\\private.txt", "[path]"],
+    ["/data/Private Archive.001", "[path]"],
     ["/data/a.txt is v1.2 today", "[path] is v1.2 today"],
     ["/data/noext is v1.2 today", "[path] is v1.2 today"],
     ["See /data/report.v1.private.txt.", "See [path]."],
@@ -147,6 +152,13 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     const out = String((res.hits as Array<Record<string, unknown>>)[0]?.snippet ?? "");
     assert.equal(out, expected, `unexpected sanitization for: ${raw}`);
   }
+
+  // Linearity check: long punctuation run must finish well under 50ms (O(n), not quadratic)
+  const t0 = performance.now();
+  filterGuestSharedPayload({
+    hits: [{ project: "shared", snippet: `/data/${",".repeat(16_000)}x` }],
+  });
+  assert.ok(performance.now() - t0 < 50, "sanitizeGuestText must stay linear on long punctuation runs");
 });
 
 test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {

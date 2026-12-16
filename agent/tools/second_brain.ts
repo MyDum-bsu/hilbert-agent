@@ -90,11 +90,28 @@ const GUEST_QUOTED_PATH_RE =
   /(["'])(?:(?:[A-Za-z]:\\|\\\\)[^\r\n"'<>]+|\/[^\r\n"'<>]+\/[^\r\n"'<>]+)\1/gu;
 const ALNUM_CHAR_RE = /[\p{L}\p{N}]/u;
 const STOP_PATH_CHAR_RE = /[\r\n"'<>]/u;
-const TRAILING_PUNCT_RE = /[.,;:!?)\]]+$/u;
-const FILE_EXT_RE = /\.[A-Za-z][A-Za-z0-9]{0,11}$/u;
+const TRAILING_PUNCT_CHARS = ".,;:!?)]";
+const FILE_EXT_RE = /\.(?:[A-Za-z][A-Za-z0-9]{0,11}|\d{3,4})$/u;
+const VERSION_TOKEN_RE = /^v\d+(?:\.\d+)+$/iu;
+const PROSE_STOPWORDS = new Set([
+  "is", "are", "was", "were", "be", "been", "and", "or", "but", "in", "on", "at",
+  "to", "for", "of", "with", "from", "by", "as", "the", "a", "an", "that", "this",
+  "it", "has", "have", "had", "not", "no", "if", "then", "else", "when", "where",
+  "и", "или", "но", "в", "на", "с", "из", "к", "от", "для", "по", "про", "что",
+  "как", "это", "не", "без", "до", "после", "при", "над", "под",
+]);
 
 function stripTrailingPunct(token: string): string {
-  return token.replace(TRAILING_PUNCT_RE, "");
+  // O(n) backward scan avoids quadratic regex backtracking on long punctuation runs.
+  let end = token.length;
+  while (end > 0 && TRAILING_PUNCT_CHARS.includes(token[end - 1])) {
+    end -= 1;
+  }
+  return end === token.length ? token : token.slice(0, end);
+}
+
+function isFileExtToken(cleanWord: string): boolean {
+  return !VERSION_TOKEN_RE.test(cleanWord) && FILE_EXT_RE.test(cleanWord);
 }
 
 function readNextToken(text: string, start: number, forbidden: string): number {
@@ -117,8 +134,8 @@ function findUnquotedPathEnd(text: string, start: number, isWindows: boolean): n
     : start + 1;
   let sepCount = 1;
 
-  // 1. Consume directory segments (`dir/` or `dir\`), allowing arbitrary spaces INSIDE a segment
-  //    (e.g. `John Paul Van Smith/`) while forbidding leading/trailing spaces or embedded file extensions.
+  // 1. Consume directory segments (`dir/` or `dir\`), allowing arbitrary spaces and dots INSIDE
+  //    a segment (e.g. `John Paul Van Smith/`, `Acme.Inc Smith/`) while forbidding leading/trailing spaces.
   while (pos < text.length) {
     let nextSep = -1;
     for (let k = pos; k < text.length; k += 1) {
@@ -133,52 +150,56 @@ function findUnquotedPathEnd(text: string, start: number, isWindows: boolean): n
     }
     if (nextSep <= pos) break;
     const seg = text.slice(pos, nextSep);
-    if (
-      /^\s|\s$/u.test(seg) ||
-      /\s{2,}/u.test(seg) ||
-      /\.[A-Za-z][A-Za-z0-9]{0,11}\s/u.test(seg)
-    ) {
+    if (/^\s|\s$/u.test(seg) || /\s{2,}/u.test(seg)) {
       break;
     }
     sepCount += 1;
     pos = nextSep + 1;
   }
 
+  // Trailing-slash directory paths like `/data/Alice/private/` or `C:\Users\Alice\`:
+  if (pos >= text.length || /\s/u.test(text[pos]) || STOP_PATH_CHAR_RE.test(text[pos])) {
+    if (!isWindows && sepCount >= 3) return pos;
+    if (isWindows && pos > start + 3) return pos;
+    return -1;
+  }
+
   // POSIX paths require at least two `/` (e.g. `/dir/file`); single `/help` commands stay untouched.
   if (!isWindows && sepCount < 2) return -1;
-  if (pos >= text.length || /\s/u.test(text[pos]) || STOP_PATH_CHAR_RE.test(text[pos])) {
-    return isWindows && pos > start + 3 ? pos : -1;
-  }
 
   // 2. Consume the final filename segment:
-  //    - If the immediate non-space token already carries a file extension (e.g. `a.txt` or `report.v1.private.txt`),
-  //      stop right there so subsequent prose/versions (`is v1.2 today`) are preserved verbatim.
-  //    - Otherwise scan forward on the same line for a spaced filename ending in a letter-led extension
-  //      (e.g. `Private Notes.txt` or `John Paul Van Smith.txt`), falling back to the single token if none.
+  //    Take the immediate token, then scan ahead across non-stopword tokens (up to 16 words)
+  //    in case the filename contains spaces (e.g. `John.Smith Payroll.pdf`, `Private Archive.001`).
+  //    Prose stopwords (`is`, `and`, `keep` after punctuation, etc.) terminate the filename cleanly.
   const tok0End = readNextToken(text, pos, forbidden);
   if (tok0End <= pos) return -1;
-  const tok0Clean = stripTrailingPunct(text.slice(pos, tok0End));
-  if (FILE_EXT_RE.test(tok0Clean)) {
-    return pos + tok0Clean.length;
-  }
+  const tok0Raw = text.slice(pos, tok0End);
+  const tok0Clean = stripTrailingPunct(tok0Raw);
+  let bestEnd = pos + tok0Clean.length;
 
-  let scan = tok0End;
-  while (scan < text.length && text[scan] === " ") {
-    const nextStart = scan + 1;
-    if (nextStart >= text.length || /\s/u.test(text[nextStart])) break;
-    const nextEnd = readNextToken(text, nextStart, forbidden);
-    if (nextEnd <= nextStart) break;
-    const rawWord = text.slice(nextStart, nextEnd);
-    const cleanWord = stripTrailingPunct(rawWord);
-    if (FILE_EXT_RE.test(cleanWord)) {
-      return nextStart + cleanWord.length;
+  // If tok0 itself ended with trailing punctuation (e.g. `a.txt,`), do not scan past punctuation.
+  if (tok0Clean.length === tok0Raw.length) {
+    let scan = tok0End;
+    let wordsChecked = 0;
+    while (scan < text.length && text[scan] === " " && wordsChecked < 16) {
+      const nextStart = scan + 1;
+      if (nextStart >= text.length || /\s/u.test(text[nextStart])) break;
+      const nextEnd = readNextToken(text, nextStart, forbidden);
+      if (nextEnd <= nextStart) break;
+      const rawWord = text.slice(nextStart, nextEnd);
+      const cleanWord = stripTrailingPunct(rawWord);
+      if (PROSE_STOPWORDS.has(cleanWord.toLowerCase())) break;
+      if (isFileExtToken(cleanWord)) {
+        bestEnd = nextStart + cleanWord.length;
+        break;
+      }
+      if (cleanWord.length !== rawWord.length) break;
+      scan = nextEnd;
+      wordsChecked += 1;
     }
-    // Stop scanning if a punctuation boundary or non-name connector ends the candidate filename
-    if (cleanWord.length !== rawWord.length) break;
-    scan = nextEnd;
   }
 
-  return pos + tok0Clean.length;
+  return bestEnd;
 }
 
 function redactUnquotedPaths(text: string): string {

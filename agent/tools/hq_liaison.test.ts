@@ -189,6 +189,52 @@ test("hq_liaison enforces server-side owner approval, route integrity, and dispa
     assert.equal(pfRes.partial, true);
     assert.equal(approveHqDraftServerSide(pfToken, "1001", env).ok, false);
 
+    // Zero delivery (502, partial=false, handoff.status='failed') MUST NOT finalize as partial; draft remains retryable
+    const zeroPrep = await executeHqLiaison(
+      {
+        action: "prepare_brief",
+        target: "cto",
+        route: "both",
+        title: "Zero delivery brief",
+        summary: "Summary",
+      },
+      { isOwner: true, env },
+    );
+    const zToken = String(zeroPrep.draft_token);
+    assert.equal(approveHqDraftServerSide(zToken, "1001", env).ok, true);
+    const zFail = await executeHqLiaison(
+      { action: "send_brief", draft_token: zToken },
+      {
+        isOwner: true,
+        env,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              ok: false,
+              partial: false,
+              handoff: { status: "failed" },
+            }),
+            { status: 502, headers: { "content-type": "application/json" } },
+          ),
+      },
+    );
+    assert.equal(zFail.ok, false);
+    assert.equal(zFail.partial, false);
+    // Draft stays approved and succeeds on retry when upstream recovers
+    const zRetry = await executeHqLiaison(
+      { action: "send_brief", draft_token: zToken },
+      {
+        isOwner: true,
+        env,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ ok: true, handoff: { status: "delivered" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      },
+    );
+    assert.equal(zRetry.ok, true);
+
     // Concurrent send(A) MUST NOT clobber cancel(B) that happened while A's HTTP call was in flight
     const prepA = await executeHqLiaison(
       { action: "prepare_brief", target: "cto", route: "df3", title: "Draft A", summary: "A" },

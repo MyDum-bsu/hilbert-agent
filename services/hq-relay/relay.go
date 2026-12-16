@@ -582,8 +582,10 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		DF3Receipt:     df3Receipt,
 		BBReceipt:      bbReceipt,
 	}
-	if !fullSuccess {
+	if partialSuccess {
 		record.Status = "partial"
+	} else if !fullSuccess {
+		record.Status = "failed"
 	}
 
 	if fullSuccess || partialSuccess {

@@ -250,3 +250,46 @@ func TestRelayPersistFailureDoesNotReturnFakeDuplicate(t *testing.T) {
 		t.Fatalf("expected bbCalls=1 after persist recovery, got %d", bbCalls)
 	}
 }
+
+func TestRelayZeroDeliveryReturnsFailedNotPartial(t *testing.T) {
+	df3Fail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"ok":false}`))
+	}))
+	defer df3Fail.Close()
+
+	relay, err := NewRelayServer(RelayConfig{
+		Token:     "hq-token-123",
+		DF3URL:    df3Fail.URL,
+		DF3Token:  "df3-secret",
+		StateFile: filepath.Join(t.TempDir(), "handoffs.json"),
+		BBNotify: func(_ context.Context, _ string, _ string) error {
+			return context.DeadlineExceeded
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRelayServer: %v", err)
+	}
+
+	payload := HandoffRequest{
+		Target:         "cto",
+		Route:          "both",
+		Kind:           "cto_brief",
+		Title:          "Zero delivery test",
+		Summary:        "Both channels fail",
+		Body:           "Body",
+		OwnerConfirmed: true,
+		IdempotencyKey: "hf_dddddddddddddddddddddddddddddddd",
+	}
+	body, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "/api/hq/handoff", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer hq-token-123")
+	rec := httptest.NewRecorder()
+	relay.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"partial":false`) || !strings.Contains(rec.Body.String(), `"status":"failed"`) {
+		t.Fatalf("expected partial:false and status:failed, got: %s", rec.Body.String())
+	}
+}

@@ -88,12 +88,20 @@ function resolveProjectForTool(
 function sanitizeGuestText(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const cleaned = value
-    // 1. Strip complete URLs FIRST (including parentheses, query params & fragments)
-    .replace(/https?:\/\/[^\s"'<>]+/giu, "[url]")
-    // 2. Strip Windows drive & UNC paths (including Unicode segments)
-    .replace(/(?:[A-Za-z]:\\|\\\\)[^\s"'<>]+/gu, "[path]")
-    // 3. Strip POSIX absolute paths (including Unicode names & key=value forms like path=/home/alice/a.txt)
-    .replace(/(?:\/[\p{L}\p{N}._@+-]+){2,}(?:\/[\p{L}\p{N}._@+-]*)?/gu, "[path]")
+    // 1. Strip complete URLs FIRST (including apostrophes, parens, query params & fragments)
+    .replace(/\b(?:https?|file|ftp):\/\/[^\s<>"]+/giu, "[url]")
+    // 2. Strip Windows drive & UNC paths (including spaces in intermediate folders, e.g. C:\Users\Alice Smith\a.txt)
+    .replace(
+      /(?:[A-Za-z]:\\|\\\\)(?:[^\r\n"'<>:\\]+\\)+[^\s"'<>\\]+|(?:[A-Za-z]:\\|\\\\)[^\s"'<>\\]+/gu,
+      "[path]",
+    )
+    // 3. Strip POSIX system/home paths with spaces in intermediate folders
+    .replace(
+      /(?<![\p{L}\p{N}])\/(?:home|Users|opt|etc|var|tmp|root|mnt|srv)\/(?:[^\r\n"'<>:/]+\/)*[^\s"'<>/]+/gu,
+      "[path]",
+    )
+    // 4. Strip remaining POSIX absolute paths (Unicode, parens, key=value forms like path=/home/Иван(1)/a.txt)
+    .replace(/(?<![\p{L}\p{N}])(?:\/[^\s"'<>/]+){2,}/gu, "[path]")
     .trim();
   return cleaned ? cleaned.slice(0, maxLen) : undefined;
 }

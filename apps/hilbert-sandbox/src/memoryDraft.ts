@@ -1,5 +1,5 @@
 import type { Api, RoomMemoryState } from "./types.ts";
-import { describe } from "./live.ts";
+import { describe } from "./liveClient.ts";
 
 export function editMemory(
   memory: RoomMemoryState,

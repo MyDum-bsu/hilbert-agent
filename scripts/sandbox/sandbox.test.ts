@@ -36,7 +36,7 @@ import {
   withFileLock,
 } from "../../agent/lib/safe-fs.ts";
 import { executeHqLiaison } from "../../agent/tools/hq_liaison.ts";
-import { createLiveClient } from "../../apps/hilbert-sandbox/src/live.ts";
+import { createLiveClient } from "../../apps/hilbert-sandbox/src/liveClient.ts";
 import {
   editMemory,
   memoryPatch,

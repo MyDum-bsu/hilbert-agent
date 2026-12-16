@@ -21,6 +21,7 @@ export function Composer({
   send,
   group,
   busy,
+  answering,
   error,
 }: {
   draft: Draft;
@@ -28,6 +29,7 @@ export function Composer({
   send: () => void;
   group: boolean;
   busy: boolean;
+  answering: boolean;
   error: string;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
@@ -58,40 +60,64 @@ export function Composer({
       node.style.height = node.scrollHeight + "px";
     }
   }, [draft.text]);
-  const attach = (f: File) => {
-    setProblem("");
+  const attach = async (f: File) => {
+    const mime = f.type.split(";")[0].toLowerCase();
+    const audio = mime.startsWith("audio/") || mime === "application/ogg";
+    const limit = 1024 * 1024;
+    const existing = draft.attachments;
+    if (!audio && !["image/png", "image/jpeg", "image/webp"].includes(mime))
+      return setProblem("Выберите изображение или аудиофайл.");
     if (
-      f.size * 1.34 +
-        draft.attachments.reduce((n, a) => n + (a.dataUrl?.length || 0), 0) >
-      7900000
+      audio
+        ? existing.length || f.size > 5 * limit
+        : existing.some((a) => a.kind === "audio") ||
+          existing.length >= 4 ||
+          f.size > 4 * limit ||
+          existing.reduce((n, a) => n + (a.clientByteLength ?? 0), f.size) >
+            6 * limit
     )
-      return setProblem("Максимум 5,6 МБ вложений на сообщение");
-    const reader = new FileReader();
+      return setProblem(
+        "Прикрепите одно аудио до 5 МБ или до четырёх изображений. Для изображений лимит 4 МБ на файл и 6 МБ на сообщение.",
+      );
     setReading(true);
-    reader.onerror = () => {
-      setProblem("Не удалось прочитать файл");
-      setReading(false);
-    };
-    reader.onload = () => {
-      if (alive.current)
-        update({
-          attachments: [
-            ...draft.attachments,
-            {
-              name: f.name,
-              mimeType: f.type,
-              dataUrl: String(reader.result),
-              kind: f.type.startsWith("audio/")
-                ? "audio"
-                : f.type.startsWith("image/")
-                  ? "image"
-                  : "file",
-            },
-          ],
-        });
-      setReading(false);
-    };
-    reader.readAsDataURL(f);
+    setProblem("");
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(f);
+      });
+      const clientSha256 = audio
+        ? Array.from(
+            new Uint8Array(
+              await crypto.subtle.digest("SHA-256", await f.arrayBuffer()),
+            ),
+            (b) => b.toString(16).padStart(2, "0"),
+          ).join("")
+        : undefined;
+      const attachments: SandboxAttachment[] = [
+        ...existing,
+        {
+          kind: audio ? "audio" : "image",
+          name: f.name,
+          mimeType: mime,
+          dataUrl,
+          clientByteLength: f.size,
+          ...(clientSha256 ? { clientSha256 } : {}),
+        },
+      ];
+      if (
+        new Blob([JSON.stringify({ attachments, text: draft.text })]).size >
+        12 * 1024 * 1024
+      )
+        return setProblem("Сообщение слишком большое.");
+      if (alive.current) update({ attachments });
+    } catch {
+      if (alive.current) setProblem("Не удалось прочитать файл.");
+    } finally {
+      if (alive.current) setReading(false);
+    }
   };
   const record = async () => {
     setProblem("");
@@ -106,13 +132,18 @@ export function Composer({
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      const rec = new MediaRecorder(stream);
+      const rec = new MediaRecorder(
+        stream,
+        MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? { mimeType: "audio/webm;codecs=opus" }
+          : undefined,
+      );
       const chunks: Blob[] = [];
       rec.ondataavailable = (e) => chunks.push(e.data);
       rec.onstop = () => {
         rec.stream.getTracks().forEach((t) => t.stop());
         if (alive.current) {
-          attach(
+          void attach(
             new File(chunks, "Голосовое сообщение", { type: rec.mimeType }),
           );
           setRecorder(undefined);
@@ -131,7 +162,7 @@ export function Composer({
     !busy &&
     !reading &&
     !recorder &&
-    (!!draft.text.trim() || !!draft.attachments.length);
+    (!!draft.text.trim() || (!answering && !!draft.attachments.length));
   return (
     <footer className="composer">
       {group && (
@@ -198,16 +229,17 @@ export function Composer({
           hidden
           ref={file}
           type="file"
+          accept="image/png,image/jpeg,image/webp,audio/*,application/ogg"
           onChange={(e) => {
             const f = e.target.files?.[0];
-            if (f) attach(f);
+            if (f) void attach(f);
             e.target.value = "";
           }}
         />
         <button
           className="icon"
           title="Прикрепить файл"
-          disabled={reading || !!recorder || busy}
+          disabled={answering || reading || !!recorder || busy}
           onClick={() => file.current?.click()}
         >
           <Paperclip />
@@ -217,7 +249,13 @@ export function Composer({
           rows={1}
           value={draft.text}
           readOnly={busy}
-          placeholder={recorder ? "Запись…" : "Написать сообщение…"}
+          placeholder={
+            answering
+              ? "Ваш ответ…"
+              : recorder
+                ? "Запись…"
+                : "Написать сообщение…"
+          }
           onChange={(e) => update({ text: e.target.value })}
           onKeyDown={(e) => {
             if (
@@ -233,7 +271,7 @@ export function Composer({
         <button
           className={"icon " + (recorder ? "danger" : "")}
           title={recorder ? "Остановить запись" : "Голосовое сообщение"}
-          disabled={reading || busy}
+          disabled={answering || reading || busy}
           onClick={() => void record()}
         >
           {recorder ? <Square /> : <Mic />}

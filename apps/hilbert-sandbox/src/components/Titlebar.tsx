@@ -7,14 +7,18 @@ export const desktop = "__TAURI_INTERNALS__" in window;
 export const standalone =
   new URLSearchParams(location.search).get("window") === "inspector";
 const url = "/?window=inspector";
-const title = "Hilbertbox · Live Inspector";
+const title = "Hilbert Sandbox · Live Inspector";
 if (standalone) document.title = title;
 
 export let popup: Window | null = null;
 export async function openInspector() {
   if (!desktop) {
     if (!popup || popup.closed)
-      popup = window.open(url, "hilbertbox-inspector", "width=560,height=840");
+      popup = window.open(
+        url,
+        "hilbert-sandbox-inspector",
+        "width=560,height=840",
+      );
     if (!popup) throw Error("Разрешите всплывающие окна для инспектора");
     popup.focus();
     return;

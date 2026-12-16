@@ -457,8 +457,17 @@ export function ensureScopeAcpHome(scopeFolder: string, coreHomeDir: string): st
         const target = safePath(coreHomeDir, join(home, template, name), true);
         // Preserve credentials refreshed by agy. Interrupted initialization
         // leaves whole files only. Retry fills in the missing files.
-        if (!existsSync(target))
-          safeWriteFileAtomic(home, target, safeReadFileBuffer(coreHomeDir, join(template, name)));
+        const source = safePath(coreHomeDir, join(template, name));
+        if (existsSync(source)) {
+          const bytes = safeReadFileBuffer(coreHomeDir, source);
+          if (!bytes.length) throw new Error("Empty ACP credential template");
+          if (!existsSync(target)) safeWriteFileAtomic(home, target, bytes);
+        } else if (name === "antigravity-oauth-token") {
+          throw new Error("Missing ACP OAuth token");
+        } else if (!existsSync(target)) {
+          continue;
+        }
+        if (!statSync(target).size) throw new Error("Empty ACP credential");
         chmodSync(target, 0o600);
       }
       chmodSync(home, 0o700);

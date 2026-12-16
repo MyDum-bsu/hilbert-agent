@@ -8,7 +8,15 @@ import {
   Reply,
   Sun,
 } from "lucide-react";
-import type { Api, LiveState, SandboxMessage, SandboxRoom } from "../types";
+import { describe } from "../live";
+import { AuthenticatedMedia } from "./AuthenticatedMedia";
+import type {
+  Api,
+  MediaLoader,
+  LiveState,
+  SandboxMessage,
+  SandboxRoom,
+} from "../types";
 import { Avatar, roomName, time } from "./Sidebar";
 import { Composer, initialDraft, type Draft } from "./Composer";
 
@@ -45,7 +53,7 @@ function Message({
   group,
   onReply,
   inspect,
-  ask,
+  loadMedia,
   callback,
   selected,
 }: {
@@ -53,7 +61,7 @@ function Message({
   group: boolean;
   onReply: () => void;
   inspect: () => void;
-  ask: () => void;
+  loadMedia: MediaLoader;
   callback: (action: string, payload: unknown) => void;
   selected: boolean;
 }) {
@@ -68,21 +76,7 @@ function Message({
     return (
       <div className="system-row">
         <div className={"service " + (selected ? "selected" : "")}>
-          {m.kind === "bot_decision" ? (
-            <>
-              <button onClick={inspect}>{m.text}</button>
-              <div className="flex gap-1 justify-center flex-wrap mt-1">
-                <button className="mini" onClick={inspect}>
-                  Что произошло?
-                </button>
-                <button className="mini" onClick={ask}>
-                  Спросить @Гильберт
-                </button>
-              </div>
-            </>
-          ) : (
-            m.text
-          )}
+          {m.text}
         </div>
       </div>
     );
@@ -119,22 +113,14 @@ function Message({
               <div className="truncate">{m.replyToPreview.text}</div>
             </div>
           )}
-          {m.attachments?.map((a, i) => {
-            const src = a.dataUrl?.startsWith("data:")
-              ? a.dataUrl
-              : a.url?.startsWith("https://")
-                ? a.url
-                : undefined;
-            return a.kind === "audio" ? (
-              <audio key={i} controls src={src} />
-            ) : a.kind === "file" ? (
-              <a key={i} download={a.name} href={src}>
-                {a.name}
-              </a>
-            ) : (
-              <img key={i} src={src} alt={a.name} />
-            );
-          })}
+          {m.attachments?.map((a) => (
+            <AuthenticatedMedia
+              key={a.mediaId}
+              file={a}
+              roomId={m.roomId}
+              load={loadMedia}
+            />
+          ))}
           {inline(m.text)}
           <span className="time-space" />
           <time>
@@ -142,7 +128,7 @@ function Message({
             {out && <CheckCheck size={17} />}
           </time>
         </div>
-        {m.buttons && (
+        {!!m.buttons?.length && (
           <div className="keyboard flex gap-1">
             {m.buttons.map((b) => (
               <button key={b.id} onClick={() => callback(b.action, b.payload)}>
@@ -159,6 +145,7 @@ function Message({
 
 export function Chat({
   state,
+  loadMedia,
   room,
   api,
   docked,
@@ -174,6 +161,7 @@ export function Chat({
   update,
 }: {
   state: LiveState;
+  loadMedia: MediaLoader;
   room: SandboxRoom;
   api: Api;
   docked: boolean;
@@ -188,20 +176,21 @@ export function Chat({
   draft: Draft;
   update: (patch: Partial<Draft>) => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [posting, setBusy] = useState(false);
   const [error, setError] = useState("");
   const box = useRef<HTMLDivElement>(null);
   const bottom = useRef(true);
   const group = room.role === "group";
-  const activity = state.activity[room.id];
-  const count = state.events.length;
+  const op = state.activeOpsByRoom[room.id];
+  const question = room.pendingInputRequests[0];
+  const busy = posting || (!!op && (!question || op.kind === "input"));
+  const activity = question ? "ждёт ответа" : op?.statusText;
   const path = "/rooms/" + room.id;
-  const pulse = state.events.at(-1);
   useLayoutEffect(() => {
     const el = box.current;
     if (el && bottom.current) el.scrollTop = el.scrollHeight;
-  }, [room.messages.length, draft.reply, docked]);
-  const post = async (override?: string) => {
+  }, [room.messages.length, question, draft.reply, docked]);
+  const post = async () => {
     if (busy || offline) return;
     setBusy(true);
     setError("");
@@ -209,16 +198,18 @@ export function Chat({
     const { senderName, reply, attachments, text } = draft;
     try {
       await api(path + "/messages", {
-        text: override ?? text.trim(),
+        text: text.trim(),
+        inputRequestId: question?.requestId,
+        roomGen: room.roomGen,
         senderName: group ? senderName : undefined,
         isBot: group && senderName === "@other_bot (bot)",
-        attachments: override ? [] : attachments,
-        replyToId: override ? undefined : reply?.id,
-        replyToBot: !override && reply?.sender === "assistant",
+        attachments: question ? [] : attachments,
+        replyToId: reply?.id,
+        replyToBot: reply?.sender === "assistant",
       });
-      if (!override) update({ ...initialDraft, senderName, reply: undefined });
+      update({ ...initialDraft, senderName, reply: undefined });
     } catch (err) {
-      setError(String(err));
+      setError(describe(err));
     } finally {
       setBusy(false);
     }
@@ -235,16 +226,22 @@ export function Chat({
           <div
             className={"subtitle truncate " + (activity ? "active-text" : "")}
           >
-            {offline ||
-              activity ||
-              (group
-                ? "3 участника, 1 бот · буфер " + room.groupBufferCount + "/20"
-                : room.role === "owner"
-                  ? "бот · владелец"
-                  : "бот · гость")}
+            {offline || activity || (group ? "Группа" : "в сети")}
           </div>
         </div>
-        {pulse && <span key={pulse.id} className="pulse" title={pulse.title} />}
+        {op && !question && (
+          <button
+            className="chip danger"
+            onClick={() =>
+              void api(path + "/cancel", {
+                opId: op.opId,
+                roomGen: op.roomGen,
+              }).catch((e) => setError(describe(e)))
+            }
+          >
+            Остановить
+          </button>
+        )}
         <button
           className="icon relative"
           aria-pressed={docked}
@@ -252,7 +249,6 @@ export function Chat({
           onClick={toggle}
         >
           <PanelRight />
-          {count > 0 && <span className="counter">{count}</span>}
         </button>
         <button className="detach" title="Окно инспектора ↗" onClick={detach}>
           <span>Окно инспектора</span>
@@ -295,18 +291,51 @@ export function Chat({
                 onReply={() => update({ reply: m })}
                 selected={!!selected && m.xray?.turnId === selected}
                 inspect={() => m.xray && inspect(m.xray.turnId)}
-                ask={() => void post("Гильберт, " + m.originalText)}
+                loadMedia={loadMedia}
                 callback={(action, payload) =>
                   void api(path + "/callbacks", { action, payload }).catch(
-                    (err) => setError(String(err)),
+                    (err) => setError(describe(err)),
                   )
                 }
               />
             </div>
           ))}
+          {question && (
+            <section className="question">
+              <div className="bubble">{question.prompt}</div>
+              <div className="keyboard flex gap-1 flex-wrap">
+                {question.options?.map((option) => (
+                  <button
+                    key={option.id}
+                    disabled={busy || !!offline}
+                    onClick={() => {
+                      setBusy(true);
+                      setError("");
+                      void api(path + "/callbacks", {
+                        action: "input_answer",
+                        payload: {
+                          requestId: question.requestId,
+                          optionId: option.id,
+                          roomGen: room.roomGen,
+                        },
+                      })
+                        .catch((e) => setError(describe(e)))
+                        .finally(() => setBusy(false));
+                    }}
+                  >
+                    {option.label}
+                    {option.description && (
+                      <small className="block">{option.description}</small>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       </div>
       <Composer
+        answering={!!question}
         draft={draft}
         update={update}
         group={group}

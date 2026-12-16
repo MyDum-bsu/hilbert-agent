@@ -1,4 +1,5 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import {
   desktop,
@@ -16,18 +17,30 @@ import type { Connection, InspectTab, Selection } from "./types";
 
 const tokenKey = "hilbert_sandbox_token";
 const token = new URLSearchParams(location.hash.slice(1)).get("token");
-if (token) {
+if (token && !standalone && !desktop) {
+  sessionStorage.removeItem("sandbox-api");
   sessionStorage.setItem(tokenKey, token);
   history.replaceState(null, "", location.pathname + location.search);
 }
-type Sync = { connection: Connection; day: boolean; selection: Selection };
-const ready = "hilbertbox-ready";
-const sync = "hilbertbox-sync";
+const localBase = "http://127.0.0.1:8749";
+type Sync = {
+  connVersion: number;
+  connection: Connection;
+  day: boolean;
+  selection: Selection;
+};
+const ready = "hilbert-sandbox-ready";
+const sync = "hilbert-sandbox-sync";
 
 // Only share the session with our own inspector. Keep Bearer tokens out of localStorage.
-function useInspectorSync(data: Sync, receive: (data: Sync) => void) {
+function useInspectorSync(
+  connectionState: Omit<Sync, "connVersion">,
+  receive: (data: Sync) => void,
+) {
   const onSync = useEffectEvent(receive);
+  const version = useRef(Date.now());
   useEffect(() => {
+    const data = { ...connectionState, connVersion: ++version.current };
     if (desktop) {
       const send = () => void emitTo("inspector", sync, data);
       const unsubscribe = standalone
@@ -60,41 +73,88 @@ function useInspectorSync(data: Sync, receive: (data: Sync) => void) {
     else send();
     return () => window.removeEventListener("message", handle);
   }, [
-    standalone ? null : data.connection,
-    standalone ? null : data.day,
-    standalone ? null : data.selection,
+    standalone ? null : connectionState.connection,
+    standalone ? null : connectionState.day,
+    standalone ? null : connectionState.selection,
   ]);
 }
 
 export default function App() {
-  const [connection, setConnection] = useState<Connection>(() => ({
-    base:
-      sessionStorage.getItem("sandbox-api") ??
-      (desktop ? "http://127.0.0.1:8749" : ""),
-    token: sessionStorage.getItem(tokenKey) ?? "",
-  }));
+  const [connection, setConnection] = useState<Connection>(() =>
+    standalone
+      ? { base: "", token: "" }
+      : {
+          base:
+            sessionStorage.getItem("sandbox-api") ?? (desktop ? localBase : ""),
+          token: sessionStorage.getItem(tokenKey) ?? "",
+        },
+  );
   const [day, setDay] = useState(
     localStorage.getItem("hilbert-theme") === "day",
   );
-  const [selection, choose] = useState<Selection>({ roomId: "group_lab" });
+  const [selection, choose] = useState<Selection>({ roomId: "owner_dm" });
   const [docked, setDocked] = useState(false);
   const [settings, setSettings] = useState(false);
   const [list, setList] = useState(false);
   const [tab, setTab] = useState<InspectTab>("feed");
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [problem, setProblem] = useState("");
-  const { state, status, api } = useLive(connection);
+  const lastAppliedVersion = useRef(0);
+  const settingsTouched = useRef(false);
+  const autoToken = useRef("");
+  const showSettings = () => {
+    settingsTouched.current = true;
+    setSettings(true);
+  };
+  const { state, status, api, loadMedia } = useLive(
+    connection,
+    !standalone || lastAppliedVersion.current > 0,
+  );
+  useEffect(() => {
+    if (
+      standalone ||
+      !desktop ||
+      connection.base !== localBase ||
+      connection.token ||
+      settingsTouched.current
+    )
+      return;
+    let active = true;
+    void invoke<string | null>("read_local_sandbox_token")
+      .then((value) => {
+        if (!active || !value || settingsTouched.current) return;
+        autoToken.current = value;
+        setConnection({ base: localBase, token: value });
+      })
+      .catch(() => setProblem("Не удалось прочитать ключ подключения."));
+    return () => {
+      active = false;
+    };
+  }, [connection]);
   const room =
     state.rooms.find((r) => r.id === selection.roomId) ?? state.rooms[0];
   const configure = (c: Connection) => {
+    if (standalone) return;
+    if (c.base !== localBase && c.token === autoToken.current)
+      c = { ...c, token: "" };
     sessionStorage.setItem("sandbox-api", c.base);
-    sessionStorage.setItem(tokenKey, c.token);
+    sessionStorage.setItem(
+      tokenKey,
+      c.token === autoToken.current ? "" : c.token,
+    );
     setConnection(c);
     if (c.base !== connection.base || c.token !== connection.token)
       setDrafts({});
   };
   useInspectorSync({ connection, day, selection }, (data) => {
-    configure(data.connection);
+    if (
+      !standalone ||
+      !Number.isSafeInteger(data.connVersion) ||
+      data.connVersion <= lastAppliedVersion.current
+    )
+      return;
+    lastAppliedVersion.current = data.connVersion;
+    setConnection(data.connection);
     setDay(data.day);
     choose(data.selection);
     if (data.selection.turnId && data.selection.turnId !== selection.turnId)
@@ -142,12 +202,13 @@ export default function App() {
               room={room}
               api={api}
               status={status}
-              settings={() => setSettings(true)}
+              settings={showSettings}
               select={(roomId) => select({ roomId })}
             />
             {room ? (
               <Chat
-                key={room.id}
+                key={room.id + ":" + room.roomGen}
+                loadMedia={loadMedia}
                 state={state}
                 room={room}
                 api={api}
@@ -170,7 +231,9 @@ export default function App() {
                 detach={() =>
                   void openInspector()
                     .then(() => setDocked(false))
-                    .catch((e) => setProblem(e.message))
+                    .catch(() =>
+                      setProblem("Не удалось открыть окно инспектора."),
+                    )
                 }
                 inspect={(turnId) => {
                   choose({ roomId: room.id, turnId });
@@ -180,7 +243,7 @@ export default function App() {
               />
             ) : (
               <div className="wall grow grid place-items-center">
-                <button className="service" onClick={() => setSettings(true)}>
+                <button className="service" onClick={showSettings}>
                   {status}
                 </button>
               </div>
@@ -196,12 +259,13 @@ export default function App() {
             tab={tab}
             setTab={setTab}
             status={status}
-            settings={() => setSettings(true)}
+            settings={showSettings}
             close={standalone ? undefined : () => setDocked(false)}
           />
         )}
         {settings && (
           <Settings
+            readOnly={standalone}
             state={state}
             api={api}
             status={status}

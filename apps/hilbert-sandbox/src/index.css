@@ -104,7 +104,6 @@ b {
 }
 time,
 .status,
-.counter,
 .subtitle {
   font-variant-numeric: tabular-nums;
 }
@@ -293,37 +292,6 @@ nav button[aria-pressed="true"]::after {
   font-size: 13px;
   gap: 3px;
   border-radius: 7px;
-}
-.counter {
-  position: absolute;
-  right: -1px;
-  top: 0;
-  background: var(--accent);
-  border-radius: 12px;
-  border: 2px solid var(--panel);
-  min-width: 19px;
-  font-size: 10px;
-  line-height: 15px;
-  padding: 0 4px;
-  color: white;
-}
-.pulse {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--blue);
-  animation: pulse 1.4s ease-out forwards;
-}
-@keyframes pulse {
-  0% {
-    box-shadow: 0 0 0 0 var(--blue);
-  }
-  60% {
-    box-shadow: 0 0 0 6px transparent;
-  }
-  100% {
-    opacity: 0;
-  }
 }
 .wall {
   background: var(--canvas);
@@ -854,8 +822,7 @@ pre {
   }
 }
 @container (max-width:480px) {
-  .chat-header .avatar,
-  .pulse {
+  .chat-header .avatar {
     display: none;
   }
   .chat-header .grow {
@@ -930,4 +897,20 @@ pre {
     transition: none !important;
     animation: none !important;
   }
+}
+.question {
+  --bubble: var(--in);
+  align-self: flex-start;
+  max-width: min(90%, 32rem);
+  margin: 8px 0;
+}
+.question .keyboard {
+  margin-top: 4px;
+}
+.question .keyboard button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.rule input {
+  width: 100%;
 }

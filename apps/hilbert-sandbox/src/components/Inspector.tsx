@@ -1,3 +1,5 @@
+import { describe } from "../live";
+import { editMemory, memoryPatch, type MemoryDraft } from "../memoryDraft";
 import { useEffect, useState } from "react";
 import {
   Check,
@@ -39,157 +41,166 @@ function Memory({
   api: Api;
 }) {
   const [memory, setMemory] = useState<RoomMemoryState>();
-  const [rule, setRule] = useState("");
-  const [core, setCore] = useState<string>();
+  const [draft, setDraft] = useState<MemoryDraft>();
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const path = "/rooms/" + room.id + "/memory";
   useEffect(() => {
     let active = true;
-    api<{ memory: RoomMemoryState }>(path)
+    void api<{ memory: RoomMemoryState }>(path)
       .then((data) => {
         if (active) setMemory(data.memory);
       })
-      .catch((e) => {
-        if (active) setStatus(e.message);
+      .catch((err) => {
+        if (active) setStatus(describe(err));
       });
     return () => {
       active = false;
     };
   }, [api, path, revision]);
-  const save = async (patch: Partial<RoomMemoryState>) => {
-    if (!memory || busy) return;
+  if (!memory) return <p className="sheet">{status || "Загрузка…"}</p>;
+  const current = draft ?? editMemory(memory);
+  const dirty = !!draft;
+  const changed =
+    dirty &&
+    (memory.coreVersion !== current.draftBaseCoreVersion ||
+      memory.rulesVersion !== current.draftBaseRulesVersion);
+  const save = async () => {
+    if (!draft || busy) return;
     setBusy(true);
     setStatus("");
     try {
-      await api(path, patch, "PUT");
-      if (patch.rules) setRule("");
-      if (patch.coreText !== undefined) setCore(undefined);
+      const data = await api<{ memory: RoomMemoryState }>(
+        path,
+        memoryPatch(draft),
+        "PUT",
+      );
+      setMemory(data.memory);
+      setDraft(undefined);
       setStatus("Сохранено");
     } catch (err) {
-      setStatus(String(err));
+      setStatus(describe(err));
     } finally {
       setBusy(false);
     }
   };
   return (
-    <div className="sheet">
+    <section className="sheet">
       <h3>{roomName(room)}</h3>
-      {memory && (
-        <>
-          <code>{memory.scopeId}</code>
-          <h3>rules.md</h3>
-          {memory.rules.map((r, i) => (
-            <div key={r} className="rule flex items-center gap-2">
-              <span className="grow">{r}</span>
-              <button
-                className="icon"
-                disabled={busy}
-                title="Удалить правило"
-                onClick={() =>
-                  void save({ rules: memory.rules.filter((_, n) => n !== i) })
-                }
-              >
-                <Trash2 />
-              </button>
-            </div>
-          ))}
-          <form
-            className="flex items-center gap-1"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void save({ rules: [...memory.rules, rule] });
+      {changed && (
+        <p className="muted" role="status">
+          Обновлено агентом
+        </p>
+      )}
+      <h3>Правила</h3>
+      {current.rules.map((rule, i) => (
+        <div key={i} className="rule flex items-center gap-2">
+          <input
+            className="min-w-0 grow"
+            aria-label={"Правило " + (i + 1)}
+            disabled={busy}
+            value={rule}
+            maxLength={280}
+            onChange={(e) => {
+              setStatus("");
+              setDraft({
+                ...current,
+                rules: current.rules.map((r, n) =>
+                  i === n ? e.target.value : r,
+                ),
+              });
             }}
-          >
-            <input
-              className="min-w-0 grow"
-              value={rule}
-              onChange={(e) => setRule(e.target.value)}
-              placeholder="Новое правило"
-            />
-            <button
-              className="icon"
-              title="Добавить правило"
-              disabled={!rule.trim() || busy}
-            >
-              <Plus />
-            </button>
-          </form>
-          <h3>CORE.md</h3>
-          <textarea
-            rows={8}
-            maxLength={3500}
-            value={core ?? memory.coreText}
-            onChange={(e) => setCore(e.target.value)}
           />
           <button
-            className="action"
-            disabled={core === undefined || busy}
-            onClick={() => void save({ coreText: core })}
+            className="icon"
+            disabled={busy}
+            title="Удалить правило"
+            onClick={() =>
+              setDraft({
+                ...current,
+                rules: current.rules.filter((_, n) => n !== i),
+              })
+            }
           >
-            Сохранить CORE.md
+            <Trash2 />
           </button>
-        </>
-      )}
-      <div
+        </div>
+      ))}
+      <button
+        className="chip flex gap-1"
+        disabled={busy || current.rules.length >= 30}
+        onClick={() => setDraft({ ...current, rules: [...current.rules, ""] })}
+      >
+        <Plus size={16} />
+        Добавить правило
+      </button>
+      <h3>Память</h3>
+      <textarea
+        rows={8}
+        aria-label="Память"
+        disabled={busy}
+        maxLength={3500}
+        value={current.coreText}
+        onChange={(e) => {
+          setStatus("");
+          setDraft({ ...current, coreText: e.target.value });
+        }}
+      />
+      <div className="flex gap-2 items-center">
+        <button
+          className="action"
+          disabled={!dirty || busy || current.rules.some((r) => !r.trim())}
+          onClick={() => void save()}
+        >
+          Сохранить
+        </button>
+        {dirty && (
+          <button
+            className="chip"
+            disabled={busy}
+            onClick={() => {
+              setStatus("");
+              setDraft(undefined);
+            }}
+          >
+            Сбросить правки
+          </button>
+        )}
+      </div>
+      <p
         className={status === "Сохранено" ? "active-text" : "error"}
         role="status"
       >
         {status}
-      </div>
-    </div>
+      </p>
+    </section>
   );
 }
 
 function XRay({ x }: { x: SandboxTurnXRay }) {
-  const decision =
-    x.decision === "admitted"
-      ? "admitted"
-      : x.decision === "skipped_no_trigger"
-        ? "skipped"
-        : "blocked";
   return (
     <div className="sheet">
-      <div className="flex gap-2 items-center">
-        <span className={"status " + decision}>{decision.toUpperCase()}</span>
-        {x.mode === "mock" ? "SIM" : "LIVE"} · {x.wallMs} мс
-      </div>
-      {x.skipReason && <p className="mt-3">{x.skipReason}</p>}
-      <h3>Контекст</h3>
-      <code>{x.scopeId}</code>
-      {x.role === "group" && " · буфер " + x.groupBufferCount + "/20"}
-      <p className="muted">{x.vaultPath}</p>
+      <h3>Ответ за {x.wallMs} мс</h3>
       <p className={x.scopeAudit.isolated ? "muted" : "error"}>
         {x.scopeAudit.note}
       </p>
-      <h3>rules.md · {x.activeRules.length}</h3>
+      <h3>Правила</h3>
       {x.activeRules.length
         ? x.activeRules.map((r) => <p key={r}>• {r}</p>)
         : "Правил нет"}
-      <h3>Доступные инструменты</h3>
-      <code>{x.allowedTools.join(", ")}</code>
-      <h3>Вызовы · {x.toolCalls.length}</h3>
+      <h3>Вызовы</h3>
       {x.toolCalls.map((call, i) => (
         <details className="tool" key={i}>
           <summary>
             <ChevronRight size={15} />
             {call.name} · {call.durationMs} мс{" "}
             <span className={"status " + (call.ok ? "ok" : "error")}>
-              {!call.allowed ? "BLOCKED" : call.ok ? "OK" : "ERROR"}
+              {call.ok ? "Успешно" : "Ошибка"}
             </span>
           </summary>
-          Аргументы
-          <Json value={call.args} />
-          Результат
           <Json value={call.output} />
         </details>
       ))}
-      <h3>Системный промпт</h3>
-      {x.systemPromptPreview ? (
-        <pre>{x.systemPromptPreview}</pre>
-      ) : (
-        "Ход остановлен до сборки промпта."
-      )}
     </div>
   );
 }
@@ -233,7 +244,7 @@ export function Inspector({
     try {
       await api("/scenarios/run", { id });
     } catch (err) {
-      setError(String(err));
+      setError(describe(err));
     } finally {
       setBusy(false);
     }
@@ -245,7 +256,9 @@ export function Inspector({
       <div className="top flex items-center gap-2 px-3">
         <strong className="grow">Live Inspector</strong>
         <span className={status ? "error" : "active-text"}>
-          {status || (room && state.activity[room.id]) || "В сети"}
+          {status ||
+            (room && state.activeOpsByRoom[room.id]?.statusText) ||
+            "В сети"}
         </span>
         {!close && (
           <button className="icon" title="Настройки" onClick={settings}>
@@ -285,7 +298,9 @@ export function Inspector({
             <button
               disabled={!state.events.length}
               onClick={() =>
-                void api("/events/clear", {}).catch((e) => setError(e.message))
+                void api("/events/clear", {}).catch((e) =>
+                  setError(describe(e)),
+                )
               }
             >
               Очистить

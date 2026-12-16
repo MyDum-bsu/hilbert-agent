@@ -8,7 +8,11 @@ source_dir="$base/.gemini/antigravity-cli"
 state="$base/.local/state/hilbert-sandbox"
 core="$state/core-home"
 dest="$core/.gemini/antigravity-cli"
-files=(antigravity-oauth-token credential-user-scope)
+files=(antigravity-oauth-token)
+optional=credential-user-scope
+if [[ -e "$source_dir/$optional" || -L "$source_dir/$optional" || -L "$dest/$optional" ]]; then
+  files+=("$optional")
+fi
 
 if [[ $(realpath -m "$source_dir") != "$source_dir" || $(realpath -m "$dest") != "$dest" ]]; then
   printf 'Refusing redirected OAuth directory\n' >&2

@@ -1,3 +1,4 @@
+import { describe } from "../live";
 import { useState } from "react";
 import {
   CheckCheck,
@@ -48,6 +49,7 @@ export function Avatar({ name, size = 46 }: { name: string; size?: number }) {
 }
 export interface SettingsProps {
   connection: Connection;
+  readOnly: boolean;
   configure: (c: Connection) => void;
   state: LiveState;
   api: Api;
@@ -58,7 +60,7 @@ export interface SettingsProps {
 export function Settings({
   connection,
   configure,
-  state,
+  readOnly,
   api,
   room,
   close,
@@ -80,6 +82,7 @@ export function Settings({
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (readOnly) return;
             if (base && !/^https?:\/\/[^/?#@\s]+\/?$/i.test(base)) {
               setError("Укажите адрес HTTP(S) без пути");
               return;
@@ -96,7 +99,8 @@ export function Settings({
             <input
               type="url"
               placeholder={location.origin}
-              value={base}
+              value={readOnly ? connection.base : base}
+              readOnly={readOnly}
               onChange={(e) => {
                 setBase(e.target.value);
                 setToken("");
@@ -104,56 +108,38 @@ export function Settings({
             />
           </label>
           <label>
-            Bearer-токен
+            Ключ подключения
             <input
               type="password"
               autoComplete="off"
-              placeholder="На время сеанса"
-              value={token}
+              placeholder={readOnly ? "Скрыт" : "На время сеанса"}
+              value={readOnly ? "" : token}
+              readOnly={readOnly}
               onChange={(e) => setToken(e.target.value)}
             />
           </label>
-          <button className="action w-full">Подключиться</button>
+          {readOnly ? (
+            <p className="muted">Изменить подключение можно в главном окне.</p>
+          ) : (
+            <button className="action w-full">Подключиться</button>
+          )}
         </form>
         {status ? (
           <p className="error">{status}</p>
         ) : (
           <>
-            <div className="flex items-center gap-2 my-3">
-              <span className="grow">Режим</span>
-              {(["mock", "live"] as const).map((mode) => (
-                <button
-                  key={mode}
-                  className="chip"
-                  aria-pressed={state.mode === mode}
-                  disabled={mode === "live" && !state.liveAllowed}
-                  onClick={() =>
-                    void api("/mode", { mode }).catch((e) =>
-                      setError(e.message),
-                    )
-                  }
-                >
-                  {mode === "mock" ? "SIM" : "LIVE"}
-                </button>
-              ))}
-            </div>
-            <p className="muted">
-              {state.liveAllowed
-                ? "LIVE использует внешние сервисы."
-                : "LIVE заблокирован на сервере."}
-            </p>
-            {room && (
+            {room && !readOnly && (
               <button
                 className="danger flex gap-2 items-center mt-4"
                 onClick={() => {
                   if (!confirm) return setConfirm(true);
                   void api("/rooms/" + room.id + "/clear", {})
                     .then(close)
-                    .catch((e) => setError(e.message));
+                    .catch((e) => setError(describe(e)));
                 }}
               >
                 <Trash2 size={17} />
-                {confirm ? "Удалить сообщения и буфер?" : "Очистить чат"}
+                {confirm ? "Удалить сообщения?" : "Очистить чат"}
               </button>
             )}
           </>
@@ -230,7 +216,7 @@ export function Sidebar({
           const msg = r.messages.at(-1);
           const Role =
             r.role === "group" ? Users : r.role === "owner" ? Crown : UserRound;
-          const activity = state.activity[r.id];
+          const activity = state.activeOpsByRoom[r.id]?.statusText;
           return (
             <button
               key={r.id}
@@ -246,7 +232,7 @@ export function Sidebar({
                       r.role === "group"
                         ? "Группа"
                         : r.role === "owner"
-                          ? "Owner"
+                          ? "Владелец"
                           : "Гость"
                     }
                     size={14}
@@ -304,7 +290,7 @@ export function Sidebar({
                 setTitle("");
                 setCreating(false);
               } catch (err) {
-                setError(String(err));
+                setError(describe(err));
               }
             }}
           >

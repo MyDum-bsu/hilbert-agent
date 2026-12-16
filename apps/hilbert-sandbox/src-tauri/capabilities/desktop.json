@@ -2,7 +2,7 @@
   "identifier": "desktop",
   "description": "Frameless desktop window controls for Hilbert Sandbox.",
   "platforms": ["linux", "macOS", "windows"],
-  "windows": ["main", "inspector"],
+  "windows": ["main"],
   "permissions": [
     "core:webview:allow-create-webview-window",
     "core:window:allow-get-all-windows",

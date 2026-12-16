@@ -121,21 +121,25 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
   }
   assert.equal(filtered.debug_path, undefined);
 
-  // Also test each tricky bypass pattern INDIVIDUALLY so joined strings never mask individual failures
-  const individualCases: Array<[string, string[]]> = [
-    ["_https://example.org?token=TEST_", ["example.org", "token=TEST"]],
-    ["See _https://example.org/O'Neil?token=TEST_", ["example.org", "O'Neil", "token=TEST"]],
-    ["/data/Alice Smith/private.txt", ["Alice", "Smith", "private.txt"]],
-    ["/home/alice/Private Notes.txt and ok", ["alice", "Private", "Notes.txt"]],
-    ["C:\\Users\\Alice Smith\\Private Notes.txt", ["Users", "Alice", "Smith", "Private", "Notes.txt"]],
-    ["\"/home/alice/Private Folder\"", ["alice", "Private", "Folder"]],
+  // Exact-output regression matrix: verifies BOTH zero leaks AND preservation of ordinary prose
+  const exactCases: Array<[string, string]> = [
+    ["_https://example.org?token=TEST_", "_[url]"],
+    ["See _https://example.org/O'Neil?token=TEST_", "See _[url]"],
+    ["/data/Alice Smith/private.txt", "[path]"],
+    ["/home/alice/Private Notes.txt and ok", "[path] and ok"],
+    ["C:\\Users\\Alice Smith\\Private Notes.txt", "[path]"],
+    ["C:\\Private Notes.txt", "[path]"],
+    ["\"/home/alice/Private Folder\"", "\"[path]\""],
+    ["/data/report.v1.private.txt", "[path]"],
+    ["C:\\Users\\Alice\\report.v1.private.txt", "[path]"],
+    ["/data/a.txt and keep this text /data/b.txt", "[path] and keep this text [path]"],
+    ["Use /help to see commands or /start to begin.", "Use /help to see commands or /start to begin."],
+    ["Обычный текст про LLM/RAG и 10/20", "Обычный текст про LLM/RAG и 10/20"],
   ];
-  for (const [raw, banned] of individualCases) {
+  for (const [raw, expected] of exactCases) {
     const res = filterGuestSharedPayload({ hits: [{ project: "shared", snippet: raw }] });
     const out = String((res.hits as Array<Record<string, unknown>>)[0]?.snippet ?? "");
-    for (const b of banned) {
-      assert.equal(out.includes(b), false, `case ${raw} leaked ${b} -> ${out}`);
-    }
+    assert.equal(out, expected, `unexpected sanitization for: ${raw}`);
   }
 });
 

@@ -85,26 +85,25 @@ function resolveProjectForTool(
   return { ok: true, project: preferred };
 }
 
+// Path/URI redaction patterns for non-owner Second Brain snippets:
+// - Spaces inside a path segment are allowed ONLY between non-space tokens (never trailing space before `/` or `\`),
+//   preventing false spanning across prose like "Use /help ... or /start" or "/a.txt and keep this /b.txt".
+// - Multi-extension filenames (e.g. report.v1.private.txt) match greedily as one unit.
+const GUEST_URI_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"]+/giu;
+const GUEST_QUOTED_PATH_RE =
+  /(["'])(?:(?:[A-Za-z]:\\|\\\\)[^\r\n"'<>]+|\/[^\r\n"'<>]+\/[^\r\n"'<>]+)\1/gu;
+const GUEST_WIN_PATH_RE =
+  /(?:[A-Za-z]:\\|\\\\)(?:[^\s"'<>:\\]+(?: [^\s"'<>:\\]+){0,2}\\)*(?:[^\s"'<>:\\]+(?: [^\s"'<>:\\]+){0,2}(?:\.[A-Za-z0-9]{1,12})+(?=\.(?:\s|$)|[\s,;:!?)"'\]<>]|$)|[^\s"'<>\\]+)/gu;
+const GUEST_POSIX_PATH_RE =
+  /(?<![\p{L}\p{N}])\/(?:[^\s"'<>:/\\]+(?: [^\s"'<>:/\\]+){0,2}\/)+(?:[^\s"'<>:/\\]+(?: [^\s"'<>:/\\]+){0,2}(?:\.[A-Za-z0-9]{1,12})+(?=\.(?:\s|$)|[\s,;:!?)"'\]<>]|$)|[^\s"'<>/\\]+)/gu;
+
 function sanitizeGuestText(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const cleaned = value
-    // 1. Strip complete URIs FIRST (no \b so Markdown _https://..._ and *https://...* are caught too)
-    .replace(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"]+/giu, "[url]")
-    // 2. Strip quoted absolute Windows/POSIX paths (even with spaces and no file extension)
-    .replace(
-      /(["'])(?:(?:[A-Za-z]:\\|\\\\)[^\r\n"'<>]+|\/[^\r\n"'<>]+\/[^\r\n"'<>]+)\1/gu,
-      "$1[path]$1",
-    )
-    // 3. Strip Windows drive & UNC paths (spaces in intermediate dirs AND filenames with extension)
-    .replace(
-      /(?:[A-Za-z]:\\|\\\\)(?:[^\r\n"'<>:\\]+\\)+(?:[^\r\n"'<>:\\]+?\.[A-Za-z0-9]{1,8}(?=[\s.,;:!?)"'\]<>]|$)|[^\s"'<>\\]+)|(?:[A-Za-z]:\\|\\\\)[^\s"'<>\\]+/gu,
-      "[path]",
-    )
-    // 4. Strip POSIX absolute paths (any root, Unicode, parens, key=value, spaces in dirs or filenames)
-    .replace(
-      /(?<![\p{L}\p{N}])\/(?:[^\r\n"'<>:/]+\/)+(?:[^\r\n"'<>:/]+?\.[A-Za-z0-9]{1,8}(?=[\s.,;:!?)"'\]<>]|$)|[^\s"'<>/]+)/gu,
-      "[path]",
-    )
+    .replace(GUEST_URI_RE, "[url]")
+    .replace(GUEST_QUOTED_PATH_RE, "$1[path]$1")
+    .replace(GUEST_WIN_PATH_RE, "[path]")
+    .replace(GUEST_POSIX_PATH_RE, "[path]")
     .trim();
   return cleaned ? cleaned.slice(0, maxLen) : undefined;
 }

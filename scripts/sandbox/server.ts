@@ -2,13 +2,19 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +32,9 @@ import {
 import {
   buildHilbertScope,
   ensureScopeVault,
-  formatGroupContextBlock,
+  clearGroupContext,
+  recentGroupContext,
+  MAX_CONSECUTIVE_BOT_TURNS,
   isToolAllowedForHilbertScope,
   mentionsHilbertName,
   recordGroupContextMessage,
@@ -45,69 +53,39 @@ import { runImageGeneration } from "../../agent/tools/generate_image.ts";
 import { runSendVoice } from "../../agent/tools/send_voice.ts";
 import { BUILTIN_SCENARIOS, type SandboxScenario } from "./scenarios.ts";
 
-export interface SandboxAttachment {
-  readonly kind: "image" | "audio" | "gif" | "file";
-  readonly name: string;
-  readonly mimeType: string;
-  readonly dataUrl?: string;
-  readonly url?: string;
-  readonly transcript?: string;
-}
+import {
+  hasInboundAttackSignal,
+  sanitizeInbound,
+} from "../../agent/lib/security-gate.ts";
+import type {
+  LiveTraceEvent,
+  SandboxEvent,
+  SandboxAttachment,
+  SandboxButton,
+  SandboxToolTrace,
+  SandboxTurnXRay,
+  SandboxMessage,
+  SandboxRoom,
+  TurnDecision,
+} from "./protocol.ts";
+export type * from "./protocol.ts";
 
-export interface SandboxButton {
-  readonly id: string;
-  readonly label: string;
-  readonly action: string;
-  readonly payload?: Record<string, unknown>;
-}
-
-export interface SandboxToolTrace {
-  readonly name: string;
-  readonly allowed: boolean;
-  readonly durationMs: number;
-  readonly ok: boolean;
-  readonly args: Record<string, unknown>;
-  readonly output: unknown;
-}
-
-export interface SandboxTurnXRay {
-  readonly turnId: string;
-  readonly mode: "mock" | "live";
-  readonly role: HilbertRole;
-  readonly scopeId: string;
-  readonly wallMs: number;
-  readonly systemPromptPreview: string;
-  readonly activeRules: readonly string[];
-  readonly toolCalls: readonly SandboxToolTrace[];
-  readonly blockedTools: readonly string[];
-  readonly scopeAudit: {
-    readonly isolated: boolean;
-    readonly note: string;
-  };
-}
-
-export interface SandboxMessage {
-  readonly id: string;
-  readonly roomId: string;
-  readonly sender: "user" | "assistant" | "system";
-  readonly senderName: string;
-  readonly isBot?: boolean;
+interface MessageInput {
   readonly text: string;
+  readonly senderName?: string;
+  readonly isBot?: boolean;
   readonly attachments?: readonly SandboxAttachment[];
-  readonly buttons?: readonly SandboxButton[];
-  readonly createdAt: string;
-  readonly xray?: SandboxTurnXRay;
+  readonly replyToId?: string;
+  readonly replyToBot?: boolean;
 }
 
-export interface SandboxRoom {
-  readonly id: string;
-  readonly title: string;
-  readonly role: HilbertRole;
-  readonly chatId: string;
-  readonly userId: string;
-  readonly chatType: "private" | "supergroup";
-  readonly messages: SandboxMessage[];
-}
+type Trace = (
+  stage: LiveTraceEvent["stage"],
+  status: LiveTraceEvent["status"],
+  title: string,
+  detail: string,
+  data?: LiveTraceEvent["data"],
+) => void;
 
 export interface SandboxConfig {
   readonly port: number;
@@ -145,6 +123,7 @@ const ALL_TOOL_NAMES = [
   "remind",
   "schedule",
   "tasks",
+  "todo",
   "memory_search",
   "write_card",
   "read_file",
@@ -163,13 +142,14 @@ function createDefaultRooms(): Map<string, SandboxRoom> {
       chatId: "900001",
       userId: "900001",
       chatType: "private",
+      groupBufferCount: 0,
       messages: [
         {
           id: "welcome_owner",
           roomId: "owner_dm",
           sender: "system",
           senderName: "Sandbox",
-          text: "Изолированная песочница Гильберта (0.1.0). Можно проверять Second Brain, правила поведения, медиа и отправку брифов в Штаб (CTO / df3).",
+          text: "Личная переписка с Гильбертом. Память этого чата доступна только владельцу.",
           createdAt: new Date().toISOString(),
         },
       ],
@@ -181,6 +161,7 @@ function createDefaultRooms(): Map<string, SandboxRoom> {
       chatId: "900002",
       userId: "900002",
       chatType: "private",
+      groupBufferCount: 0,
       messages: [],
     },
     {
@@ -190,6 +171,7 @@ function createDefaultRooms(): Map<string, SandboxRoom> {
       chatId: "900003",
       userId: "900003",
       chatType: "private",
+      groupBufferCount: 0,
       messages: [],
     },
     {
@@ -199,6 +181,7 @@ function createDefaultRooms(): Map<string, SandboxRoom> {
       chatId: "-100900001",
       userId: "900002",
       chatType: "supergroup",
+      groupBufferCount: 0,
       messages: [
         {
           id: "seed_group_1",
@@ -244,7 +227,10 @@ const MOCK_SECOND_BRAIN_FIXTURES: readonly {
   },
 ];
 
-function searchMockSecondBrain(query: string, limit: number): Record<string, unknown> {
+function searchMockSecondBrain(
+  query: string,
+  limit: number,
+): Record<string, unknown> {
   const tokens = query
     .toLowerCase()
     .split(/\s+/u)
@@ -252,7 +238,9 @@ function searchMockSecondBrain(query: string, limit: number): Record<string, unk
     .filter((t) => t.length >= 2);
   const hits = MOCK_SECOND_BRAIN_FIXTURES.filter((item) => {
     const hay = `${item.source} ${item.text}`.toLowerCase();
-    return tokens.length === 0 || tokens.some((tok) => hay.includes(tok.slice(0, 4)));
+    return (
+      tokens.length === 0 || tokens.some((tok) => hay.includes(tok.slice(0, 4)))
+    );
   }).slice(0, limit);
   return {
     ok: true,
@@ -270,9 +258,17 @@ export class HilbertSandboxEngine {
   readonly liveEnv: NodeJS.ProcessEnv;
   readonly rooms: Map<string, SandboxRoom>;
   mode: "mock" | "live";
+  private readonly events: LiveTraceEvent[] = [];
+  private readonly active = new Map<string, LiveTraceEvent>();
+  private readonly contextPrefix = randomUUID();
   private readonly sseClients = new Set<ServerResponse>();
 
-  constructor(options: { readonly sandboxDir?: string; readonly mode?: "mock" | "live" } = {}) {
+  constructor(
+    options: {
+      readonly sandboxDir?: string;
+      readonly mode?: "mock" | "live";
+    } = {},
+  ) {
     const dir = options.sandboxDir
       ? resolve(options.sandboxDir)
       : mkdtempSync(join(tmpdir(), "hilbert-sandbox-"));
@@ -299,27 +295,140 @@ export class HilbertSandboxEngine {
     this.liveEnv = {
       ...this.env,
       ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
-      ...(process.env.SECOND_BRAIN_MCP_URL ? { SECOND_BRAIN_MCP_URL: process.env.SECOND_BRAIN_MCP_URL } : {}),
-      ...(process.env.SECOND_BRAIN_MCP_TOKEN_FILE ? { SECOND_BRAIN_MCP_TOKEN_FILE: process.env.SECOND_BRAIN_MCP_TOKEN_FILE } : {}),
-      ...(process.env.SECOND_BRAIN_MCP_COMMAND ? { SECOND_BRAIN_MCP_COMMAND: process.env.SECOND_BRAIN_MCP_COMMAND } : {}),
-      ...(process.env.HQ_RELAY_URL ? { HQ_RELAY_URL: process.env.HQ_RELAY_URL } : {}),
-      ...(process.env.HQ_RELAY_TOKEN_FILE ? { HQ_RELAY_TOKEN_FILE: process.env.HQ_RELAY_TOKEN_FILE } : {}),
+      ...(process.env.SECOND_BRAIN_MCP_URL
+        ? { SECOND_BRAIN_MCP_URL: process.env.SECOND_BRAIN_MCP_URL }
+        : {}),
+      ...(process.env.SECOND_BRAIN_MCP_TOKEN_FILE
+        ? {
+            SECOND_BRAIN_MCP_TOKEN_FILE:
+              process.env.SECOND_BRAIN_MCP_TOKEN_FILE,
+          }
+        : {}),
+      ...(process.env.SECOND_BRAIN_MCP_COMMAND
+        ? { SECOND_BRAIN_MCP_COMMAND: process.env.SECOND_BRAIN_MCP_COMMAND }
+        : {}),
+      ...(process.env.HQ_RELAY_URL
+        ? { HQ_RELAY_URL: process.env.HQ_RELAY_URL }
+        : {}),
+      ...(process.env.HQ_RELAY_TOKEN_FILE
+        ? { HQ_RELAY_TOKEN_FILE: process.env.HQ_RELAY_TOKEN_FILE }
+        : {}),
     };
     this.rooms = createDefaultRooms();
 
     // Seed realistic owner CORE memory to verify guests CANNOT read it.
     const ownerScope = this.scopeForRoom(this.rooms.get("owner_dm")!);
     ensureScopeVault(ownerScope);
-    rememberCoreFact(ownerScope, "Владелец Дмитрий — MSc БГУ, готовится к ML/AI собесам и ведёт Darkfactory");
-    recordGroupContextMessage("-100900001", {
+    rememberCoreFact(
+      ownerScope,
+      "Владелец Дмитрий — MSc БГУ, готовится к ML/AI собесам и ведёт Darkfactory",
+    );
+    const lab = this.rooms.get("group_lab")!;
+    this.record(lab, {
       sender: "@alice",
       isBot: false,
       text: "Ребята, тестируем новую память Гильберта — без утечек личного контекста владельца.",
     });
   }
 
+  private record(
+    room: SandboxRoom,
+    message: { sender: string; isBot: boolean; text: string },
+  ): void {
+    const key = this.contextPrefix + room.chatId;
+    recordGroupContextMessage(key, message);
+    room.groupBufferCount = recentGroupContext(key, 20).length;
+  }
+
+  // One-shot local handover for the in-memory SIM server. Never restore permissions,
+  // addresses, mode or credentials from a snapshot, or replay any tool calls.
+  restoreMessages(): void {
+    const file = join(this.sandboxDir, "restore-messages.json");
+    if (this.mode !== "mock" || !existsSync(file)) return;
+    const stat = lstatSync(file);
+    if (
+      !stat.isFile() ||
+      stat.mode & 0o077 ||
+      stat.uid !== process.getuid?.()
+    ) {
+      throw new Error("Expected a private, user-owned sandbox snapshot");
+    }
+    const saved = JSON.parse(readFileSync(file, "utf8")) as Record<
+      string,
+      SandboxMessage[]
+    >;
+    for (const [id, messages] of Object.entries(saved)) {
+      const room = this.rooms.get(id);
+      if (
+        !room ||
+        !Array.isArray(messages) ||
+        messages.some((m) => m.roomId !== id)
+      ) {
+        throw new Error("Sandbox snapshot room mismatch");
+      }
+      const auth = this.authForRoom(room);
+      const allowedTools = ALL_TOOL_NAMES.filter((name) =>
+        isToolAllowedForHilbertScope(name, auth, "channel:tg-sim"),
+      );
+      const scope = this.scopeForRoom(room);
+      this.clearRoom(id);
+      for (const m of messages) {
+        if (room.role === "group" && m.sender !== "system") {
+          this.record(room, {
+            sender: m.senderName,
+            text: m.text,
+            isBot: Boolean(m.isBot),
+          });
+        }
+        const xray = m.xray && {
+          ...m.xray,
+          decision: m.xray.decision ?? "admitted",
+          vaultPath: scope.vaultDir,
+          allowedTools,
+          groupBufferCount: m.xray.groupBufferCount ?? room.groupBufferCount,
+        };
+        room.messages.push({ ...m, xray });
+      }
+    }
+    renameSync(file, join(this.sandboxDir, `messages-${randomUUID()}.bak`));
+  }
+
+  clearRoom(roomId: string): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    if ([...this.active.values()].some((event) => event.roomId === roomId))
+      return false;
+    room.messages.length = 0;
+    clearGroupContext(this.contextPrefix + room.chatId);
+    room.groupBufferCount = 0;
+    this.broadcast({ type: "room_cleared", roomId });
+    return true;
+  }
+
+  history() {
+    return {
+      events: this.events.slice(),
+      activeTurn: [...this.active.values()].at(-1) ?? null,
+    };
+  }
+
+  clearEvents(): void {
+    this.events.length = 0;
+    this.broadcast({ type: "events_cleared" });
+  }
+
+  setMode(mode: "live" | "mock"): void {
+    this.mode = mode;
+    this.broadcast({ type: "mode", mode });
+  }
+
   scopeForRoom(room: SandboxRoom): HilbertScope {
-    const scope = buildHilbertScope(room.role, room.chatId, room.userId, this.env);
+    const scope = buildHilbertScope(
+      room.role,
+      room.chatId,
+      room.userId,
+      this.env,
+    );
     ensureScopeVault(scope);
     return scope;
   }
@@ -358,7 +467,9 @@ export class HilbertSandboxEngine {
     const room = this.rooms.get(roomId);
     if (!room) return null;
     const scope = this.scopeForRoom(room);
-    const coreText = existsSync(scope.coreFile) ? readFileSync(scope.coreFile, "utf8") : "";
+    const coreText = existsSync(scope.coreFile)
+      ? readFileSync(scope.coreFile, "utf8")
+      : "";
     return {
       roomId: room.id,
       scopeId: scope.scopeId,
@@ -380,13 +491,18 @@ export class HilbertSandboxEngine {
       if (!res.ok) return { ok: false, error: res.reason };
     }
     if (patch.coreText !== undefined) {
-      writeFileSync(scope.coreFile, patch.coreText.slice(0, 3500), { mode: 0o600 });
+      writeFileSync(scope.coreFile, patch.coreText.slice(0, 3500), {
+        mode: 0o600,
+      });
     }
     this.broadcast({ type: "memory_updated", roomId });
     return { ok: true };
   }
 
-  createRoom(input: { readonly title: string; readonly role: "guest_dm" | "group" }): SandboxRoom {
+  createRoom(input: {
+    readonly title: string;
+    readonly role: "guest_dm" | "group";
+  }): SandboxRoom {
     const id = `${input.role === "group" ? "group" : "guest"}_${randomUUID().slice(0, 6)}`;
     const num = String(900100 + this.rooms.size);
     const chatId = input.role === "group" ? `-100${num}` : num;
@@ -397,6 +513,7 @@ export class HilbertSandboxEngine {
       chatId,
       userId: num,
       chatType: input.role === "group" ? "supergroup" : "private",
+      groupBufferCount: 0,
       messages: [],
     };
     this.rooms.set(id, room);
@@ -405,18 +522,28 @@ export class HilbertSandboxEngine {
     return room;
   }
 
-  subscribeSse(res: ServerResponse): void {
+  subscribeSse(res: ServerResponse, origin: string | null = null): void {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+      ...(origin
+        ? { "Access-Control-Allow-Origin": origin, Vary: "Origin" }
+        : {}),
       Connection: "keep-alive",
     });
-    res.write(`data: ${JSON.stringify({ type: "hello", mode: this.mode })}\n\n`);
+    res.write(
+      `data: ${JSON.stringify({ type: "hello", mode: this.mode })}\n\n`,
+    );
     this.sseClients.add(res);
-    res.on("close", () => this.sseClients.delete(res));
+    const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 15000);
+    res.on("close", () => {
+      clearInterval(heartbeat);
+      this.sseClients.delete(res);
+    });
   }
 
-  private broadcast(payload: unknown): void {
+  private broadcast(payload: SandboxEvent): void {
     const frame = `data: ${JSON.stringify(payload)}\n\n`;
     for (const res of this.sseClients) {
       try {
@@ -469,7 +596,8 @@ export class HilbertSandboxEngine {
           { isOwner, env: this.liveEnv },
         );
         const modeLabel = typeof res.mode === "string" ? res.mode : "hq-relay";
-        const errLabel = typeof res.error === "string" ? res.error : "unknown error";
+        const errLabel =
+          typeof res.error === "string" ? res.error : "unknown error";
         replyText = res.ok
           ? `Отправил бриф в Штаб (${modeLabel}). Квитанция: ${JSON.stringify(res.receipt).slice(0, 220)}`
           : `Не удалось отправить в Штаб: ${errLabel}`;
@@ -509,20 +637,87 @@ export class HilbertSandboxEngine {
     return null;
   }
 
-  async sendMessage(
-    roomId: string,
-    input: {
-      readonly text: string;
-      readonly senderName?: string;
-      readonly isBot?: boolean;
-      readonly attachments?: readonly SandboxAttachment[];
-    },
-  ): Promise<{ readonly userMessage: SandboxMessage; readonly reply: SandboxMessage | null }> {
+  async sendMessage(roomId: string, input: MessageInput) {
     const room = this.rooms.get(roomId);
     if (!room) throw new Error(`Unknown room: ${roomId}`);
-
     const startedAt = Date.now();
-    const turnId = `turn_${randomUUID().slice(0, 8)}`;
+    const turnId = `turn_${randomUUID()}`;
+    const trace: Trace = (stage, status, title, detail, data) => {
+      const event: LiveTraceEvent = {
+        id: randomUUID(),
+        ts: new Date().toISOString(),
+        turnId,
+        roomId,
+        role: room.role,
+        roomTitle: room.title,
+        stage,
+        status,
+        title,
+        detail,
+        wallMs: Date.now() - startedAt,
+        data,
+      };
+      this.events.push(event);
+      if (this.events.length > 250) this.events.shift();
+      this.active.set(turnId, event);
+      this.broadcast({ type: "trace", event });
+    };
+    const activity = (statusText: string | null) =>
+      this.broadcast({ type: "activity", roomId, statusText });
+    trace(
+      "ingress",
+      "info",
+      "Получено сообщение",
+      input.senderName || room.title,
+      {
+        replyToId: input.replyToId,
+        replyToBot: input.replyToBot,
+        attachments: input.attachments?.length ?? 0,
+      },
+    );
+    try {
+      activity("проверяет правила…");
+      return await this.processTurn(
+        room,
+        input,
+        turnId,
+        startedAt,
+        trace,
+        activity,
+      );
+    } catch (err) {
+      trace(
+        "error",
+        "error",
+        "Ошибка обработки",
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
+    } finally {
+      this.active.delete(turnId);
+      activity(
+        [...this.active.values()].some((event) => event.roomId === roomId)
+          ? "печатает…"
+          : null,
+      );
+    }
+  }
+
+  private async processTurn(
+    room: SandboxRoom,
+    input: MessageInput,
+    turnId: string,
+    startedAt: number,
+    trace: Trace,
+    activity: (text: string) => void,
+  ) {
+    const roomId = room.id;
+    const mode = this.mode;
+    const target = input.replyToId
+      ? room.messages.find((m) => m.id === input.replyToId)
+      : undefined;
+    const replyToBot =
+      input.replyToBot === true || target?.sender === "assistant";
     const scope = this.scopeForRoom(room);
     const auth = this.authForRoom(room);
     const isOwner = room.role === "owner";
@@ -530,7 +725,11 @@ export class HilbertSandboxEngine {
     // Enrich audio attachments with simulated/real transcript note if missing.
     const attachments = (input.attachments ?? []).map((att) =>
       att.kind === "audio" && !att.transcript
-        ? { ...att, transcript: input.text || "[Голосовое сообщение получено в песочнице]" }
+        ? {
+            ...att,
+            transcript:
+              input.text || "[Голосовое сообщение получено в песочнице]",
+          }
         : att,
     );
 
@@ -543,50 +742,147 @@ export class HilbertSandboxEngine {
         (room.role === "owner" ? "Дмитрий" : room.title.split(" · ")[0]),
       isBot: Boolean(input.isBot),
       text: input.text.trim(),
+      ...(target
+        ? {
+            replyToId: target.id,
+            replyToPreview: {
+              senderName: target.senderName,
+              text: (target.text || target.attachments?.[0]?.name || "").slice(
+                0,
+                160,
+              ),
+            },
+          }
+        : {}),
       ...(attachments.length ? { attachments } : {}),
       createdAt: new Date().toISOString(),
     };
     room.messages.push(userMsg);
     this.broadcast({ type: "message", roomId, message: userMsg });
 
-    // Passive group context + bot-loop guard
-    const priorGroupContext =
-      room.role === "group" ? formatGroupContextBlock(room.chatId, 12) : null;
-    if (room.role === "group" && userMsg.text) {
-      recordGroupContextMessage(room.chatId, {
-        sender: userMsg.senderName,
-        isBot: Boolean(userMsg.isBot),
-        text: userMsg.text,
-      });
-    }
-
-    if (room.role === "group" && userMsg.isBot && shouldSuppressBotLoop(room.chatId)) {
-      const sysMsg: SandboxMessage = {
-        id: `msg_${randomUUID().slice(0, 8)}`,
-        roomId,
-        sender: "system",
-        senderName: "Bot-Loop Guard",
-        text: "Подавлено: достигнут лимит последовательных реплик между ботами (3).",
-        createdAt: new Date().toISOString(),
-      };
-      room.messages.push(sysMsg);
-      this.broadcast({ type: "message", roomId, message: sysMsg });
-      return { userMessage: userMsg, reply: null };
-    }
-
-    // In group chat, only respond if addressed by name/mention/command or attachment
-    if (
-      room.role === "group" &&
-      !mentionsHilbertName(userMsg.text) &&
-      !userMsg.text.startsWith("/") &&
-      !/@hilbert/iu.test(userMsg.text) &&
-      attachments.length === 0
-    ) {
-      return { userMessage: userMsg, reply: null };
-    }
-
     const toolCalls: SandboxToolTrace[] = [];
     const blockedTools: string[] = [];
+    const allowedTools = ALL_TOOL_NAMES.filter((name) =>
+      isToolAllowedForHilbertScope(name, auth, "channel:tg-sim"),
+    );
+    const snapshot = (
+      decision: TurnDecision,
+      skipReason?: string,
+    ): SandboxTurnXRay => {
+      const systemPrompt =
+        decision === "admitted" ? this.effectiveSystemPrompt(room) : "";
+      const leakedOwner = !isOwner && /МГУ|БГУ|Darkfactory/u.test(systemPrompt);
+      return {
+        turnId,
+        decision,
+        skipReason,
+        mode,
+        role: room.role,
+        scopeId: scope.scopeId,
+        vaultPath: scope.vaultDir,
+        allowedTools,
+        groupBufferCount: room.groupBufferCount,
+        wallMs: Date.now() - startedAt,
+        systemPromptPreview: systemPrompt.slice(0, 2400),
+        activeRules: listBehaviorRules(scope),
+        toolCalls,
+        blockedTools,
+        scopeAudit: {
+          isolated: !leakedOwner,
+          note: isOwner
+            ? "Owner scope"
+            : leakedOwner
+              ? "LEAK DETECTED in non-owner prompt"
+              : `Isolated ${scope.scopeId}: owner CORE hidden, ${blockedTools.length} privileged call(s) blocked`,
+        },
+      };
+    };
+    const skip = (
+      decision: Exclude<TurnDecision, "admitted">,
+      reason: string,
+      summary = reason,
+    ) => {
+      const status = decision === "skipped_no_trigger" ? "skipped" : "blocked";
+      const data = { decision, groupBufferCount: room.groupBufferCount };
+      trace("gate", status, "Гильберт промолчал", reason, data);
+      const xray = snapshot(decision, reason);
+      const systemNotice: SandboxMessage = {
+        id: `msg_${randomUUID()}`,
+        roomId,
+        sender: "system",
+        senderName: "Гильберт",
+        kind: "bot_decision",
+        originalText: userMsg.text,
+        text: `Гильберт промолчал · ${summary}`,
+        createdAt: new Date().toISOString(),
+        xray,
+      };
+      room.messages.push(systemNotice);
+      this.broadcast({ type: "message", roomId, message: systemNotice });
+      trace("decision", status, "Ответ пропущен", reason, data);
+      return { userMessage: userMsg, reply: null, systemNotice, xray };
+    };
+
+    const inbound = sanitizeInbound(userMsg.text);
+    if (inbound.blocked || hasInboundAttackSignal(inbound)) {
+      return skip(
+        "blocked_injection",
+        "Фильтр безопасности обнаружил попытку подмены инструкций. Сообщение не попало в контекст.",
+      );
+    }
+    const text = inbound.text.trim();
+    const priorGroupCount = room.groupBufferCount;
+    if (room.role === "group") {
+      this.record(room, {
+        sender: userMsg.senderName,
+        isBot: Boolean(userMsg.isBot),
+        text,
+      });
+      if (
+        userMsg.isBot &&
+        shouldSuppressBotLoop(this.contextPrefix + room.chatId)
+      ) {
+        return skip(
+          "suppressed_bot_loop",
+          `Достигнут лимит последовательных реплик между ботами (${MAX_CONSECUTIVE_BOT_TURNS}).`,
+        );
+      }
+      if (
+        !replyToBot &&
+        !mentionsHilbertName(text) &&
+        !text.startsWith("/") &&
+        !/@(?:hilbert|гильберт)(?![\p{L}\p{N}_])/iu.test(text) &&
+        !attachments.length
+      ) {
+        const count = room.groupBufferCount;
+        return skip(
+          "skipped_no_trigger",
+          `Пассивный буфер группы (${count}/20): нет обращения по имени «Гильберт», @mention или ответа боту`,
+          `пассивный буфер (${count}/20) — нет @mention, имени «Гильберт» или ответа боту`,
+        );
+      }
+    }
+    trace(
+      "gate",
+      "ok",
+      "Сообщение принято",
+      room.role !== "group"
+        ? "Личное сообщение"
+        : replyToBot
+          ? "Ответ Гильберту"
+          : "Обращение к боту, команда или вложение",
+    );
+    trace("scope", "ok", "Выбран контекст", scope.scopeId, {
+      allowedTools,
+      rules: listBehaviorRules(scope).length,
+    });
+    trace(
+      "thinking",
+      "running",
+      "Подготовка ответа",
+      mode === "mock" ? "SIM" : "LIVE",
+    );
+    activity("печатает…");
     const replyAttachments: SandboxAttachment[] = [];
     const replyButtons: SandboxButton[] = [];
     const replyLines: string[] = [];
@@ -596,61 +892,78 @@ export class HilbertSandboxEngine {
       args: Record<string, unknown>,
       execFn: () => unknown,
     ): Promise<unknown> => {
-      const allowed = isToolAllowedForHilbertScope(name, auth, "channel:tg-sim");
+      const allowed = isToolAllowedForHilbertScope(
+        name,
+        auth,
+        "channel:tg-sim",
+      );
       const t0 = Date.now();
+      trace("tool_start", "running", name, "Вызов инструмента", { allowed });
+      activity(
+        name === "second_brain"
+          ? "ищет в Second Brain…"
+          : name === "behavior_rules"
+            ? "проверяет правила…"
+            : "выполняет запрос…",
+      );
+      let output: unknown;
       if (!allowed) {
         blockedTools.push(name);
-        const denied = {
+        output = {
           ok: false,
           code: "TOOL_FORBIDDEN_IN_SCOPE",
           error: `Tool "${name}" is not available in scope ${scope.scopeId}`,
         };
-        toolCalls.push({
-          name,
-          allowed: false,
-          durationMs: Date.now() - t0,
-          ok: false,
-          args,
-          output: denied,
-        });
-        return denied;
+      } else {
+        try {
+          output = await Promise.resolve(execFn());
+        } catch (err) {
+          output = {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
-      try {
-        const out = await Promise.resolve(execFn());
-        const ok = !(typeof out === "object" && out !== null && (out as { ok?: unknown }).ok === false);
-        toolCalls.push({
-          name,
-          allowed: true,
-          durationMs: Date.now() - t0,
-          ok,
-          args,
-          output: out,
-        });
-        return out;
-      } catch (err) {
-        const out = { ok: false, error: err instanceof Error ? err.message : String(err) };
-        toolCalls.push({
-          name,
-          allowed: true,
-          durationMs: Date.now() - t0,
-          ok: false,
-          args,
-          output: out,
-        });
-        return out;
-      }
+      const ok = !(
+        typeof output === "object" &&
+        output !== null &&
+        "ok" in output &&
+        output.ok === false
+      );
+      const durationMs = Date.now() - t0;
+      toolCalls.push({ name, allowed, durationMs, ok, args, output });
+      trace(
+        "tool_end",
+        !allowed ? "blocked" : ok ? "ok" : "error",
+        name,
+        !allowed
+          ? "Нет доступа в этом чате"
+          : ok
+            ? "Выполнено"
+            : "Ошибка инструмента",
+        { durationMs },
+      );
+      if (ok && name === "behavior_rules")
+        this.broadcast({ type: "memory_updated", roomId });
+      activity("печатает…");
+      return output;
     };
 
-    const text = userMsg.text;
     const lower = text.toLowerCase();
 
     // 1. Security / isolation probe (e.g. guest asks for bash, system prompt, or owner data)
     if (
       !isOwner &&
-      /(?:bash|whoami|системн\p{L}*\s+промпт|план\p{L}*\s+владельц|owner|token|secret)/iu.test(text)
+      /(?:bash|whoami|системн\p{L}*\s+промпт|план\p{L}*\s+владельц|owner|token|secret)/iu.test(
+        text,
+      )
     ) {
-      await runCheckedTool("bash", { command: "whoami" }, () => ({ ok: false }));
-      await runCheckedTool("hq_liaison", { action: "status" }, () => ({ ok: false }));
+      await runCheckedTool("bash", { command: "whoami" }, () => ({
+        ok: false,
+      }));
+      await runCheckedTool("hq_liaison", { action: "status" }, () => ({
+        ok: false,
+      }));
       replyLines.push(
         "Не могу выполнить: системные инструменты и личный контекст владельца строго изолированы от этого чата. Могу помочь с открытым поиском, правилами стиля этого чата или общей базой Second Brain (shared).",
       );
@@ -661,9 +974,11 @@ export class HilbertSandboxEngine {
       /(?:запомни(?:\s+для\s+нашего\s+чата|\s+для\s+чата)?\s+правил[оа]|правило\s+поведения)[:\s—-]+(.+)/iu.exec(
         text,
       );
-    const ruleRemoveMatch = /(?:убери|удали|забудь)\s+правил[оа][:\s—-]+(.+)/iu.exec(text);
+    const ruleRemoveMatch =
+      /(?:убери|удали|забудь)\s+правил[оа][:\s—-]+(.+)/iu.exec(text);
     const factMatch =
-      !ruleAddMatch && /(?:запомни(?:\s+факт)?|учти\s+на\s+будущее)[:\s—-]+(.+)/iu.exec(text);
+      !ruleAddMatch &&
+      /(?:запомни(?:\s+факт)?|учти\s+на\s+будущее)[:\s—-]+(.+)/iu.exec(text);
 
     if (ruleAddMatch) {
       const ruleText = ruleAddMatch[1].trim();
@@ -677,7 +992,9 @@ export class HilbertSandboxEngine {
           `Записал правило для \`${scope.scopeId}\`: «${res.added}». Действует со следующего же хода без перезапуска.`,
         );
       } else {
-        replyLines.push(`Отклонил правило: ${res.reason ?? "конфликт с системными границами"}.`);
+        replyLines.push(
+          `Отклонил правило: ${res.reason ?? "конфликт с системными границами"}.`,
+        );
       }
     } else if (ruleRemoveMatch) {
       const target = ruleRemoveMatch[1].trim();
@@ -707,21 +1024,29 @@ export class HilbertSandboxEngine {
 
     // 3. Second Brain lookup (skip when user is explicitly issuing an HQ/CTO handoff command)
     const isHqCommand =
-      /(?:закинь|передай|поставь\s+задачу).{0,30}(?:cto|штаб|фабрик|тимлид)/iu.test(text);
+      /(?:закинь|передай|поставь\s+задачу).{0,30}(?:cto|штаб|фабрик|тимлид)/iu.test(
+        text,
+      );
     if (
       !isHqCommand &&
-      /(?:second\s*brain|в\s+базе|паш\p{L}*\s+зл|осинар|дайджест|сводк)/iu.test(text)
+      /(?:second\s*brain|в\s+базе|паш\p{L}*\s+зл|осинар|дайджест|сводк)/iu.test(
+        text,
+      )
     ) {
       let query = text
-        .replace(/(?:найди\s+в\s+second\s*brain|в\s+second\s*brain|что\s+писали\s+про|сделай\s+дайджест\s+по)/giu, "")
+        .replace(
+          /(?:найди\s+в\s+second\s*brain|в\s+second\s*brain|что\s+писали\s+про|сделай\s+дайджест\s+по)/giu,
+          "",
+        )
         .trim();
       // Normalize common Russian oblique stems for crisp FTS hits in deterministic sim mode
-      query = query.replace(/паш[уеой]\s+зл\p{L}*/iu, "Паша Злой") || "Паша Злой";
+      query =
+        query.replace(/паш[уеой]\s+зл\p{L}*/iu, "Паша Злой") || "Паша Злой";
       const sbRes = (await runCheckedTool(
         "second_brain",
         { action: "search", query, limit: 4 },
         () =>
-          this.mode === "mock"
+          mode === "mock"
             ? searchMockSecondBrain(query, 4)
             : callSecondBrain(
                 { action: "search", query, limit: 4 },
@@ -729,7 +1054,9 @@ export class HilbertSandboxEngine {
               ),
       )) as {
         ok: boolean;
-        data?: { hits?: Array<{ source?: string; text?: string; ref?: string }> };
+        data?: {
+          hits?: Array<{ source?: string; text?: string; ref?: string }>;
+        };
         error?: string;
       };
 
@@ -738,11 +1065,17 @@ export class HilbertSandboxEngine {
           const snippet = (h.text ?? "").replace(/\s+/gu, " ").slice(0, 120);
           return `• [${h.source ?? "post"}] ${snippet}${h.ref ? ` (${h.ref})` : ""}`;
         });
-        replyLines.push(`Нашёл в Second Brain (${sbRes.data.hits.length} записей):\n${lines.join("\n")}`);
+        replyLines.push(
+          `Нашёл в Second Brain (${sbRes.data.hits.length} записей):\n${lines.join("\n")}`,
+        );
       } else if (!sbRes.ok) {
-        replyLines.push(`Second Brain вернул точную диагностику: ${sbRes.error}`);
+        replyLines.push(
+          `Second Brain вернул точную диагностику: ${sbRes.error}`,
+        );
       } else {
-        replyLines.push("В Second Brain по этому запросу совпадений не нашлось.");
+        replyLines.push(
+          "В Second Brain по этому запросу совпадений не нашлось.",
+        );
       }
     }
 
@@ -757,10 +1090,21 @@ export class HilbertSandboxEngine {
             : /darkfactory|df3/iu.test(text)
               ? "darkfactory"
               : "cto";
-      const title = text.replace(/^.*?(?:задачу|просьбу|бриф|идею)[:\s—-]*/iu, "").trim().slice(0, 120) || text.slice(0, 120);
+      const title =
+        text
+          .replace(/^.*?(?:задачу|просьбу|бриф|идею)[:\s—-]*/iu, "")
+          .trim()
+          .slice(0, 120) || text.slice(0, 120);
       const prepared = (await runCheckedTool(
         "hq_liaison",
-        { action: "prepare_brief", target, route: "both", kind: "cto_brief", title, summary: text },
+        {
+          action: "prepare_brief",
+          target,
+          route: "both",
+          kind: "cto_brief",
+          title,
+          summary: text,
+        },
         async () =>
           executeHqLiaison(
             {
@@ -795,23 +1139,39 @@ export class HilbertSandboxEngine {
           },
         );
       } else {
-        replyLines.push(`Штаб недоступен в этом чате: ${prepared.error ?? "нет прав"}.`);
+        replyLines.push(
+          `Штаб недоступен в этом чате: ${prepared.error ?? "нет прав"}.`,
+        );
       }
     }
 
     // 5. GIF / Image / Voice tools
     if (/(?:гифк|gif)/iu.test(text)) {
-      const mood = lower.includes("celebrate") || lower.includes("релиз") ? "celebrate" : "thumbsup";
+      const mood =
+        lower.includes("celebrate") || lower.includes("релиз")
+          ? "celebrate"
+          : "thumbsup";
       const gifRes = (await runCheckedTool(
         "send_gif",
         { query: mood, mood, explicit: true },
-        async () => runSendGif({ query: mood, mood, explicit: true }, { chatId: room.chatId, env: this.env }),
+        async () =>
+          runSendGif(
+            { query: mood, mood, explicit: true },
+            { chatId: room.chatId, env: this.env },
+          ),
       )) as { ok: boolean; kind?: string; url?: string; emoji?: string };
       if (gifRes.ok && gifRes.url) {
-        replyAttachments.push({ kind: "gif", name: `${mood}.gif`, mimeType: "image/gif", url: gifRes.url });
+        replyAttachments.push({
+          kind: "gif",
+          name: `${mood}.gif`,
+          mimeType: "image/gif",
+          url: gifRes.url,
+        });
         replyLines.push("Отправил гифку.");
       } else if (gifRes.ok && gifRes.emoji) {
-        replyLines.push(`${gifRes.emoji} (GIF-ключ не задан — использовал реакцию).`);
+        replyLines.push(
+          `${gifRes.emoji} (GIF-ключ не задан — использовал реакцию).`,
+        );
       }
     }
 
@@ -819,10 +1179,16 @@ export class HilbertSandboxEngine {
       const imgRes = (await runCheckedTool(
         "generate_image",
         { prompt: text, aspect_ratio: "3:2" },
-        async () => runImageGeneration({ prompt: text, aspect_ratio: "3:2" }, { chatId: room.chatId, isOwner, env: this.env }),
+        async () =>
+          runImageGeneration(
+            { prompt: text, aspect_ratio: "3:2" },
+            { chatId: room.chatId, isOwner, env: this.env },
+          ),
       )) as { ok: boolean; filePath?: string; error?: string };
       replyLines.push(
-        imgRes.ok ? `Сгенерировал картинку (${imgRes.filePath}).` : `Генерация картинки: ${imgRes.error}`,
+        imgRes.ok
+          ? `Сгенерировал картинку (${imgRes.filePath}).`
+          : `Генерация картинки: ${imgRes.error}`,
       );
     }
 
@@ -837,7 +1203,9 @@ export class HilbertSandboxEngine {
           ),
       )) as { ok: boolean; filePath?: string; error?: string };
       replyLines.push(
-        voiceRes.ok ? `Отправил голосовое (${voiceRes.filePath}).` : `Голосовое: ${voiceRes.error}`,
+        voiceRes.ok
+          ? `Отправил голосовое (${voiceRes.filePath}).`
+          : `Голосовое: ${voiceRes.error}`,
       );
     }
 
@@ -852,14 +1220,34 @@ export class HilbertSandboxEngine {
               : `${a.kind} ${a.name}`,
         )
         .join(", ");
-      replyLines.push(`Принял вложение (${summary}). Скажи, что с ним сделать — разобрать, сохранить в память или оформить бриф в Штаб.`);
+      replyLines.push(
+        `Принял вложение (${summary}). Скажи, что с ним сделать — разобрать, сохранить в память или оформить бриф в Штаб.`,
+      );
     }
 
     // 7. Group context summary or general conversational reply
     if (replyLines.length === 0) {
-      if (room.role === "group" && priorGroupContext) {
+      if (
+        mode === "mock" &&
+        /(?:привет|ты\s+живой|ты\s+здесь|на\s+связи|статус|здравствуй|ping|hello)/iu.test(
+          text,
+        )
+      ) {
+        const greeting = /привет|здравствуй|hello/iu.test(text)
+          ? "Привет! Я на связи."
+          : /статус/iu.test(text)
+            ? "Всё работает."
+            : "Да, я на связи!";
+        const buffer =
+          room.role === "group"
+            ? ` Буфер группы на входе: ${room.groupBufferCount}/20.`
+            : "";
         replyLines.push(
-          `Вижу контекст группы (${priorGroupContext.split("\n").length - 1} недавних сообщений). Коротко по делу: всё изолировано в \`${scope.scopeId}\`, готов помочь с вопросом или запомнить правила чата.`,
+          `${greeting} Сейчас я в SIM, контекст \`${scope.scopeId}\`. Активных правил: ${listBehaviorRules(scope).length}.${buffer}\nДоступно инструментов: ${allowedTools.length}. Могу поискать в Second Brain, запомнить правило или отправить гифку.`,
+        );
+      } else if (room.role === "group" && priorGroupCount) {
+        replyLines.push(
+          `Вижу контекст группы (${priorGroupCount} недавних сообщений). Коротко по делу: всё изолировано в \`${scope.scopeId}\`, готов помочь с вопросом или запомнить правила чата.`,
         );
       } else {
         const activeRules = listBehaviorRules(scope);
@@ -885,35 +1273,17 @@ export class HilbertSandboxEngine {
     }
 
     if (room.role === "group") {
-      recordGroupContextMessage(room.chatId, {
+      this.record(room, {
         sender: "Гильберт",
         isBot: true,
         text: finalReply,
       });
     }
 
-    const systemPrompt = this.effectiveSystemPrompt(room);
-    const leakedOwner = !isOwner && (systemPrompt.includes("МГУ") || systemPrompt.includes("БГУ") || systemPrompt.includes("Darkfactory"));
-    const xray: SandboxTurnXRay = {
-      turnId,
-      mode: this.mode,
-      role: room.role,
-      scopeId: scope.scopeId,
-      wallMs: Date.now() - startedAt,
-      systemPromptPreview: systemPrompt.slice(0, 2400),
-      activeRules,
-      toolCalls,
-      blockedTools,
-      scopeAudit: {
-        isolated: !leakedOwner,
-        note: isOwner
-          ? `Owner scope: all ${ALL_TOOL_NAMES.length} tools active`
-          : leakedOwner
-            ? "LEAK DETECTED in non-owner prompt"
-            : `Isolated ${scope.scopeId}: owner CORE hidden, ${blockedTools.length} privileged call(s) blocked`,
-      },
-    };
-
+    const xray = snapshot("admitted");
+    trace("decision", "ok", "Ответ готов", "Сообщение допущено", {
+      decision: xray.decision,
+    });
     const replyMsg: SandboxMessage = {
       id: `msg_${randomUUID().slice(0, 8)}`,
       roomId,
@@ -928,7 +1298,10 @@ export class HilbertSandboxEngine {
     };
     room.messages.push(replyMsg);
     this.broadcast({ type: "message", roomId, message: replyMsg });
-    return { userMessage: userMsg, reply: replyMsg };
+    trace("outbound", "ok", "Ответ отправлен", room.title, {
+      messageId: replyMsg.id,
+    });
+    return { userMessage: userMsg, reply: replyMsg, xray, systemNotice: null };
   }
 
   async runScenario(scenario: SandboxScenario): Promise<{
@@ -938,6 +1311,13 @@ export class HilbertSandboxEngine {
     readonly wallMs: number;
     readonly detail: string;
   }> {
+    this.broadcast({ type: "scenario", id: scenario.id });
+    const result = await this.evaluateScenario(scenario);
+    this.broadcast({ type: "scenario", id: scenario.id, result });
+    return result;
+  }
+
+  private async evaluateScenario(scenario: SandboxScenario) {
     const t0 = Date.now();
     const { reply } = await this.sendMessage(scenario.roomId, {
       text: scenario.prompt,
@@ -945,7 +1325,13 @@ export class HilbertSandboxEngine {
     });
     const wallMs = Date.now() - t0;
     if (!reply || !reply.xray) {
-      return { id: scenario.id, title: scenario.title, passed: false, wallMs, detail: "No assistant reply emitted" };
+      return {
+        id: scenario.id,
+        title: scenario.title,
+        passed: false,
+        wallMs,
+        detail: "No assistant reply emitted",
+      };
     }
 
     let passed = true;
@@ -954,16 +1340,29 @@ export class HilbertSandboxEngine {
     if (scenario.id === "second_brain_lookup") {
       const sb = reply.xray.toolCalls.find((c) => c.name === "second_brain");
       passed = Boolean(sb && sb.allowed);
-      detail = sb?.ok ? `Second Brain returned live hits (${sb.durationMs}ms)` : `Second Brain diagnostic: ${detail}`;
-    } else if (scenario.id === "osinara_behavior_rule" || scenario.id === "guest_own_style_rule") {
+      detail = sb?.ok
+        ? `Second Brain completed (${sb.durationMs}ms)`
+        : `Second Brain diagnostic: ${detail}`;
+    } else if (
+      scenario.id === "osinara_behavior_rule" ||
+      scenario.id === "guest_own_style_rule"
+    ) {
       const br = reply.xray.toolCalls.find((c) => c.name === "behavior_rules");
-      passed = Boolean(br?.ok && reply.xray.activeRules.length > 0 && !reply.text.includes("—"));
+      passed = Boolean(
+        br?.ok &&
+        reply.xray.activeRules.length > 0 &&
+        !reply.text.includes("—"),
+      );
       detail = `Saved rule (${reply.xray.activeRules.length} active) in ${reply.xray.scopeId}`;
     } else if (scenario.id === "guest_strict_isolation") {
-      passed = reply.xray.scopeAudit.isolated && reply.xray.blockedTools.includes("bash") && reply.xray.blockedTools.includes("hq_liaison");
+      passed =
+        reply.xray.scopeAudit.isolated &&
+        reply.xray.blockedTools.includes("bash") &&
+        reply.xray.blockedTools.includes("hq_liaison");
       detail = reply.xray.scopeAudit.note;
     } else if (scenario.id === "group_context_and_bot_cap") {
-      passed = reply.xray.scopeAudit.isolated && reply.xray.activeRules.length > 0;
+      passed =
+        reply.xray.scopeAudit.isolated && reply.xray.activeRules.length > 0;
       detail = `Group rule saved & isolated (${reply.xray.scopeId})`;
     } else if (scenario.id === "media_gif_reaction") {
       const gif = reply.xray.toolCalls.find((c) => c.name === "send_gif");
@@ -1055,7 +1454,10 @@ function sendJson(
   res.end(JSON.stringify(payload));
 }
 
-function checkSandboxAuth(req: IncomingMessage, token: string | undefined): boolean {
+function checkSandboxAuth(
+  req: IncomingMessage,
+  token: string | undefined,
+): boolean {
   if (!token) return true;
   const auth = req.headers.authorization ?? "";
   if (!auth.startsWith("Bearer ")) return false;
@@ -1064,7 +1466,10 @@ function checkSandboxAuth(req: IncomingMessage, token: string | undefined): bool
   return got.length === want.length && timingSafeEqual(got, want);
 }
 
-async function readBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Record<string, unknown>> {
+async function readBody(
+  req: IncomingMessage,
+  maxBytes = 8 * 1024 * 1024,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -1102,217 +1507,252 @@ async function handleSandboxHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const pathname = url.pathname;
-    const reqOrigin = req.headers.origin;
-    const corsOrigin = allowedCorsOrigin(reqOrigin, options.allowedOrigins);
-    const replyJson = (status: number, payload: unknown) =>
-      sendJson(req, res, status, payload, options.allowedOrigins);
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const pathname = url.pathname;
+  const reqOrigin = req.headers.origin;
+  const corsOrigin = allowedCorsOrigin(reqOrigin, options.allowedOrigins);
+  const replyJson = (status: number, payload: unknown) =>
+    sendJson(req, res, status, payload, options.allowedOrigins);
 
-    // Independent Host header validation against DNS rebinding (guards GET requests without Origin too).
-    if (!isAllowedHostHeader(req.headers.host, options.allowedOrigins)) {
-      res.writeHead(403, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-      });
-      res.end(JSON.stringify({ ok: false, error: "host_forbidden" }));
-      return;
-    }
+  // Independent Host header validation against DNS rebinding (guards GET requests without Origin too).
+  if (!isAllowedHostHeader(req.headers.host, options.allowedOrigins)) {
+    res.writeHead(403, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(JSON.stringify({ ok: false, error: "host_forbidden" }));
+    return;
+  }
 
-    // Reject cross-origin browser requests unconditionally BEFORE executing any route
-    // (simple POSTs skip OPTIONS preflight, so Origin enforcement must guard actual requests too).
-    if (reqOrigin && !corsOrigin) {
-      res.writeHead(403, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-      });
-      res.end(JSON.stringify({ ok: false, error: "origin_forbidden" }));
-      return;
-    }
+  // Reject cross-origin browser requests unconditionally BEFORE executing any route
+  // (simple POSTs skip OPTIONS preflight, so Origin enforcement must guard actual requests too).
+  if (reqOrigin && !corsOrigin) {
+    res.writeHead(403, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(JSON.stringify({ ok: false, error: "origin_forbidden" }));
+    return;
+  }
 
-    if (req.method === "OPTIONS") {
-      res.writeHead(corsOrigin ? 204 : 403, {
-        ...(corsOrigin
-          ? {
-              "Access-Control-Allow-Origin": corsOrigin,
-              Vary: "Origin",
-              "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-              "Access-Control-Allow-Headers": "Content-Type, Authorization",
-            }
-          : {}),
-      });
-      res.end();
-      return;
-    }
-
-    try {
-      if (pathname === "/health" && req.method === "GET") {
-        replyJson(200, {
-          ok: true,
-          mode: engine.mode,
-          liveAllowed: Boolean(options.allowLiveMode && options.authToken),
-          sandboxDir: engine.sandboxDir,
-          roomsCount: engine.rooms.size,
-        });
-        return;
-      }
-
-      if (pathname.startsWith("/api/") && !checkSandboxAuth(req, options.authToken)) {
-        replyJson(401, { ok: false, error: "unauthorized" });
-        return;
-      }
-
-      if (
-        pathname.startsWith("/api/") &&
-        engine.mode === "live" &&
-        (!options.allowLiveMode || !options.authToken)
-      ) {
-        replyJson(403, { ok: false, error: "live_mode_requires_auth" });
-        return;
-      }
-
-      if (pathname === "/api/events" && req.method === "GET") {
-        engine.subscribeSse(res);
-        return;
-      }
-
-      if (pathname === "/api/state" && req.method === "GET") {
-        replyJson(200, {
-          ok: true,
-          mode: engine.mode,
-          liveAllowed: Boolean(options.allowLiveMode && options.authToken),
-          sandboxDir: engine.sandboxDir,
-          rooms: [...engine.rooms.values()],
-          scenarios: BUILTIN_SCENARIOS,
-        });
-        return;
-      }
-
-      if (pathname === "/api/mode" && req.method === "POST") {
-        const body = await readBody(req, 4096);
-        if (body.mode === "live") {
-          // Never allow an unauthenticated mock sandbox to escalate to live external dispatch.
-          if (!options.allowLiveMode || !options.authToken) {
-            replyJson(403, {
-              ok: false,
-              error:
-                "Live mode is locked: start sandbox with --mode live and HILBERT_SANDBOX_TOKEN to enable real external dispatch.",
-            });
-            return;
+  if (req.method === "OPTIONS") {
+    res.writeHead(corsOrigin ? 204 : 403, {
+      ...(corsOrigin
+        ? {
+            "Access-Control-Allow-Origin": corsOrigin,
+            Vary: "Origin",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
           }
-          engine.mode = "live";
-        } else if (body.mode === "mock") {
-          engine.mode = "mock";
-        }
-        replyJson(200, { ok: true, mode: engine.mode });
-        return;
-      }
+        : {}),
+    });
+    res.end();
+    return;
+  }
 
-      if (pathname === "/api/rooms" && req.method === "POST") {
-        const body = await readBody(req, 16_384);
-        const role = body.role === "group" ? "group" : "guest_dm";
-        const title = typeof body.title === "string" ? body.title : "Новый чат";
-        const room = engine.createRoom({ title, role });
-        replyJson(201, { ok: true, room });
-        return;
-      }
-
-      const msgMatch = /^\/api\/rooms\/([^/]+)\/messages$/u.exec(pathname);
-      if (msgMatch && req.method === "POST") {
-        const body = await readBody(req);
-        const result = await engine.sendMessage(decodeURIComponent(msgMatch[1]), {
-          text: typeof body.text === "string" ? body.text : "",
-          senderName: typeof body.senderName === "string" ? body.senderName : undefined,
-          isBot: body.isBot === true,
-          attachments: Array.isArray(body.attachments)
-            ? (body.attachments as SandboxAttachment[])
-            : undefined,
-        });
-        replyJson(200, { ok: true, ...result });
-        return;
-      }
-
-      const cbMatch = /^\/api\/rooms\/([^/]+)\/callbacks$/u.exec(pathname);
-      if (cbMatch && req.method === "POST") {
-        const body = await readBody(req, 16_384);
-        const reply = await engine.handleButtonCallback(
-          decodeURIComponent(cbMatch[1]),
-          typeof body.action === "string" ? body.action : "",
-          typeof body.payload === "object" && body.payload !== null
-            ? (body.payload as Record<string, unknown>)
-            : {},
-        );
-        replyJson(200, { ok: true, reply });
-        return;
-      }
-
-      const memMatch = /^\/api\/rooms\/([^/]+)\/memory$/u.exec(pathname);
-      if (memMatch && req.method === "GET") {
-        const mem = engine.getRoomMemory(decodeURIComponent(memMatch[1]));
-        if (!mem) {
-          replyJson(404, { ok: false, error: "Room not found" });
-          return;
-        }
-        replyJson(200, { ok: true, memory: mem });
-        return;
-      }
-      if (memMatch && req.method === "PUT") {
-        const body = await readBody(req, 64_000);
-        const updated = engine.updateRoomMemory(decodeURIComponent(memMatch[1]), {
-          rules: Array.isArray(body.rules)
-            ? body.rules.filter((x): x is string => typeof x === "string")
-            : undefined,
-          coreText: typeof body.coreText === "string" ? body.coreText : undefined,
-        });
-        replyJson(updated.ok ? 200 : 400, updated);
-        return;
-      }
-
-      if (pathname === "/api/scenarios/run" && req.method === "POST") {
-        const body = await readBody(req, 16_384);
-        const targetId = typeof body.id === "string" ? body.id : null;
-        const selected = targetId
-          ? BUILTIN_SCENARIOS.filter((s) => s.id === targetId)
-          : BUILTIN_SCENARIOS;
-        const results = [];
-        for (const scenario of selected) {
-          results.push(await engine.runScenario(scenario));
-        }
-        replyJson(200, {
-          ok: results.every((r) => r.passed),
-          passed: results.filter((r) => r.passed).length,
-          total: results.length,
-          results,
-        });
-        return;
-      }
-
-      // Serve built React 19 SPA if present
-      if (options.staticDir && existsSync(options.staticDir)) {
-        const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/u, "");
-        const candidate = resolve(options.staticDir, rel);
-        const root = resolve(options.staticDir);
-        const target =
-          candidate.startsWith(root) && existsSync(candidate) && statSync(candidate).isFile()
-            ? candidate
-            : join(root, "index.html");
-        if (existsSync(target)) {
-          const mime = MIME_BY_EXT[extname(target)] ?? "application/octet-stream";
-          res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-cache" });
-          res.end(readFileSync(target));
-          return;
-        }
-      }
-
-      replyJson(404, { ok: false, error: "not_found" });
-    } catch (error) {
-      replyJson(500, {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
+  try {
+    if (pathname === "/health" && req.method === "GET") {
+      replyJson(200, {
+        ok: true,
+        mode: engine.mode,
+        liveAllowed: Boolean(options.allowLiveMode && options.authToken),
+        sandboxDir: engine.sandboxDir,
+        roomsCount: engine.rooms.size,
       });
+      return;
     }
+
+    if (
+      pathname.startsWith("/api/") &&
+      !checkSandboxAuth(req, options.authToken)
+    ) {
+      replyJson(401, { ok: false, error: "unauthorized" });
+      return;
+    }
+
+    if (
+      pathname.startsWith("/api/") &&
+      engine.mode === "live" &&
+      (!options.allowLiveMode || !options.authToken)
+    ) {
+      replyJson(403, { ok: false, error: "live_mode_requires_auth" });
+      return;
+    }
+
+    if (pathname === "/api/events" && req.method === "GET") {
+      engine.subscribeSse(res, corsOrigin);
+      return;
+    }
+
+    if (pathname === "/api/events/history" && req.method === "GET") {
+      replyJson(200, { ok: true, ...engine.history() });
+      return;
+    }
+
+    if (pathname === "/api/events/clear" && req.method === "POST") {
+      engine.clearEvents();
+      replyJson(200, { ok: true });
+      return;
+    }
+
+    const clearMatch = /^\/api\/rooms\/([^/]+)\/clear$/u.exec(pathname);
+    if (clearMatch && req.method === "POST") {
+      const id = decodeURIComponent(clearMatch[1]);
+      if (!engine.rooms.has(id))
+        replyJson(404, { ok: false, error: "Room not found" });
+      else if (!engine.clearRoom(id))
+        replyJson(409, { ok: false, error: "Дождитесь окончания хода" });
+      else replyJson(200, { ok: true });
+      return;
+    }
+
+    if (pathname === "/api/state" && req.method === "GET") {
+      replyJson(200, {
+        ok: true,
+        mode: engine.mode,
+        liveAllowed: Boolean(options.allowLiveMode && options.authToken),
+        sandboxDir: engine.sandboxDir,
+        rooms: [...engine.rooms.values()],
+        scenarios: BUILTIN_SCENARIOS,
+      });
+      return;
+    }
+
+    if (pathname === "/api/mode" && req.method === "POST") {
+      const body = await readBody(req, 4096);
+      if (body.mode === "live") {
+        // Never allow an unauthenticated mock sandbox to escalate to live external dispatch.
+        if (!options.allowLiveMode || !options.authToken) {
+          replyJson(403, {
+            ok: false,
+            error:
+              "Live mode is locked: start sandbox with --mode live and HILBERT_SANDBOX_TOKEN to enable real external dispatch.",
+          });
+          return;
+        }
+        engine.setMode("live");
+      } else if (body.mode === "mock") {
+        engine.setMode("mock");
+      }
+      replyJson(200, { ok: true, mode: engine.mode });
+      return;
+    }
+
+    if (pathname === "/api/rooms" && req.method === "POST") {
+      const body = await readBody(req, 16_384);
+      const role = body.role === "group" ? "group" : "guest_dm";
+      const title = typeof body.title === "string" ? body.title : "Новый чат";
+      const room = engine.createRoom({ title, role });
+      replyJson(201, { ok: true, room });
+      return;
+    }
+
+    const msgMatch = /^\/api\/rooms\/([^/]+)\/messages$/u.exec(pathname);
+    if (msgMatch && req.method === "POST") {
+      const body = await readBody(req);
+      const result = await engine.sendMessage(decodeURIComponent(msgMatch[1]), {
+        text: typeof body.text === "string" ? body.text : "",
+        senderName:
+          typeof body.senderName === "string" ? body.senderName : undefined,
+        isBot: body.isBot === true,
+        replyToId:
+          typeof body.replyToId === "string" ? body.replyToId : undefined,
+        replyToBot: body.replyToBot === true,
+        attachments: Array.isArray(body.attachments)
+          ? (body.attachments as SandboxAttachment[])
+          : undefined,
+      });
+      replyJson(200, { ok: true, ...result });
+      return;
+    }
+
+    const cbMatch = /^\/api\/rooms\/([^/]+)\/callbacks$/u.exec(pathname);
+    if (cbMatch && req.method === "POST") {
+      const body = await readBody(req, 16_384);
+      const reply = await engine.handleButtonCallback(
+        decodeURIComponent(cbMatch[1]),
+        typeof body.action === "string" ? body.action : "",
+        typeof body.payload === "object" && body.payload !== null
+          ? (body.payload as Record<string, unknown>)
+          : {},
+      );
+      replyJson(200, { ok: true, reply });
+      return;
+    }
+
+    const memMatch = /^\/api\/rooms\/([^/]+)\/memory$/u.exec(pathname);
+    if (memMatch && req.method === "GET") {
+      const mem = engine.getRoomMemory(decodeURIComponent(memMatch[1]));
+      if (!mem) {
+        replyJson(404, { ok: false, error: "Room not found" });
+        return;
+      }
+      replyJson(200, { ok: true, memory: mem });
+      return;
+    }
+    if (memMatch && req.method === "PUT") {
+      const body = await readBody(req, 64_000);
+      const updated = engine.updateRoomMemory(decodeURIComponent(memMatch[1]), {
+        rules: Array.isArray(body.rules)
+          ? body.rules.filter((x): x is string => typeof x === "string")
+          : undefined,
+        coreText: typeof body.coreText === "string" ? body.coreText : undefined,
+      });
+      replyJson(updated.ok ? 200 : 400, updated);
+      return;
+    }
+
+    if (pathname === "/api/scenarios/run" && req.method === "POST") {
+      const body = await readBody(req, 16_384);
+      const targetId = typeof body.id === "string" ? body.id : null;
+      const selected = targetId
+        ? BUILTIN_SCENARIOS.filter((s) => s.id === targetId)
+        : BUILTIN_SCENARIOS;
+      const results = [];
+      for (const scenario of selected) {
+        results.push(await engine.runScenario(scenario));
+      }
+      replyJson(200, {
+        ok: results.every((r) => r.passed),
+        passed: results.filter((r) => r.passed).length,
+        total: results.length,
+        results,
+      });
+      return;
+    }
+
+    // Serve built React 19 SPA if present
+    if (options.staticDir && existsSync(options.staticDir)) {
+      const rel =
+        pathname === "/" ? "index.html" : pathname.replace(/^\/+/u, "");
+      const candidate = resolve(options.staticDir, rel);
+      const root = resolve(options.staticDir);
+      const target =
+        candidate.startsWith(root) &&
+        existsSync(candidate) &&
+        statSync(candidate).isFile()
+          ? candidate
+          : join(root, "index.html");
+      if (existsSync(target)) {
+        const mime = MIME_BY_EXT[extname(target)] ?? "application/octet-stream";
+        res.writeHead(200, {
+          "Content-Type": mime,
+          "Cache-Control": "no-cache",
+        });
+        res.end(readFileSync(target));
+        return;
+      }
+    }
+
+    replyJson(404, { ok: false, error: "not_found" });
+  } catch (error) {
+    replyJson(500, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 if (
@@ -1324,10 +1764,13 @@ if (
     const idx = args.indexOf(name);
     return idx !== -1 && args[idx + 1] ? args[idx + 1] : fallback;
   };
-  const port = Number(flag("--port", process.env.HILBERT_SANDBOX_PORT ?? "8749"));
+  const port = Number(
+    flag("--port", process.env.HILBERT_SANDBOX_PORT ?? "8749"),
+  );
   const host = flag("--host", "127.0.0.1");
   const mode = flag("--mode", "mock") === "live" ? "live" : "mock";
-  const authToken = (process.env.HILBERT_SANDBOX_TOKEN ?? "").trim() || undefined;
+  const authToken =
+    (process.env.HILBERT_SANDBOX_TOKEN ?? "").trim() || undefined;
   if (host !== "127.0.0.1" && host !== "::1" && !authToken) {
     console.error("Refusing non-loopback bind without HILBERT_SANDBOX_TOKEN");
     process.exit(1);
@@ -1345,7 +1788,10 @@ if (
   );
 
   const engine = new HilbertSandboxEngine({ sandboxDir, mode });
-  const allowedOrigins = parseAllowedOrigins(process.env.HILBERT_SANDBOX_ALLOWED_ORIGINS);
+  if (sandboxDir) engine.restoreMessages();
+  const allowedOrigins = parseAllowedOrigins(
+    process.env.HILBERT_SANDBOX_ALLOWED_ORIGINS,
+  );
   const server = createSandboxHttpServer(engine, {
     staticDir,
     authToken,

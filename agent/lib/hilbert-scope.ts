@@ -190,6 +190,9 @@ export function allowedGuestUserIds(env: NodeJS.ProcessEnv = process.env): Reado
 export function allowedGroupChatIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
   const reg = readAccessRegistry(env);
   const set = new Set<string>(splitIds(env.TELEGRAM_ALLOWED_GROUP_IDS));
+  for (const id of splitIds(env.OWNER_FACTORY_GROUP_ID)) {
+    set.add(id);
+  }
   for (const id of Object.keys(reg.groups)) {
     if (SAFE_ID_RE.test(id)) set.add(id);
   }
@@ -446,6 +449,11 @@ export function formatGroupContextBlock(chatId: string, limit = 12): string | nu
 
 export function shouldSuppressBotLoop(chatId: string): boolean {
   return (consecutiveBotTurns.get(chatId) ?? 0) >= MAX_CONSECUTIVE_BOT_TURNS;
+}
+
+export function clearGroupContext(chatId: string): void {
+  groupBuffer.delete(chatId);
+  consecutiveBotTurns.delete(chatId);
 }
 
 export function resetGroupContextForTests(): void {

@@ -483,7 +483,7 @@ export function openAcpSeccompFd(): number {
   if (process.platform !== "linux" || (process.arch !== "x64" && process.arch !== "arm64"))
     throw new Error("Unsupported ACP seccomp architecture");
   const x64 = process.arch === "x64";
-  const deny = [...(x64 ? [49, 50, 43, 288] : [200, 201, 202, 242]), 425, 426, 427];
+  const deny = [425, 426, 427]; // io_uring_setup, io_uring_enter, io_uring_register
   const ops: Buffer[] = [];
   function op(code: number, k: number, jt = 0, jf = 0) {
     const insn = Buffer.alloc(8);
@@ -520,6 +520,41 @@ export function openAcpSeccompFd(): number {
     throw err;
   }
 }
+
+// agy's language server listens on 127.0.0.1:0. Landlock can check the port
+// inside bind's sockaddr and keeps the restriction across exec and forks.
+const ACP_LANDLOCK_BIND_GUARD = `
+import ctypes, os, sys
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.syscall.restype = ctypes.c_long
+LANDLOCK_ACCESS_NET_BIND_TCP = 1
+LANDLOCK_RULE_NET_PORT = 2
+PR_SET_NO_NEW_PRIVS = 38
+
+class RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64)]
+
+class NetPortAttr(ctypes.Structure):
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+
+def checked(operation, result):
+    if result < 0:
+        err = ctypes.get_errno()
+        sys.exit(f"ACP {operation} failed: {os.strerror(err)} (errno {err})")
+    return result
+
+ruleset = RulesetAttr(handled_access_fs=0, handled_access_net=LANDLOCK_ACCESS_NET_BIND_TCP)
+rule = NetPortAttr(allowed_access=LANDLOCK_ACCESS_NET_BIND_TCP, port=0)
+fd = checked("landlock_create_ruleset", libc.syscall(444, ctypes.byref(ruleset), ctypes.sizeof(ruleset), 0))
+try:
+    checked("landlock_add_rule", libc.syscall(445, fd, LANDLOCK_RULE_NET_PORT, ctypes.byref(rule), 0))
+    checked("PR_SET_NO_NEW_PRIVS", libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+    checked("landlock_restrict_self", libc.syscall(446, fd, 0))
+finally:
+    os.close(fd)
+os.execv(sys.argv[1], sys.argv[1:])
+`;
 
 export function acpBwrapArgs(vault: string, home: string, root: string): string[] {
   for (const path of [vault, home, root]) {
@@ -595,7 +630,19 @@ export function acpBwrapArgs(vault: string, home: string, root: string): string[
     IVA_ACP_REQUIRE_BROKER_GRANT: "1",
   }))
     args.push("--setenv", name, value);
-  return [...args, "--", AGY_PATH, "acp", "--sandbox", "--disable-telemetry"];
+  return [
+    ...args,
+    "--",
+    "/usr/bin/python3",
+    "-I",
+    "-S",
+    "-c",
+    ACP_LANDLOCK_BIND_GUARD,
+    AGY_PATH,
+    "acp",
+    "--sandbox",
+    "--disable-telemetry",
+  ];
 }
 
 function ensureDirectory(candidate: string): string {

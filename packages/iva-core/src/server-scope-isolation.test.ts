@@ -583,7 +583,7 @@ void test("kernel lock excludes a different PID namespace and survives holder de
   assert.equal(acquire().status, 0);
 });
 
-void test("nested bwrap enforces RO vault, private OAuth, isolated mounts and native seccomp", (t) => {
+void test("nested bwrap enforces RO vault, private OAuth, isolated mounts, seccomp and Landlock TCP binds", (t) => {
   const dir = temp(t);
   const core = join(dir, "core-home"),
     vault = join(dir, "shared/data/scopes/dm-9"),
@@ -617,20 +617,51 @@ void test("nested bwrap enforces RO vault, private OAuth, isolated mounts and na
   assert.equal(args[args.indexOf("--seccomp") + 1], "3");
   assert.ok(args.includes("/opt/hilbert-sandbox-bin/agy"));
   const source = `
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
+
+static int check_tcp_bind(unsigned short port) {
+  int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (fd == -1) return 1;
+  struct sockaddr_in addr = {
+    .sin_family = AF_INET,
+    .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    .sin_port = htons(port),
+  };
+  int result = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+  if (port == 0) {
+    socklen_t len = sizeof(addr);
+    if (result != 0 || listen(fd, 1) != 0 ||
+        getsockname(fd, (struct sockaddr *)&addr, &len) != 0 || !addr.sin_port) {
+      perror("ephemeral TCP listener");
+      return 1;
+    }
+  } else if (result != -1 || errno != EACCES) {
+    fprintf(stderr, "bind(127.0.0.1:%u) expected EACCES, got %d (errno %d)\\n", port, result, errno);
+    return 1;
+  }
+  return close(fd);
+}
+
 int main(void) {
-  int calls[]={SYS_bind,SYS_listen,SYS_accept,SYS_accept4,SYS_io_uring_setup,SYS_io_uring_enter,SYS_io_uring_register};
-  for(int i=0;i<7;i++) if(syscall(calls[i],-1,0,0,0,0,0)!=-1 || errno!=EPERM) return 10+i;
+  int calls[] = {SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register};
+  for (int i = 0; i < 3; i++)
+    if (syscall(calls[i], -1, 0, 0, 0, 0, 0) != -1 || errno != EPERM) return 10+i;
+  if (check_tcp_bind(0)) return 13;
+  if (check_tcp_bind(18742)) return 14;
+  if (check_tcp_bind(8725)) return 15;
   if(open("blocked",O_CREAT|O_WRONLY,0600)!=-1 || errno!=EROFS) return 20;
-  if(access("${token}",R_OK|W_OK)) return 21;
+  int token = open("${token}", O_RDWR);
+  if (token == -1 || write(token, "new-token", 9) != 9 || close(token)) return 21;
   if(getenv("GEMINI_API_KEY")||getenv("ASSISTANT_BEARER"))return 22;
   ${secretPaths.map((path) => 'if(access("' + path + '",F_OK)!=-1 || errno!=ENOENT)return 23;').join("\n")}
-  puts("EPERM x7 EROFS ENOENT"); return 0;
+  puts("EPERM x3 TCP :0 OK EACCES x2 EROFS ENOENT"); return 0;
 }`;
   const cc = spawnSync("/usr/bin/gcc", ["-x", "c", "-", "-o", binary], {
     input: source,
@@ -696,7 +727,8 @@ int main(void) {
     { encoding: "utf8", env: { GEMINI_API_KEY: "polluted", ASSISTANT_BEARER: "polluted" } },
   );
   assert.equal(outer.status, 0, outer.stderr);
-  assert.match(outer.stdout, /EPERM x7 EROFS ENOENT/u);
+  assert.match(outer.stdout, /EPERM x3 TCP :0 OK EACCES x2 EROFS ENOENT/u);
+  assert.equal(readFileSync(token, "utf8"), "new-token");
 });
 
 void test("MCP bridge refuses missing broker grant without reading .env", (t) => {

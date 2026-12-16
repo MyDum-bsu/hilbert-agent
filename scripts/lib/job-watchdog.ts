@@ -111,7 +111,7 @@ export function watchdogMessage(
   lines.push(
     tr(
       "Iva did not wake to handle the failure. To check it now, run iva doctor and send Iva: check the failed schedules.",
-      "Ива не проснулась разобрать провал. Для проверки сейчас выполни iva doctor и напиши Иве: проверь упавшие расписания.",
+      "Гильберт не проснулся разобрать провал. Для проверки сейчас выполни iva doctor и напиши Гильберту: проверь упавшие расписания.",
     ),
   );
   return lines.join("\n");
@@ -173,7 +173,7 @@ function watchdogReason(tail: string, error: string, tr: Translate): string {
 export function watchdogUnreadableMessage(tr: Translate): string {
   return tr(
     "Iva cannot read the schedule run history, so it cannot check the results or wake to handle a failure. Run iva doctor and ask Iva to check the schedule history.",
-    "Ива не смогла прочитать историю запусков расписаний: проверить итоги и проснуться для разбора провала сейчас невозможно. Выполни iva doctor и попроси Иву проверить историю расписаний.",
+    "Гильберт не смог прочитать историю запусков расписаний: проверить итоги и проснуться для разбора провала сейчас невозможно. Выполни iva doctor и попроси Гильберта проверить историю расписаний.",
   );
 }
 

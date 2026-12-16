@@ -210,13 +210,13 @@ test("an unknown failure is told in words, the provider text stays out of the ch
     }),
     {
       en: "I could not answer: OpenRouter returned something I could not read. Write again; if it repeats, /new starts over.",
-      ru: "Не получилось ответить: OpenRouter вернул ответ, который я не разобрала. Напиши ещё раз; если повторится, /new начнёт заново.",
+      ru: "Не получилось ответить: OpenRouter вернул ответ, который я не разобрал. Напиши ещё раз; если повторится, /new начнёт заново.",
     },
   );
   // Без имени провайдера слово стоит посреди фразы со строчной, в начале — с заглавной.
   assert.equal(
     humanizeProviderError({ message: "strange" }).ru,
-    "Не получилось ответить: провайдер вернул ответ, который я не разобрала. Напиши ещё раз; если повторится, /new начнёт заново.",
+    "Не получилось ответить: провайдер вернул ответ, который я не разобрал. Напиши ещё раз; если повторится, /new начнёт заново.",
   );
 });
 

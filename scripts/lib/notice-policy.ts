@@ -141,7 +141,7 @@ export function nightReport(tr: Translate, facts: NightFacts): string {
   const lines = [
     tr(
       `Last night I went through ${n} ${n === 1 ? "day" : "days"} of memory.`,
-      `Ночью я разобрала ${n} ${ruPlural(n, "день", "дня", "дней")} памяти.`,
+      `Ночью я разобрал ${n} ${ruPlural(n, "день", "дня", "дней")} памяти.`,
     ),
     created + updated
       ? tr(

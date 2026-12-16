@@ -379,7 +379,7 @@ const RULES: readonly Rule[] = [
 function unknownText({ name }: Situation): ProviderErrorText {
   return {
     en: `I could not answer: ${name.en} returned something I could not read. Write again; if it repeats, /new starts over.`,
-    ru: `Не получилось ответить: ${name.nom} вернул ответ, который я не разобрала. Напиши ещё раз; если повторится, /new начнёт заново.`,
+    ru: `Не получилось ответить: ${name.nom} вернул ответ, который я не разобрал. Напиши ещё раз; если повторится, /new начнёт заново.`,
   };
 }
 

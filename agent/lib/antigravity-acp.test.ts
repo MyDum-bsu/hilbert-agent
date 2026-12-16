@@ -244,6 +244,13 @@ function handleRequest(msg) {
       });
     };
 
+    for (const update of config.toolUpdates ?? []) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: params.sessionId, update },
+      });
+    }
     const runBody = () => {
       const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
       for (const chunk of thoughts) {
@@ -257,13 +264,6 @@ function handleRequest(msg) {
               content: { type: "text", text: chunk },
             },
           },
-        });
-      }
-      for (const update of config.toolUpdates ?? []) {
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: { sessionId: params.sessionId, update },
         });
       }
       if (config.hangingToolCall) {

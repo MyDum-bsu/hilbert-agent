@@ -354,10 +354,18 @@ function compactResult(result: Record<string, unknown>): Record<string, unknown>
 
   // Other MCP actions and errors can also contain unbounded text.
   const meta = { trust_level: "DATA_ONLY", executable: false, truncated: true };
-  if (!result.ok) return { ...meta, ok: false, error: excerpt(String(result.error), MAX_HIT_CHARS) };
-  const text = typeof data === "string" ? data : JSON.stringify(data ?? {});
+  if (!result.ok) {
+    return { ...meta, ok: false, error: excerpt(String(result.error), MAX_HIT_CHARS) };
+  }
   // A single UTF-16 code unit can take six JSON bytes (e.g. an escaped control).
-  return { ...meta, ok: true, data: { preview: excerpt(text, 1_500) } };
+  const preview =
+    isRecord(data) && typeof data.text === "string"
+      ? { text: excerpt(data.text, 1_500) }
+      : { preview: excerpt(typeof data === "string" ? data : JSON.stringify(data ?? {}), 1_500) };
+  const compact = { ...result, truncated: true, data: preview };
+  return jsonBytes(compact) <= MAX_OUTPUT_BYTES
+    ? compact
+    : { ...meta, ok: true, data: preview };
 }
 
 function extractToolPayload(

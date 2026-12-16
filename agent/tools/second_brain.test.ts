@@ -226,7 +226,7 @@ void test("ops alerts fire once on ok->crit transition and suppress 30-min spam"
   assert.equal(muted.toSend.length, 0);
 });
 
-function mockHttpMcp(t: TestContext, data: Record<string, unknown>) {
+function mockHttpMcp(t: TestContext, reply: Record<string, unknown>) {
   const dir = mkdtempSync("/tmp/hilbert-sb-");
   const originalFetch = globalThis.fetch;
   t.after(() => {
@@ -268,7 +268,7 @@ function mockHttpMcp(t: TestContext, data: Record<string, unknown>) {
       });
     if (req.method === "tools/call") {
       args.push(req.params.arguments);
-      return result({ content: [], structuredContent: data });
+      return result(reply);
     }
     return Promise.resolve(new Response(null, { status: 202 }));
   };
@@ -284,14 +284,17 @@ void test("large Second Brain digests fit inline without changing broker hit cou
     search_context: text,
     entities: [{ name: text }],
   }));
-  const { env } = mockHttpMcp(t, { hits, related: [{ text }] });
+  const { env } = mockHttpMcp(t, {
+    content: [],
+    structuredContent: { hits, related: [{ text }] },
+  });
   const result = await callSecondBrain(
     { action: "search", query: "digest", mode: "deep", limit: hits.length },
     { env, isGuestOrGroup: false },
   );
   assert.equal(result.ok, true);
   const bytes = Buffer.byteLength(JSON.stringify(result));
-  assert.ok(bytes < 12 * 1024, `expected inline output, got ${bytes} bytes`);
+  assert.ok(bytes <= 10 * 1024, `expected inline output, got ${bytes} bytes`);
   assert.equal(result.truncated, true);
   const data = result.data as { hits: typeof hits };
   assert.equal(data.hits.length, hits.length);
@@ -304,9 +307,35 @@ void test("large Second Brain digests fit inline without changing broker hit cou
   }
 });
 
+void test("oversized MCP text and errors stay bounded and preserve their status", async (t) => {
+  const text = "🧠".repeat(6_000);
+  const reply = { isError: false, content: [{ type: "text", text }] };
+  const { env } = mockHttpMcp(t, reply);
+  const search = () =>
+    callSecondBrain(
+      { action: "search", query: "digest", project: "shared" },
+      { env, isGuestOrGroup: false },
+    );
+  const result = await search();
+  assert.equal(result.ok, true);
+  assert.equal(result.project, "shared");
+  assert.equal(result.tool, "sb_search");
+  assert.equal(result.transport, "http");
+  assert.match((result.data as { text: string }).text, /^🧠/u);
+  assert.equal(result.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 10 * 1024);
+
+  t.mock.method(console, "error", () => undefined);
+  reply.isError = true;
+  const failure = await search();
+  assert.equal(failure.ok, false);
+  assert.equal(failure.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(failure)) <= 10 * 1024);
+});
+
 void test("HTTP MCP validates entity and limits and separates empty shared hits from missing project", async (t) => {
   const data: { hits: unknown[] } = { hits: [] };
-  const { env, args } = mockHttpMcp(t, data);
+  const { env, args } = mockHttpMcp(t, { content: [], structuredContent: data });
   const owner = { env, isGuestOrGroup: false };
   for (const action of ["timeline", "contradictions"] as const) {
     const entity = "a".repeat(256);

@@ -372,7 +372,7 @@ export async function callSecondBrain(
     ? AbortSignal.any([options.signal, timeoutSignal])
     : timeoutSignal;
 
-  const client = new Client({ name: "hilbert-v4", version: "4.0.0" }, { capabilities: {} });
+  const client = new Client({ name: "hilbert", version: "0.1.0" }, { capabilities: {} });
   let transport: StreamableHTTPClientTransport | StdioClientTransport | null = null;
 
   try {

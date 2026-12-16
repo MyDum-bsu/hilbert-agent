@@ -1,6 +1,6 @@
-# Hilbert v4 ("Lean Iva") — Architecture & Operations Runbook
+# Hilbert 0.1.0 ("Lean Iva") — Architecture & Operations Runbook
 
-> **Branch:** `feat/hilbert-v4-lean` (clean rebuild on `smixs/iva-agent 0.5.17 @ 84e3dd3e`)  
+> **Branch:** `feat/hilbert-0.1-lean` (clean rebuild on `smixs/iva-agent 0.5.17 @ 84e3dd3e`)  
 > **Footprint:** Modular lean delta over upstream Iva + pure Go `services/hq-relay` + native Rust Tauri v2 `apps/hilbert-sandbox`.
 
 ---

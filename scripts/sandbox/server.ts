@@ -169,7 +169,7 @@ function createDefaultRooms(): Map<string, SandboxRoom> {
           roomId: "owner_dm",
           sender: "system",
           senderName: "Sandbox",
-          text: "Изолированная песочница Hilbert v4. Можно проверять Second Brain, правила поведения, медиа и отправку брифов в Штаб (CTO / df3).",
+          text: "Изолированная песочница Гильберта (0.1.0). Можно проверять Second Brain, правила поведения, медиа и отправку брифов в Штаб (CTO / df3).",
           createdAt: new Date().toISOString(),
         },
       ],
@@ -275,7 +275,7 @@ export class HilbertSandboxEngine {
   constructor(options: { readonly sandboxDir?: string; readonly mode?: "mock" | "live" } = {}) {
     const dir = options.sandboxDir
       ? resolve(options.sandboxDir)
-      : mkdtempSync(join(tmpdir(), "hilbert-v4-sandbox-"));
+      : mkdtempSync(join(tmpdir(), "hilbert-sandbox-"));
     if (dir.startsWith("/var/lib/hilbert")) {
       throw new Error("Sandbox refuses to touch production /var/lib/hilbert");
     }

@@ -616,6 +616,7 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		if saveErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{
 				"ok":      false,
+				"partial": partialSuccess,
 				"error":   "state_persist_failed",
 				"handoff": record,
 			})

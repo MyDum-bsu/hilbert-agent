@@ -348,6 +348,23 @@ test("web_search does not fall back on AbortError or non-transient config TypeEr
     assert.equal(calls, 1);
     assert.ok(cfgRes.error);
 
+    // 2b. Wrapped permanent errors (UND_ERR_INVALID_ARG, ERR_TLS_CERT_ALTNAME_INVALID) -> must NOT fall back
+    for (const code of ["UND_ERR_INVALID_ARG", "ERR_TLS_CERT_ALTNAME_INVALID"]) {
+      calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        const err = new TypeError("fetch failed") as TypeError & { cause?: { code: string } };
+        err.cause = { code };
+        throw err;
+      };
+      const permRes = await webSearchTool.execute(
+        { query: `test ${code}` },
+        { abortSignal: new AbortController().signal } as ToolContext,
+      );
+      assert.equal(calls, 1, `expected no fallback for ${code}`);
+      assert.ok(permRes.error);
+    }
+
     // 3. Transient network error ('fetch failed') -> falls back to 2nd provider
     calls = 0;
     globalThis.fetch = async () => {

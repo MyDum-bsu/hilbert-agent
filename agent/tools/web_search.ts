@@ -350,24 +350,39 @@ function shapeAnswer(
   };
 }
 
+const TRANSIENT_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+]);
+
 function isTransientTransportError(error: unknown, turnAborted: boolean): boolean {
   if (turnAborted) return false;
   if (!(error instanceof Error)) return false;
   if (error.name === "AbortError") return false;
   if (error.name === "TimeoutError") return true;
-  const msg = error.message.toLowerCase();
+  const cause = (error as { cause?: { code?: unknown } }).cause;
   const causeCode =
-    typeof (error as { cause?: { code?: unknown } }).cause?.code === "string"
-      ? String((error as { cause?: { code?: string } }).cause?.code).toUpperCase()
-      : "";
-  if (
-    /^(?:ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_)/u.test(
-      causeCode,
-    )
-  ) {
-    return true;
+    typeof cause?.code === "string" ? cause.code.trim().toUpperCase() : "";
+  // Explicit cause code takes precedence: non-transient config/TLS errors (e.g.
+  // UND_ERR_INVALID_ARG, ERR_TLS_CERT_ALTNAME_INVALID) must NEVER fall back even
+  // when wrapped in TypeError("fetch failed").
+  if (causeCode) {
+    return TRANSIENT_ERROR_CODES.has(causeCode);
   }
-  return /(?:fetch failed|network|socket|timed out|timeout|econn|etimedout|enotfound|eai_again|epipe)/u.test(
+  const msg = error.message.toLowerCase();
+  return /(?:^fetch failed$|network|socket|timed out|timeout|econn|etimedout|enotfound|eai_again|epipe)/u.test(
     msg,
   );
 }

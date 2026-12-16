@@ -155,6 +155,81 @@ test("hq_liaison enforces server-side owner approval, route integrity, and dispa
       { isOwner: true, env },
     );
     assert.equal(cancelPartial.ok, false);
+
+    // 500 state_persist_failed with handoff.status='partial' (without top-level partial) MUST still finalize partial & clear approval
+    const persistPrep = await executeHqLiaison(
+      {
+        action: "prepare_brief",
+        target: "cto",
+        route: "both",
+        title: "Persist failure partial",
+        summary: "Summary",
+      },
+      { isOwner: true, env },
+    );
+    const pfToken = String(persistPrep.draft_token);
+    assert.equal(approveHqDraftServerSide(pfToken, "1001", env).ok, true);
+    const pfRes = await executeHqLiaison(
+      { action: "send_brief", draft_token: pfToken },
+      {
+        isOwner: true,
+        env,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              ok: false,
+              error: "state_persist_failed",
+              handoff: { status: "partial" },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+      },
+    );
+    assert.equal(pfRes.ok, false);
+    assert.equal(pfRes.partial, true);
+    assert.equal(approveHqDraftServerSide(pfToken, "1001", env).ok, false);
+
+    // Concurrent send(A) MUST NOT clobber cancel(B) that happened while A's HTTP call was in flight
+    const prepA = await executeHqLiaison(
+      { action: "prepare_brief", target: "cto", route: "df3", title: "Draft A", summary: "A" },
+      { isOwner: true, env },
+    );
+    const prepB = await executeHqLiaison(
+      { action: "prepare_brief", target: "cto", route: "df3", title: "Draft B", summary: "B" },
+      { isOwner: true, env },
+    );
+    const tokA = String(prepA.draft_token);
+    const tokB = String(prepB.draft_token);
+    assert.equal(approveHqDraftServerSide(tokA, "1001", env).ok, true);
+    assert.equal(approveHqDraftServerSide(tokB, "1001", env).ok, true);
+    const sendA = await executeHqLiaison(
+      { action: "send_brief", draft_token: tokA },
+      {
+        isOwner: true,
+        env,
+        fetchImpl: async () => {
+          // Cancel B while A is in flight
+          const cB = await executeHqLiaison(
+            { action: "cancel_brief", draft_token: tokB },
+            { isOwner: true, env },
+          );
+          assert.equal(cB.ok, true);
+          return new Response(JSON.stringify({ ok: true, handoff: { status: "delivered" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    );
+    assert.equal(sendA.ok, true);
+    // B must remain canceled (NOT restored to approved!)
+    assert.equal(approveHqDraftServerSide(tokB, "1001", env).ok, false);
+    const retryB = await executeHqLiaison(
+      { action: "send_brief", draft_token: tokB },
+      { isOwner: true, env },
+    );
+    assert.equal(retryB.ok, false);
+    assert.match(String(retryB.error), /canceled/i);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

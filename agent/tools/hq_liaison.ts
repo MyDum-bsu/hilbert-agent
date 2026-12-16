@@ -89,6 +89,19 @@ function saveDrafts(drafts: HqDraft[], env: NodeJS.ProcessEnv): void {
   renameSync(tmp, file);
 }
 
+function updateDraftByToken(
+  env: NodeJS.ProcessEnv,
+  token: string,
+  updater: (draft: HqDraft) => void,
+): HqDraft | null {
+  const fresh = loadDrafts(env);
+  const found = fresh.find((d) => d.token === token);
+  if (!found) return null;
+  updater(found);
+  saveDrafts(fresh, env);
+  return found;
+}
+
 const TERMINAL_DRAFT_STATUSES = new Set<HqDraft["status"]>([
   "sent",
   "partial",
@@ -317,24 +330,34 @@ export async function executeHqLiaison(
         body: JSON.stringify(body),
       });
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const handoffStatus =
+        typeof json.handoff === "object" && json.handoff !== null
+          ? (json.handoff as { status?: unknown }).status
+          : undefined;
       if (!res.ok || json.ok === false) {
-        if (json.partial === true) {
-          draft.status = "partial";
-          draft.ownerApprovedAtMs = undefined;
-          draft.ownerApprovedBy = undefined;
-          saveDrafts(all, env);
+        const isPartial = json.partial === true || handoffStatus === "partial";
+        const isDelivered = handoffStatus === "delivered";
+        if (isPartial || isDelivered) {
+          // Re-read fresh drafts from disk so concurrent operations on other drafts are never clobbered.
+          updateDraftByToken(env, draft.token, (d) => {
+            d.status = isDelivered ? "sent" : "partial";
+            d.ownerApprovedAtMs = undefined;
+            d.ownerApprovedBy = undefined;
+          });
         }
         return {
           ok: false,
-          partial: json.partial === true,
+          partial: isPartial,
           status: res.status,
           error: `HQ dispatch failed (${res.status}): ${JSON.stringify(json).slice(0, 400)}`,
         };
       }
-      draft.status = "sent";
-      draft.ownerApprovedAtMs = undefined;
-      draft.ownerApprovedBy = undefined;
-      saveDrafts(all, env);
+      // Re-read fresh drafts from disk so concurrent cancel/prepare on other drafts are preserved.
+      updateDraftByToken(env, draft.token, (d) => {
+        d.status = "sent";
+        d.ownerApprovedAtMs = undefined;
+        d.ownerApprovedBy = undefined;
+      });
       return { ok: true, mode: endpoint.mode, receipt: json };
     } catch (error) {
       return {

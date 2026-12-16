@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSandboxHttpServer, HilbertSandboxEngine } from "./server.ts";
 import { BUILTIN_SCENARIOS } from "./scenarios.ts";
@@ -57,6 +58,27 @@ test("Sandbox HTTP server rejects cross-origin POST and locks live escalation wi
       },
     });
     assert.equal(rebindPost.status, 403);
+
+    // 1c. DNS rebinding GET with unlisted Host and NO Origin header MUST ALSO be rejected with 403
+    // (Use node:http request because Fetch API strips custom Host headers.)
+    const rebindNoOriginStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/api/state",
+          method: "GET",
+          headers: { Host: "evil.example" },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(rebindNoOriginStatus, 403);
 
     // 2. Local POST attempting mock -> live escalation MUST be refused with 403 when locked
     const escalate = await fetch(`${base}/api/mode`, {

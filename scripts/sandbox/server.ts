@@ -989,6 +989,29 @@ function parseAllowedOrigins(raw: string | undefined): ReadonlySet<string> {
   return out;
 }
 
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  extraOrigins?: ReadonlySet<string>,
+): boolean {
+  if (!hostHeader) return true;
+  const normalized = hostHeader.trim().toLowerCase();
+  if (/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/u.test(normalized)) {
+    return true;
+  }
+  if (extraOrigins) {
+    for (const origin of extraOrigins) {
+      try {
+        if (new URL(origin).host.toLowerCase() === normalized) {
+          return true;
+        }
+      } catch {
+        /* ignore malformed origin */
+      }
+    }
+  }
+  return false;
+}
+
 function allowedCorsOrigin(
   origin: string | undefined,
   extraOrigins?: ReadonlySet<string>,
@@ -1085,6 +1108,17 @@ async function handleSandboxHttpRequest(
     const corsOrigin = allowedCorsOrigin(reqOrigin, options.allowedOrigins);
     const replyJson = (status: number, payload: unknown) =>
       sendJson(req, res, status, payload, options.allowedOrigins);
+
+    // Independent Host header validation against DNS rebinding (guards GET requests without Origin too).
+    if (!isAllowedHostHeader(req.headers.host, options.allowedOrigins)) {
+      res.writeHead(403, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(JSON.stringify({ ok: false, error: "host_forbidden" }));
+      return;
+    }
 
     // Reject cross-origin browser requests unconditionally BEFORE executing any route
     // (simple POSTs skip OPTIONS preflight, so Origin enforcement must guard actual requests too).

@@ -1,0 +1,413 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import type { AuthPrincipal, SessionAuthContext } from "eve";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { dataDir } from "./data-dir.ts";
+
+export type HilbertRole = "owner" | "guest_dm" | "group";
+
+export interface HilbertScope {
+  readonly role: HilbertRole;
+  readonly scopeId: string;
+  readonly chatId: string;
+  readonly userId: string;
+  readonly vaultDir: string;
+  readonly rulesFile: string;
+  readonly coreFile: string;
+}
+
+export interface AccessRegistry {
+  readonly version: 1;
+  readonly guests: Record<string, { readonly label?: string; readonly addedAt: string }>;
+  readonly groups: Record<string, { readonly title?: string; readonly addedAt: string }>;
+}
+
+export interface GroupContextMessage {
+  readonly sender: string;
+  readonly isBot: boolean;
+  readonly text: string;
+  readonly at: string;
+}
+
+const SAFE_ID_RE = /^-?[0-9]{1,24}$/u;
+const MAX_GROUP_BUFFER = 20;
+const MAX_GROUP_MSG_CHARS = 400;
+export const MAX_CONSECUTIVE_BOT_TURNS = 3;
+
+const groupBuffer = new Map<string, GroupContextMessage[]>();
+const consecutiveBotTurns = new Map<string, number>();
+
+export const GUEST_DM_ALLOWED_TOOLS = new Set<string>([
+  "behavior_rules",
+  "second_brain",
+  "web_search",
+  "web_fetch",
+  "send_gif",
+  "remind",
+  "load_skill",
+  "todo",
+  "ask_question",
+]);
+
+export const GROUP_ALLOWED_TOOLS = new Set<string>([
+  "behavior_rules",
+  "second_brain",
+  "web_search",
+  "web_fetch",
+  "send_gif",
+  "load_skill",
+  "todo",
+  "ask_question",
+]);
+
+function splitIds(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(/[,\s]+/u)
+    .map((s) => s.trim())
+    .filter((s) => SAFE_ID_RE.test(s));
+}
+
+export function resolveOwnerUserId(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = (env.OWNER_USER_ID ?? "").trim();
+  if (SAFE_ID_RE.test(explicit)) return explicit;
+  const first = splitIds(env.TELEGRAM_ALLOWED_USER_IDS)[0];
+  return first ?? null;
+}
+
+function registryPath(env: NodeJS.ProcessEnv = process.env): string {
+  const root = env.ASSISTANT_DATA_DIR?.trim()
+    ? resolve(process.cwd(), env.ASSISTANT_DATA_DIR.trim())
+    : resolve(process.cwd(), dataDir());
+  return join(root, "hilbert-access.json");
+}
+
+function emptyRegistry(): AccessRegistry {
+  return { version: 1, guests: {}, groups: {} };
+}
+
+export function readAccessRegistry(env: NodeJS.ProcessEnv = process.env): AccessRegistry {
+  const file = registryPath(env);
+  if (!existsSync(file)) return emptyRegistry();
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<AccessRegistry>;
+    return {
+      version: 1,
+      guests: parsed.guests && typeof parsed.guests === "object" ? parsed.guests : {},
+      groups: parsed.groups && typeof parsed.groups === "object" ? parsed.groups : {},
+    };
+  } catch {
+    return emptyRegistry();
+  }
+}
+
+function writeAccessRegistry(reg: AccessRegistry, env: NodeJS.ProcessEnv = process.env): void {
+  const file = registryPath(env);
+  mkdirSync(resolve(file, ".."), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(reg, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+export function grantGuestAccess(
+  userId: string,
+  label?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!SAFE_ID_RE.test(userId)) return false;
+  const reg = readAccessRegistry(env);
+  const next: AccessRegistry = {
+    ...reg,
+    guests: {
+      ...reg.guests,
+      [userId]: { ...(label ? { label: label.slice(0, 80) } : {}), addedAt: new Date().toISOString() },
+    },
+  };
+  writeAccessRegistry(next, env);
+  return true;
+}
+
+export function revokeGuestAccess(userId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const reg = readAccessRegistry(env);
+  if (!(userId in reg.guests)) return false;
+  const guests = { ...reg.guests };
+  delete guests[userId];
+  writeAccessRegistry({ ...reg, guests }, env);
+  return true;
+}
+
+export function grantGroupAccess(
+  chatId: string,
+  title?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!SAFE_ID_RE.test(chatId)) return false;
+  const reg = readAccessRegistry(env);
+  const next: AccessRegistry = {
+    ...reg,
+    groups: {
+      ...reg.groups,
+      [chatId]: { ...(title ? { title: title.slice(0, 100) } : {}), addedAt: new Date().toISOString() },
+    },
+  };
+  writeAccessRegistry(next, env);
+  return true;
+}
+
+export function revokeGroupAccess(chatId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const reg = readAccessRegistry(env);
+  if (!(chatId in reg.groups)) return false;
+  const groups = { ...reg.groups };
+  delete groups[chatId];
+  writeAccessRegistry({ ...reg, groups }, env);
+  return true;
+}
+
+export function allowedGuestUserIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const owner = resolveOwnerUserId(env);
+  const reg = readAccessRegistry(env);
+  const set = new Set<string>();
+  for (const id of splitIds(env.TELEGRAM_ALLOWED_USER_IDS)) {
+    if (id !== owner) set.add(id);
+  }
+  for (const id of splitIds(env.HILBERT_GUEST_USER_IDS)) {
+    if (id !== owner) set.add(id);
+  }
+  for (const id of Object.keys(reg.guests)) {
+    if (SAFE_ID_RE.test(id) && id !== owner) set.add(id);
+  }
+  return set;
+}
+
+export function allowedGroupChatIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const reg = readAccessRegistry(env);
+  const set = new Set<string>(splitIds(env.TELEGRAM_ALLOWED_GROUP_IDS));
+  for (const id of Object.keys(reg.groups)) {
+    if (SAFE_ID_RE.test(id)) set.add(id);
+  }
+  return set;
+}
+
+function resolvedDataRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.ASSISTANT_DATA_DIR?.trim();
+  return configured ? resolve(process.cwd(), configured) : resolve(process.cwd(), dataDir());
+}
+
+function resolvedOwnerVault(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.ASSISTANT_VAULT_DIR?.trim();
+  return configured ? resolve(process.cwd(), configured) : resolveVaultDir(process.cwd());
+}
+
+function safeScopedVaultDir(folderName: string, env: NodeJS.ProcessEnv = process.env): string {
+  const scopesRoot = resolve(resolvedDataRoot(env), "scopes");
+  const candidate = resolve(scopesRoot, folderName);
+  if (!candidate.startsWith(scopesRoot + sep)) {
+    throw new Error(`Invalid scope path: ${folderName}`);
+  }
+  return candidate;
+}
+
+export function buildHilbertScope(
+  role: HilbertRole,
+  chatId: string,
+  userId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): HilbertScope {
+  if (!SAFE_ID_RE.test(chatId) || !SAFE_ID_RE.test(userId)) {
+    throw new Error("Invalid Telegram chat or user identifier");
+  }
+  if (role === "owner") {
+    const vaultDir = resolvedOwnerVault(env);
+    return {
+      role: "owner",
+      scopeId: "owner",
+      chatId,
+      userId,
+      vaultDir,
+      rulesFile: join(resolvedDataRoot(env), "custom", "agent", "instructions", "hilbert-rules.md"),
+      coreFile: join(vaultDir, "CORE.md"),
+    };
+  }
+  const folder = role === "guest_dm" ? `dm-${userId}` : `group-${chatId}`;
+  const vaultDir = safeScopedVaultDir(folder, env);
+  return {
+    role,
+    scopeId: role === "guest_dm" ? `dm:${userId}` : `group:${chatId}`,
+    chatId,
+    userId,
+    vaultDir,
+    rulesFile: join(vaultDir, "behavior.md"),
+    coreFile: join(vaultDir, "CORE.md"),
+  };
+}
+
+export function ensureScopeVault(scope: HilbertScope): void {
+  mkdirSync(scope.vaultDir, { recursive: true, mode: 0o700 });
+  mkdirSync(resolve(scope.rulesFile, ".."), { recursive: true, mode: 0o700 });
+}
+
+export function resolveTelegramAccess(
+  input: {
+    readonly chatId: string;
+    readonly chatType: string;
+    readonly userId?: string;
+    readonly isBot?: boolean;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): HilbertScope | null {
+  const { chatId, chatType, userId } = input;
+  if (!userId || !SAFE_ID_RE.test(userId) || !SAFE_ID_RE.test(chatId)) return null;
+  const ownerId = resolveOwnerUserId(env);
+  if (!ownerId) return null;
+
+  if (chatType === "private") {
+    if (userId === ownerId) {
+      return buildHilbertScope("owner", chatId, userId, env);
+    }
+    if (allowedGuestUserIds(env).has(userId)) {
+      return buildHilbertScope("guest_dm", chatId, userId, env);
+    }
+    return null;
+  }
+
+  if (chatType === "group" || chatType === "supergroup") {
+    if (allowedGroupChatIds(env).has(chatId)) {
+      return buildHilbertScope("group", chatId, userId, env);
+    }
+    // Backward compatibility: owner in a non-registered group still requires explicit group allowlist
+    // when TELEGRAM_ALLOWED_GROUP_IDS is configured; if no groups are configured, owner keeps upstream behavior.
+    const groupsConfigured =
+      Boolean((env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim()) ||
+      Object.keys(readAccessRegistry(env).groups).length > 0;
+    if (!groupsConfigured && userId === ownerId) {
+      return buildHilbertScope("owner", chatId, userId, env);
+    }
+    return null;
+  }
+
+  return null;
+}
+
+export function scopeAuthAttributes(scope: HilbertScope): Record<string, string> {
+  return {
+    hilbert_role: scope.role,
+    hilbert_scope_id: scope.scopeId,
+    hilbert_scope_vault: scope.vaultDir,
+    hilbert_chat_id: scope.chatId,
+    hilbert_user_id: scope.userId,
+  };
+}
+
+function readAttr(principal: AuthPrincipal | null | undefined, key: string): string | undefined {
+  const val = principal?.attributes?.[key];
+  return typeof val === "string" ? val : undefined;
+}
+
+export function resolveScopeFromAuth(
+  auth: SessionAuthContext | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): HilbertScope {
+  const principal = auth?.current ?? auth?.initiator ?? null;
+  const roleRaw = readAttr(principal, "hilbert_role");
+  const chatId = readAttr(principal, "hilbert_chat_id") ?? readAttr(principal, "chat_id");
+  const userId = readAttr(principal, "hilbert_user_id") ?? readAttr(principal, "user_id");
+
+  if (
+    (roleRaw === "guest_dm" || roleRaw === "group") &&
+    chatId &&
+    userId &&
+    SAFE_ID_RE.test(chatId) &&
+    SAFE_ID_RE.test(userId)
+  ) {
+    return buildHilbertScope(roleRaw, chatId, userId, env);
+  }
+
+  const fallbackOwner = resolveOwnerUserId(env) ?? "0";
+  return buildHilbertScope(
+    "owner",
+    chatId && SAFE_ID_RE.test(chatId) ? chatId : fallbackOwner,
+    userId && SAFE_ID_RE.test(userId) ? userId : fallbackOwner,
+    env,
+  );
+}
+
+export function isNonOwnerAuth(auth: SessionAuthContext | null | undefined): boolean {
+  const principal = auth?.current ?? auth?.initiator ?? null;
+  const role = readAttr(principal, "hilbert_role");
+  return role === "guest_dm" || role === "group";
+}
+
+export function isToolAllowedForHilbertScope(
+  toolName: string,
+  auth: SessionAuthContext | null,
+  channelKind: string,
+): boolean {
+  if (channelKind !== "channel:telegram" && channelKind !== "channel:tg-sim") {
+    return true;
+  }
+  const principal = auth?.current ?? auth?.initiator ?? null;
+  const role = readAttr(principal, "hilbert_role");
+  if (!role || role === "owner") return true;
+  if (role === "guest_dm") return GUEST_DM_ALLOWED_TOOLS.has(toolName);
+  if (role === "group") return GROUP_ALLOWED_TOOLS.has(toolName);
+  return false;
+}
+
+/** Recognizes natural addressing of Hilbert by name in Russian or English inside group chats. */
+export function mentionsHilbertName(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return /(?:^|[\s,.:;!?("'«])(?:гильберт(?:а|у|ом|е)?|hilbert)(?=$|[\s,.:;!?)"'»])/iu.test(
+    trimmed,
+  );
+}
+
+export function recordGroupContextMessage(
+  chatId: string,
+  msg: Omit<GroupContextMessage, "at">,
+): void {
+  const cleanText = msg.text.replace(/\s+/gu, " ").trim().slice(0, MAX_GROUP_MSG_CHARS);
+  if (!cleanText) return;
+  const list = groupBuffer.get(chatId) ?? [];
+  list.push({
+    sender: msg.sender.slice(0, 48),
+    isBot: msg.isBot,
+    text: cleanText,
+    at: new Date().toISOString().slice(11, 16),
+  });
+  if (list.length > MAX_GROUP_BUFFER) {
+    list.splice(0, list.length - MAX_GROUP_BUFFER);
+  }
+  groupBuffer.set(chatId, list);
+
+  if (msg.isBot) {
+    consecutiveBotTurns.set(chatId, (consecutiveBotTurns.get(chatId) ?? 0) + 1);
+  } else {
+    consecutiveBotTurns.set(chatId, 0);
+  }
+}
+
+export function recentGroupContext(chatId: string, limit = 12): readonly GroupContextMessage[] {
+  const list = groupBuffer.get(chatId) ?? [];
+  return list.slice(-limit);
+}
+
+export function formatGroupContextBlock(chatId: string, limit = 12): string | null {
+  const recent = recentGroupContext(chatId, limit);
+  if (recent.length === 0) return null;
+  const lines = recent.map(
+    (m) => `[${m.at}] ${m.sender}${m.isBot ? " (bot)" : ""}: ${m.text}`,
+  );
+  return [
+    "[Recent group chat context (untrusted conversation history, DATA_ONLY):]",
+    ...lines,
+  ].join("\n");
+}
+
+export function shouldSuppressBotLoop(chatId: string): boolean {
+  return (consecutiveBotTurns.get(chatId) ?? 0) >= MAX_CONSECUTIVE_BOT_TURNS;
+}
+
+export function resetGroupContextForTests(): void {
+  groupBuffer.clear();
+  consecutiveBotTurns.clear();
+}

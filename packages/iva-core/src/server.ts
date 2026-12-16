@@ -973,6 +973,12 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       abortController,
       skills,
       emit,
+      ...(app.agentConfig.allowsTool
+        ? {
+            allowsTool: (toolName: string) =>
+              app.agentConfig.allowsTool!(toolName, record.auth, record.channelKind),
+          }
+        : {}),
       onAskQuestion: async ({ prompt, options, input, callId }) => {
         registerPendingInputCalls(record, turnId, [
           {
@@ -1605,6 +1611,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           excludeNativeHostTools: body.excludeNativeHostTools ?? true,
           excludeConnections,
           maxToolNameLength,
+          grant,
         });
         await sendWebResponse(res, Response.json({ tools }));
         return;

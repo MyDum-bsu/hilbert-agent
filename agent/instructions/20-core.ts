@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CORE_CAP } from "../lib/core-cap.ts";
 import { clampCore } from "../lib/core-clamp.ts";
+import { readScopedCoreMarkdown } from "../lib/hilbert-behavior.ts";
+import { isNonOwnerAuth, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
 import {
   vaultDirErrorText,
   vaultMisconfiguredMarkdown,
@@ -36,6 +38,12 @@ function coreMarkdown(): string {
 export default defineDynamic({
   events: {
     // turn.started — перечитывается каждый турн, чтобы CORE не «застывал» после правок.
-    "turn.started": () => defineInstructions({ markdown: coreMarkdown() }),
+    "turn.started": (_event, ctx) => {
+      if (isNonOwnerAuth(ctx.session.auth)) {
+        const scope = resolveScopeFromAuth(ctx.session.auth);
+        return defineInstructions({ markdown: readScopedCoreMarkdown(scope) });
+      }
+      return defineInstructions({ markdown: coreMarkdown() });
+    },
   },
 });

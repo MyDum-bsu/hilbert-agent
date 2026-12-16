@@ -1,15 +1,21 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
+import { readBehaviorRulesMarkdown } from "../lib/hilbert-behavior.ts";
+import { isNonOwnerAuth, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
 import { ownerRulesDir, ownerRulesMarkdown } from "../lib/owner-rules.ts";
 
 export { ownerRulesMarkdown } from "../lib/owner-rules.ts";
 
-// Динамическая инструкция: правила владельца лежат markdown-файлами в
-// data/custom/agent/instructions/ и перечитываются каждый ход — «запомни правило» действует
-// со следующего хода, без сборки и рестарта. Сборка эти файлы не копирует
-// (scripts/lib/authored-paths.ts: isLiveInstructionPath), пишет их write_file.
+// Dynamic always-on behavior rules re-read every turn without restart:
+// - Owner: reads all markdown files in data/custom/agent/instructions/ (including hilbert-rules.md).
+// - Guest DM / Group: reads strictly that scope's isolated behavior.md.
 export default defineDynamic({
   events: {
-    "turn.started": () =>
-      defineInstructions({ markdown: ownerRulesMarkdown(ownerRulesDir()) }),
+    "turn.started": (_event, ctx) => {
+      if (isNonOwnerAuth(ctx.session.auth)) {
+        const scope = resolveScopeFromAuth(ctx.session.auth);
+        return defineInstructions({ markdown: readBehaviorRulesMarkdown(scope) });
+      }
+      return defineInstructions({ markdown: ownerRulesMarkdown(ownerRulesDir()) });
+    },
   },
 });

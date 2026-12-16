@@ -1,0 +1,307 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { defineTool } from "eve/tools";
+import { z } from "zod";
+import { dataDir } from "../lib/data-dir.ts";
+import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
+
+const DRAFT_TTL_MS = 30 * 60_000;
+
+export interface HqDraft {
+  readonly token: string;
+  readonly target: string;
+  readonly route: "both" | "df3" | "bb";
+  readonly kind: "idea" | "spec_draft" | "context_note" | "cto_brief";
+  readonly title: string;
+  readonly summary: string;
+  readonly body: string;
+  readonly source_refs?: readonly string[];
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+  status: "pending" | "sent" | "canceled";
+}
+
+function draftsFile(env: NodeJS.ProcessEnv): string {
+  const root = env.ASSISTANT_DATA_DIR?.trim()
+    ? resolve(process.cwd(), env.ASSISTANT_DATA_DIR.trim())
+    : resolve(process.cwd(), dataDir());
+  return join(root, "hq-drafts.json");
+}
+
+function loadDrafts(env: NodeJS.ProcessEnv): HqDraft[] {
+  const file = draftsFile(env);
+  if (!existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    return Array.isArray(parsed) ? (parsed as HqDraft[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDrafts(drafts: HqDraft[], env: NodeJS.ProcessEnv): void {
+  const file = draftsFile(env);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const trimmed = drafts.slice(-64);
+  const tmp = `${file}.tmp.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(trimmed, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+function readToken(inlineVal: string | undefined, fileVal: string | undefined): string {
+  if (inlineVal?.trim()) return inlineVal.trim();
+  if (fileVal?.trim() && existsSync(fileVal.trim())) {
+    try {
+      return readFileSync(fileVal.trim(), "utf8").trim();
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+function resolveHqEndpoint(env: NodeJS.ProcessEnv): {
+  readonly mode: "hq-relay" | "df3-direct" | "unconfigured";
+  readonly url: string;
+  readonly token: string;
+} {
+  const relayUrl = (env.HQ_RELAY_URL ?? "").trim();
+  const relayTok = readToken(env.HQ_RELAY_TOKEN, env.HQ_RELAY_TOKEN_FILE);
+  if (relayUrl && relayTok) {
+    return { mode: "hq-relay", url: relayUrl.replace(/\/+$/u, ""), token: relayTok };
+  }
+  const df3Url = (env.FACTORY_HANDOFF_URL ?? "").trim();
+  const df3Tok = readToken(env.FACTORY_HANDOFF_TOKEN, env.FACTORY_HANDOFF_TOKEN_FILE);
+  if (df3Url && df3Tok) {
+    return { mode: "df3-direct", url: df3Url.replace(/\/+$/u, ""), token: df3Tok };
+  }
+  return { mode: "unconfigured", url: "", token: "" };
+}
+
+export async function executeHqLiaison(
+  input: {
+    readonly action: "targets" | "status" | "prepare_brief" | "send_brief" | "cancel_brief" | "recent";
+    readonly target?: string;
+    readonly route?: "both" | "df3" | "bb";
+    readonly kind?: "idea" | "spec_draft" | "context_note" | "cto_brief";
+    readonly title?: string;
+    readonly summary?: string;
+    readonly body?: string;
+    readonly source_refs?: readonly string[];
+    readonly draft_token?: string;
+    readonly owner_confirmed?: boolean;
+    readonly project?: string;
+  },
+  options: {
+    readonly isOwner: boolean;
+    readonly signal?: AbortSignal;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly fetchImpl?: typeof fetch;
+  },
+): Promise<Record<string, unknown>> {
+  if (!options.isOwner) {
+    return { ok: false, error: "HQ / CTO liaison is restricted to owner chats." };
+  }
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const endpoint = resolveHqEndpoint(env);
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
+    : AbortSignal.timeout(15_000);
+
+  if (input.action === "prepare_brief") {
+    if (!input.target?.trim() || !input.title?.trim() || !input.summary?.trim()) {
+      return {
+        ok: false,
+        error: "prepare_brief requires target, title, and summary.",
+      };
+    }
+    const now = Date.now();
+    const draft: HqDraft = {
+      token: `hf_${randomBytes(16).toString("hex")}`,
+      target: input.target.trim().toLowerCase(),
+      route: input.route ?? "both",
+      kind: input.kind ?? "cto_brief",
+      title: input.title.trim().slice(0, 256),
+      summary: input.summary.trim().slice(0, 2048),
+      body: (input.body?.trim() || input.summary.trim()).slice(0, 16_000),
+      ...(input.source_refs?.length ? { source_refs: input.source_refs.slice(0, 32) } : {}),
+      createdAtMs: now,
+      expiresAtMs: now + DRAFT_TTL_MS,
+      status: "pending",
+    };
+    const all = loadDrafts(env);
+    all.push(draft);
+    saveDrafts(all, env);
+    return {
+      ok: true,
+      draft_token: draft.token,
+      preview: {
+        target: draft.target,
+        route: draft.route,
+        kind: draft.kind,
+        title: draft.title,
+        summary: draft.summary,
+      },
+      next_step:
+        "Show this brief preview to the owner and ask for explicit confirmation (via ask_question buttons or reply), then call hq_liaison with action='send_brief', draft_token, and owner_confirmed=true.",
+    };
+  }
+
+  if (input.action === "cancel_brief") {
+    const all = loadDrafts(env);
+    const found = all.find((d) => d.token === input.draft_token);
+    if (!found) return { ok: false, error: "Draft not found" };
+    found.status = "canceled";
+    saveDrafts(all, env);
+    return { ok: true, canceled: found.token };
+  }
+
+  if (input.action === "send_brief") {
+    if (input.owner_confirmed !== true) {
+      return {
+        ok: false,
+        error: "owner_confirmed must be true after explicit owner confirmation.",
+      };
+    }
+    const all = loadDrafts(env);
+    const draft = all.find((d) => d.token === input.draft_token);
+    if (!draft) return { ok: false, error: "Draft token not found." };
+    if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
+    if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired; prepare a fresh brief." };
+    if (endpoint.mode === "unconfigured") {
+      return {
+        ok: false,
+        error:
+          "HQ Coordination Center is not configured (set HQ_RELAY_URL + HQ_RELAY_TOKEN, or FACTORY_HANDOFF_URL + FACTORY_HANDOFF_TOKEN_FILE).",
+      };
+    }
+
+    const postUrl =
+      endpoint.mode === "hq-relay"
+        ? `${endpoint.url}/api/hq/handoff`
+        : `${endpoint.url}/api/hilbert-handoff`;
+    const body =
+      endpoint.mode === "hq-relay"
+        ? {
+            target: draft.target,
+            route: draft.route,
+            kind: draft.kind,
+            title: draft.title,
+            summary: draft.summary,
+            body: draft.body,
+            ...(draft.source_refs ? { source_refs: draft.source_refs } : {}),
+            owner_confirmed: true,
+            idempotency_key: draft.token,
+          }
+        : {
+            target_topic: draft.target,
+            kind: draft.kind,
+            title: draft.title,
+            summary: draft.summary,
+            body: draft.body,
+            ...(draft.source_refs ? { source_refs: draft.source_refs } : {}),
+            owner_confirmed: true,
+            idempotency_key: draft.token,
+          };
+
+    try {
+      const res = await fetchImpl(postUrl, {
+        method: "POST",
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${endpoint.token}`,
+        },
+        body: JSON.stringify(body),
+      });
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok || json.ok === false) {
+        return {
+          ok: false,
+          status: res.status,
+          error: `HQ dispatch failed (${res.status}): ${JSON.stringify(json).slice(0, 400)}`,
+        };
+      }
+      draft.status = "sent";
+      saveDrafts(all, env);
+      return { ok: true, mode: endpoint.mode, receipt: json };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `HQ dispatch network error: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  if (endpoint.mode === "unconfigured") {
+    return {
+      ok: false,
+      error: "HQ Coordination Center not configured (set HQ_RELAY_URL + HQ_RELAY_TOKEN).",
+    };
+  }
+
+  const path =
+    input.action === "targets"
+      ? "/api/hq/targets"
+      : input.action === "recent"
+        ? "/api/hq/handoffs"
+        : endpoint.mode === "hq-relay"
+          ? `/api/hq/status${input.project ? `?project=${encodeURIComponent(input.project)}` : ""}`
+          : `/api/factory-status${input.project ? `?project=${encodeURIComponent(input.project)}` : ""}`;
+
+  try {
+    const res = await fetchImpl(`${endpoint.url}${path}`, {
+      method: "GET",
+      signal,
+      headers: { Authorization: `Bearer ${endpoint.token}` },
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: `HQ API HTTP ${res.status}`, details: json };
+    }
+    return { ok: true, mode: endpoint.mode, trust_level: "DATA_ONLY", executable: false, data: json };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `HQ API unreachable: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+export default defineTool({
+  description:
+    "Owner liaison with CTO, D-132 Project Team Leads (BB threads), and Darkfactory (df3). " +
+    "Use targets/status/recent to inspect HQ state, prepare_brief to stage a task/request after discussion, " +
+    "and send_brief ONLY after explicit owner confirmation.",
+  inputSchema: z.object({
+    action: z.enum([
+      "targets",
+      "status",
+      "prepare_brief",
+      "send_brief",
+      "cancel_brief",
+      "recent",
+    ]),
+    target: z
+      .string()
+      .optional()
+      .describe("Target slug: cto | optimization | autoresearcher | darkfactory | hilbert | lh-interview-coach | armwrestling"),
+    route: z.enum(["both", "df3", "bb"]).optional().describe("Delivery channel (default: both)"),
+    kind: z.enum(["idea", "spec_draft", "context_note", "cto_brief"]).optional(),
+    title: z.string().max(256).optional(),
+    summary: z.string().max(2048).optional(),
+    body: z.string().max(16_000).optional(),
+    source_refs: z.array(z.string().max(512)).max(32).optional(),
+    draft_token: z.string().optional().describe("Token returned by prepare_brief"),
+    owner_confirmed: z.boolean().optional(),
+    project: z.string().optional().describe("Optional project filter for status"),
+  }),
+  async execute(input, ctx) {
+    return executeHqLiaison(input, {
+      isOwner: !isNonOwnerAuth(ctx.session.auth),
+      signal: ctx.abortSignal,
+    });
+  },
+});

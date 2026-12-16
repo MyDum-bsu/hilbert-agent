@@ -69,6 +69,7 @@ export interface TurnBrokerGrant {
     readonly callId: string;
   }) => Promise<unknown>;
   readonly todos: Array<{ id: string; text: string; status: string }>;
+  readonly allowsTool?: (toolName: string) => boolean;
   executedToolCalls: number;
   readonly expiresAt: number;
 }
@@ -102,6 +103,16 @@ const COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   write_file: "Create or overwrite a file.",
   glob: "Find files matching a glob pattern.",
   grep: "Search text across files with regex.",
+  behavior_rules:
+    "Remember facts or add/remove standing style & behavior rules for this chat immediately (no restart).",
+  second_brain:
+    "Query Second Brain via MCP (search, ask, timeline, contradictions, cite, stats; DATA_ONLY).",
+  generate_image:
+    "Generate or edit an image with Gemini Nano Banana 3 and deliver to current chat.",
+  send_gif: "Send a matching GIF or curated emoji reaction to the current chat.",
+  send_voice: "Synthesize and send a short voice note to the current chat.",
+  hq_liaison:
+    "Owner envoy to CTO, D-132 Team Leads (BB), and Darkfactory (df3): status, targets, prepare/send confirmed brief.",
 };
 
 const COMPACT_STRIP_SCHEMA_KEYS = new Set([
@@ -356,9 +367,12 @@ export class ToolBroker {
       readonly excludeNativeHostTools?: boolean;
       readonly excludeConnections?: readonly string[];
       readonly maxToolNameLength?: number;
+      readonly grant?: TurnBrokerGrant;
     } = {},
   ): Promise<CompactToolSpec[]> {
     const compact = options.compact === true;
+    const isAllowed = (name: string): boolean =>
+      options.grant?.allowsTool ? options.grant.allowsTool(name) : true;
     const nativeSkip = options.excludeNativeHostTools
       ? new Set(["bash", "read_file", "write_file", "glob", "grep"])
       : new Set<string>();
@@ -376,7 +390,7 @@ export class ToolBroker {
     const specs: CompactToolSpec[] = [];
 
     for (const [name, tool] of this.tools.entries()) {
-      if (nativeSkip.has(name) || !fitsNameLimit(name)) continue;
+      if (nativeSkip.has(name) || !fitsNameLimit(name) || !isAllowed(name)) continue;
       specs.push({
         name,
         description: compact
@@ -448,7 +462,7 @@ export class ToolBroker {
       },
     ];
     for (const spec of builtIns) {
-      if (fitsNameLimit(spec.name)) specs.push(spec);
+      if (fitsNameLimit(spec.name) && isAllowed(spec.name)) specs.push(spec);
     }
 
     // Connected MCP tools (telegram-userbot, remote HTTP plugins, etc.).
@@ -458,7 +472,7 @@ export class ToolBroker {
       if (excludedConnections.has(server.name)) continue;
       const mcpTools = await server.listTools();
       for (const mt of mcpTools) {
-        if (!fitsNameLimit(mt.qualifiedName)) continue;
+        if (!fitsNameLimit(mt.qualifiedName) || !isAllowed(mt.qualifiedName)) continue;
         specs.push({
           name: mt.qualifiedName,
           description: compact ? mt.description.slice(0, 180) : mt.description,
@@ -478,6 +492,16 @@ export class ToolBroker {
   ): Promise<{ readonly output: unknown; readonly isError: boolean }> {
     if (grant.abortController.signal.aborted) {
       return { output: { error: "Turn was cancelled" }, isError: true };
+    }
+    if (grant.allowsTool && !grant.allowsTool(toolName)) {
+      return {
+        output: {
+          code: "TOOL_FORBIDDEN_IN_SCOPE",
+          error: `Tool "${toolName}" is not available in this chat scope`,
+          message: `Tool "${toolName}" is not available in this chat scope`,
+        },
+        isError: true,
+      };
     }
     grant.executedToolCalls += 1;
 
@@ -616,7 +640,12 @@ export class ToolBroker {
       const limit = typeof args.limit === "number" ? Math.min(25, Math.max(1, args.limit)) : 10;
       const all: McpToolMetadata[] = [];
       for (const srv of this.mcpServers.values()) {
-        all.push(...(await srv.listTools()));
+        const tools = await srv.listTools();
+        for (const t of tools) {
+          if (!grant.allowsTool || grant.allowsTool(t.qualifiedName)) {
+            all.push(t);
+          }
+        }
       }
       const ranked = rankConnectionTools(all, query, limit);
       return {

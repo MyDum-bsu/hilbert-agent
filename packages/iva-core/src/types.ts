@@ -595,6 +595,11 @@ export interface DynamicResolver<TResult = unknown> {
 export interface AgentConfig {
   readonly model: LanguageModel | DynamicResolver<unknown>;
   readonly reasoning?: string | boolean;
+  readonly allowsTool?: (
+    toolName: string,
+    auth: SessionAuthContext | null,
+    channelKind: string,
+  ) => boolean;
   readonly compaction?: {
     readonly thresholdPercent?: number;
     readonly thresholdTokens?: number;

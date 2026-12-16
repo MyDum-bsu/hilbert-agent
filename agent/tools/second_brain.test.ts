@@ -1,0 +1,102 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { callSecondBrain } from "./second_brain.ts";
+import {
+  DEFAULT_OPS_ALERT_COOLDOWN_MS,
+  evaluateOpsAlerts,
+} from "../lib/ops-alerts.ts";
+
+test("guest and group scopes cannot execute owner-only Second Brain actions", async () => {
+  for (const action of ["ask", "timeline", "contradictions", "cite", "stats"] as const) {
+    const res = await callSecondBrain(
+      { action, query: "test" },
+      { isGuestOrGroup: true, env: {} },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.trust_level, "DATA_ONLY");
+    assert.equal(res.executable, false);
+    assert.match(String(res.error), /owner-only/i);
+  }
+});
+
+test("reports explicit diagnostic error when Second Brain MCP endpoint is unreachable", async () => {
+  const res = await callSecondBrain(
+    { action: "search", query: "test" },
+    {
+      isGuestOrGroup: false,
+      env: { SECOND_BRAIN_MCP_URL: "http://127.0.0.1:1/mcp" },
+    },
+  );
+  assert.equal(res.ok, false);
+  assert.match(String(res.error), /Second Brain MCP failed/i);
+  assert.ok(typeof res.hint === "string" && res.hint.includes("127.0.0.1:1"));
+});
+
+test("live stdio sb-mcp search returns hits for owner and shared-only for guests", async (t) => {
+  const localSb = join(homedir(), "projects", "personal-intel", "bin", "sb-mcp.mjs");
+  if (!existsSync(localSb)) {
+    t.skip("local sb-mcp.mjs not installed");
+    return;
+  }
+  const ownerRes = await callSecondBrain(
+    { action: "search", query: "Паша Злой", limit: 3 },
+    {
+      isGuestOrGroup: false,
+      env: { ...process.env, SECOND_BRAIN_MCP_URL: "", SECOND_BRAIN_MCP_COMMAND: localSb },
+    },
+  );
+  assert.equal(ownerRes.ok, true, JSON.stringify(ownerRes));
+  assert.equal(ownerRes.transport, "stdio");
+  assert.equal(ownerRes.trust_level, "DATA_ONLY");
+  const data = ownerRes.data as { hits?: unknown[] };
+  assert.ok(Array.isArray(data.hits) && data.hits.length > 0, "expected real Second Brain hits");
+
+  const guestRes = await callSecondBrain(
+    { action: "search", query: "Осинара", limit: 2 },
+    {
+      isGuestOrGroup: true,
+      env: { ...process.env, SECOND_BRAIN_MCP_URL: "", SECOND_BRAIN_MCP_COMMAND: localSb },
+    },
+  );
+  assert.equal(guestRes.ok, true, JSON.stringify(guestRes));
+  assert.equal(guestRes.project, "shared");
+});
+
+test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {
+  const t0 = 1_700_000_000_000;
+  const sig = { key: "mem:cloud-hub", severity: "crit" as const, summary: "RAM 95%" };
+
+  const first = evaluateOpsAlerts({
+    state: { version: 1, mutedUntilMs: 0, entries: {} },
+    signals: [sig],
+    nowMs: t0,
+  });
+  assert.equal(first.toSend.length, 1);
+
+  // 30 minutes later: MUST stay silent!
+  const after30m = evaluateOpsAlerts({
+    state: first.nextState,
+    signals: [sig],
+    nowMs: t0 + 30 * 60_000,
+  });
+  assert.equal(after30m.toSend.length, 0);
+
+  // 6 hours later: allowed again if still crit
+  const after6h = evaluateOpsAlerts({
+    state: after30m.nextState,
+    signals: [sig],
+    nowMs: t0 + DEFAULT_OPS_ALERT_COOLDOWN_MS,
+  });
+  assert.equal(after6h.toSend.length, 1);
+
+  // Muted: silent
+  const muted = evaluateOpsAlerts({
+    state: { ...after6h.nextState, mutedUntilMs: t0 + 24 * 60 * 60_000 },
+    signals: [{ key: "mem:cloud-brain", severity: "crit", summary: "RAM 96%" }],
+    nowMs: t0 + DEFAULT_OPS_ALERT_COOLDOWN_MS + 60_000,
+  });
+  assert.equal(muted.toSend.length, 0);
+});

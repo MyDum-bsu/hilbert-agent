@@ -8,7 +8,9 @@ import {
 } from "../lib/web-gate.ts";
 import { traceEnterToolScope } from "../lib/trace.ts";
 
-// Веб-поиск с выбором провайдера (SEARCH_PROVIDER: tavily|brave|exa|parallel).
+// Веб-поиск с выбором провайдера (SEARCH_PROVIDER: tavily|brave|gemini|exa|parallel).
+// Если SEARCH_PROVIDER не задан явно — автоматически выбирается первый провайдер с заданным ключом
+// и при 429/5xx/сетевом сбое идёт fallback на следующий доступный провайдер.
 // Скрейпинг DuckDuckGo выкинут: с серверного IP он отдаёт капчу и возвращает пусто.
 // Каждый провайдер — пара чистых функций build()/parse() (SRP); провайдеры лежат в массиве
 // PROVIDERS, а execute() диспетчеризует по нему, не зная реализаций (DIP). Новый бэкенд =
@@ -117,6 +119,83 @@ const PROVIDERS: SearchProvider[] = [
     },
   },
   {
+    name: "gemini",
+    keyEnv: "GEMINI_API_KEY",
+    signupUrl: "https://aistudio.google.com/apikey",
+    build: (query, _n, key) => {
+      // Canonical Gemini 4 fast grounding model per models-canon.md (never retired argon/2.5).
+      const allowed = new Set([
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-3.5-flash-lite",
+      ]);
+      const requested = (process.env.GEMINI_SEARCH_MODEL ?? "").trim();
+      const model = allowed.has(requested) ? requested : "gemini-4-hydrogen";
+      return {
+        url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": key,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: query }] }],
+          tools: [{ google_search: {} }],
+        }),
+      };
+    },
+    parse: (json) => {
+      const d = json as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: unknown }> };
+          groundingMetadata?: {
+            groundingChunks?: Array<{
+              web?: { uri?: unknown; title?: unknown };
+            }>;
+            groundingSupports?: Array<{
+              segment?: { text?: unknown };
+              groundingChunkIndices?: unknown[];
+            }>;
+          };
+        }>;
+      };
+      const cand = d.candidates?.[0];
+      const answer = arr(cand?.content?.parts)
+        .map((p) => str((p as { text?: unknown }).text))
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      const chunks = arr(cand?.groundingMetadata?.groundingChunks);
+      const supports = arr(cand?.groundingMetadata?.groundingSupports);
+      const snippetByIndex = new Map<number, string[]>();
+      for (const s of supports) {
+        const sup = s as {
+          segment?: { text?: unknown };
+          groundingChunkIndices?: unknown[];
+        };
+        const seg = str(sup.segment?.text).trim();
+        if (!seg) continue;
+        for (const rawIdx of arr(sup.groundingChunkIndices)) {
+          if (typeof rawIdx === "number") {
+            const list = snippetByIndex.get(rawIdx) ?? [];
+            list.push(seg);
+            snippetByIndex.set(rawIdx, list);
+          }
+        }
+      }
+      const results = chunks
+        .map((c, idx) => {
+          const web = (c as { web?: { uri?: unknown; title?: unknown } }).web;
+          const url = str(web?.uri);
+          const title = str(web?.title) || url;
+          const snippet = (snippetByIndex.get(idx) ?? []).join(" … ") || answer.slice(0, 300);
+          return { title, url, snippet };
+        })
+        .filter((r) => r.url);
+      return { answer: answer || undefined, results };
+    },
+  },
+  {
     name: "exa",
     keyEnv: "EXA_API_KEY",
     signupUrl: "https://dashboard.exa.ai",
@@ -182,9 +261,23 @@ const PROVIDERS: SearchProvider[] = [
   },
 ];
 
-function pickProvider(): SearchProvider {
-  const name = (process.env.SEARCH_PROVIDER || "tavily").trim().toLowerCase();
-  return PROVIDERS.find((p) => p.name === name) ?? PROVIDERS[0]; // неизвестный → tavily
+function candidateProviders(): {
+  readonly pinned: boolean;
+  readonly list: SearchProvider[];
+} {
+  const raw = (process.env.SEARCH_PROVIDER || "").trim().toLowerCase();
+  if (raw) {
+    const matched = PROVIDERS.find((p) => p.name === raw) ?? PROVIDERS[0];
+    return { pinned: true, list: [matched] };
+  }
+  // Auto-select all providers with a configured API key (priority order in PROVIDERS).
+  const configured = PROVIDERS.filter(
+    (p) => (process.env[p.keyEnv] || "").trim().length > 0,
+  );
+  return {
+    pinned: false,
+    list: configured.length > 0 ? configured : [PROVIDERS[0]],
+  };
 }
 
 type SearchAnswer = {
@@ -276,45 +369,51 @@ export default defineTool({
     // читателю не к чему прицепить (ADR-0010).
     traceEnterToolScope(ctx, "web");
     const n = Math.min(count ?? 5, 10);
-    const provider = pickProvider();
-    const key = (process.env[provider.keyEnv] || "").trim();
-    if (!key) {
-      return {
-        error: `web_search: ключ ${provider.keyEnv} не задан (SEARCH_PROVIDER=${provider.name}). Получи на ${provider.signupUrl}, впиши в .env и перезапусти Iva.`,
-      };
+    const { list } = candidateProviders();
+    const errors: string[] = [];
+
+    for (const provider of list) {
+      const key = (process.env[provider.keyEnv] || "").trim();
+      if (!key) {
+        return {
+          error: `web_search: ключ ${provider.keyEnv} не задан (SEARCH_PROVIDER=${provider.name}). Получи на ${provider.signupUrl}, впиши в .env и перезапусти бота.`,
+        };
+      }
+
+      const req = provider.build(query, n, key);
+      let res: Response;
+      try {
+        res = await fetch(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: req.body,
+          // Отмена хода обрывает и запрос к провайдеру, а не только ожидание ответа.
+          signal: AbortSignal.any([
+            ctx.abortSignal,
+            AbortSignal.timeout(120_000),
+          ]),
+        });
+      } catch (e) {
+        errors.push(`сеть: ${(e as Error).message}`);
+        continue;
+      }
+      const failed = httpError(provider, res.status);
+      if (failed) {
+        errors.push(failed.error);
+        continue;
+      }
+
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch (e) {
+        errors.push(`${provider.name}: некорректный JSON (${(e as Error).message})`);
+        continue;
+      }
+
+      return shapeAnswer(provider, provider.parse(json), n);
     }
 
-    const req = provider.build(query, n, key);
-    let res: Response;
-    try {
-      res = await fetch(req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: req.body,
-        // Отмена хода обрывает и запрос к провайдеру, а не только ожидание ответа.
-        signal: AbortSignal.any([
-          ctx.abortSignal,
-          AbortSignal.timeout(120_000),
-        ]),
-      });
-    } catch (e) {
-      return { error: `сеть: ${(e as Error).message}` };
-    }
-    const failed = httpError(provider, res.status);
-    if (failed) return failed;
-
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch (e) {
-      // Гейта здесь нет намеренно: текст ошибки собираем мы, а от провайдера в
-      // нём остаётся только обрезок тела длиной в несколько знаков (см.
-      // scripts/web-search-tool.test.ts). Второй шов ради этого — лишняя деталь.
-      return {
-        error: `${provider.name}: некорректный JSON (${(e as Error).message})`,
-      };
-    }
-
-    return shapeAnswer(provider, provider.parse(json), n);
+    return { error: errors.join(" | ") || "web_search: all providers failed" };
   },
 });

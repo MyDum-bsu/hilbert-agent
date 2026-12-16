@@ -1,4 +1,5 @@
 import { colleagueBotIdOfTurn, isHelperTurn } from "../lib/eve-auth.ts";
+import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
 import { defineDynamic, defineInstructions } from "eve/instructions";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,7 +42,9 @@ export default defineDynamic({
     // turn.started — перечитывается каждый турн, чтобы смена PERSONA в /menu применялась
     // со следующего сообщения без рестарта.
     "turn.started": (_event, ctx) =>
-      isHelperTurn(ctx) || colleagueBotIdOfTurn(ctx) !== null
+      isHelperTurn(ctx) ||
+      colleagueBotIdOfTurn(ctx) !== null ||
+      isNonOwnerAuth(ctx.session.auth)
         ? null
         : defineInstructions({ markdown: personaMarkdown() }),
   },

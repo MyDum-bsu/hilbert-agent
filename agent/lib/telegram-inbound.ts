@@ -11,6 +11,16 @@ import {
   type PeerBotOrigin,
 } from "../../packages/telegram-bots/index.ts";
 import { tr } from "./i18n.ts";
+import {
+  ensureScopeVault,
+  formatGroupContextBlock,
+  mentionsHilbertName,
+  recordGroupContextMessage,
+  resolveTelegramAccess,
+  scopeAuthAttributes,
+  shouldSuppressBotLoop,
+  type HilbertScope,
+} from "./hilbert-scope.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import { allowedTelegramUsers } from "./telegram-allowlist.ts";
 import {
@@ -239,7 +249,8 @@ export function isExplicitlyAddressedInGroup(
   return (
     msg.replyToMessage?.from?.isBot === true ||
     isBotCommand(text, bot) ||
-    mentionsBot(text, bot)
+    mentionsBot(text, bot) ||
+    mentionsHilbertName(text)
   );
 }
 
@@ -261,7 +272,8 @@ function shouldDispatch(
     msg.chat.type === "private" ||
     msg.replyToMessage?.from?.isBot === true ||
     isBotCommand(text, bot) ||
-    mentionsBot(text, bot)
+    mentionsBot(text, bot) ||
+    mentionsHilbertName(text)
   );
 }
 
@@ -287,7 +299,8 @@ function shouldDispatchMedia(
   return (
     msg.replyToMessage?.from?.isBot === true ||
     isBotCommand(caption, bot) ||
-    mentionsBot(caption, bot)
+    mentionsBot(caption, bot) ||
+    mentionsHilbertName(caption)
   );
 }
 
@@ -347,11 +360,12 @@ function digestRequest(msg: TelegramInboundMessage): string {
       );
 }
 
-// Воспроизводит дефолтный auth-контекст eve для Telegram-актора.
+// Воспроизводит дефолтный auth-контекст eve для Telegram-актора + Hilbert scope атрибуты.
 function buildAuth(
   msg: TelegramInboundMessage,
   botId?: string,
   peerOrigin?: PeerBotOrigin | null,
+  scope?: HilbertScope | null,
 ): TelegramInboundAuth | null {
   const u = msg.from;
   if (!u) return null;
@@ -361,6 +375,7 @@ function buildAuth(
     chat_type: msg.chat.type,
     message_id: msg.messageId,
     user_id: u.id,
+    ...(scope ? scopeAuthAttributes(scope) : {}),
   };
   if (botId !== undefined && botId.length > 0) attributes.bot_id = botId;
   if (peerOrigin) attributes.peer_bot_id = peerOrigin.botId;
@@ -625,14 +640,45 @@ export async function runTelegramInbound(
       ? rawPeerOrigin
       : null;
 
-  // 1. Allowlist — главный барьер доступа (плюс доверенный бот-коллега этой же установки).
+  // 1. Multi-user & group access control (owner, approved guests, approved groups, or peer colleague bot).
   const allowed = allowedTelegramUsers();
-  if (
-    peerOrigin === null &&
-    (allowed.size === 0 || !userId || !allowed.has(userId))
-  ) {
+  const hilbertScope =
+    peerOrigin === null
+      ? resolveTelegramAccess({
+          chatId: message.chat.id,
+          chatType: message.chat.type,
+          userId,
+          isBot: message.from?.isBot,
+        })
+      : null;
+  if (peerOrigin === null && hilbertScope === null) {
     await noAccessNote(message, effects, allowed.size === 0);
     return null; // дропаем апдейт
+  }
+  if (hilbertScope && hilbertScope.role !== "owner") {
+    ensureScopeVault(hilbertScope);
+  }
+
+  const isGroupMessage =
+    message.chat.type === "group" || message.chat.type === "supergroup";
+  const senderLabel =
+    message.from?.username
+      ? `@${message.from.username}`
+      : `user:${message.from?.id ?? "unknown"}`;
+  const rawPreviewText = (message.text || message.caption || "").trim();
+  // Capture prior group history BEFORE recording the current message so we never echo the current turn.
+  const priorGroupContext = isGroupMessage
+    ? formatGroupContextBlock(message.chat.id, 12)
+    : null;
+  if (isGroupMessage && rawPreviewText) {
+    recordGroupContextMessage(message.chat.id, {
+      sender: senderLabel,
+      isBot: message.from?.isBot === true || peerOrigin !== null,
+      text: rawPreviewText,
+    });
+  }
+  if (isGroupMessage && peerOrigin !== null && shouldSuppressBotLoop(message.chat.id)) {
+    return null;
   }
 
   const partsRaw = messageParts(raw);
@@ -646,7 +692,11 @@ export async function runTelegramInbound(
   const carrierReading =
     singleReading ??
     readTelegramMessageText(raw, message.text, message.caption);
-  const recordDaily = effects.botId === undefined && peerOrigin === null;
+  // Only owner messages write into the owner's daily vault log; guest/group scopes stay strictly isolated.
+  const recordDaily =
+    effects.botId === undefined &&
+    peerOrigin === null &&
+    (hilbertScope === null || hilbertScope.role === "owner");
   const singleLocationContext =
     partsRaw.length === 1 ? telegramLocationContext(raw) : null;
   if (recordDaily) appendNonFileParts(partsRaw);
@@ -797,6 +847,9 @@ export async function runTelegramInbound(
   // bounded and attributed. Foreign quotes stay untrusted; the bot ID is the
   // numeric identity in this installation's Bot API token, never a username.
   const preContext = [...operationalPreContext];
+  if (priorGroupContext) {
+    preContext.push(priorGroupContext);
+  }
   const replyContext = buildTelegramReplyContext(
     raw,
     sanitizeInbound,
@@ -816,7 +869,7 @@ export async function runTelegramInbound(
   }
 
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
-  const auth = () => buildAuth(message, effects.botId, peerOrigin);
+  const auth = () => buildAuth(message, effects.botId, peerOrigin, hilbertScope);
   const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
     preContext.length
       ? { ...res, context: [...preContext, ...(res.context ?? [])] }

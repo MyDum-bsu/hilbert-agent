@@ -60,13 +60,107 @@ function keytermQuery(raw: string | undefined): string {
 
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
 
+async function transcribeViaLocalAsr(
+  audio: ArrayBuffer,
+  baseUrl: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const endpoint = baseUrl.replace(/\/+$/u, "").endsWith("/audio/transcriptions")
+    ? baseUrl.replace(/\/+$/u, "")
+    : `${baseUrl.replace(/\/+$/u, "")}/v1/audio/transcriptions`;
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([audio], { type: "audio/ogg" }),
+    "voice.ogg",
+  );
+  form.append("model", (process.env.LOCAL_ASR_MODEL || "gigaam").trim());
+  if (process.env.LOCAL_ASR_LANGUAGE?.trim()) {
+    form.append("language", process.env.LOCAL_ASR_LANGUAGE.trim());
+  }
+  const headers: Record<string, string> = {};
+  const bearer = (
+    process.env.LOCAL_ASR_BEARER_TOKEN ||
+    process.env.LOCAL_ASR_API_KEY ||
+    ""
+  ).trim();
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  const res = await fetch(endpoint, { method: "POST", headers, body: form, signal });
+  if (!res.ok) throw new Error(`Local ASR HTTP ${res.status}`);
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const json = (await res.json()) as { text?: unknown; transcript?: unknown };
+    return typeof json.text === "string"
+      ? json.text.trim()
+      : typeof json.transcript === "string"
+        ? json.transcript.trim()
+        : "";
+  }
+  return (await res.text()).trim();
+}
+
+async function transcribeViaGemini(
+  audio: ArrayBuffer,
+  apiKey: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const model = (process.env.GEMINI_ASR_MODEL || "gemini-4-hydrogen").trim();
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const res = await fetch(url, {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: "Transcribe this audio accurately in its original language(s). Output ONLY the plain transcript text with proper punctuation, no commentary.",
+            },
+            {
+              inline_data: {
+                mime_type: "audio/ogg",
+                data: Buffer.from(audio).toString("base64"),
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`Gemini ASR HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  return (
+    json.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text ?? "")
+      .join("")
+      .trim() ?? ""
+  );
+}
+
 export async function transcribe(audio: ArrayBuffer): Promise<string> {
+  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
+  const localUrl = (process.env.LOCAL_ASR_URL ?? "").trim();
+  if (localUrl) {
+    return transcribeViaLocalAsr(audio, localUrl, signal);
+  }
+  const deepgramKey = (process.env.DEEPGRAM_API_KEY ?? "").trim();
+  const geminiKey = (process.env.GEMINI_API_KEY ?? "").trim();
+  if (!deepgramKey && geminiKey) {
+    return transcribeViaGemini(audio, geminiKey, signal);
+  }
+
   const language = process.env.DEEPGRAM_LANGUAGE || "multi";
   const url =
     `https://api.deepgram.com/v1/listen?model=nova-3&language=${language}` +
     `&punctuate=true&smart_format=true` +
     keytermQuery(process.env.DEEPGRAM_KEYTERMS);
-  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
       signal,

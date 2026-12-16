@@ -5,6 +5,12 @@ import {
 import { colleagueBotIdOfTurn, usesHelperModel } from "./lib/eve-auth.ts";
 import { readColleague, type ColleagueEntry } from "./lib/colleagues.ts";
 import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
+import {
+  ensureScopeVault,
+  isNonOwnerAuth,
+  isToolAllowedForHilbertScope,
+  resolveScopeFromAuth,
+} from "./lib/hilbert-scope.ts";
 import { defineAgent, defineDynamic } from "eve";
 // Провайдер и его модели — единый источник в provider.ts (тот же конфиг у agent/vision.ts
 // и the selected helper model).
@@ -81,6 +87,7 @@ export function stepModelChoice(
 }
 
 export default defineAgent({
+  allowsTool: isToolAllowedForHilbertScope,
   // Модель строится на каждом шаге хода, а не при сборке: OpenCode Go требует ID диалога в
   // заголовке каждого запроса, а sessionId известен только здесь. Для остальных провайдеров
   // это та же модель, что раньше была статической (см. provider.ts, providerRequestHeaders).
@@ -92,10 +99,22 @@ export default defineAgent({
     events: {
       "step.started": (event, ctx) => {
         const choice = stepModelChoice(ctx);
+        const nonOwner = isNonOwnerAuth(ctx.session.auth);
+        let scopedEnv: NodeJS.ProcessEnv | undefined;
+        if (nonOwner) {
+          const scope = resolveScopeFromAuth(ctx.session.auth);
+          ensureScopeVault(scope);
+          scopedEnv = {
+            ...process.env,
+            ASSISTANT_VAULT_DIR: scope.vaultDir,
+            ANTIGRAVITY_PERMISSIONS: "sandbox",
+          };
+        }
         return {
           model: withReplayableReasoning(
             makeTextModel({
               ...choice,
+              ...(scopedEnv ? { env: scopedEnv } : {}),
               chatModelSeesImages: choice.seesImages,
               usage: stepUsageLabel(event, choice.sessionId),
             }),

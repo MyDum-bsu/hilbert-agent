@@ -80,8 +80,17 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
       {
         project: "shared",
         title: "Public note",
-        snippet:
-          "See https://example.org/O'Neil?token=TEST, https://example.org/a(b)?token=TEST2, path=/home/alice/private.txt, /home/Иван(1)/private.txt, C:\\Users\\Alice Smith\\private.txt and C:\\Users\\me\\docs",
+        snippet: [
+          "See _https://example.org?token=TEST_,",
+          "https://example.org/O'Neil?token=TEST2,",
+          "https://example.org/a(b)?token=TEST3,",
+          "path=/home/alice/private.txt,",
+          "/home/Иван(1)/private.txt,",
+          "/data/Alice Smith/private.txt,",
+          "/home/alice/Private Notes.txt,",
+          "C:\\Users\\Alice Smith\\private.txt,",
+          "C:\\Users\\me\\docs",
+        ].join(" "),
         file_path: "/home/owner/vault/a.md",
         extra_secret: "should not appear",
         score: 0.91,
@@ -102,6 +111,8 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     "alice",
     "Alice",
     "Smith",
+    "Private",
+    "Notes.txt",
     "private.txt",
     "Иван",
     "Users",
@@ -109,6 +120,23 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     assert.equal(snippet.includes(forbidden), false, `leaked ${forbidden} in: ${snippet}`);
   }
   assert.equal(filtered.debug_path, undefined);
+
+  // Also test each tricky bypass pattern INDIVIDUALLY so joined strings never mask individual failures
+  const individualCases: Array<[string, string[]]> = [
+    ["_https://example.org?token=TEST_", ["example.org", "token=TEST"]],
+    ["See _https://example.org/O'Neil?token=TEST_", ["example.org", "O'Neil", "token=TEST"]],
+    ["/data/Alice Smith/private.txt", ["Alice", "Smith", "private.txt"]],
+    ["/home/alice/Private Notes.txt and ok", ["alice", "Private", "Notes.txt"]],
+    ["C:\\Users\\Alice Smith\\Private Notes.txt", ["Users", "Alice", "Smith", "Private", "Notes.txt"]],
+    ["\"/home/alice/Private Folder\"", ["alice", "Private", "Folder"]],
+  ];
+  for (const [raw, banned] of individualCases) {
+    const res = filterGuestSharedPayload({ hits: [{ project: "shared", snippet: raw }] });
+    const out = String((res.hits as Array<Record<string, unknown>>)[0]?.snippet ?? "");
+    for (const b of banned) {
+      assert.equal(out.includes(b), false, `case ${raw} leaked ${b} -> ${out}`);
+    }
+  }
 });
 
 test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {

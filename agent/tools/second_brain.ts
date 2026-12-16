@@ -88,20 +88,23 @@ function resolveProjectForTool(
 function sanitizeGuestText(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const cleaned = value
-    // 1. Strip complete URLs FIRST (including apostrophes, parens, query params & fragments)
-    .replace(/\b(?:https?|file|ftp):\/\/[^\s<>"]+/giu, "[url]")
-    // 2. Strip Windows drive & UNC paths (including spaces in intermediate folders, e.g. C:\Users\Alice Smith\a.txt)
+    // 1. Strip complete URIs FIRST (no \b so Markdown _https://..._ and *https://...* are caught too)
+    .replace(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"]+/giu, "[url]")
+    // 2. Strip quoted absolute Windows/POSIX paths (even with spaces and no file extension)
     .replace(
-      /(?:[A-Za-z]:\\|\\\\)(?:[^\r\n"'<>:\\]+\\)+[^\s"'<>\\]+|(?:[A-Za-z]:\\|\\\\)[^\s"'<>\\]+/gu,
+      /(["'])(?:(?:[A-Za-z]:\\|\\\\)[^\r\n"'<>]+|\/[^\r\n"'<>]+\/[^\r\n"'<>]+)\1/gu,
+      "$1[path]$1",
+    )
+    // 3. Strip Windows drive & UNC paths (spaces in intermediate dirs AND filenames with extension)
+    .replace(
+      /(?:[A-Za-z]:\\|\\\\)(?:[^\r\n"'<>:\\]+\\)+(?:[^\r\n"'<>:\\]+?\.[A-Za-z0-9]{1,8}(?=[\s.,;:!?)"'\]<>]|$)|[^\s"'<>\\]+)|(?:[A-Za-z]:\\|\\\\)[^\s"'<>\\]+/gu,
       "[path]",
     )
-    // 3. Strip POSIX system/home paths with spaces in intermediate folders
+    // 4. Strip POSIX absolute paths (any root, Unicode, parens, key=value, spaces in dirs or filenames)
     .replace(
-      /(?<![\p{L}\p{N}])\/(?:home|Users|opt|etc|var|tmp|root|mnt|srv)\/(?:[^\r\n"'<>:/]+\/)*[^\s"'<>/]+/gu,
+      /(?<![\p{L}\p{N}])\/(?:[^\r\n"'<>:/]+\/)+(?:[^\r\n"'<>:/]+?\.[A-Za-z0-9]{1,8}(?=[\s.,;:!?)"'\]<>]|$)|[^\s"'<>/]+)/gu,
       "[path]",
     )
-    // 4. Strip remaining POSIX absolute paths (Unicode, parens, key=value forms like path=/home/Иван(1)/a.txt)
-    .replace(/(?<![\p{L}\p{N}])(?:\/[^\s"'<>/]+){2,}/gu, "[path]")
     .trim();
   return cleaned ? cleaned.slice(0, maxLen) : undefined;
 }

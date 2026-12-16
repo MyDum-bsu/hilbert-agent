@@ -1260,6 +1260,24 @@ function authHelpMessage(rawMessage: string): string {
   );
 }
 
+function isAllowedSandboxMcpPermission(params: unknown): boolean {
+  if (!isRecord(params) || !isRecord(params.toolCall)) return false;
+  const { name, rawInput, args } = params.toolCall;
+  if (name !== "call_mcp_tool") return false;
+
+  // agy can send both representations. Never ignore a malformed or conflicting one.
+  const inputs = [rawInput, args].filter((input) => input !== undefined);
+  if (inputs.length === 0 || !inputs.every(isRecord)) return false;
+  const toolName = asString(inputs[0].ToolName);
+  return (
+    toolName !== undefined &&
+    !/[\s\p{Cc}]/u.test(toolName) &&
+    inputs.every(
+      (input) => input.ServerName === "iva-tools" && input.ToolName === toolName,
+    )
+  );
+}
+
 const activeProcesses = new Set<AcpProcess>();
 
 class AcpProcess {
@@ -1477,11 +1495,14 @@ class AcpProcess {
         ? params.options.filter(isRecord)
         : [];
 
-    if (this.permissions === "autonomous") {
-      const allow = options.find((opt) => {
-        const kind = asString(opt.kind) ?? "";
-        return kind === "allow_always" || kind === "allow_once";
-      });
+    const autonomous = this.permissions === "autonomous";
+    if (
+      autonomous ||
+      (this.permissions === "sandbox" && isAllowedSandboxMcpPermission(params))
+    ) {
+      const allow = options.find(
+        (opt) => opt.kind === "allow_once" || (autonomous && opt.kind === "allow_always"),
+      );
       const optionId = asString(allow?.optionId);
       if (optionId !== undefined) {
         return { outcome: "selected", optionId };
@@ -1804,6 +1825,8 @@ export function friendlyAcpProgressLabel(
 ): string {
   if (kind === "plan") return "обновляю план";
   const rawName = (
+    (isRecord(update.rawInput) ? asString(update.rawInput.ToolName) : undefined) ??
+    (isRecord(update.args) ? asString(update.args.ToolName) : undefined) ??
     asString(update.toolName) ??
     asString(update.title) ??
     asString(update.kind) ??

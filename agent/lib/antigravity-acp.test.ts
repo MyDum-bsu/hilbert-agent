@@ -29,6 +29,7 @@ import {
   AntigravityAcpError,
   buildAcpChildEnv,
   extractPromptParts,
+  friendlyAcpProgressLabel,
   makeAntigravityAcpModel,
   resetAcpRuntimeForTests,
   resolveAcpThoughtLevel,
@@ -314,28 +315,21 @@ function handleRequest(msg) {
       }
     };
 
-    if (config.requestPermission) {
-      const permId = "perm-1";
+    const requests = config.permissionRequests ?? [];
+    const requestPermission = (index) => {
+      if (index === requests.length) return runBody();
       pendingPermissionResolve = (outcome) => {
         log({ event: "permission_response", outcome });
-        runBody();
+        requestPermission(index + 1);
       };
       send({
         jsonrpc: "2.0",
-        id: permId,
+        id: "perm-" + (index + 1),
         method: "session/request_permission",
-        params: {
-          sessionId: params.sessionId,
-          toolCall: { toolCallId: "tc-1", title: "Run command" },
-          options: [
-            { optionId: "opt-allow", kind: "allow_always", name: "Allow always" },
-            { optionId: "opt-reject", kind: "reject_once", name: "Reject once" },
-          ],
-        },
+        params: { sessionId: params.sessionId, ...requests[index] },
       });
-    } else {
-      runBody();
-    }
+    };
+    requestPermission(0);
     return;
   }
 
@@ -415,7 +409,10 @@ type FakeServerConfig = {
   readonly textChunks?: readonly string[];
   readonly usage?: Record<string, number>;
   readonly promptDelayMs?: number;
-  readonly requestPermission?: boolean;
+  readonly permissionRequests?: readonly {
+    readonly toolCall: Record<string, unknown>;
+    readonly options: readonly { optionId: string; kind: string; name?: string }[];
+  }[];
   readonly hangUntilCancel?: boolean;
   readonly hangingToolCall?: boolean;
   readonly usageUpdate?: boolean;
@@ -622,9 +619,17 @@ afterEach(() => {
 
 // ─── 1. First turn: session/new, systemPrompt, mcpServers, model, thought_level, streaming, usage, permissions ───
 
+const commandPermission = {
+  toolCall: { toolCallId: "tc-1", title: "Run command" },
+  options: [
+    { optionId: "opt-allow", kind: "allow_always", name: "Allow always" },
+    { optionId: "opt-reject", kind: "reject_once", name: "Reject once" },
+  ],
+};
+
 test("first turn calls session/new with systemPrompt.append, mcpServers, model, thought_level, streams reasoning+text+usage, and auto-approves in autonomous mode", async () => {
   const harness = createHarness({
-    requestPermission: true,
+    permissionRequests: [commandPermission],
     thoughtChunks: ["First thought. ", "Second thought."],
     textChunks: ["Hello ", "world!"],
     usage: {
@@ -771,7 +776,7 @@ test("first turn calls session/new with systemPrompt.append, mcpServers, model, 
 
 test("sandbox and default permission profiles pass proper flags and decline permission requests", async () => {
   const harness = createHarness({
-    requestPermission: true,
+    permissionRequests: [commandPermission],
     thoughtChunks: [],
     textChunks: ["Done."],
   });
@@ -826,6 +831,103 @@ test("sandbox and default permission profiles pass proper flags and decline perm
     }
   } finally {
     harness.cleanup();
+  }
+});
+
+test("sandbox grants only allow_once for consistent iva-tools MCP requests", async (t) => {
+  const options = [
+    { optionId: "always", kind: "allow_always" },
+    { optionId: "allow", kind: "allow_once" },
+    { optionId: "deny", kind: "reject_once" },
+  ];
+  const input = { ServerName: "iva-tools", ToolName: "second_brain", Arguments: {} };
+  const call = {
+    name: "call_mcp_tool",
+    title: "MCP Tool second_brain",
+    kind: "execute",
+    rawInput: input,
+    args: input,
+  };
+
+  const allowed = [
+    call,
+    { ...call, args: undefined },
+    { ...call, rawInput: undefined },
+  ];
+  const foreign = { ...input, ServerName: "other" };
+  const invalidNames = [
+    undefined, "", 42, " ", " leading", "trailing ", "a b", "a\nb", "a\u0000b", "a\u007fb",
+  ];
+  const denied = [
+    ...["run_command", "write_file", "edit_file", "search_web"].map((name) => ({
+      ...call, name,
+    })),
+    { ...call, rawInput: foreign, args: foreign },
+    { ...call, rawInput: foreign },
+    { ...call, args: foreign },
+    { ...call, args: { ...input, ToolName: "web_search" } },
+    { ...call, args: null },
+    { ...call, rawInput: [] },
+    { ...call, args: { ServerName: "iva-tools" } },
+    { name: call.name },
+    ...invalidNames.map((ToolName) => ({
+      name: call.name, rawInput: { ...input, ToolName },
+    })),
+  ];
+  const permissionRequests = [
+    ...[...allowed, ...denied].map((toolCall) => ({ toolCall, options })),
+    { toolCall: call, options: options.filter((opt) => opt.kind !== "allow_once") },
+  ];
+  const harness = createHarness({ permissionRequests });
+  t.after(harness.cleanup);
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    cwd: harness.dir,
+    dataDir: harness.dataDir,
+    command: process.execPath,
+    baseArgs: [harness.serverPath, harness.configPath],
+    permissions: "sandbox",
+  });
+  const result = await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+  });
+  const responses = harness.readLogs().filter((e) => e.event === "permission_response");
+  assert.equal(responses.length, permissionRequests.length);
+  for (const [index, request] of permissionRequests.entries()) {
+    assert.deepEqual(
+      responses[index].outcome,
+      { outcome: "selected", optionId: index < allowed.length ? "allow" : "deny" },
+      JSON.stringify(request),
+    );
+  }
+  assert.equal(
+    result.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID]?.permissionDenials,
+    permissionRequests.length - allowed.length,
+  );
+});
+
+test("agy MCP progress uses rawInput.ToolName or args.ToolName before generic fields", () => {
+  const update = {
+    name: "call_mcp_tool",
+    toolName: "call_mcp_tool",
+    title: "MCP Tool",
+    kind: "execute",
+  };
+  for (const [ToolName, label] of [
+    ["second_brain", "ищет в Second Brain…"],
+    ["hq_liaison", "проверяет Штаб…"],
+    ["behavior_rules", "обновляет правила…"],
+    ["generate_image", "генерирует изображение…"],
+    ["web_search", "ищет в интернете…"],
+  ]) {
+    const input = { ServerName: "iva-tools", ToolName, Arguments: {} };
+    assert.equal(
+      friendlyAcpProgressLabel("tool_call", { ...update, rawInput: input }),
+      label,
+    );
+    assert.equal(
+      friendlyAcpProgressLabel("tool_call_update", { ...update, args: input }),
+      label,
+    );
   }
 });
 

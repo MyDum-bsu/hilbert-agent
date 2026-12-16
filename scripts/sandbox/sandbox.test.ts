@@ -26,20 +26,29 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ensureScopeAcpHome } from "../../agent/lib/antigravity-acp.ts";
 import {
+  addBehaviorRule,
+  rememberCoreFact,
+} from "../../agent/lib/hilbert-behavior.ts";
+import {
   safeWriteFileAtomic,
   sha256Buffer,
   EMPTY_FILE_SHA256,
   withFileLock,
 } from "../../agent/lib/safe-fs.ts";
 import { executeHqLiaison } from "../../agent/tools/hq_liaison.ts";
+import { createLiveClient } from "../../apps/hilbert-sandbox/src/live.ts";
 import {
   editMemory,
   memoryPatch,
+  memoryView,
+  reduceMemory,
+  saveMemory,
 } from "../../apps/hilbert-sandbox/src/memoryDraft.ts";
 import { createSandboxHttpServer, HilbertSandboxEngine } from "./server.ts";
 import {
   frameDisposition,
   type Frame,
+  type SandboxMessage,
   type SandboxRoom,
   type RoomMemoryState,
 } from "./protocol.ts";
@@ -537,6 +546,190 @@ void test("memory single-read versions, dirty draft, lock ordering and no partia
     "PUT",
   );
   assert.deepEqual((await api(path)).memory, updated);
+});
+
+void test("Inspector keeps a dirty draft and both pinned versions across memory_updated and PUT conflict", async (t) => {
+  const f = await fixture(t);
+  const room = (await f.state()).rooms.find((r) => r.id === "owner_dm")!;
+  const scope = f.engine.scopeForRoom(room);
+  assert.ok(addBehaviorRule(scope, "Пиши кратко").ok);
+  assert.ok(rememberCoreFact(scope, "Проект Янтарь").ok);
+  const path = owner + "/memory";
+  const puts: number[] = [];
+  const client = createLiveClient(
+    { base: new URL(f.base).origin, token: f.headers.authorization.slice(7) },
+    true,
+    async (url, init) => {
+      const response = await fetch(url, init);
+      if (init?.method === "PUT") puts.push(response.status);
+      return response;
+    },
+  );
+  let revision = 0;
+  const stop = client.subscribe(
+    (s) => {
+      revision = s.revisions[room.id] ?? 0;
+    },
+    () => {},
+  );
+  t.after(() => stop?.());
+  await waitFor(() => revision === 1);
+  const read = async () => (await client.api<Result>(path)).memory;
+  const base = await read();
+  let editor = reduceMemory({ status: "" }, { type: "refresh", memory: base });
+  const edits = { coreText: "Моя правка", rules: ["Моё правило"] };
+  editor = reduceMemory(editor, {
+    type: "edit",
+    draft: editMemory(base, edits),
+  });
+  assert.equal(memoryView(editor)?.dirty, true);
+
+  assert.ok(addBehaviorRule(scope, "Отвечай по пунктам").ok);
+  assert.ok(rememberCoreFact(scope, "Новый проект").ok);
+  f.controls.reply = {
+    toolCalls: [call("behavior_rules"), call("write_card")],
+  };
+  await f.api(owner + "/messages", { text: "Запомни" }, 202);
+  await waitFor(() => revision === 2);
+  const updated = await read();
+  assert.notEqual(updated.coreVersion, base.coreVersion);
+  assert.notEqual(updated.rulesVersion, base.rulesVersion);
+  editor = reduceMemory(editor, { type: "refresh", memory: updated });
+  assert.deepEqual(editor.memory, updated);
+  const pinned = {
+    ...edits,
+    draftBaseCoreVersion: base.coreVersion,
+    draftBaseRulesVersion: base.rulesVersion,
+  };
+  const view = memoryView(editor);
+  assert.deepEqual(view, { current: pinned, dirty: true, changed: true });
+  editor = reduceMemory(
+    editor,
+    await saveMemory(client.api, path, view.current),
+  );
+  assert.deepEqual(puts, [409]);
+  assert.match(editor.status, /черновик сохранён/u);
+  assert.deepEqual(memoryView(editor), {
+    current: pinned,
+    dirty: true,
+    changed: true,
+  });
+  assert.deepEqual(await read(), updated);
+});
+
+void test("live client resyncs on a gap and an epoch change without replaying messages", async (t) => {
+  const snapshot = new HilbertSandboxEngine({ sandboxDir: temp(t) }).state();
+  const room = snapshot.rooms[0];
+  const message = (id: string): SandboxMessage => ({
+    id,
+    roomId: room.id,
+    sender: "assistant",
+    senderName: "Гильберт",
+    text: id,
+    createdAt: "now",
+  });
+  const frame = (serverEpoch: string, seq: number, id: string): Frame => ({
+    serverEpoch,
+    seq,
+    event: { type: "message", roomId: room.id, message: message(id) },
+  });
+  const rounds = [
+    {
+      serverEpoch: "a",
+      watermarkSeq: 1,
+      ids: ["one"],
+      frames: [
+        frame("a", 1, "one"),
+        frame("a", 2, "two"),
+        frame("a", 2, "two"),
+        frame("a", 4, "gap"),
+      ],
+    },
+    {
+      serverEpoch: "a",
+      watermarkSeq: 4,
+      ids: ["one", "two", "three", "four"],
+      frames: [
+        frame("a", 4, "four"),
+        frame("a", 5, "five"),
+        frame("b", 6, "changed"),
+      ],
+    },
+    {
+      serverEpoch: "b",
+      watermarkSeq: 1,
+      ids: ["new"],
+      frames: [
+        frame("b", 1, "new"),
+        frame("b", 2, "last"),
+        frame("b", 2, "last"),
+      ],
+    },
+  ];
+  const requests: string[] = [];
+  let round = 0;
+  const fetchImpl: typeof fetch = (url, init) => {
+    assert.ok(url instanceof URL);
+    const path = url.pathname;
+    requests.push(init?.method + " " + path);
+    const { serverEpoch, watermarkSeq, ids, frames } = rounds[round];
+    if (path === "/api/events") {
+      const body = new ReadableStream({
+        start(controller) {
+          // Buffer frames before the snapshot arrives. Only abort can end the stream.
+          const wire = frames
+            .map((f) => "data: " + JSON.stringify(f) + "\n\n")
+            .join("");
+          controller.enqueue(Buffer.from(wire.slice(0, 10)));
+          controller.enqueue(Buffer.from(wire.slice(10)));
+          init?.signal?.addEventListener("abort", () => controller.close());
+        },
+      });
+      return Promise.resolve(
+        new Response(body, {
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      );
+    }
+    round++;
+    return Promise.resolve(
+      Response.json({
+        ...snapshot,
+        serverEpoch,
+        watermarkSeq,
+        rooms: [{ ...room, messages: ids.map(message) }],
+      }),
+    );
+  };
+  const client = createLiveClient(
+    { base: "http://sandbox.invalid", token: "" },
+    true,
+    fetchImpl,
+  );
+  const observed: string[][] = [];
+  const statuses: string[] = [];
+  const stop = client.subscribe(
+    (state) => {
+      if (state.rooms.length)
+        observed.push(state.rooms[0].messages.map((m) => m.id));
+    },
+    (status) => statuses.push(status),
+  );
+  t.after(() => stop?.());
+  await waitFor(() => observed.at(-1)?.at(-1) === "last");
+  assert.deepEqual(
+    requests,
+    rounds.flatMap(() => ["GET /api/events", "GET /api/state"]),
+  );
+  assert.deepEqual(statuses, ["Подключение…", "", "", ""]);
+  assert.deepEqual(observed, [
+    ["one"],
+    ["one", "two"],
+    ["one", "two", "three", "four"],
+    ["one", "two", "three", "four", "five"],
+    ["new"],
+    ["new", "last"],
+  ]);
 });
 
 void test("atomic state and sequenced SSE show live tool evidence, no partial replies, distinct active rooms and targeted cancellation", async (t) => {

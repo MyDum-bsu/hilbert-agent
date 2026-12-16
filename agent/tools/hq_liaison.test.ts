@@ -8,6 +8,43 @@ import { approveHqDraftServerSide, executeHqLiaison } from "./hq_liaison.ts";
 const registryFetch: typeof fetch = () =>
   Promise.resolve(Response.json({ ok: true, targets: [{ slug: "cto" }] }));
 
+void test("a tokenless relay falls back to df3-direct only outside sandbox and dry run", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "hilbert-hq-direct-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = {
+    ASSISTANT_DATA_DIR: dir,
+    HQ_RELAY_URL: "http://relay.invalid",
+    FACTORY_HANDOFF_URL: "http://factory.invalid",
+    FACTORY_HANDOFF_TOKEN: "test-direct",
+  };
+  const requests: string[] = [];
+  const fetchImpl: typeof fetch = (url, init) => {
+    assert.ok(typeof url === "string");
+    requests.push(url);
+    assert.equal(init?.method, "GET");
+    assert.equal(new Headers(init.headers).get("authorization"), "Bearer test-direct");
+    return Promise.resolve(Response.json({ ok: true }));
+  };
+  const brief = {
+    action: "prepare_brief",
+    target: "custom-topic",
+    route: "df3",
+    title: "t",
+    summary: "s",
+  } as const;
+  const options = { env, fetchImpl, isOwner: true };
+  const status = await executeHqLiaison({ action: "status" }, options);
+  assert.equal(status.ok, true);
+  assert.equal(status.mode, "df3-direct");
+  assert.equal((await executeHqLiaison(brief, options)).ok, true);
+  for (const flag of ["HILBERT_SANDBOX_SCOPED_AUTH", "HQ_DRY_RUN"]) {
+    const restricted = { ...options, env: { ...env, [flag]: "1" } };
+    assert.equal((await executeHqLiaison({ action: "status" }, restricted)).ok, false, flag);
+    assert.equal((await executeHqLiaison(brief, restricted)).error, "registry_unavailable", flag);
+  }
+  assert.deepEqual(requests, [env.FACTORY_HANDOFF_URL + "/api/factory-status"]);
+});
+
 void test("hq_liaison enforces server-side owner approval, route integrity, and dispatches cleanly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hilbert-hq-test-"));
   const env: NodeJS.ProcessEnv = {

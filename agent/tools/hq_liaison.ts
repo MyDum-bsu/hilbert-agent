@@ -177,7 +177,7 @@ function resolveHqEndpoint(env: NodeJS.ProcessEnv): {
   if (relayUrl && relayTok) {
     return { mode: "hq-relay", url: relayUrl.replace(/\/+$/u, ""), token: relayTok };
   }
-  if (restricted || relayUrl) return { mode: "unconfigured", url: "", token: "" };
+  if (restricted) return { mode: "unconfigured", url: "", token: "" };
   const df3Url = (env.FACTORY_HANDOFF_URL ?? "").trim();
   const df3Tok = readToken(env.FACTORY_HANDOFF_TOKEN, env.FACTORY_HANDOFF_TOKEN_FILE);
   if (df3Url && df3Tok) {
@@ -199,10 +199,9 @@ async function targetError(
 ) {
   if (!targetPattern.test(target)) return "invalid_target";
   const endpoint = resolveHqEndpoint(env);
+  if (endpoint.mode === "df3-direct") return null;
   if (!isSandbox(env) && !env.HQ_RELAY_URL?.trim())
-    return endpoint.mode === "df3-direct" || Object.hasOwn(TARGET_TO_DF3_TOPIC, target)
-      ? null
-      : "unknown_target";
+    return Object.hasOwn(TARGET_TO_DF3_TOPIC, target) ? null : "unknown_target";
   if (endpoint.mode !== "hq-relay") return "registry_unavailable";
   try {
     const res = await fetchImpl(endpoint.url + "/api/hq/targets", {

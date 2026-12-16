@@ -403,6 +403,7 @@ export class SessionManager {
       const pending = rec.pendingTurns?.find((t) => t.turnId === expectedTurnId);
       if (pending) this.removePendingTurn(rec, pending.id);
       const summary = this.finishTurn(rec, interrupted(expectedTurnId, true));
+      if (!rec.activeTurnId && !rec.pendingInputs?.some((p) => !p.response)) rec.status = "idle";
       this.emitEvent(sessionId, summaryEvent(summary, sessionId));
       return { status: "cancelling", turnId: expectedTurnId };
     }

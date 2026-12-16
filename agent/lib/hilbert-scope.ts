@@ -471,9 +471,10 @@ export function isToolAllowedForHilbertScope(
   auth: SessionAuthContext | null,
   channelKind: string,
 ): boolean {
+  const scoped = process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1";
+  const restrictHostTools = scoped || process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS === "1";
   if (
-    process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" &&
-    process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS !== "1" &&
+    !restrictHostTools &&
     !isNonOwnerAuth(auth) &&
     channelKind !== "channel:telegram" &&
     channelKind !== "channel:tg-sim"
@@ -488,12 +489,9 @@ export function isToolAllowedForHilbertScope(
   if (chatType === "group" || chatType === "supergroup" || (peerBotId && chatType !== "private")) {
     return GROUP_ALLOWED_TOOLS.has(toolName);
   }
-  if (!role && process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return false;
+  if (!role && scoped) return false;
   if (!role || role === "owner")
-    return (
-      process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS !== "1" ||
-      SANDBOX_OWNER_ALLOWED_TOOLS.has(toolName)
-    );
+    return !restrictHostTools || SANDBOX_OWNER_ALLOWED_TOOLS.has(toolName);
   if (role === "guest_dm") return GUEST_DM_ALLOWED_TOOLS.has(toolName);
   if (role === "group") return GROUP_ALLOWED_TOOLS.has(toolName);
   return false;

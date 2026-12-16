@@ -43,17 +43,16 @@ const markers = [
   "\x60\x60\x60tg-widget",
 ];
 
-function trimDanglingMarker(tail: string) {
-  const fragment = tail.trimEnd();
+function trimDanglingMarker(tail: string, lower: string) {
+  const fragment = lower.trimEnd();
   const start = Math.max(fragment.lastIndexOf("<"), fragment.lastIndexOf("\x60\x60\x60tg"));
   if (start === -1) return tail;
-  const token = fragment.slice(start).toLowerCase();
-  return markers.some((marker) => marker.startsWith(token)) ? fragment.slice(0, start) : tail;
+  const token = fragment.slice(start);
+  return markers.some((marker) => marker.startsWith(token)) ? tail.slice(0, start) : tail;
 }
 
-// Consume each hidden range completely, including an unterminated last
-// range. Never run a second markup parser over joined, untrusted fragments.
-function visibleText(raw: string): string {
+// Consume each hidden range completely, including an unterminated last range.
+function stripMarkup(raw: string): string {
   const lower = raw.replace(/[A-Z]/gu, (ch) => ch.toLowerCase());
   const parts: string[] = [];
   let cursor = 0;
@@ -74,7 +73,7 @@ function visibleText(raw: string): string {
     if (stop < 0) return parts.join("");
     cursor = markup.lastIndex = stop + closing.length;
   }
-  return parts.join("") + trimDanglingMarker(raw.slice(cursor));
+  return parts.join("") + trimDanglingMarker(raw.slice(cursor), lower.slice(cursor));
 }
 
 export class SandboxOutputFilter {
@@ -91,13 +90,18 @@ export class SandboxOutputFilter {
   }
 
   text(raw: string, fallback = "Не удалось показать ответ. Попробуй ещё раз."): string {
-    if (this.leaks(raw)) return fallback;
-    const clean = visibleText(raw)
-      .split(/\r?\n/u)
-      .map((line) => line.replace(noise, "").trimEnd())
-      .join("\n")
-      .trim();
-    return !clean || this.leaks(clean) ? fallback : clean;
+    // Removing a comment or diagnostic can join two fragments into another marker.
+    for (let pass = 0; pass < 5; pass++) {
+      if (!raw || this.leaks(raw)) return fallback;
+      const clean = stripMarkup(raw)
+        .split(/\r?\n/u)
+        .map((line) => line.replace(noise, "").trimEnd())
+        .join("\n")
+        .trim();
+      if (clean === raw) return clean;
+      raw = clean;
+    }
+    return fallback;
   }
 
   question(prompt: string, options?: readonly InputOption[]) {

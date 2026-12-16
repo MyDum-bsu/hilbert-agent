@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { frameDisposition } from "../../../scripts/sandbox/protocol";
+import { useEffect, useMemo, useState } from "react";
+import { frameDisposition } from "../../../scripts/sandbox/protocol.ts";
 import type {
   Api,
   Connection,
@@ -7,7 +7,7 @@ import type {
   LiveState,
   SandboxEvent,
   Snapshot,
-} from "./types";
+} from "./types.ts";
 
 const empty: LiveState = {
   rooms: [],
@@ -87,66 +87,63 @@ const errors: Record<string, string> = {
 class UserError extends Error {}
 export const describe = (err: unknown) =>
   err instanceof UserError ? err.message : "Нет связи. Проверьте подключение.";
-export function useLive({ base, token }: Connection, enabled = true) {
-  const [state, setState] = useState(empty);
-  const [status, setStatus] = useState("Подключение…");
-  const request = useCallback(
-    async (
-      path: string,
-      signal?: AbortSignal,
-      body?: unknown,
-      method = "POST",
-    ) => {
-      const origin = base || location.origin;
-      const url = new URL("/api" + path, origin);
-      if (
-        !enabled ||
-        !path.startsWith("/") ||
-        !/^https?:$/u.test(url.protocol) ||
-        url.origin !== origin ||
-        !url.pathname.startsWith("/api/")
-      )
-        throw new UserError("Проверьте адрес сервера.");
-      const response = await fetch(url, {
-        signal,
-        redirect: "error",
-        credentials: "omit",
-        method: body === undefined ? "GET" : method,
-        headers: {
-          ...(token ? { Authorization: "Bearer " + token } : {}),
-          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) {
-        const problem = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new UserError(
-          errors[problem?.error ?? ""] ??
-            "Не удалось выполнить запрос. Попробуйте ещё раз.",
-        );
-      }
-      return response;
-    },
-    [base, token, enabled],
-  );
-  const api: Api = useCallback(
-    async <T>(path: string, body?: unknown, method?: string) =>
-      (await request(path, undefined, body, method)).json() as Promise<T>,
-    [request],
-  );
-  const loadMedia = useCallback(
-    async (path: string, signal: AbortSignal) =>
-      (await request(path, signal)).blob(),
-    [request],
-  );
+export function createLiveClient(
+  { base, token }: Connection,
+  enabled = true,
+  fetchImpl: typeof fetch = fetch,
+) {
+  async function request(
+    path: string,
+    signal?: AbortSignal,
+    body?: unknown,
+    method = "POST",
+  ) {
+    const origin = base || location.origin;
+    const url = new URL("/api" + path, origin);
+    if (
+      !enabled ||
+      !path.startsWith("/") ||
+      !/^https?:$/u.test(url.protocol) ||
+      url.origin !== origin ||
+      !url.pathname.startsWith("/api/")
+    )
+      throw new UserError("Проверьте адрес сервера.");
+    const response = await fetchImpl(url, {
+      signal,
+      redirect: "error",
+      credentials: "omit",
+      method: body === undefined ? "GET" : method,
+      headers: {
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const problem = (await response.json().catch(() => null)) as {
+        error?: string;
+      } | null;
+      throw new UserError(
+        errors[problem?.error ?? ""] ??
+          "Не удалось выполнить запрос. Попробуйте ещё раз.",
+      );
+    }
+    return response;
+  }
+  const api: Api = async <T>(path: string, body?: unknown, method?: string) =>
+    (await request(path, undefined, body, method)).json() as Promise<T>;
+  const loadMedia = async (path: string, signal: AbortSignal) =>
+    (await request(path, signal)).blob();
 
-  useEffect(() => {
+  function subscribe(
+    onState: (state: LiveState) => void,
+    setStatus: (value: string) => void,
+  ) {
+    let state = empty;
     let stopped = false,
-      timer: number,
+      timer: ReturnType<typeof setTimeout> | undefined,
       controller: AbortController | undefined;
-    setState(empty);
+    onState(state);
     setStatus("Подключение…");
     if (!enabled) return;
     async function connect() {
@@ -168,13 +165,13 @@ export function useLive({ base, token }: Connection, enabled = true) {
           await request("/state", signal)
         ).json()) as Snapshot;
         if (stopped) return;
-        let watermark = snapshot.watermarkSeq;
-        setState((prev) => ({
+        state = {
           ...snapshot,
           revisions: Object.fromEntries(
-            snapshot.rooms.map((r) => [r.id, (prev.revisions[r.id] ?? 0) + 1]),
+            snapshot.rooms.map((r) => [r.id, (state.revisions[r.id] ?? 0) + 1]),
           ),
-        }));
+        };
+        onState(state);
         setStatus("");
         let buffer = "";
         while (!stopped) {
@@ -187,7 +184,7 @@ export function useLive({ base, token }: Connection, enabled = true) {
             const frame = JSON.parse(wire.slice(5)) as Frame;
             const action = frameDisposition(
               snapshot.serverEpoch,
-              watermark,
+              state.watermarkSeq,
               frame,
             );
             if (action === "drop") continue;
@@ -195,19 +192,16 @@ export function useLive({ base, token }: Connection, enabled = true) {
               gap = true;
               throw Error();
             }
-            watermark = frame.seq;
-            if (!stopped)
-              setState((s) => ({
-                ...apply(s, frame.event),
-                watermarkSeq: frame.seq,
-              }));
+            if (stopped) return;
+            state = { ...apply(state, frame.event), watermarkSeq: frame.seq };
+            onState(state);
           }
         }
       } catch (err) {
         if (stopped) return;
         controller.abort();
         if (!gap) setStatus(describe(err));
-        timer = window.setTimeout(() => void connect(), gap ? 0 : 2000);
+        timer = setTimeout(() => void connect(), gap ? 0 : 2000);
       }
     }
     void connect();
@@ -216,7 +210,18 @@ export function useLive({ base, token }: Connection, enabled = true) {
       controller?.abort();
       clearTimeout(timer);
     };
-  }, [request, enabled]);
+  }
+  return { api, loadMedia, subscribe };
+}
+
+export function useLive({ base, token }: Connection, enabled = true) {
+  const [state, setState] = useState(empty);
+  const [status, setStatus] = useState("Подключение…");
+  const { api, loadMedia, subscribe } = useMemo(
+    () => createLiveClient({ base, token }, enabled),
+    [base, token, enabled],
+  );
+  useEffect(() => subscribe(setState, setStatus), [subscribe]);
   return {
     state,
     api,

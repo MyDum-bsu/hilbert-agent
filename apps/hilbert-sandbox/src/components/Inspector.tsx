@@ -1,6 +1,11 @@
 import { describe } from "../live";
-import { editMemory, memoryPatch, type MemoryDraft } from "../memoryDraft";
-import { useEffect, useState } from "react";
+import {
+  memoryView,
+  reduceMemory,
+  saveMemory,
+  type MemoryDraft,
+} from "../memoryDraft";
+import { useEffect, useReducer, useState } from "react";
 import {
   Check,
   ChevronRight,
@@ -40,46 +45,32 @@ function Memory({
   revision?: number;
   api: Api;
 }) {
-  const [memory, setMemory] = useState<RoomMemoryState>();
-  const [draft, setDraft] = useState<MemoryDraft>();
-  const [status, setStatus] = useState("");
+  const [editor, dispatch] = useReducer(reduceMemory, { status: "" });
+  const { draft, status } = editor;
+  const setDraft = (draft: MemoryDraft) => dispatch({ type: "edit", draft });
   const [busy, setBusy] = useState(false);
   const path = "/rooms/" + room.id + "/memory";
   useEffect(() => {
     let active = true;
     void api<{ memory: RoomMemoryState }>(path)
       .then((data) => {
-        if (active) setMemory(data.memory);
+        if (active) dispatch({ type: "refresh", memory: data.memory });
       })
       .catch((err) => {
-        if (active) setStatus(describe(err));
+        if (active) dispatch({ type: "error", error: err });
       });
     return () => {
       active = false;
     };
   }, [api, path, revision]);
-  if (!memory) return <p className="sheet">{status || "Загрузка…"}</p>;
-  const current = draft ?? editMemory(memory);
-  const dirty = !!draft;
-  const changed =
-    dirty &&
-    (memory.coreVersion !== current.draftBaseCoreVersion ||
-      memory.rulesVersion !== current.draftBaseRulesVersion);
+  const view = memoryView(editor);
+  if (!view) return <p className="sheet">{status || "Загрузка…"}</p>;
+  const { current, dirty, changed } = view;
   const save = async () => {
     if (!draft || busy) return;
     setBusy(true);
-    setStatus("");
     try {
-      const data = await api<{ memory: RoomMemoryState }>(
-        path,
-        memoryPatch(draft),
-        "PUT",
-      );
-      setMemory(data.memory);
-      setDraft(undefined);
-      setStatus("Сохранено");
-    } catch (err) {
-      setStatus(describe(err));
+      dispatch(await saveMemory(api, path, draft));
     } finally {
       setBusy(false);
     }
@@ -102,7 +93,6 @@ function Memory({
             value={rule}
             maxLength={280}
             onChange={(e) => {
-              setStatus("");
               setDraft({
                 ...current,
                 rules: current.rules.map((r, n) =>
@@ -142,7 +132,6 @@ function Memory({
         maxLength={3500}
         value={current.coreText}
         onChange={(e) => {
-          setStatus("");
           setDraft({ ...current, coreText: e.target.value });
         }}
       />
@@ -158,10 +147,7 @@ function Memory({
           <button
             className="chip"
             disabled={busy}
-            onClick={() => {
-              setStatus("");
-              setDraft(undefined);
-            }}
+            onClick={() => dispatch({ type: "discard" })}
           >
             Сбросить правки
           </button>
@@ -171,7 +157,7 @@ function Memory({
         className={status === "Сохранено" ? "active-text" : "error"}
         role="status"
       >
-        {status}
+        {!busy && status}
       </p>
     </section>
   );

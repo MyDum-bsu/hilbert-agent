@@ -3,9 +3,9 @@ import type {
   LiveTraceEvent,
   ScenarioResult,
   PublicRoomOp,
-} from "../../../scripts/sandbox/protocol";
-import type { SandboxScenario } from "../../../scripts/sandbox/scenarios";
-export type * from "../../../scripts/sandbox/protocol";
+} from "../../../scripts/sandbox/protocol.ts";
+import type { SandboxScenario } from "../../../scripts/sandbox/scenarios.ts";
+export type * from "../../../scripts/sandbox/protocol.ts";
 
 export interface Connection {
   base: string;

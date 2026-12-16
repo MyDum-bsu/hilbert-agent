@@ -248,6 +248,11 @@ void test("scoped owner allowlist and guest isolation apply to HTTP sessions", (
   for (const name of ["bash", "connection__private__read", "read_file", "new_tool"])
     assert.equal(isToolAllowedForHilbertScope(name, owner, "http"), false);
   assert.equal(isToolAllowedForHilbertScope("hq_liaison", owner, "http"), true);
+  process.env.HILBERT_SANDBOX_SCOPED_AUTH = "1";
+  assert.equal(isToolAllowedForHilbertScope("bash", owner, "http"), false);
+  delete process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS;
+  assert.equal(isToolAllowedForHilbertScope("bash", owner, "http"), false);
+  assert.equal(isToolAllowedForHilbertScope("hq_liaison", owner, "http"), true);
 });
 
 void test("safe fs rejects symlinks, uses atomic replacement and serializes abortable kernel locks", async (t) => {

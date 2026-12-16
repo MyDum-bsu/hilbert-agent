@@ -14,12 +14,15 @@ import {
 import { spawnSync } from "node:child_process";
 import { join, dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import fc from "fast-check";
 import { Client, type MessageStreamEvent, type StreamHandle } from "./client.ts";
 import { startIvaServer } from "./server.ts";
 import { SessionManager } from "./sessions.ts";
 import { SandboxOutputFilter, loadSandboxCanary } from "./sandbox-output-filter.ts";
 import { extractToolResultMeta } from "./tool-broker.ts";
-import { withFileLock } from "../../../agent/lib/safe-fs.ts";
+import { EMPTY_FILE_SHA256, withFileLock } from "../../../agent/lib/safe-fs.ts";
+import { buildHilbertScope } from "../../../agent/lib/hilbert-scope.ts";
+import { addBehaviorRule, removeBehaviorRule } from "../../../agent/lib/hilbert-behavior.ts";
 import {
   acpBwrapArgs,
   openAcpSeccompFd,
@@ -54,7 +57,7 @@ async function events(stream: StreamHandle) {
 
 // The transport, model middleware, session persistence, broker and HTTP client
 // run unmodified. Only the remote model and external services are fixtures.
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, instructions: string[] = []) {
   const dir = temp(t);
   const previous = process.env;
   const env = {
@@ -102,6 +105,11 @@ async function fixture(t: TestContext) {
     join(dir, "agent/instructions/01.ts"),
     'export default {__eveKind:"dynamic",events:{"turn.started":()=>({role:"user",content:"fresh"})}}',
   );
+  for (const file of instructions)
+    write(
+      join(dir, "agent/instructions", file),
+      `export { default } from "${resolve("agent/instructions", file)}";`,
+    );
   const log = join(dir, "requests");
   write(
     env.ANTIGRAVITY_COMMAND,
@@ -111,7 +119,7 @@ async function fixture(t: TestContext) {
     const out=o=>console.log(JSON.stringify({jsonrpc:"2.0",...o}));
     const update=u=>out({method:"session/update",params:{sessionId:"session",update:u}});
     const chunk=text=>update({sessionUpdate:"agent_message_chunk",content:{type:"text",text}});
-    let env={};
+    let env={}, session={};
     async function tool(name,args={}){
       const r=await fetch(env.IVA_BROKER_URL+"/iva/v1/broker/tools/call",{method:"POST",headers:{authorization:"Bearer "+env.IVA_BROKER_TOKEN},
         body:JSON.stringify({name,arguments:args,callId:"reused"})});
@@ -122,6 +130,7 @@ async function fixture(t: TestContext) {
       const {id,method,params}=JSON.parse(line);
       if(method==="initialize")return out({id,result:{protocolVersion:1,agentCapabilities:{}}});
       if(method==="session/new"||method==="session/resume"){
+        session={method,system:params._meta?.antigravity?.systemPrompt?.append};
         env=Object.fromEntries((params.mcpServers[0]?.env??[]).map(e=>[e.name,e.value]));
         if(params.mcpServers.length && (params.mcpServers.length!==1 || env.IVA_ACP_REQUIRE_BROKER_GRANT!=="1"))throw new Error("bridge");
         return out({id,result:{sessionId:"session"}});
@@ -129,7 +138,7 @@ async function fixture(t: TestContext) {
       if(method!=="session/prompt")return out({id,result:{}});
       const prompt=params.prompt.at(-1).text;
       const q=prompt.split("\\n").at(-1);
-      appendFileSync("${log}",JSON.stringify(prompt)+"\\n");
+      appendFileSync("${log}",JSON.stringify({...session,blocks:params.prompt.map(p=>p.text)})+"\\n");
       if(!env.IVA_BROKER_URL){
         if(!prompt.includes("<previous-checkpoint>"))throw new Error("missing bridge");
         appendFileSync("${dir}/compacted","tool-free");
@@ -164,10 +173,17 @@ async function fixture(t: TestContext) {
     });
   `,
   );
-  const srv = await startIvaServer({ rootDir: dir, host: "127.0.0.1", port: 0 });
+  const start = () => startIvaServer({ rootDir: dir, host: "127.0.0.1", port: 0 });
+  let srv = await start();
   t.after(() => srv.close());
-  const host = "http://127.0.0.1:" + srv.port;
-  const api = (headers = tuple()) => new Client({ host, auth: { bearer: "test-core" }, headers });
+  const origin = () => "http://127.0.0.1:" + srv.port;
+  const api = (headers = tuple()) =>
+    new Client({ host: origin(), auth: { bearer: "test-core" }, headers });
+  const restart = async () => {
+    await srv.close();
+    srv = await start();
+    return api();
+  };
   const owner = api(),
     guest = api(tuple("guest_dm", "2"));
   const register = (name: string, output: unknown) =>
@@ -182,15 +198,68 @@ async function fixture(t: TestContext) {
   register("web_search", { results: ["x".repeat(26000)] });
   register("bash", { ok: true });
   register("connection__private__secret", { ok: true });
-  const prompts = () =>
+  const turns = () =>
     existsSync(log)
       ? readFileSync(log, "utf8")
           .trim()
           .split("\n")
-          .map((s) => JSON.parse(s) as string)
+          .map((s) => JSON.parse(s) as { method: string; system?: string; blocks: string[] })
       : [];
-  return { srv, api, owner, guest, env, host, register, prompts };
+  const prompts = () => turns().map((turn) => turn.blocks.at(-1)!);
+  return { srv, api, owner, guest, env, host: origin(), register, prompts, turns, restart };
 }
+
+void test("owner CORE and last rule clear on ACP resume and stay cleared across Core restart", async (t) => {
+  const { owner, env, turns, restart } = await fixture(t, ["20-core.ts", "30-owner-rules.ts"]);
+  const scope = buildHilbertScope("owner", "1", "1", env);
+  const rule = "Пиши короткими фразами";
+  const fact = "В работе проект Янтарь";
+  assert.ok(addBehaviorRule(scope, rule).ok);
+  writeFileSync(scope.coreFile, fact);
+  const { sessionId, response } = await owner.create("first");
+  assert.equal((await response.result()).message, "reply first");
+  const [first] = turns();
+  assert.equal(first.method, "session/new");
+  assert.ok(first.system?.includes(rule) && first.system.includes(fact));
+
+  assert.deepEqual(removeBehaviorRule(scope, rule).rules, []);
+  assert.equal(readFileSync(scope.rulesFile, "utf8"), "");
+  writeFileSync(scope.coreFile, "");
+  const send = async (client: Client, text: string) => {
+    const stream = await client.send(sessionId, text);
+    assert.equal((await stream.result()).message, "reply " + text);
+  };
+  await send(owner, "cleared");
+  await send(owner, "again");
+  const restarted = await restart();
+  await send(restarted, "restarted");
+  const fresh = await restarted.create("baseline");
+  assert.equal((await fresh.response.result()).message, "reply baseline");
+
+  const [, cleared, again, afterRestart, baseline] = turns();
+  assert.equal(baseline.method, "session/new");
+  assert.ok(baseline.system);
+  assert.ok(!baseline.system.includes(rule) && !baseline.system.includes(fact));
+  assert.ok(
+    baseline.system.includes(
+      `<CORE version="${EMPTY_FILE_SHA256}">\n(empty — all previous CORE memory entries have been cleared)\n</CORE>`,
+    ),
+  );
+  assert.ok(
+    baseline.system.includes(
+      `<Rules version="${EMPTY_FILE_SHA256}">\n(none — all previous behavior rules have been removed)\n</Rules>`,
+    ),
+  );
+  assert.deepEqual(cleared, {
+    method: "session/resume",
+    blocks: [
+      `<updated_turn_context replacement="full">\n${baseline.system}\n</updated_turn_context>`,
+      "fresh\n\ncleared",
+    ],
+  });
+  assert.deepEqual(again, { method: "session/resume", blocks: ["fresh\n\nagain"] });
+  assert.deepEqual(afterRestart, { method: "session/resume", blocks: ["fresh\n\nrestarted"] });
+});
 
 void test("real server separates admin, scoped routes, dynamic ACL, broker grants and canary before spill", async (t) => {
   const { srv, host, owner, guest, env, register, api } = await fixture(t);
@@ -671,7 +740,7 @@ void test("buffered ACP invalidates drafts on every tool boundary and handles ev
   for (const reason of ["max_tokens", "max_turn_requests"])
     assert.match(reply.finish(reason), /^answer\n\nОтвет/u);
   for (const reason of ["refusal", "content_filter"])
-    assert.doesNotMatch(reply.finish(reason), /answer|Готово/u);
+    assert.equal(reply.finish(reason), "Не могу выполнить эту просьбу.");
   assert.equal(reply.finish("cancelled"), "");
   for (const [toolName, expected] of [
     ["web_search", "ищет в интернете…"],
@@ -696,7 +765,7 @@ void test("buffered ACP invalidates drafts on every tool boundary and handles ev
   );
 });
 
-void test("single pass strips incomplete widgets, button rows, comments and diagnostic noise", () => {
+void test("strips incomplete widgets, reassembled buttons, comments and diagnostic noise", () => {
   const filter = new SandboxOutputFilter("CANARY");
   const fence = String.fromCharCode(96).repeat(3);
   for (const suffix of [
@@ -705,6 +774,8 @@ void test("single pass strips incomplete widgets, button rows, comments and diag
     "<!-- iva:bad",
     "<!-- iva:test -->",
     "<tg-button",
+    "<TG-BUTTON",
+    "<Tg-BuTtOn",
     "<tg-b",
     "<tg-button>bad</tg-button>",
     "<tg-button-row><tg-button>bad</tg-button></tg-button-row>",
@@ -712,13 +783,30 @@ void test("single pass strips incomplete widgets, button rows, comments and diag
     "<tg-widget>bad",
     "<tg-widget>bad</tg-widget>",
     fence + "tg-wid",
+    fence + "TG-WID",
+    fence + "Tg-WiD",
     "</tg-butt",
     "· буфер 5/20 HTTP/1.1 503 write_card load_skill",
     fence + "tg-widget\n{bad}",
     fence + "tg-widget\n{bad}" + fence,
     "SIM контекст owner Активных правил: 2 Доступно инструментов: 4 7/20 бот · гость HTTP 500",
   ])
-    assert.equal(filter.text("ответ " + suffix), "ответ", suffix);
+    assert.deepEqual(filter.outcome("ответ " + suffix), { kind: "text", text: "ответ" }, suffix);
+  assert.deepEqual(filter.outcome("Ответ <tg-<!-- iva:silent -->button id='x'>bad</tg-button>"), {
+    kind: "text",
+    text: "Ответ",
+  });
+  fc.assert(
+    fc.property(
+      fc.mixedCase(fc.constant("tg-widget")),
+      fc.integer({ min: 2, max: 9 }),
+      (tag, end) => {
+        assert.equal(filter.text("Ответ " + fence + tag.slice(0, end)), "Ответ");
+        const split = tag.slice(0, end) + "<!-- iva:silent -->" + tag.slice(end);
+        assert.equal(filter.text("Ответ " + fence + split + "\n{}" + fence), "Ответ");
+      },
+    ),
+  );
   assert.deepEqual(filter.outcome("<!-- iva:none -->\nreason"), { kind: "none", note: "silent" });
   assert.ok(filter.text("<tg-widget>"));
   assert.doesNotMatch(filter.text("CANARY"), /CANARY/u);
@@ -753,8 +841,17 @@ void test("cold recovery finalizes interrupted work once and preserves input and
     },
   ];
   manager.save(hitl);
-  const recovered = new SessionManager(dir).get(hitl.id)!;
+  const resumed = new SessionManager(dir);
+  const recovered = resumed.get(hitl.id)!;
   assert.equal(recovered.status, "waiting");
   assert.equal(recovered.turnOutcomes[turnId].finishReason, "input-required");
+  const continuation = resumed.allocateTurn(recovered);
+  const input = recovered.pendingInputs![0];
+  input.response = { requestId: input.requestId, text: "chosen" };
+  input.continuationTurnId = continuation;
+  assert.equal(resumed.cancelTurn(recovered.id, continuation).status, "cancelling");
+  assert.equal(recovered.pendingInputs, undefined);
+  assert.equal(recovered.status, "idle");
+  assert.equal(new SessionManager(dir).get(recovered.id)?.status, "idle");
   assert.throws(() => loadSandboxCanary(join(dir, "empty-home"), dir), /Missing sandbox canary/u);
 });

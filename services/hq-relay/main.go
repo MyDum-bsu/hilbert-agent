@@ -43,7 +43,8 @@ func loadTargets(path string) ([]Target, error) {
 func main() {
 	home, _ := os.UserHomeDir()
 	addr := flag.String("addr", "127.0.0.1:18742", "Listen address (loopback recommended)")
-	tokenFile := flag.String("token-file", "", "Path to 0600 bearer token file (or HQ_RELAY_TOKEN env)")
+	tokenFile := flag.String("token-file", os.Getenv("HQ_RELAY_TOKEN_FILE"), "Read/write bearer token file (0600)")
+	roTokenFile := flag.String("ro-token-file", os.Getenv("HQ_RELAY_RO_TOKEN_FILE"), "Read-only bearer token file (0600)")
 	df3URL := flag.String("df3-url", "http://127.0.0.1:18741", "df3-hilbert-bridge base URL")
 	df3TokenFile := flag.String("df3-token-file", filepath.Join(home, ".config", "df3", "bridge.token"), "df3 bridge bearer token file")
 	stateDir := flag.String("state-dir", filepath.Join(home, ".local", "state", "hilbert-hq"), "State directory for handoff receipts")
@@ -60,14 +61,21 @@ func main() {
 	}
 
 	token := strings.TrimSpace(os.Getenv("HQ_RELAY_TOKEN"))
-	if token == "" && *tokenFile != "" {
+	if *tokenFile != "" {
 		token, err = readTrimmedFile(*tokenFile)
 		if err != nil {
 			log.Fatalf("failed to read --token-file: %v", err)
 		}
 	}
 	if token == "" {
-		log.Fatal("HQ_RELAY_TOKEN or --token-file is required")
+		log.Fatal("a non-empty --token-file, HQ_RELAY_TOKEN_FILE or HQ_RELAY_TOKEN is required")
+	}
+	roToken, err := readTrimmedFile(*roTokenFile)
+	if err != nil {
+		log.Fatalf("failed to read --ro-token-file: %v", err)
+	}
+	if *roTokenFile != "" && roToken == "" {
+		log.Fatal("empty read-only token file")
 	}
 
 	df3Tok := strings.TrimSpace(os.Getenv("DF3_BRIDGE_TOKEN"))
@@ -91,6 +99,7 @@ func main() {
 
 	relay, err := NewRelayServer(RelayConfig{
 		Token:     token,
+		ROToken:   roToken,
 		DF3URL:    strings.TrimSpace(*df3URL),
 		DF3Token:  df3Tok,
 		BBBinary:  resolvedBB,

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,9 +24,17 @@ import (
 
 const (
 	MaxBodyBytes    = 64 * 1024
-	MaxStoredItems  = 200
+	MaxStoredItems  = 2000
 	UpstreamTimeout = 12 * time.Second
 	BBTellTimeout   = 15 * time.Second
+
+	pending    = "pending"
+	delivered  = "delivered"
+	failed     = "failed"
+	ambiguous  = "ambiguous"
+	partial    = "partial"
+	inProgress = "in_progress"
+	needsCheck = "ambiguous_needs_check"
 )
 
 var (
@@ -79,7 +88,7 @@ type DeliveryReceipt struct {
 type StoredHandoff struct {
 	IdempotencyKey string           `json:"idempotency_key"`
 	PayloadHash    string           `json:"payload_hash"`
-	Status         string           `json:"status"` // "delivered" | "partial"
+	Status         string           `json:"status"`
 	Target         string           `json:"target"`
 	Route          string           `json:"route"`
 	Kind           string           `json:"kind"`
@@ -88,13 +97,86 @@ type StoredHandoff struct {
 	CreatedAt      string           `json:"created_at"`
 	DF3Receipt     *DeliveryReceipt `json:"df3_receipt,omitempty"`
 	BBReceipt      *DeliveryReceipt `json:"bb_receipt,omitempty"`
-	Persisted      bool             `json:"-"`
+	DF3Status      string           `json:"df3_status,omitempty"`
+	BBStatus       string           `json:"bb_status,omitempty"`
+}
+
+// Only a definite refusal is safe to retry. The same rule applies to legacy receipts.
+func destinationStatus(receipt *DeliveryReceipt) string {
+	if receipt == nil {
+		return ambiguous
+	}
+	if receipt.OK {
+		return delivered
+	}
+	if receipt.Status >= 400 && receipt.Status < 500 {
+		return failed
+	}
+	if receipt.Status == 0 {
+		switch receipt.Error {
+		case "df3_bridge_not_configured", "bb_notifier_unconfigured", "invalid_request_url":
+			return failed
+		}
+	}
+	return ambiguous
+}
+
+func (h StoredHandoff) requiresDF3() bool { return h.Route != "bb" }
+func (h StoredHandoff) requiresBB() bool  { return h.Route != "df3" }
+
+func (h StoredHandoff) outcome() string {
+	if (h.requiresDF3() && h.DF3Status == ambiguous) || (h.requiresBB() && h.BBStatus == ambiguous) {
+		return needsCheck
+	}
+	if (!h.requiresDF3() || h.DF3Status == delivered) && (!h.requiresBB() || h.BBStatus == delivered) {
+		return delivered
+	}
+	if (h.requiresDF3() && h.DF3Status == delivered) || (h.requiresBB() && h.BBStatus == delivered) {
+		return partial
+	}
+	return failed
+}
+
+func (h *StoredHandoff) reconcile() {
+	// The original status-less format recorded only successful handoffs.
+	restore := func(status string, receipt *DeliveryReceipt) string {
+		if status == "" {
+			if h.Status == "" && receipt == nil {
+				return delivered
+			}
+			status = destinationStatus(receipt)
+		}
+		switch status {
+		case delivered:
+			return delivered
+		case pending, failed:
+			if h.Status != inProgress {
+				return status
+			}
+		}
+		return ambiguous
+	}
+	if h.requiresDF3() {
+		h.DF3Status = restore(h.DF3Status, h.DF3Receipt)
+	}
+	if h.requiresBB() {
+		h.BBStatus = restore(h.BBStatus, h.BBReceipt)
+	}
+	switch h.Status {
+	case inProgress, needsCheck:
+		h.Status = needsCheck
+	case "", partial, failed, delivered:
+		h.Status = h.outcome()
+	default:
+		h.Status = needsCheck
+	}
 }
 
 type BBNotifier func(ctx context.Context, threadID, message string) error
 
 type RelayConfig struct {
 	Token      string
+	ROToken    string
 	DF3URL     string
 	DF3Token   string
 	BBBinary   string
@@ -106,14 +188,18 @@ type RelayConfig struct {
 }
 
 type RelayServer struct {
-	cfg      RelayConfig
-	targets  map[string]Target
-	mu       sync.Mutex
-	inFlight map[string]string
-	items    []StoredHandoff
+	cfg     RelayConfig
+	targets map[string]Target
+	mu      sync.Mutex
+	items   []StoredHandoff
 }
 
 func NewRelayServer(cfg RelayConfig) (*RelayServer, error) {
+	cfg.Token = strings.TrimSpace(cfg.Token)
+	cfg.ROToken = strings.TrimSpace(cfg.ROToken)
+	if cfg.ROToken != "" && subtle.ConstantTimeCompare([]byte(cfg.ROToken), []byte(cfg.Token)) == 1 {
+		return nil, errors.New("read-only and read/write tokens must differ")
+	}
 	if len(cfg.Targets) == 0 {
 		cfg.Targets = DefaultTargets()
 	}
@@ -148,14 +234,14 @@ func NewRelayServer(cfg RelayConfig) (*RelayServer, error) {
 
 	targetMap := make(map[string]Target, len(cfg.Targets))
 	for _, t := range cfg.Targets {
-		if targetSlugRe.MatchString(t.Slug) {
-			targetMap[t.Slug] = t
+		if !targetSlugRe.MatchString(t.Slug) {
+			return nil, fmt.Errorf("invalid target slug %q", t.Slug)
 		}
+		targetMap[t.Slug] = t
 	}
 	s := &RelayServer{
-		cfg:      cfg,
-		targets:  targetMap,
-		inFlight: make(map[string]string),
+		cfg:     cfg,
+		targets: targetMap,
 	}
 	if err := s.loadState(); err != nil {
 		return nil, err
@@ -178,32 +264,90 @@ func (s *RelayServer) loadState() error {
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return fmt.Errorf("corrupt state file: %w", err)
 	}
+	changed := false
 	for i := range items {
-		items[i].Persisted = true
+		before := items[i]
+		items[i].reconcile()
+		changed = changed || before != items[i]
+	}
+	if changed || len(items) > MaxStoredItems {
+		return s.saveStateLocked(items)
 	}
 	s.items = items
 	return nil
 }
 
-func (s *RelayServer) saveStateLocked() error {
-	if s.cfg.StateFile == "" {
-		return nil
+func (h StoredHandoff) evictable() bool {
+	return h.Status == delivered || h.Status == failed
+}
+
+// Keep unresolved keys even if they alone exceed the retention limit.
+func retainHandoffs(items []StoredHandoff) []StoredHandoff {
+	excess := len(items) - MaxStoredItems
+	if excess <= 0 {
+		return items
 	}
-	if err := os.MkdirAll(filepath.Dir(s.cfg.StateFile), 0o700); err != nil {
+	return slices.DeleteFunc(items, func(h StoredHandoff) bool {
+		if excess > 0 && h.evictable() {
+			excess--
+			return true
+		}
+		return false
+	})
+}
+
+// Publish the candidate snapshot only once the atomic replacement succeeds.
+func (s *RelayServer) saveStateLocked(items []StoredHandoff) error {
+	if s.cfg.StateFile == "" {
+		return errors.New("missing handoff state file")
+	}
+	dir := filepath.Dir(s.cfg.StateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if len(s.items) > MaxStoredItems {
-		s.items = s.items[len(s.items)-MaxStoredItems:]
-	}
-	raw, err := json.MarshalIndent(s.items, "", "  ")
+	items = retainHandoffs(items)
+	tmp, err := os.CreateTemp(dir, ".handoffs-*")
 	if err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", s.cfg.StateFile, os.Getpid())
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+	defer os.Remove(tmp.Name())
+	encoder := json.NewEncoder(tmp)
+	encoder.SetIndent("", "  ")
+	if err = encoder.Encode(items); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.cfg.StateFile)
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp.Name(), s.cfg.StateFile); err != nil {
+		return err
+	}
+	s.items = items
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
+}
+
+func (s *RelayServer) storeLocked(record StoredHandoff) error {
+	items := slices.Clone(s.items)
+	for i := range items {
+		if items[i].IdempotencyKey == record.IdempotencyKey {
+			items[i] = record
+			return s.saveStateLocked(items)
+		}
+	}
+	// Otherwise the only evictable key would be this delivery as soon as it succeeds.
+	if len(items) >= MaxStoredItems && !slices.ContainsFunc(items, StoredHandoff.evictable) {
+		return errors.New("all handoff slots are unresolved")
+	}
+	return s.saveStateLocked(append(items, record))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -214,16 +358,30 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (s *RelayServer) authorize(r *http.Request) bool {
-	if s.cfg.Token == "" {
-		return false
+func (s *RelayServer) authorize(r *http.Request) (authorized, readOnly bool) {
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || got == "" {
+		return false, false
 	}
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
-		return false
+	rw := subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token))
+	ro := subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.ROToken))
+	return rw|ro == 1, ro == 1
+}
+
+func (s *RelayServer) sortedTargets() []Target {
+	targets := make([]Target, 0, len(s.targets))
+	for _, slug := range slices.Sorted(maps.Keys(s.targets)) {
+		targets = append(targets, s.targets[slug])
 	}
-	got := auth[len("Bearer "):]
-	return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	return targets
+}
+
+func (s *RelayServer) recent(limit int) []StoredHandoff {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	items := slices.Clone(s.items[max(0, len(s.items)-limit):])
+	slices.Reverse(items)
+	return items
 }
 
 func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +402,8 @@ func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if !s.authorize(r) {
+	authorized, readOnly := s.authorize(r)
+	if !authorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return
@@ -256,20 +415,13 @@ func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "targets": s.cfg.Targets})
-	case "/api/hq/handoffs":
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "targets": s.sortedTargets()})
+	case "/api/hq/recent", "/api/hq/handoffs":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
 			return
 		}
-		s.mu.Lock()
-		copied := slices.Clone(s.items)
-		s.mu.Unlock()
-		slices.Reverse(copied)
-		if len(copied) > 25 {
-			copied = copied[:25]
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "handoffs": copied})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "handoffs": s.recent(25)})
 	case "/api/hq/status":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
@@ -279,6 +431,10 @@ func (s *RelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/hq/handoff":
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
+			return
+		}
+		if readOnly {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "read_only_token"})
 			return
 		}
 		s.handleHandoff(w, r)
@@ -324,21 +480,13 @@ func (s *RelayServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		df3Error = "df3_bridge_not_configured"
 	}
 
-	s.mu.Lock()
-	recent := slices.Clone(s.items)
-	s.mu.Unlock()
-	slices.Reverse(recent)
-	if len(recent) > 10 {
-		recent = recent[:10]
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"df3_online":      df3Online,
 		"df3_error":       df3Error,
 		"df3_status":      df3Status,
-		"recent_handoffs": recent,
-		"targets":         s.cfg.Targets,
+		"recent_handoffs": s.recent(10),
+		"targets":         s.sortedTargets(),
 	})
 }
 
@@ -425,8 +573,8 @@ func (s *RelayServer) forwardToDF3(ctx context.Context, req HandoffRequest, topi
 	bodyBytes, _ := json.Marshal(payload)
 	endpoint := strings.TrimRight(s.cfg.DF3URL, "/") + "/api/hilbert-handoff"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return &DeliveryReceipt{OK: false, Error: err.Error(), Timestamp: nowStr}
+	if err != nil || httpReq.URL.Host == "" || (httpReq.URL.Scheme != "http" && httpReq.URL.Scheme != "https") {
+		return &DeliveryReceipt{Error: "invalid_request_url", Timestamp: nowStr}
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+s.cfg.DF3Token)
@@ -436,7 +584,10 @@ func (s *RelayServer) forwardToDF3(ctx context.Context, req HandoffRequest, topi
 		return &DeliveryReceipt{OK: false, Error: err.Error(), Timestamp: nowStr}
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	if err != nil {
+		return &DeliveryReceipt{Error: err.Error(), Timestamp: nowStr}
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var raw json.RawMessage
 		if json.Valid(respBody) {
@@ -469,173 +620,120 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	target, ok := s.targets[req.Target]
-	if !ok {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": "unknown_target"})
+	record, reason := s.beginHandoff(req)
+	if reason != "" {
+		code := http.StatusConflict
+		switch reason {
+		case "unknown_target":
+			code = http.StatusUnprocessableEntity
+		case "state_persist_failed":
+			code = http.StatusInternalServerError
+		}
+		writeJSON(w, code, map[string]any{"ok": false, "error": reason})
 		return
 	}
-	route := req.Route
-	if route == "" {
-		route = "both"
-	}
-	hash := payloadSHA256(req)
-
-	s.mu.Lock()
-	if inFlightHash, busy := s.inFlight[req.IdempotencyKey]; busy {
-		s.mu.Unlock()
-		if inFlightHash != hash {
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_conflict"})
-			return
-		}
-		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_in_progress"})
+	if record.Status == delivered {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "duplicate": true, "handoff": record})
 		return
 	}
-	var existingRec StoredHandoff
-	for i := range s.items {
-		existing := &s.items[i]
-		if existing.IdempotencyKey == req.IdempotencyKey {
-			if existing.PayloadHash != hash {
-				s.mu.Unlock()
-				writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_conflict"})
-				return
-			}
-			if existing.Status == "delivered" || existing.Status == "" {
-				// Never report a durable duplicate if a prior saveStateLocked failed;
-				// re-attempt persistence now before acknowledging 200 OK.
-				if !existing.Persisted {
-					if saveErr := s.saveStateLocked(); saveErr != nil {
-						snapshot := *existing
-						s.mu.Unlock()
-						writeJSON(w, http.StatusInternalServerError, map[string]any{
-							"ok":      false,
-							"error":   "state_persist_failed",
-							"handoff": snapshot,
-						})
-						return
-					}
-					existing.Persisted = true
-				}
-				snapshot := *existing
-				s.mu.Unlock()
-				writeJSON(w, http.StatusOK, map[string]any{
-					"ok":        true,
-					"duplicate": true,
-					"handoff":   snapshot,
-				})
-				return
-			}
-			existingRec = *existing
-			break
-		}
-	}
-	// Atomically claim the idempotency key BEFORE performing any external side effect.
-	s.inFlight[req.IdempotencyKey] = hash
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.inFlight, req.IdempotencyKey)
-		s.mu.Unlock()
-	}()
 
-	var df3Receipt = existingRec.DF3Receipt
-	var bbReceipt = existingRec.BBReceipt
-
-	needDF3 := (route == "df3" || route == "both") && (df3Receipt == nil || !df3Receipt.OK)
-	needBB := (route == "bb" || route == "both") && (bbReceipt == nil || !bbReceipt.OK)
-
-	if needDF3 {
+	// Dispatch outside the mutex. The durable claim also excludes concurrent retries.
+	target := s.targets[req.Target]
+	if record.requiresDF3() && record.DF3Status == pending {
 		topic := target.DF3Topic
 		if topic == "" {
 			topic = target.Slug
 		}
-		df3Receipt = s.forwardToDF3(r.Context(), req, topic)
+		record.DF3Receipt = s.forwardToDF3(r.Context(), req, topic)
+		record.DF3Status = destinationStatus(record.DF3Receipt)
 	}
-	if needBB {
-		nowStr := s.cfg.Now().UTC().Format(time.RFC3339)
+	if record.requiresBB() && record.BBStatus == pending {
+		bb := &DeliveryReceipt{ThreadID: target.BBThreadID, Timestamp: s.cfg.Now().UTC().Format(time.RFC3339)}
 		if s.cfg.BBNotify == nil || target.BBThreadID == "" {
-			bbReceipt = &DeliveryReceipt{OK: false, ThreadID: target.BBThreadID, Error: "bb_notifier_unconfigured", Timestamp: nowStr}
+			bb.Error = "bb_notifier_unconfigured"
+		} else if err := s.cfg.BBNotify(r.Context(), target.BBThreadID, formatBBBrief(req, target, record.DF3Receipt)); err != nil {
+			bb.Error = err.Error()
 		} else {
-			msg := formatBBBrief(req, target, df3Receipt)
-			if err := s.cfg.BBNotify(r.Context(), target.BBThreadID, msg); err != nil {
-				bbReceipt = &DeliveryReceipt{OK: false, ThreadID: target.BBThreadID, Error: err.Error(), Timestamp: nowStr}
-			} else {
-				bbReceipt = &DeliveryReceipt{OK: true, ThreadID: target.BBThreadID, Timestamp: nowStr}
-			}
+			bb.OK = true
 		}
+		record.BBReceipt = bb
+		record.BBStatus = destinationStatus(bb)
 	}
+	record.Status = record.outcome()
+	s.mu.Lock()
+	err = s.storeLocked(record)
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "state_persist_failed", "handoff": record})
+		return
+	}
+	if record.Status == delivered {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "handoff": record})
+		return
+	}
+	writeJSON(w, http.StatusBadGateway, map[string]any{
+		"ok": false, "partial": record.Status == partial, "handoff": record,
+	})
+}
 
-	df3OK := df3Receipt != nil && df3Receipt.OK
-	bbOK := bbReceipt != nil && bbReceipt.OK
-	fullSuccess := (route == "df3" && df3OK) || (route == "bb" && bbOK) || (route == "both" && df3OK && bbOK)
-	partialSuccess := !fullSuccess && (df3OK || bbOK)
-
+func (s *RelayServer) beginHandoff(req HandoffRequest) (StoredHandoff, string) {
+	hash := payloadSHA256(req)
+	route := req.Route
+	if route == "" {
+		route = "both"
+	}
 	record := StoredHandoff{
 		IdempotencyKey: req.IdempotencyKey,
 		PayloadHash:    hash,
-		Status:         "delivered",
-		Target:         target.Slug,
+		Target:         req.Target,
 		Route:          route,
 		Kind:           req.Kind,
 		Title:          req.Title,
 		Summary:        req.Summary,
 		CreatedAt:      s.cfg.Now().UTC().Format(time.RFC3339),
-		DF3Receipt:     df3Receipt,
-		BBReceipt:      bbReceipt,
 	}
-	if partialSuccess {
-		record.Status = "partial"
-	} else if !fullSuccess {
-		record.Status = "failed"
+	if record.requiresDF3() {
+		record.DF3Status = pending
 	}
-
-	if fullSuccess || partialSuccess {
-		s.mu.Lock()
-		// Re-lookup by idempotency key under lock so concurrent slice trims never shift indices.
-		idx := -1
-		for i := range s.items {
-			if s.items[i].IdempotencyKey == record.IdempotencyKey {
-				idx = i
-				break
+	if record.requiresBB() {
+		record.BBStatus = pending
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.items {
+		if existing.IdempotencyKey != req.IdempotencyKey {
+			continue
+		}
+		if existing.PayloadHash != hash {
+			return StoredHandoff{}, "idempotency_conflict"
+		}
+		switch existing.Status {
+		case delivered:
+			return existing, ""
+		case inProgress:
+			return StoredHandoff{}, "idempotency_in_progress"
+		case partial, failed:
+			if existing.outcome() == needsCheck {
+				return StoredHandoff{}, needsCheck
 			}
+			record = existing
+		default:
+			return StoredHandoff{}, needsCheck
 		}
-		record.Persisted = false
-		if idx >= 0 {
-			s.items[idx] = record
-		} else {
-			s.items = append(s.items, record)
-		}
-		saveErr := s.saveStateLocked()
-		if saveErr == nil {
-			for i := range s.items {
-				if s.items[i].IdempotencyKey == record.IdempotencyKey {
-					s.items[i].Persisted = true
-					break
-				}
-			}
-			record.Persisted = true
-		}
-		s.mu.Unlock()
-		if saveErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"ok":      false,
-				"partial": partialSuccess,
-				"error":   "state_persist_failed",
-				"handoff": record,
-			})
-			return
-		}
+		break
 	}
-
-	if fullSuccess {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"handoff": record,
-		})
-		return
+	if _, ok := s.targets[req.Target]; !ok {
+		return StoredHandoff{}, "unknown_target"
 	}
-	writeJSON(w, http.StatusBadGateway, map[string]any{
-		"ok":      false,
-		"partial": partialSuccess,
-		"handoff": record,
-	})
+	record.Status = inProgress
+	if record.requiresDF3() && record.DF3Status == failed {
+		record.DF3Status = pending
+	}
+	if record.requiresBB() && record.BBStatus == failed {
+		record.BBStatus = pending
+	}
+	if err := s.storeLocked(record); err != nil {
+		return StoredHandoff{}, "state_persist_failed"
+	}
+	return record, ""
 }

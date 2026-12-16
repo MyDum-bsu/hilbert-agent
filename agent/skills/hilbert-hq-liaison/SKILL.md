@@ -16,8 +16,8 @@ Use this skill whenever the owner says things like:
    - Pick the right `target`: `cto` (cross-project / strategy / architecture), or the specific project Team Lead (`optimization`, `autoresearcher`, `darkfactory`, `hilbert`, `lh-interview-coach`, `armwrestling`).
    - Synthesize a crystal-clear, actionable brief (`title`, `summary`, `body`, `source_refs`) capturing decisions and constraints from the discussion — never dump raw rambling transcripts.
    - Call `hq_liaison(action="prepare_brief", ...)`.
-3. **Explicit Server-Side Confirmation Gate (ALWAYS before sending):**
-   - `prepare_brief` returns a `draft_token`, `preview`, and exact `telegram_buttons` markup (`hq:send:<draft_token>` and `hq:cancel:<draft_token>`).
-   - Show the owner a short preview card (Target, Route `df3 + BB`, Title, 2–3 line Summary) together with the exact `telegram_buttons` markup from the tool result.
-   - **Never attempt to self-approve or dispatch directly from the model turn.** Actual dispatch (`df3` queue + BB thread delivery) executes server-side in the Telegram poller (or Desktop Sandbox) strictly when the authenticated owner clicks the confirmation button in private DM.
+3. **Require the authenticated owner's confirmation in a private chat.**
+   - Show the target, selected route, title, and a 2–3 line summary from the draft preview. Never approve a draft yourself or dispatch it directly.
+   - In Hilbert Sandbox (`HQ_DRY_RUN=1`), the server renders the confirmation buttons. Omit Telegram markup. Confirmation runs a safe local simulation (`dry_run_sent`) and sends nothing to production df3 or BB. Describe the result as a simulation.
+   - In live Telegram, include the exact `telegram_buttons` markup from `prepare_brief`. Only the owner's confirmation click triggers real server-side delivery to the selected df3 queue, BB thread, or both.
    - If the owner replies in text asking to cancel the draft, call `hq_liaison(action="cancel_brief", draft_token=...)`.

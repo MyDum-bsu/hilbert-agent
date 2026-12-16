@@ -175,6 +175,7 @@ function findUnquotedPathEnd(text: string, start: number, isWindows: boolean): n
   if (tok0End <= pos) return -1;
   const tok0Raw = text.slice(pos, tok0End);
   const tok0Clean = stripTrailingPunct(tok0Raw);
+  const tok0HasExt = isFileExtToken(tok0Clean);
   let bestEnd = pos + tok0Clean.length;
 
   // If tok0 itself ended with trailing punctuation (e.g. `a.txt,`), do not scan past punctuation.
@@ -188,7 +189,9 @@ function findUnquotedPathEnd(text: string, start: number, isWindows: boolean): n
       if (nextEnd <= nextStart) break;
       const rawWord = text.slice(nextStart, nextEnd);
       const cleanWord = stripTrailingPunct(rawWord);
-      if (PROSE_STOPWORDS.has(cleanWord.toLowerCase())) break;
+      // Only stop on prose connectors when tok0 already carried a file extension;
+      // otherwise spaced filenames like `Payroll for Alice.pdf` or `Отчёт для Ивана.pdf` continue to their extension.
+      if (tok0HasExt && PROSE_STOPWORDS.has(cleanWord.toLowerCase())) break;
       if (isFileExtToken(cleanWord)) {
         bestEnd = nextStart + cleanWord.length;
         break;

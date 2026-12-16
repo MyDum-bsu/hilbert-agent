@@ -140,6 +140,8 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     ["/data/Alice/private/", "[path]"],
     ["C:\\Users\\John.Smith Payroll\\private.txt", "[path]"],
     ["/data/Private Archive.001", "[path]"],
+    ["/data/Payroll for Alice.pdf", "[path]"],
+    ["/data/Отчёт для Ивана.pdf", "[path]"],
     ["/data/a.txt is v1.2 today", "[path] is v1.2 today"],
     ["/data/noext is v1.2 today", "[path] is v1.2 today"],
     ["See /data/report.v1.private.txt.", "See [path]."],
@@ -153,12 +155,23 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
     assert.equal(out, expected, `unexpected sanitization for: ${raw}`);
   }
 
-  // Linearity check: long punctuation run must finish well under 50ms (O(n), not quadratic)
-  const t0 = performance.now();
-  filterGuestSharedPayload({
-    hits: [{ project: "shared", snippet: `/data/${",".repeat(16_000)}x` }],
-  });
-  assert.ok(performance.now() - t0 < 50, "sanitizeGuestText must stay linear on long punctuation runs");
+  // Linearity check across 4k / 8k / 16k punctuation runs: O(n) median stays well under 15ms
+  const medianMs = (n: number): number => {
+    const snippet = `/data/${",".repeat(n)}x`;
+    const samples: number[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const t0 = performance.now();
+      const res = filterGuestSharedPayload({ hits: [{ project: "shared", snippet }] });
+      samples.push(performance.now() - t0);
+      assert.equal((res.hits as Array<Record<string, unknown>>)[0]?.snippet, "[path]");
+    }
+    samples.sort((a, b) => a - b);
+    return samples[3];
+  };
+  const m4k = medianMs(4_000);
+  const m8k = medianMs(8_000);
+  const m16k = medianMs(16_000);
+  assert.ok(m4k < 15 && m8k < 15 && m16k < 15, `expected linear <15ms median, got 4k=${m4k} 8k=${m8k} 16k=${m16k}`);
 });
 
 test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {

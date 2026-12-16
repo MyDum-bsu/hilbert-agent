@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { safeReadFileBuffer, safeWriteFileAtomic } from "../lib/safe-fs.ts";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { defineTool } from "eve/tools";
@@ -61,6 +61,15 @@ async function sendTelegramPhoto(
   return res.ok;
 }
 
+function imageMime(raw: Buffer): string | null {
+  if (raw.length > 4 * 1024 * 1024) return null;
+  if (raw.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "image/png";
+  if (raw.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) return "image/jpeg";
+  if (raw.toString("latin1", 0, 4) === "RIFF" && raw.toString("latin1", 8, 12) === "WEBP")
+    return "image/webp";
+  return null;
+}
+
 export async function runImageGeneration(
   input: {
     readonly prompt: string;
@@ -69,6 +78,7 @@ export async function runImageGeneration(
     readonly caption?: string;
   },
   options: {
+    readonly vaultDir?: string;
     readonly chatId: string;
     readonly isOwner: boolean;
     readonly signal?: AbortSignal;
@@ -102,20 +112,17 @@ export async function runImageGeneration(
     : DEFAULT_IMAGE_MODEL;
 
   const parts: Array<Record<string, unknown>> = [{ text: input.prompt }];
+  const vault = options.vaultDir ?? env.ASSISTANT_VAULT_DIR;
   if (input.source_image_path) {
-    const resolved = resolve(input.source_image_path);
-    if (!existsSync(resolved)) {
-      return { ok: false, error: `Source image not found: ${input.source_image_path}` };
+    try {
+      if (!vault) throw new Error("Missing vault");
+      const raw = safeReadFileBuffer(resolve(vault), input.source_image_path, 4 * 1024 * 1024);
+      const mime = imageMime(raw);
+      if (!mime) throw new Error("Invalid format");
+      parts.push({ inline_data: { mime_type: mime, data: raw.toString("base64") } });
+    } catch {
+      return { ok: false, error: "Invalid source image" };
     }
-    const raw = readFileSync(resolved);
-    const mimeType = resolved.toLowerCase().endsWith(".png")
-      ? "image/png"
-      : resolved.toLowerCase().endsWith(".webp")
-        ? "image/webp"
-        : "image/jpeg";
-    parts.push({
-      inline_data: { mime_type: mimeType, data: raw.toString("base64") },
-    });
   }
 
   const timeoutSignal = AbortSignal.timeout(90_000);
@@ -160,17 +167,22 @@ export async function runImageGeneration(
     const allParts = json.candidates?.[0]?.content?.parts ?? [];
     const imgPart = allParts.find((p) => p.inlineData?.data || p.inline_data?.data);
     const b64 = imgPart?.inlineData?.data ?? imgPart?.inline_data?.data;
-    const mimeType =
-      imgPart?.inlineData?.mimeType ?? imgPart?.inline_data?.mime_type ?? "image/png";
+
     if (!b64) {
       return { ok: false, error: "Image API returned no image bytes." };
     }
     const bytes = Buffer.from(b64, "base64");
-    const outDir = join(env.ASSISTANT_TMP || join(tmpdir(), "hilbert-media"), "images");
-    mkdirSync(outDir, { recursive: true, mode: 0o700 });
-    const ext = mimeType.includes("jpeg") || mimeType.includes("jpg") ? "jpg" : "png";
-    const filePath = join(outDir, `hilbert-${Date.now()}-${randomBytes(4).toString("hex")}.${ext}`);
-    writeFileSync(filePath, bytes, { mode: 0o600 });
+    const mimeType = imageMime(bytes);
+    if (!mimeType) return { ok: false, error: "Invalid generated image" };
+    const root = resolve(vault || env.ASSISTANT_TMP || join(tmpdir(), "hilbert-media"));
+    const ext = mimeType === "image/jpeg" ? "jpg" : mimeType.slice(6);
+    const filePath = join(
+      root,
+      vault ? "generated" : "images",
+      `hilbert-${Date.now()}-${randomBytes(4).toString("hex")}.${ext}`,
+    );
+    signal.throwIfAborted();
+    safeWriteFileAtomic(root, filePath, bytes);
 
     const delivered = await sendTelegramPhoto(
       options.chatId,
@@ -213,6 +225,7 @@ export default defineTool({
   async execute(input, ctx) {
     const scope = resolveScopeFromAuth(ctx.session.auth);
     return runImageGeneration(input, {
+      vaultDir: scope.vaultDir,
       chatId: scope.chatId,
       isOwner: !isNonOwnerAuth(ctx.session.auth),
       signal: ctx.abortSignal,

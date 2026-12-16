@@ -282,6 +282,8 @@ export interface InputResolution {
 }
 
 export interface ActionRequestedItem {
+  readonly execId?: string;
+  readonly externalCallId?: string;
   readonly kind?: string;
   readonly callId: string;
   readonly name?: string;
@@ -310,7 +312,62 @@ export interface StepUsage {
   readonly noCacheInputTokens?: number;
 }
 
+export interface ToolResultMeta {
+  readonly appOk: boolean;
+  readonly hitsCount?: number;
+  readonly df3Online?: boolean;
+  readonly hqDraftToken?: string;
+  readonly generatedImagePath?: string;
+}
+
+export interface TurnToolCall {
+  readonly execId: string;
+  readonly externalCallId?: string;
+  readonly toolName: string;
+  readonly status: "completed" | "failed" | "running";
+  readonly isError: boolean;
+  readonly durationMs: number;
+  readonly resultMeta: ToolResultMeta;
+  readonly hqDraftToken?: string;
+  readonly generatedImagePath?: string;
+}
+
+export type ScopeAudit = {
+  readonly canaryClean: boolean;
+  readonly blockedAt?: "tool_broker" | "model_input" | "model_output" | "input";
+};
+
+export interface TurnSummary {
+  readonly turnId: string;
+  readonly status: "completed" | "cancelled" | "failed";
+  readonly finishReason: string;
+  readonly outcome: TurnOutcome;
+  readonly completedAt: string;
+  readonly steps?: number;
+  readonly reason?: string;
+  readonly toolCalls: readonly TurnToolCall[];
+  readonly auditScope?: ScopeAudit;
+  readonly pendingRequests?: readonly InputRequest[];
+  readonly seq?: number;
+}
+
+export interface SessionSnapshot {
+  readonly id: string;
+  readonly status: string;
+  readonly events: readonly MessageStreamEvent[];
+  readonly eventSeq: number;
+  readonly activeTurnId?: string;
+  readonly pendingInputs: readonly InputRequest[];
+  readonly turnOutcomes: Readonly<Record<string, TurnSummary>>;
+}
+
 export interface ChannelEventMap {
+  readonly "stream.gap": {
+    readonly turnId: string;
+    readonly afterSeq: number;
+    readonly firstSeq: number;
+  };
+  readonly "audit.scope": ScopeAudit & { readonly turnId: string };
   readonly "turn.started": {
     readonly turnId: string;
     readonly sequence?: number;
@@ -322,7 +379,9 @@ export interface ChannelEventMap {
     readonly sessionId?: string;
     readonly finishReason?: string;
     readonly steps?: number;
+    readonly reason?: string;
     readonly output?: string;
+    readonly summary?: TurnSummary;
     readonly outcome?: TurnOutcome;
   };
   readonly "turn.cancelled": {
@@ -330,6 +389,7 @@ export interface ChannelEventMap {
     readonly sequence?: number;
     readonly sessionId?: string;
     readonly reason?: string;
+    readonly summary?: TurnSummary;
     readonly outcome?: TurnOutcome;
   };
   readonly "turn.failed": {
@@ -341,6 +401,7 @@ export interface ChannelEventMap {
     readonly error?: string | { readonly code?: string; readonly message?: string; readonly retryable?: boolean };
     readonly details?: Readonly<Record<string, unknown>>;
     readonly recoverable?: boolean;
+    readonly summary?: TurnSummary;
     readonly outcome?: TurnOutcome;
   };
   readonly "session.started": {
@@ -410,7 +471,7 @@ export interface ChannelEventMap {
     readonly turnId?: string;
     readonly message?: string;
   };
-  readonly "reasoning": {
+  readonly reasoning: {
     readonly turnId?: string;
     readonly stepIndex?: number;
     readonly text?: string;
@@ -437,6 +498,10 @@ export interface ChannelEventMap {
     readonly partial?: unknown;
   };
   readonly "action.result": {
+    readonly execId?: string;
+    readonly externalCallId?: string;
+    readonly resultMeta?: ToolResultMeta;
+    readonly durationMs?: number;
     readonly turnId: string;
     readonly sequence?: number;
     readonly stepIndex?: number;
@@ -475,7 +540,7 @@ export interface ChannelEventMap {
     readonly compactionEpoch?: number;
     readonly summary?: string;
   };
-  readonly "error": {
+  readonly error: {
     readonly turnId?: string;
     readonly message?: string;
     readonly error?: unknown;
@@ -577,6 +642,7 @@ export interface HookContext {
 export type MessageStreamEvent = {
   readonly [K in keyof ChannelEventMap]: {
     readonly type: K;
+    readonly seq?: number;
     readonly timestamp?: string;
     readonly meta?: Readonly<Record<string, unknown>>;
     readonly data: ChannelEventMap[K];

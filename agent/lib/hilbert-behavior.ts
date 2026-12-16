@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { safeReadFileUtf8, safeWriteFileAtomic, withFileLock } from "./safe-fs.ts";
 import { dirname } from "node:path";
 import { ensureScopeVault, type HilbertScope } from "./hilbert-scope.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
@@ -34,10 +35,7 @@ const FORBIDDEN_RULE_PATTERNS: readonly { readonly re: RegExp; readonly reason: 
 ];
 
 function atomicWrite(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, filePath);
+  safeWriteFileAtomic(dirname(filePath), filePath, content);
 }
 
 function normalizeRuleLine(raw: string): string {
@@ -91,100 +89,126 @@ function renderRulesFile(rules: readonly string[], scopeLabel: string): string {
 }
 
 export function listBehaviorRules(scope: HilbertScope): string[] {
-  if (!existsSync(scope.rulesFile)) return [];
   try {
-    return parseBulletLines(readFileSync(scope.rulesFile, "utf8"));
-  } catch {
-    return [];
+    return parseBulletLines(safeReadFileUtf8(dirname(scope.rulesFile), scope.rulesFile));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
   }
 }
 
 export function addBehaviorRule(
   scope: HilbertScope,
   rawRule: string,
+  signal?: AbortSignal,
 ):
-  | { readonly ok: true; readonly added: string; readonly rules: readonly string[]; readonly duplicate?: boolean }
+  | {
+      readonly ok: true;
+      readonly added: string;
+      readonly rules: readonly string[];
+      readonly duplicate?: boolean;
+    }
   | { readonly ok: false; readonly reason: string } {
-  const checked = validateBehaviorRule(rawRule);
-  if (!checked.ok) return checked;
+  return withFileLock(
+    scope.rulesFile + ".lock",
+    () => {
+      const checked = validateBehaviorRule(rawRule);
+      if (!checked.ok) return checked;
 
-  const current = listBehaviorRules(scope);
-  const lower = checked.rule.toLowerCase();
-  if (current.some((r) => r.toLowerCase() === lower)) {
-    return { ok: true, added: checked.rule, rules: current, duplicate: true };
-  }
-  if (current.length >= MAX_BEHAVIOR_RULE_COUNT) {
-    return {
-      ok: false,
-      reason: `Rule limit reached (${MAX_BEHAVIOR_RULE_COUNT}). Remove or consolidate an older rule first.`,
-    };
-  }
+      const current = listBehaviorRules(scope);
+      const lower = checked.rule.toLowerCase();
+      if (current.some((r) => r.toLowerCase() === lower)) {
+        return { ok: true, added: checked.rule, rules: current, duplicate: true };
+      }
+      if (current.length >= MAX_BEHAVIOR_RULE_COUNT) {
+        return {
+          ok: false,
+          reason: `Rule limit reached (${MAX_BEHAVIOR_RULE_COUNT}). Remove or consolidate an older rule first.`,
+        };
+      }
 
-  const next = [...current, checked.rule];
-  const rendered = renderRulesFile(next, scope.scopeId);
-  if (rendered.length > MAX_BEHAVIOR_RULES_CHARS) {
-    return {
-      ok: false,
-      reason: `Rules file would exceed ${MAX_BEHAVIOR_RULES_CHARS} chars. Shorten or remove older rules.`,
-    };
-  }
+      const next = [...current, checked.rule];
+      const rendered = renderRulesFile(next, scope.scopeId);
+      if (rendered.length > MAX_BEHAVIOR_RULES_CHARS) {
+        return {
+          ok: false,
+          reason: `Rules file would exceed ${MAX_BEHAVIOR_RULES_CHARS} chars. Shorten or remove older rules.`,
+        };
+      }
 
-  ensureScopeVault(scope);
-  atomicWrite(scope.rulesFile, rendered);
-  return { ok: true, added: checked.rule, rules: next };
+      ensureScopeVault(scope);
+      atomicWrite(scope.rulesFile, rendered);
+      return { ok: true, added: checked.rule, rules: next };
+    },
+    { sync: true, signal },
+  );
 }
 
 export function removeBehaviorRule(
   scope: HilbertScope,
   match: string,
+  signal?: AbortSignal,
 ): { readonly ok: true; readonly removed: readonly string[]; readonly rules: readonly string[] } {
-  const needle = normalizeRuleLine(match).toLowerCase();
-  const current = listBehaviorRules(scope);
-  if (!needle) return { ok: true, removed: [], rules: current };
+  return withFileLock(
+    scope.rulesFile + ".lock",
+    () => {
+      const needle = normalizeRuleLine(match).toLowerCase();
+      const current = listBehaviorRules(scope);
+      if (!needle) return { ok: true, removed: [], rules: current };
 
-  const removed: string[] = [];
-  const kept: string[] = [];
-  for (const rule of current) {
-    if (rule.toLowerCase().includes(needle)) {
-      removed.push(rule);
-    } else {
-      kept.push(rule);
-    }
-  }
-  if (removed.length > 0) {
-    ensureScopeVault(scope);
-    atomicWrite(scope.rulesFile, renderRulesFile(kept, scope.scopeId));
-  }
-  return { ok: true, removed, rules: kept };
+      const removed: string[] = [];
+      const kept: string[] = [];
+      for (const rule of current) {
+        if (rule.toLowerCase().includes(needle)) {
+          removed.push(rule);
+        } else {
+          kept.push(rule);
+        }
+      }
+      if (removed.length > 0) {
+        ensureScopeVault(scope);
+        atomicWrite(scope.rulesFile, renderRulesFile(kept, scope.scopeId));
+      }
+      return { ok: true, removed, rules: kept };
+    },
+    { sync: true, signal },
+  );
 }
 
 export function replaceBehaviorRules(
   scope: HilbertScope,
   rawRules: readonly string[],
+  signal?: AbortSignal,
 ):
   | { readonly ok: true; readonly rules: readonly string[] }
   | { readonly ok: false; readonly reason: string } {
-  if (rawRules.length > MAX_BEHAVIOR_RULE_COUNT) {
-    return { ok: false, reason: `At most ${MAX_BEHAVIOR_RULE_COUNT} rules allowed` };
-  }
-  const clean: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of rawRules) {
-    const checked = validateBehaviorRule(raw);
-    if (!checked.ok) return checked;
-    const key = checked.rule.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      clean.push(checked.rule);
-    }
-  }
-  const rendered = renderRulesFile(clean, scope.scopeId);
-  if (rendered.length > MAX_BEHAVIOR_RULES_CHARS) {
-    return { ok: false, reason: `Rules exceed ${MAX_BEHAVIOR_RULES_CHARS} char cap` };
-  }
-  ensureScopeVault(scope);
-  atomicWrite(scope.rulesFile, rendered);
-  return { ok: true, rules: clean };
+  return withFileLock(
+    scope.rulesFile + ".lock",
+    () => {
+      if (rawRules.length > MAX_BEHAVIOR_RULE_COUNT) {
+        return { ok: false, reason: `At most ${MAX_BEHAVIOR_RULE_COUNT} rules allowed` };
+      }
+      const clean: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of rawRules) {
+        const checked = validateBehaviorRule(raw);
+        if (!checked.ok) return checked;
+        const key = checked.rule.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          clean.push(checked.rule);
+        }
+      }
+      const rendered = renderRulesFile(clean, scope.scopeId);
+      if (rendered.length > MAX_BEHAVIOR_RULES_CHARS) {
+        return { ok: false, reason: `Rules exceed ${MAX_BEHAVIOR_RULES_CHARS} char cap` };
+      }
+      ensureScopeVault(scope);
+      atomicWrite(scope.rulesFile, rendered);
+      return { ok: true, rules: clean };
+    },
+    { sync: true, signal },
+  );
 }
 
 export function readBehaviorRulesMarkdown(scope: HilbertScope): string {
@@ -200,7 +224,7 @@ export function readBehaviorRulesMarkdown(scope: HilbertScope): string {
 export function readScopedCoreMarkdown(scope: HilbertScope): string {
   if (!existsSync(scope.coreFile)) return "";
   try {
-    const raw = readFileSync(scope.coreFile, "utf8").trim();
+    const raw = safeReadFileUtf8(dirname(scope.coreFile), scope.coreFile).trim();
     if (!raw) return "";
     const bounded =
       raw.length > MAX_SCOPED_CORE_CHARS
@@ -219,54 +243,72 @@ export function readScopedCoreMarkdown(scope: HilbertScope): string {
 export function rememberCoreFact(
   scope: HilbertScope,
   rawFact: string,
+  signal?: AbortSignal,
 ):
   | { readonly ok: true; readonly saved: string; readonly corePath: string }
   | { readonly ok: false; readonly reason: string } {
-  const checked = validateBehaviorRule(rawFact);
-  if (!checked.ok) return checked;
+  return withFileLock(
+    scope.coreFile + ".lock",
+    () => {
+      const checked = validateBehaviorRule(rawFact);
+      if (!checked.ok) return checked;
 
-  ensureScopeVault(scope);
-  const existing = existsSync(scope.coreFile) ? readFileSync(scope.coreFile, "utf8") : "";
-  const lines = existing
-    .split(/\r?\n/u)
-    .map((l) => l.trimEnd())
-    .filter((l, idx, arr) => !(l === "" && arr[idx - 1] === ""));
-  const bullet = `- ${checked.rule}`;
-  const lower = checked.rule.toLowerCase();
-  if (lines.some((l) => normalizeRuleLine(l).toLowerCase() === lower)) {
-    return { ok: true, saved: checked.rule, corePath: scope.coreFile };
-  }
+      ensureScopeVault(scope);
+      const existing = existsSync(scope.coreFile)
+        ? safeReadFileUtf8(dirname(scope.coreFile), scope.coreFile)
+        : "";
+      const lines = existing
+        .split(/\r?\n/u)
+        .map((l) => l.trimEnd())
+        .filter((l, idx, arr) => !(l === "" && arr[idx - 1] === ""));
+      const bullet = `- ${checked.rule}`;
+      const lower = checked.rule.toLowerCase();
+      if (lines.some((l) => normalizeRuleLine(l).toLowerCase() === lower)) {
+        return { ok: true, saved: checked.rule, corePath: scope.coreFile };
+      }
 
-  const nextContent =
-    (lines.length > 0 ? lines.join("\n") + "\n" : `# Memory (${scope.scopeId})\n`) + bullet + "\n";
-  if (nextContent.length > MAX_SCOPED_CORE_CHARS + 500) {
-    return {
-      ok: false,
-      reason: `Memory file is full (>${MAX_SCOPED_CORE_CHARS} chars). Forget an outdated fact first.`,
-    };
-  }
-  atomicWrite(scope.coreFile, nextContent);
-  return { ok: true, saved: checked.rule, corePath: scope.coreFile };
+      const nextContent =
+        (lines.length > 0 ? lines.join("\n") + "\n" : `# Memory (${scope.scopeId})\n`) +
+        bullet +
+        "\n";
+      if (nextContent.length > MAX_SCOPED_CORE_CHARS + 500) {
+        return {
+          ok: false,
+          reason: `Memory file is full (>${MAX_SCOPED_CORE_CHARS} chars). Forget an outdated fact first.`,
+        };
+      }
+      atomicWrite(scope.coreFile, nextContent);
+      return { ok: true, saved: checked.rule, corePath: scope.coreFile };
+    },
+    { sync: true, signal },
+  );
 }
 
 export function forgetCoreFact(
   scope: HilbertScope,
   match: string,
+  signal?: AbortSignal,
 ): { readonly ok: true; readonly removedCount: number } {
-  const needle = normalizeRuleLine(match).toLowerCase();
-  if (!needle || !existsSync(scope.coreFile)) return { ok: true, removedCount: 0 };
-  const lines = readFileSync(scope.coreFile, "utf8").split(/\r?\n/u);
-  let removedCount = 0;
-  const kept = lines.filter((line) => {
-    if (line.trim().startsWith("#")) return true;
-    if (line.toLowerCase().includes(needle)) {
-      removedCount += 1;
-      return false;
-    }
-    return true;
-  });
-  if (removedCount > 0) {
-    atomicWrite(scope.coreFile, kept.join("\n").trimEnd() + "\n");
-  }
-  return { ok: true, removedCount };
+  return withFileLock(
+    scope.coreFile + ".lock",
+    () => {
+      const needle = normalizeRuleLine(match).toLowerCase();
+      if (!needle || !existsSync(scope.coreFile)) return { ok: true, removedCount: 0 };
+      const lines = safeReadFileUtf8(dirname(scope.coreFile), scope.coreFile).split(/\r?\n/u);
+      let removedCount = 0;
+      const kept = lines.filter((line) => {
+        if (line.trim().startsWith("#")) return true;
+        if (line.toLowerCase().includes(needle)) {
+          removedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      if (removedCount > 0) {
+        atomicWrite(scope.coreFile, kept.join("\n").trimEnd() + "\n");
+      }
+      return { ok: true, removedCount };
+    },
+    { sync: true, signal },
+  );
 }

@@ -1,7 +1,16 @@
-import type { CompactSessionResult, MessageStreamEvent } from "./types.ts";
+import type {
+  CompactSessionResult,
+  MessageStreamEvent,
+  InputResponse,
+  SessionSnapshot,
+} from "./types.ts";
 import { failedTurnOutcome, outcomeFromFinalText, readTurnOutcome, type TurnOutcome } from "./turn-outcome.ts";
 
-export type { MessageStreamEvent, TurnOutcome };
+export type { MessageStreamEvent, TurnOutcome, InputResponse, SessionSnapshot };
+export type { TurnSummary, ToolResultMeta, TurnToolCall } from "./types.ts";
+
+type StreamOptions = { turnId?: string; afterSeq?: number; signal?: AbortSignal };
+type Continuation = { status: "continued"; sessionId: string; turnId: string };
 export { failedTurnOutcome, outcomeFromFinalText, readTurnOutcome };
 
 export class ClientError extends Error {
@@ -23,6 +32,7 @@ export interface ClientOptions {
 }
 
 export type StreamHandle = AsyncIterable<MessageStreamEvent> & {
+  readonly turnId?: string;
   readonly sessionId: string;
   result(): Promise<{
     readonly outcome: TurnOutcome;
@@ -36,10 +46,16 @@ export type StreamHandle = AsyncIterable<MessageStreamEvent> & {
 export interface AttachedSession {
   readonly id: string;
   readonly state: { readonly sessionId: string; readonly status?: string };
-  send(
-    message: string,
-    options?: { readonly signal?: AbortSignal },
-  ): Promise<StreamHandle>;
+  send(message: string, options?: { readonly signal?: AbortSignal }): Promise<StreamHandle>;
+  stream(options?: StreamOptions): StreamHandle;
+  submitInput(
+    responses: readonly InputResponse[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Continuation>;
+  cancelTurn(
+    turnId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ status: string; turnId?: string }>;
   cancel(options?: {
     readonly tasks?: boolean;
     readonly turnId?: string;
@@ -53,20 +69,12 @@ export interface AttachedSession {
     readonly reason?: string;
     readonly signal?: AbortSignal;
   }): Promise<CompactSessionResult>;
-  snapshot(options?: {
-    readonly signal?: AbortSignal;
-  }): Promise<{
+  snapshot(options?: { readonly signal?: AbortSignal }): Promise<{
     readonly events: readonly MessageStreamEvent[];
     readonly status: string;
     readonly tailIndex?: number;
   }>;
-  status(options?: {
-    readonly signal?: AbortSignal;
-  }): Promise<{
-    readonly id: string;
-    readonly status: string;
-    readonly events: readonly MessageStreamEvent[];
-  } | null>;
+  status(options?: { signal?: AbortSignal }): Promise<SessionSnapshot | null>;
 }
 
 function parseNdjsonOrSseLine(line: string): MessageStreamEvent | null {
@@ -171,6 +179,8 @@ export class Client {
       input: { readonly message: string; readonly signal?: AbortSignal },
       options?: { readonly signal?: AbortSignal },
     ) => Promise<{
+      readonly sessionId: string;
+      readonly turnId?: string;
       readonly session: AttachedSession;
       readonly response: StreamHandle;
     }>;
@@ -186,6 +196,35 @@ export class Client {
       create: (input, opts) => this.createSession(input, opts),
       attach: (sessionId) => this.attachSession(sessionId),
     };
+  }
+
+  create(input: string | { message: string; signal?: AbortSignal }) {
+    return this.createSession(typeof input === "string" ? { message: input } : input);
+  }
+  attach(id: string) {
+    return this.attachSession(id);
+  }
+  send(id: string, message: string, options?: { signal?: AbortSignal }) {
+    return this.attach(id).send(message, options);
+  }
+  submitInput(id: string, responses: readonly InputResponse[], options?: { signal?: AbortSignal }) {
+    return this.requestJson("/eve/v1/session/" + encodeURIComponent(id) + "/input", {
+      method: "POST",
+      body: { responses },
+      signal: options?.signal,
+    }) as Promise<Continuation>;
+  }
+  cancelTurn(id: string, turnId: string, options?: { signal?: AbortSignal }) {
+    return this.attach(id).cancel({ turnId, signal: options?.signal });
+  }
+  stream(id: string, options: StreamOptions = {}) {
+    return this.makeLazyStreamHandle(id, options.signal, options.turnId, options.afterSeq);
+  }
+  status(id: string, options?: { signal?: AbortSignal }) {
+    return this.attach(id).status(options);
+  }
+  reset(id: string, options?: { signal?: AbortSignal }) {
+    return this.attach(id).reset(options);
   }
 
   private getFetch(): typeof fetch {
@@ -242,13 +281,27 @@ export class Client {
     return parsed;
   }
 
-  private makeLazyStreamHandle(sessionId: string, signal?: AbortSignal): StreamHandle {
+  private makeLazyStreamHandle(
+    sessionId: string,
+    signal?: AbortSignal,
+    turnId?: string,
+    afterSeq?: number,
+    legacy = false,
+  ): StreamHandle {
+    const query =
+      turnId && !legacy
+        ? "?turnId=" + encodeURIComponent(turnId) + "&afterSeq=" + String(afterSeq ?? 0)
+        : "";
     const encoded = encodeURIComponent(sessionId);
     const buildHeaders = (extra?: Record<string, string>) => this.buildHeaders(extra);
     const getFetch = () => this.getFetch();
     const requestJson = (
       path: string,
-      opts: { readonly method: string; readonly body?: Record<string, unknown>; readonly signal?: AbortSignal },
+      opts: {
+        readonly method: string;
+        readonly body?: Record<string, unknown>;
+        readonly signal?: AbortSignal;
+      },
     ) => this.requestJson(path, opts);
     const host = this.host;
     let cachedPromise: Promise<{
@@ -263,7 +316,7 @@ export class Client {
     async function* iterate(): AsyncGenerator<MessageStreamEvent> {
       const headers = await buildHeaders({ accept: "application/x-ndjson, text/event-stream" });
       delete headers["content-type"];
-      const res = await getFetch()(`${host}/eve/v1/session/${encoded}/stream`, {
+      const res = await getFetch()(`${host}/eve/v1/session/${encoded}/stream${query}`, {
         method: "GET",
         headers,
         signal: streamSignal,
@@ -277,6 +330,7 @@ export class Client {
     }
     return {
       sessionId,
+      turnId,
       close: () => {
         controller.abort();
       },
@@ -298,7 +352,7 @@ export class Client {
       cancel: () =>
         requestJson(`/eve/v1/session/${encoded}/cancel`, {
           method: "POST",
-          body: { tasks: true },
+          body: { tasks: true, turnId },
         }) as Promise<Record<string, unknown>>,
       [Symbol.asyncIterator]: () => iterate(),
     };
@@ -309,13 +363,16 @@ export class Client {
     return {
       id: sessionId,
       state: { sessionId },
+      stream: (opts) => this.stream(sessionId, opts),
+      submitInput: (responses, opts) => this.submitInput(sessionId, responses, opts),
+      cancelTurn: (turnId, opts) => this.cancelTurn(sessionId, turnId, opts),
       send: async (message, opts) => {
-        await this.requestJson(`/eve/v1/session/${encoded}/send`, {
+        const accepted = (await this.requestJson(`/eve/v1/session/${encoded}/send`, {
           method: "POST",
           body: { message },
           signal: opts?.signal,
-        });
-        return this.makeLazyStreamHandle(sessionId, opts?.signal);
+        })) as { turnId?: string };
+        return this.makeLazyStreamHandle(sessionId, opts?.signal, accepted?.turnId);
       },
       cancel: async (opts) => {
         const res = (await this.requestJson(`/eve/v1/session/${encoded}/cancel`, {
@@ -381,11 +438,15 @@ export class Client {
           const data = (await this.requestJson(`/eve/v1/session/${encoded}/snapshot`, {
             method: "GET",
             signal: opts?.signal,
-          })) as { readonly id?: unknown; readonly status?: unknown; readonly events?: unknown } | undefined;
+          })) as SessionSnapshot;
           return {
-            id: typeof data?.id === "string" ? data.id : sessionId,
-            status: typeof data?.status === "string" ? data.status : "unknown",
-            events: Array.isArray(data?.events) ? (data.events as MessageStreamEvent[]) : [],
+            ...data,
+            id: data?.id ?? sessionId,
+            status: data?.status ?? "unknown",
+            events: data?.events ?? [],
+            turnOutcomes: data?.turnOutcomes ?? {},
+            pendingInputs: data?.pendingInputs ?? [],
+            eventSeq: data?.eventSeq ?? 0,
           };
         } catch (error) {
           if (error instanceof ClientError && error.status === 404) return null;
@@ -404,7 +465,7 @@ export class Client {
       method: "POST",
       body: { message: input.message },
       signal,
-    })) as { readonly sessionId?: string } | undefined;
+    })) as { readonly sessionId?: string; readonly turnId?: string } | undefined;
     const sessionId = typeof data?.sessionId === "string" ? data.sessionId : "";
     if (!sessionId) {
       throw new ClientError("Server returned no sessionId on session create", 500, data);
@@ -412,7 +473,17 @@ export class Client {
     const session = this.attachSession(sessionId);
     return {
       session,
-      response: this.makeLazyStreamHandle(sessionId),
+      sessionId,
+      turnId: data?.turnId,
+      response: this.makeLazyStreamHandle(
+        sessionId,
+        undefined,
+        data?.turnId,
+        undefined,
+        !Object.keys(this.extraHeaders).some(
+          (key) => key.toLowerCase() === "x-hilbert-sandbox-role",
+        ),
+      ),
     };
   }
 }

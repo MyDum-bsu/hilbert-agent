@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { safePath, safeReadFileUtf8, safeWriteFileAtomic } from "./safe-fs.ts";
 import { join, resolve, sep } from "node:path";
 import type { AuthPrincipal, SessionAuthContext } from "eve";
 import { resolveVaultDir } from "@iva/vault-dir";
@@ -96,9 +96,10 @@ function emptyRegistry(): AccessRegistry {
 
 export function readAccessRegistry(env: NodeJS.ProcessEnv = process.env): AccessRegistry {
   const file = registryPath(env);
-  if (!existsSync(file)) return emptyRegistry();
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<AccessRegistry>;
+    const parsed = JSON.parse(
+      safeReadFileUtf8(resolve(file, ".."), file),
+    ) as Partial<AccessRegistry>;
     return {
       version: 1,
       guests: parsed.guests && typeof parsed.guests === "object" ? parsed.guests : {},
@@ -111,10 +112,35 @@ export function readAccessRegistry(env: NodeJS.ProcessEnv = process.env): Access
 
 function writeAccessRegistry(reg: AccessRegistry, env: NodeJS.ProcessEnv = process.env): void {
   const file = registryPath(env);
-  mkdirSync(resolve(file, ".."), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(reg, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, file);
+  safeWriteFileAtomic(resolve(file, ".."), file, JSON.stringify(reg, null, 2) + "\n");
+}
+
+export function replaceSandboxAcl(body: unknown, env = process.env): boolean {
+  if (!body || typeof body !== "object") return false;
+  const { allowedGuestUserIds: guests, allowedGroupChatIds: groups } = body as Record<
+    string,
+    unknown
+  >;
+  const valid = (items: unknown, re: RegExp): items is string[] =>
+    Array.isArray(items) &&
+    items.length <= 10000 &&
+    items.every((id) => typeof id === "string" && re.test(id));
+  if (
+    !valid(guests, /^[1-9]\d{0,23}$/u) ||
+    !valid(groups, /^-[1-9]\d{0,23}$/u) ||
+    guests.includes(env.OWNER_USER_ID ?? "")
+  )
+    return false;
+  const addedAt = new Date().toISOString();
+  writeAccessRegistry(
+    {
+      version: 1,
+      guests: Object.fromEntries(guests.map((id) => [id, { addedAt }])),
+      groups: Object.fromEntries(groups.map((id) => [id, { addedAt }])),
+    },
+    env,
+  );
+  return true;
 }
 
 export function grantGuestAccess(
@@ -253,8 +279,8 @@ export function buildHilbertScope(
 }
 
 export function ensureScopeVault(scope: HilbertScope): void {
-  mkdirSync(scope.vaultDir, { recursive: true, mode: 0o700 });
-  mkdirSync(resolve(scope.rulesFile, ".."), { recursive: true, mode: 0o700 });
+  safePath(scope.vaultDir, scope.coreFile, true);
+  safePath(resolve(scope.rulesFile, ".."), scope.rulesFile, true);
 }
 
 export function resolveTelegramAccess(
@@ -369,12 +395,89 @@ export function isNonOwnerAuth(auth: SessionAuthContext | null | undefined): boo
   return false;
 }
 
+export const SANDBOX_OWNER_ALLOWED_TOOLS = new Set([
+  "second_brain",
+  "memory_search",
+  "write_card",
+  "behavior_rules",
+  "web_search",
+  "web_fetch",
+  "hq_liaison",
+  "generate_image",
+  "send_gif",
+  "send_voice",
+  "ask_question",
+  "load_skill",
+]);
+
+export function sandboxScope(
+  role: string,
+  chatId: string,
+  userId: string,
+  chatType: string,
+  env = process.env,
+): HilbertScope | null {
+  const owner = env.OWNER_USER_ID?.trim();
+  if (!owner || !/^[1-9]\d{0,23}$/u.test(userId)) return null;
+  if (role === "group") {
+    if (
+      (chatType !== "group" && chatType !== "supergroup") ||
+      !/^-[1-9]\d{0,23}$/u.test(chatId) ||
+      !allowedGroupChatIds(env).has(chatId)
+    )
+      return null;
+  } else {
+    if (
+      chatType !== "private" ||
+      chatId !== userId ||
+      (role !== "owner" && role !== "guest_dm") ||
+      (role === "owner" ? userId !== owner : !allowedGuestUserIds(env).has(userId))
+    )
+      return null;
+  }
+  return buildHilbertScope(role, chatId, userId, env);
+}
+
+export function sandboxBinding(scope: HilbertScope): string {
+  return `sandbox:${scope.role}:${scope.scopeId}:${scope.chatId}:${scope.userId}`;
+}
+
+export function verifiedScopeBinding(auth?: SessionAuthContext | null): string | undefined {
+  const principal = auth?.initiator;
+  if (!principal || principal.authenticator !== "hilbert-sandbox" || !auth?.current) return;
+  const a = principal.attributes;
+  const scope = sandboxScope(
+    String(a.hilbert_role),
+    String(a.hilbert_chat_id),
+    String(a.hilbert_user_id),
+    String(a.chat_type),
+  );
+  if (!scope) return;
+  const binding = sandboxBinding(scope);
+  for (const p of [principal, auth.current]) {
+    if (
+      p.authenticator !== "hilbert-sandbox" ||
+      p.principalId !== binding ||
+      p.attributes.chat_type !== a.chat_type ||
+      Object.entries(scopeAuthAttributes(scope)).some(([key, value]) => p.attributes[key] !== value)
+    )
+      return;
+  }
+  return binding;
+}
+
 export function isToolAllowedForHilbertScope(
   toolName: string,
   auth: SessionAuthContext | null,
   channelKind: string,
 ): boolean {
-  if (channelKind !== "channel:telegram" && channelKind !== "channel:tg-sim") {
+  if (
+    process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" &&
+    process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS !== "1" &&
+    !isNonOwnerAuth(auth) &&
+    channelKind !== "channel:telegram" &&
+    channelKind !== "channel:tg-sim"
+  ) {
     return true;
   }
   const principal = auth?.current ?? auth?.initiator ?? null;
@@ -385,7 +488,12 @@ export function isToolAllowedForHilbertScope(
   if (chatType === "group" || chatType === "supergroup" || (peerBotId && chatType !== "private")) {
     return GROUP_ALLOWED_TOOLS.has(toolName);
   }
-  if (!role || role === "owner") return true;
+  if (!role && process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return false;
+  if (!role || role === "owner")
+    return (
+      process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS !== "1" ||
+      SANDBOX_OWNER_ALLOWED_TOOLS.has(toolName)
+    );
   if (role === "guest_dm") return GUEST_DM_ALLOWED_TOOLS.has(toolName);
   if (role === "group") return GROUP_ALLOWED_TOOLS.has(toolName);
   return false;

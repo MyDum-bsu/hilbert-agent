@@ -1,3 +1,11 @@
+import { withFileLock } from "../../../agent/lib/safe-fs.ts";
+import {
+  verifiedScopeBinding,
+  isToolAllowedForHilbertScope,
+  resolveScopeFromAuth,
+} from "../../../agent/lib/hilbert-scope.ts";
+import type { SandboxOutputFilter } from "./sandbox-output-filter.ts";
+import type { TurnToolCall, ToolResultMeta, ScopeAudit } from "./types.ts";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -53,6 +61,10 @@ export interface BrokerProgressEvent {
 }
 
 export interface TurnBrokerGrant {
+  readonly scopeBinding?: string;
+  readonly toolCalls: Map<string, TurnToolCall>;
+  readonly observers: Set<(call: TurnToolCall) => void>;
+  auditScope?: ScopeAudit;
   readonly token: string;
   readonly sessionId: string;
   readonly turnId: string;
@@ -176,9 +188,11 @@ async function validateToolInput(schema: unknown, input: unknown): Promise<unkno
   if (isRecord(schema)) {
     const std = schema["~standard"];
     if (isRecord(std) && typeof std.validate === "function") {
-      const res = (await (std.validate as (v: unknown) => Promise<{ value?: unknown; issues?: readonly { message: string }[] }>)(
-        input,
-      ));
+      const res = await (
+        std.validate as (
+          v: unknown,
+        ) => Promise<{ value?: unknown; issues?: readonly { message: string }[] }>
+      )(input);
       if (res.issues && res.issues.length > 0) {
         throw new Error(res.issues.map((i) => i.message).join("; "));
       }
@@ -296,13 +310,68 @@ export function createActionResultEvent<TResult extends Record<string, unknown>>
   };
 }
 
+export function extractToolResultMeta(
+  toolName: string,
+  output: unknown,
+  threw = false,
+  args?: unknown,
+): ToolResultMeta {
+  const obj = parseOutputObject(output);
+  if (
+    threw ||
+    obj?.isError === true ||
+    readOutputError(obj) ||
+    obj?.ok === false ||
+    (typeof obj?.error === "string" && obj.error.trim())
+  )
+    return { appOk: false };
+  const data = isRecord(obj?.data) ? obj.data : undefined;
+  const hits =
+    toolName === "web_search" ? obj?.results : toolName === "second_brain" ? data?.hits : undefined;
+  const action = isRecord(args) ? args.action : undefined;
+  return {
+    appOk: true,
+    ...(Array.isArray(hits) ? { hitsCount: hits.length } : {}),
+    ...(toolName === "hq_liaison" && action === "status" && typeof data?.df3_online === "boolean"
+      ? { df3Online: data.df3_online }
+      : {}),
+    ...(toolName === "hq_liaison" &&
+    action === "prepare_brief" &&
+    typeof obj?.draft_token === "string"
+      ? { hqDraftToken: obj.draft_token }
+      : {}),
+    ...(toolName === "generate_image" && typeof obj?.filePath === "string"
+      ? { generatedImagePath: obj.filePath }
+      : {}),
+  };
+}
+
 export class ToolBroker {
+  readonly filter?: SandboxOutputFilter;
+  private readonly bindingForSession?: (id: string) => string | undefined;
+  checkBoundary(grant: TurnBrokerGrant, value: unknown, blockedAt: ScopeAudit["blockedAt"]): void {
+    if (!this.filter?.leaks(value)) return;
+    grant.auditScope = { canaryClean: false, blockedAt };
+    grant.emit({
+      type: "audit.scope",
+      timestamp: new Date().toISOString(),
+      data: { turnId: grant.turnId, ...grant.auditScope },
+    });
+    this.revokeGrant(grant.token);
+    throw new Error("Sandbox output blocked");
+  }
   readonly tools = new Map<string, ToolDefinition>();
   readonly mcpServers = new Map<string, ConnectedMcpServer>();
   private readonly grants = new Map<string, TurnBrokerGrant>();
   private readonly spillDir: string;
 
-  constructor(options: { readonly spillDir: string }) {
+  constructor(options: {
+    readonly spillDir: string;
+    filter?: SandboxOutputFilter;
+    bindingForSession?: (id: string) => string | undefined;
+  }) {
+    this.filter = options.filter;
+    this.bindingForSession = options.bindingForSession;
     this.spillDir = options.spillDir;
     this.cleanupSpillOutputs();
   }
@@ -318,16 +387,41 @@ export class ToolBroker {
   }
 
   registerMcpServer(server: ConnectedMcpServer): void {
-    this.mcpServers.set(server.name, server);
+    if (process.env.IVA_DISABLE_CONNECTIONS !== "1") this.mcpServers.set(server.name, server);
   }
 
   issueGrant(
-    input: Omit<TurnBrokerGrant, "token" | "todos" | "executedToolCalls" | "expiresAt"> & { readonly ttlMs?: number },
+    input: Omit<
+      TurnBrokerGrant,
+      "token" | "todos" | "executedToolCalls" | "expiresAt" | "toolCalls" | "observers"
+    > & { readonly ttlMs?: number },
   ): TurnBrokerGrant {
+    const scoped = process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1";
+    if (
+      scoped &&
+      (!input.scopeBinding ||
+        input.scopeBinding !== verifiedScopeBinding(input.auth) ||
+        (this.bindingForSession && this.bindingForSession(input.sessionId) !== input.scopeBinding))
+    )
+      throw new Error("Session scope mismatch");
     const token = randomBytes(24).toString("base64url");
     const grant: TurnBrokerGrant = {
       ...input,
       token,
+      toolCalls: new Map(),
+      observers: new Set(),
+      ...(this.filter ? { auditScope: { canaryClean: true } } : {}),
+      allowsTool: (name) => {
+        if (
+          process.env.IVA_DISABLE_CONNECTIONS === "1" &&
+          (name.startsWith("connection__") || name === "connection_search")
+        )
+          return false;
+        return (
+          isToolAllowedForHilbertScope(name, input.auth, input.channelKind) &&
+          (input.allowsTool?.(name) ?? true)
+        );
+      },
       todos: [],
       executedToolCalls: 0,
       expiresAt: Date.now() + (input.ttlMs ?? 30 * 60_000),
@@ -348,7 +442,11 @@ export class ToolBroker {
     if (!token) return null;
     const now = Date.now();
     for (const [key, grant] of this.grants.entries()) {
-      if (grant.expiresAt < now) {
+      if (
+        grant.expiresAt < now ||
+        grant.abortController.signal.aborted ||
+        (grant.scopeBinding && grant.scopeBinding !== verifiedScopeBinding(grant.auth))
+      ) {
         this.grants.delete(key);
         continue;
       }
@@ -488,9 +586,12 @@ export class ToolBroker {
     grant: TurnBrokerGrant,
     toolName: string,
     rawArgs: unknown,
-    callId: string = randomUUID(),
+    externalCallId?: string,
   ): Promise<{ readonly output: unknown; readonly isError: boolean }> {
-    if (grant.abortController.signal.aborted) {
+    const execId = "exec_" + randomUUID();
+    if (typeof externalCallId !== "string") externalCallId = undefined;
+    const callId = grant.scopeBinding ? execId : (externalCallId ?? execId);
+    if (grant.abortController.signal.aborted || !this.grants.has(grant.token)) {
       return { output: { error: "Turn was cancelled" }, isError: true };
     }
     if (grant.allowsTool && !grant.allowsTool(toolName)) {
@@ -503,7 +604,43 @@ export class ToolBroker {
         isError: true,
       };
     }
+    try {
+      this.checkBoundary(grant, { rawArgs, externalCallId, toolName }, "tool_broker");
+    } catch {
+      return { output: { error: "Output blocked" }, isError: true };
+    }
     grant.executedToolCalls += 1;
+    const start = Date.now();
+    const ids = { execId, ...(externalCallId ? { externalCallId } : {}) };
+    const notify = (call: TurnToolCall) => {
+      grant.toolCalls.set(execId, call);
+      for (const observer of grant.observers) observer(call);
+    };
+    notify({
+      ...ids,
+      toolName,
+      status: "running",
+      durationMs: 0,
+      isError: false,
+      resultMeta: { appOk: false },
+    });
+    if (toolName === "ask_question" && this.filter && isRecord(rawArgs)) {
+      const options = Array.isArray(rawArgs.options)
+        ? rawArgs.options.flatMap((o: unknown) =>
+            isRecord(o) && typeof o.id === "string" && typeof o.label === "string"
+              ? [
+                  {
+                    id: o.id,
+                    label: o.label,
+                    ...(typeof o.description === "string" ? { description: o.description } : {}),
+                  },
+                ]
+              : [],
+          )
+        : undefined;
+      const prompt = rawArgs.prompt ?? rawArgs.question;
+      rawArgs = this.filter.question(typeof prompt === "string" ? prompt : "", options);
+    }
 
     grant.emit({
       type: "actions.requested",
@@ -514,6 +651,7 @@ export class ToolBroker {
         actions: [
           {
             kind: "tool-call",
+            ...ids,
             callId,
             name: toolName,
             toolName,
@@ -530,15 +668,41 @@ export class ToolBroker {
     let output: unknown;
     let threw = false;
     try {
-      output = await this.dispatchTool(grant, toolName, rawArgs, callId);
+      output = await this.dispatchTool(grant, toolName, rawArgs, execId);
     } catch (error) {
       threw = true;
       output = { error: error instanceof Error ? error.message : String(error) };
     }
 
+    try {
+      this.checkBoundary(grant, output, "tool_broker");
+    } catch {
+      notify({
+        ...ids,
+        toolName,
+        status: "failed",
+        durationMs: Date.now() - start,
+        isError: true,
+        resultMeta: { appOk: false },
+      });
+      return { output: { error: "Output blocked" }, isError: true };
+    }
     const rawOutObj = parseOutputObject(output);
     const rawOutputError = readOutputError(rawOutObj);
-    const isError = threw || rawOutObj?.isError === true || rawOutputError !== null;
+    const resultMeta = extractToolResultMeta(toolName, output, threw, rawArgs);
+    const isError = !resultMeta.appOk;
+    const durationMs = Date.now() - start;
+    const { hqDraftToken, generatedImagePath } = resultMeta;
+    notify({
+      ...ids,
+      toolName,
+      durationMs,
+      resultMeta,
+      isError,
+      status: isError ? "failed" : "completed",
+      hqDraftToken,
+      generatedImagePath,
+    });
 
     this.cleanupSpillOutputs();
     const boundedOutput = capToolOutputWithSpill(output, {
@@ -568,6 +732,9 @@ export class ToolBroker {
       ...event,
       data: {
         ...event.data,
+        ...ids,
+        resultMeta,
+        durationMs,
         callId,
         toolName,
         ...(spillError ? { error: spillError } : {}),
@@ -708,6 +875,14 @@ export class ToolBroker {
       },
       channel: { kind: grant.channelKind },
     };
+    ctx.abortSignal.throwIfAborted();
+    if (toolName === "behavior_rules" && isRecord(validated) && validated.action !== "list") {
+      const scope = resolveScopeFromAuth(grant.auth);
+      const file = String(validated.action).endsWith("_fact") ? scope.coreFile : scope.rulesFile;
+      return withFileLock(file + ".lock", () => tool.execute(validated, ctx), {
+        signal: ctx.abortSignal,
+      });
+    }
     return tool.execute(validated, ctx);
   }
 

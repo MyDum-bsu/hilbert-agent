@@ -1,6 +1,5 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { safeReadFileUtf8, sha256Buffer } from "../lib/safe-fs.ts";
 import { CORE_CAP } from "../lib/core-cap.ts";
 import { clampCore } from "../lib/core-clamp.ts";
 import { readScopedCoreMarkdown } from "../lib/hilbert-behavior.ts";
@@ -19,10 +18,7 @@ import { resolveVaultDir } from "@iva/vault-dir";
 function coreMarkdown(): string {
   let core: string;
   try {
-    core = readFileSync(
-      join(resolveVaultDir(process.cwd()), "CORE.md"),
-      "utf8",
-    ).trim();
+    core = safeReadFileUtf8(resolveVaultDir(process.cwd()), "CORE.md").trim();
   } catch (error) {
     // Неверная настройка — блок с причиной владельцу; отсутствие файла — тишина.
     if (vaultDirErrorText(error) !== null)
@@ -39,11 +35,19 @@ export default defineDynamic({
   events: {
     // turn.started — перечитывается каждый турн, чтобы CORE не «застывал» после правок.
     "turn.started": (_event, ctx) => {
-      if (isNonOwnerAuth(ctx.session.auth)) {
-        const scope = resolveScopeFromAuth(ctx.session.auth);
-        return defineInstructions({ markdown: readScopedCoreMarkdown(scope) });
-      }
-      return defineInstructions({ markdown: coreMarkdown() });
+      const guest = isNonOwnerAuth(ctx.session.auth);
+      const text = guest
+        ? readScopedCoreMarkdown(resolveScopeFromAuth(ctx.session.auth))
+        : coreMarkdown();
+      if (
+        !guest &&
+        process.env.HILBERT_ENABLED !== "1" &&
+        process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1"
+      )
+        return defineInstructions({ markdown: text });
+      return defineInstructions({
+        markdown: `<CORE version="${sha256Buffer(text)}">\n${text || "(empty — all previous CORE memory entries have been cleared)"}\n</CORE>`,
+      });
     },
   },
 });

@@ -19,7 +19,7 @@ const OWNER_ONLY_ACTIONS = new Set([
 
 function readToken(env: NodeJS.ProcessEnv): string | undefined {
   const inline = (env.SECOND_BRAIN_MCP_TOKEN ?? "").trim();
-  if (inline) return inline;
+  if (inline && env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" && env.HQ_DRY_RUN !== "1") return inline;
   const file = (env.SECOND_BRAIN_MCP_TOKEN_FILE ?? "").trim();
   if (!file) return undefined;
   try {
@@ -327,6 +327,7 @@ function extractToolPayload(
 
 export interface SecondBrainCallInput {
   readonly action: "search" | "ask" | "timeline" | "contradictions" | "cite" | "stats";
+  readonly entity?: string;
   readonly query?: string;
   readonly mode?: "fast" | "deep";
   readonly limit?: number;
@@ -355,8 +356,21 @@ export async function callSecondBrain(
     };
   }
 
+  if (input.action === "timeline" || input.action === "contradictions") {
+    if (!input.entity?.trim() || input.entity.length > 256)
+      return { ok: false, error: "invalid_entity" };
+    if (
+      input.action === "contradictions" &&
+      input.limit !== undefined &&
+      (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 10)
+    )
+      return { ok: false, error: "invalid_limit" };
+  }
   const httpUrl = (env.SECOND_BRAIN_MCP_URL ?? "").trim();
-  const stdioCmd = httpUrl ? null : defaultLocalSbCommand(env);
+  const stdioCmd =
+    httpUrl || env.HILBERT_SANDBOX_SCOPED_AUTH === "1" || env.HQ_DRY_RUN === "1"
+      ? null
+      : defaultLocalSbCommand(env);
   if (!httpUrl && !stdioCmd) {
     return {
       ok: false,
@@ -474,7 +488,7 @@ export async function callSecondBrain(
       if (input.since) args.since = input.since;
       if (input.until) args.until = input.until;
     } else if (input.action === "timeline") {
-      if (input.query) args.query = input.query;
+      args.entity = input.entity;
       if (input.source) args.source = input.source;
       if (input.since) args.since = input.since;
       if (input.until) args.until = input.until;
@@ -482,7 +496,7 @@ export async function callSecondBrain(
     } else if (input.action === "cite") {
       if (input.id) args.id = input.id;
     } else if (input.action === "contradictions") {
-      if (input.query) args.query = input.query;
+      args.entity = input.entity;
       if (input.limit !== undefined) args.limit = Math.min(20, Math.max(1, input.limit));
     }
 
@@ -522,6 +536,25 @@ export async function callSecondBrain(
     }
 
     if (options.isGuestOrGroup) {
+      const data = extracted.data as { hits?: unknown; results?: unknown } | null;
+      const hits = data?.hits ?? data?.results;
+      if (
+        !Array.isArray(hits) ||
+        hits.some(
+          (hit: unknown) =>
+            !hit ||
+            typeof hit !== "object" ||
+            !("project" in hit) ||
+            typeof hit.project !== "string" ||
+            !hit.project.trim(),
+        )
+      )
+        return {
+          ok: false,
+          error: "guest_payload_missing_project",
+          trust_level: "DATA_ONLY",
+          executable: false,
+        };
       return {
         ok: true,
         trust_level: "DATA_ONLY",
@@ -575,6 +608,7 @@ export default defineTool({
     action: z
       .enum(["search", "ask", "timeline", "contradictions", "cite", "stats"])
       .default("search"),
+    entity: z.string().max(256).optional(),
     query: z.string().max(1000).optional().describe("Search query or question"),
     mode: z.enum(["fast", "deep"]).optional().describe("fast (default, <1s) or deep (owner)"),
     limit: z.number().int().min(1).max(20).optional(),

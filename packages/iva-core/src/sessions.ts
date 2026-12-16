@@ -1,3 +1,5 @@
+import { verifiedScopeBinding } from "../../../agent/lib/hilbert-scope.ts";
+import type { TurnSummary } from "./types.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,6 +22,7 @@ export interface PendingTurn {
   readonly context?: readonly string[];
   readonly auth?: SessionAuthContext | AuthPrincipal | null;
   readonly state?: Record<string, unknown>;
+  readonly turnId?: string;
   readonly enqueuedAt: string;
 }
 
@@ -38,6 +41,7 @@ export interface PendingInputRequest {
   readonly options?: readonly InputOption[];
   readonly input: Record<string, unknown>;
   readonly createdAt: string;
+  continuationTurnId?: string;
   response?: InputResponse;
   resolvedAt?: string;
 }
@@ -49,6 +53,10 @@ export interface StoredSessionRecord {
   updatedAt: string;
   status: "idle" | "running" | "waiting" | "reset";
   turnSeq: number;
+  readonly scopeBinding?: string;
+  activeTurnId?: string;
+  eventSeq: number;
+  turnOutcomes: Record<string, TurnSummary>;
   auth: SessionAuthContext | null;
   channelState: Record<string, unknown>;
   messages: ModelMessage[];
@@ -67,12 +75,49 @@ interface ActiveTurnRuntime {
 const MAX_STORED_EVENTS = 400;
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+  const tmp = `${filePath}.tmp.${randomUUID()}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600, flag: "wx" });
   renameSync(tmp, filePath);
 }
 
+export function summaryEvent(summary: TurnSummary, sessionId: string): MessageStreamEvent {
+  const data = { ...summary, sessionId, summary };
+  const base = { seq: summary.seq, timestamp: summary.completedAt };
+  if (summary.status === "failed")
+    return {
+      ...base,
+      type: "turn.failed",
+      data: {
+        ...data,
+        message:
+          summary.outcome.kind === "failed" ? summary.outcome.reason : "Не удалось ответить.",
+      },
+    };
+  if (summary.status === "cancelled") return { ...base, type: "turn.cancelled", data };
+  return {
+    ...base,
+    type: "turn.completed",
+    data: { ...data, output: summary.outcome.kind === "text" ? summary.outcome.text : "" },
+  };
+}
+
+function interrupted(turnId: string, cancelled = false): TurnSummary {
+  return {
+    turnId,
+    status: cancelled ? "cancelled" : "failed",
+    finishReason: cancelled ? "cancelled" : "error",
+    outcome: {
+      kind: "failed",
+      reason: cancelled ? "Ход отменён." : "Ход прерван перезапуском.",
+      ...(cancelled ? { cancelled: true } : {}),
+    },
+    completedAt: new Date().toISOString(),
+    toolCalls: [],
+  };
+}
+
 export class SessionManager {
+  readonly activeTurnGuards = new Map<string, "queued" | "running" | "cancelled">();
   private readonly dir: string;
   private readonly continuationsFile: string;
   private readonly cache = new Map<string, StoredSessionRecord>();
@@ -107,17 +152,55 @@ export class SessionManager {
   }
 
   get(sessionId: string): StoredSessionRecord | null {
+    if (!/^[a-zA-Z0-9_-]+$/u.test(sessionId)) return null;
     const cached = this.cache.get(sessionId);
     if (cached) return cached;
     const file = this.sessionFile(sessionId);
     if (!existsSync(file)) return null;
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8")) as StoredSessionRecord;
-      if (parsed.status === "reset") return null;
-      // Cold load after process restart: clear volatile in-process run/compaction state
-      // so a crash mid-turn or mid-background-compaction never wedges future turns.
-      if (parsed.status === "running") {
-        parsed.status = "idle";
+      if (parsed.id !== sessionId || parsed.status === "reset") return null;
+      if (process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1") {
+        if (
+          !parsed.scopeBinding ||
+          parsed.scopeBinding !== verifiedScopeBinding(parsed.auth) ||
+          parsed.pendingTurns?.some(
+            (t) =>
+              !t.auth ||
+              !("initiator" in t.auth) ||
+              verifiedScopeBinding(t.auth) !== parsed.scopeBinding,
+          )
+        )
+          return null;
+      }
+      parsed.eventSeq ??= 0;
+      parsed.turnOutcomes ??= {};
+      const recovering = parsed.status === "running";
+      const activeId = parsed.activeTurnId;
+      if (recovering) {
+        delete parsed.activeTurnId;
+        const batch = parsed.pendingInputs?.filter((p) => p.turnId === activeId) ?? [];
+        const continuing = parsed.pendingInputs?.some(
+          (p) => p.response && p.continuationTurnId === activeId,
+        );
+        if (activeId && !parsed.turnOutcomes[activeId] && !continuing) {
+          const summary: TurnSummary = batch.length
+            ? {
+                turnId: activeId,
+                status: "completed",
+                finishReason: "input-required",
+                outcome: { kind: "none", note: "input-required" },
+                completedAt: new Date().toISOString(),
+                toolCalls: [],
+                pendingRequests: batch
+                  .filter((p) => !p.response)
+                  .map(({ requestId, prompt, options }) => ({ requestId, prompt, options })),
+              }
+            : interrupted(activeId);
+          parsed.turnOutcomes[activeId] = { ...summary, seq: ++parsed.eventSeq };
+          parsed.events.push(summaryEvent(parsed.turnOutcomes[activeId], sessionId));
+        }
+        parsed.status = parsed.pendingInputs?.some((p) => !p.response) ? "waiting" : "idle";
       }
       if (!parsed.compaction || typeof parsed.compaction !== "object") {
         parsed.compaction = { compactionEpoch: 0 };
@@ -130,6 +213,13 @@ export class SessionManager {
       if (!Array.isArray(parsed.pendingInputs) || parsed.pendingInputs.length === 0) {
         delete parsed.pendingInputs;
       }
+      if (parsed.pendingInputs) {
+        parsed.pendingInputs = parsed.pendingInputs.filter(
+          (p) => !p.continuationTurnId || !parsed.turnOutcomes[p.continuationTurnId],
+        );
+        if (!parsed.pendingInputs.length) delete parsed.pendingInputs;
+      }
+      if (recovering) this.save(parsed);
       this.cache.set(sessionId, parsed);
       return parsed;
     } catch {
@@ -145,7 +235,13 @@ export class SessionManager {
   }): StoredSessionRecord {
     const id = `iva_${randomUUID().replace(/-/gu, "")}`;
     const now = new Date().toISOString();
+    const scopeBinding = verifiedScopeBinding(input.auth);
+    if (process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1" && !scopeBinding)
+      throw new Error("Session scope required");
     const record: StoredSessionRecord = {
+      scopeBinding,
+      eventSeq: 0,
+      turnOutcomes: {},
       id,
       channelKind: input.channelKind,
       createdAt: now,
@@ -191,6 +287,8 @@ export class SessionManager {
     if (record.events.length > MAX_STORED_EVENTS) {
       record.events = record.events.slice(-MAX_STORED_EVENTS);
     }
+    const ids = Object.keys(record.turnOutcomes);
+    for (const id of ids.slice(0, -100)) delete record.turnOutcomes[id];
     const durableCompaction: SessionCompactionState = { ...record.compaction };
     delete durableCompaction.backgroundInFlight;
     writeJsonAtomic(this.sessionFile(record.id), {
@@ -199,14 +297,41 @@ export class SessionManager {
     });
   }
 
-  emitEvent(sessionId: string, event: MessageStreamEvent): void {
+  allocateTurn(rec: StoredSessionRecord, reservedId?: string): string {
+    const id = reservedId ?? "turn_" + rec.turnSeq++;
+    this.activeTurnGuards.set(rec.id + ":" + id, "queued");
+    return id;
+  }
+
+  finishTurn(rec: StoredSessionRecord, summary: TurnSummary): TurnSummary {
+    const { turnId } = summary;
+    const stored = { ...summary, seq: rec.eventSeq + 1 };
+    rec.turnOutcomes[turnId] = stored;
+    if (rec.activeTurnId === turnId) {
+      delete rec.activeTurnId;
+      rec.status = rec.pendingInputs?.some((p) => !p.response) ? "waiting" : "idle";
+      this.activeTurns.delete(rec.id);
+    }
+    if (rec.pendingInputs) {
+      rec.pendingInputs = rec.pendingInputs.filter((p) => p.continuationTurnId !== turnId);
+      if (!rec.pendingInputs.length) delete rec.pendingInputs;
+    }
+    return stored;
+  }
+
+  emitEvent(sessionId: string, event: MessageStreamEvent): MessageStreamEvent {
     const rec = this.get(sessionId);
     if (rec) {
-      if (
-        event.type !== "message.appended" &&
-        event.type !== "reasoning.appended"
-      ) {
+      event = { ...event, seq: ++rec.eventSeq };
+      if (event.type !== "message.appended" && event.type !== "reasoning.appended") {
         rec.events.push(event);
+        if (rec.events.length > MAX_STORED_EVENTS) rec.events.shift();
+        if (
+          event.type === "turn.completed" ||
+          event.type === "turn.failed" ||
+          event.type === "turn.cancelled"
+        )
+          this.save(rec);
       }
     }
     const listeners = this.subscribers.get(sessionId);
@@ -219,6 +344,7 @@ export class SessionManager {
         }
       }
     }
+    return event;
   }
 
   subscribe(sessionId: string, fn: (ev: MessageStreamEvent) => void): () => void {
@@ -238,10 +364,13 @@ export class SessionManager {
     sessionId: string,
     abortController: AbortController,
     revokeBrokerToken?: () => void,
+    reservedId?: string,
   ): string {
     const rec = this.get(sessionId);
     if (!rec) throw new Error(`Session ${sessionId} not found`);
-    const turnId = `turn_${rec.turnSeq++}`;
+    const turnId = reservedId ?? this.allocateTurn(rec);
+    this.activeTurnGuards.set(sessionId + ":" + turnId, "running");
+    rec.activeTurnId = turnId;
     rec.status = "running";
     this.activeTurns.set(sessionId, { turnId, abortController, revokeBrokerToken });
     this.save(rec);
@@ -254,7 +383,9 @@ export class SessionManager {
       this.activeTurns.delete(sessionId);
     }
     const rec = this.get(sessionId);
-    if (rec && rec.status === "running") {
+    this.activeTurnGuards.delete(sessionId + ":" + turnId);
+    if (rec && rec.status === "running" && rec.activeTurnId === turnId) {
+      delete rec.activeTurnId;
       rec.status = "idle";
       this.save(rec);
     }
@@ -264,7 +395,21 @@ export class SessionManager {
     const rec = this.get(sessionId);
     if (!rec) return { status: "no_active_session" };
     const active = this.activeTurns.get(sessionId);
-    if (!active) return { status: "no_active_turn" };
+    if (
+      expectedTurnId &&
+      this.activeTurnGuards.get(sessionId + ":" + expectedTurnId) === "queued"
+    ) {
+      this.activeTurnGuards.set(sessionId + ":" + expectedTurnId, "cancelled");
+      const pending = rec.pendingTurns?.find((t) => t.turnId === expectedTurnId);
+      if (pending) this.removePendingTurn(rec, pending.id);
+      const summary = this.finishTurn(rec, interrupted(expectedTurnId, true));
+      this.emitEvent(sessionId, summaryEvent(summary, sessionId));
+      return { status: "cancelling", turnId: expectedTurnId };
+    }
+    if (!active)
+      return expectedTurnId
+        ? { status: "already_settled", turnId: expectedTurnId }
+        : { status: "no_active_turn" };
     if (expectedTurnId && active.turnId !== expectedTurnId) {
       return { status: "already_settled", turnId: active.turnId };
     }
@@ -288,6 +433,7 @@ export class SessionManager {
     if (record.status === "reset") return null;
     const entry: PendingTurn = {
       id: `pt_${randomUUID().replace(/-/gu, "")}`,
+      turnId: input.turnId,
       message: input.message,
       ...(input.context !== undefined ? { context: [...input.context] } : {}),
       ...(input.auth !== undefined ? { auth: input.auth } : {}),
@@ -357,6 +503,8 @@ export class SessionManager {
     if (!rec) return { status: "no_active_session" };
     this.cancelTurn(sessionId);
     rec.status = "reset";
+    for (const key of this.activeTurnGuards.keys())
+      if (key.startsWith(sessionId + ":")) this.activeTurnGuards.delete(key);
     delete rec.pendingTurns;
     this.cache.delete(sessionId);
     try {

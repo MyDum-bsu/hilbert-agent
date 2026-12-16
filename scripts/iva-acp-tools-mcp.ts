@@ -527,6 +527,8 @@ export function createBrokerToolsDispatcher(
       }
       const res = await fetchImpl(`${base}/iva/v1/broker/tools/list`, {
         method: "POST",
+        signal: AbortSignal.timeout(10000),
+        redirect: "error",
         headers,
         body: JSON.stringify(payload),
       });
@@ -723,6 +725,10 @@ export async function buildAcpMcpServerSpecs(
 
   const specs: AcpMcpServerSpec[] = [];
   const usedNames = new Set<string>();
+  const restricted =
+    process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1" ||
+    process.env.IVA_DISABLE_CONNECTIONS === "1" ||
+    process.env.IVA_ACP_REQUIRE_BROKER_GRANT === "1";
 
   if (existsSync(scriptPath)) {
     const ivaEnv: AcpMcpEnvVar[] = [
@@ -730,6 +736,7 @@ export async function buildAcpMcpServerSpecs(
       { name: "ASSISTANT_DATA_DIR", value: dataDir },
       { name: "ASSISTANT_VAULT_DIR", value: vaultDir },
     ];
+    if (restricted) ivaEnv.push({ name: "IVA_ACP_REQUIRE_BROKER_GRANT", value: "1" });
     const chatId = options.chatId?.trim();
     if (chatId) ivaEnv.push({ name: "IVA_CHAT_ID", value: chatId });
     const threadId = options.threadId?.trim();
@@ -746,6 +753,7 @@ export async function buildAcpMcpServerSpecs(
     usedNames.add(IVA_TOOLS_SERVER_NAME);
   }
 
+  if (restricted) return specs;
   const { state, damaged } = await readPluginsStateSafe(dataDir);
   if (damaged || state.plugins.length === 0) return specs;
 
@@ -826,7 +834,12 @@ export async function runStdioServer(): Promise<void> {
   console.debug = (...args: unknown[]) => console.error(...args);
 
   const ivaRoot = resolve(process.env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT);
-  loadIvaDotEnv(ivaRoot, process.env);
+  if (process.env.IVA_ACP_REQUIRE_BROKER_GRANT === "1") {
+    if (!process.env.IVA_BROKER_URL?.trim() || !process.env.IVA_BROKER_TOKEN?.trim()) {
+      process.exitCode = 1;
+      return;
+    }
+  } else loadIvaDotEnv(ivaRoot, process.env);
   // agy acp launches MCP servers with cwd set to the session workspace (usually the Vault),
   // so relative ASSISTANT_VAULT_DIR / ASSISTANT_DATA_DIR values from .env must resolve
   // against IVA_ROOT rather than process.cwd() (otherwise "vault" becomes "vault/vault").
@@ -849,6 +862,14 @@ export async function runStdioServer(): Promise<void> {
           excludeConnections,
         })
       : createIvaToolsDispatcher();
+  if (process.env.IVA_ACP_REQUIRE_BROKER_GRANT === "1") {
+    try {
+      await dispatcher.listTools();
+    } catch {
+      process.exitCode = 1;
+      return;
+    }
+  }
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,

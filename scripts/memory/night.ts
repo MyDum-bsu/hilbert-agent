@@ -43,7 +43,10 @@ if ((settings.memory as { night?: unknown } | undefined)?.night === "off") {
   process.exit(0);
 }
 const vault = resolveVaultDir(root);
-const locked = underMemoryLock(join(root, ".memory.lock"));
+const lockDir = process.env.IVA_LOCK_DIR?.trim();
+const locked = underMemoryLock(
+  lockDir ? join(lockDir, ".memory.lock") : join(root, ".memory.lock"),
+);
 if (locked !== null) process.exit(locked);
 
 const ATTEMPTS = join(dataDir, "rollup-attempts.json");

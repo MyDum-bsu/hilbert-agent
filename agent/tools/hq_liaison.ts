@@ -89,6 +89,25 @@ function saveDrafts(drafts: HqDraft[], env: NodeJS.ProcessEnv): void {
   renameSync(tmp, file);
 }
 
+const TERMINAL_DRAFT_STATUSES = new Set<HqDraft["status"]>([
+  "sent",
+  "partial",
+  "canceled",
+]);
+
+function assertDraftMutable(draft: HqDraft): string | null {
+  if (TERMINAL_DRAFT_STATUSES.has(draft.status)) {
+    return `Draft is already finalized (status=${draft.status}).`;
+  }
+  if (Date.now() > draft.expiresAtMs) {
+    return "Draft expired; prepare a fresh brief.";
+  }
+  if (draft.payloadSha256 !== draftPayloadHash(draft)) {
+    return "Draft integrity check failed.";
+  }
+  return null;
+}
+
 /**
  * Server-side owner confirmation gate: invoked ONLY by an authenticated owner button
  * callback (Telegram inline button or Sandbox owner button), NEVER by the LLM model.
@@ -101,15 +120,11 @@ export function approveHqDraftServerSide(
   const all = loadDrafts(env);
   const draft = all.find((d) => d.token === draftToken);
   if (!draft) return { ok: false, error: "Draft token not found." };
-  if (draft.status === "sent") return { ok: false, error: "Draft was already sent." };
-  if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
-  if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired." };
-  if (draft.payloadSha256 !== draftPayloadHash(draft)) {
-    return { ok: false, error: "Draft integrity check failed." };
-  }
+  const err = assertDraftMutable(draft);
+  if (err) return { ok: false, error: err };
   draft.ownerApprovedAtMs = Date.now();
   draft.ownerApprovedBy = ownerUserId;
-  if (draft.status === "pending") draft.status = "approved";
+  draft.status = "approved";
   saveDrafts(all, env);
   return { ok: true, draft };
 }
@@ -222,12 +237,14 @@ export async function executeHqLiaison(
     const all = loadDrafts(env);
     const found = all.find((d) => d.token === input.draft_token);
     if (!found) return { ok: false, error: "Draft not found" };
-    if (found.status === "sent" || found.status === "partial") {
+    if (TERMINAL_DRAFT_STATUSES.has(found.status)) {
       return {
         ok: false,
-        error: `Cannot cancel a draft that was already dispatched (status=${found.status}).`,
+        error: `Cannot cancel finalized draft (status=${found.status}).`,
       };
     }
+    found.ownerApprovedAtMs = undefined;
+    found.ownerApprovedBy = undefined;
     found.status = "canceled";
     saveDrafts(all, env);
     return { ok: true, canceled: found.token };
@@ -237,13 +254,9 @@ export async function executeHqLiaison(
     const all = loadDrafts(env);
     const draft = all.find((d) => d.token === input.draft_token);
     if (!draft) return { ok: false, error: "Draft token not found." };
-    if (draft.status === "sent") return { ok: false, error: "Draft was already sent." };
-    if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
-    if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired; prepare a fresh brief." };
-    if (draft.payloadSha256 !== draftPayloadHash(draft)) {
-      return { ok: false, error: "Draft integrity check failed." };
-    }
-    if (!draft.ownerApprovedAtMs) {
+    const stateErr = assertDraftMutable(draft);
+    if (stateErr) return { ok: false, error: stateErr };
+    if (draft.status !== "approved" || !draft.ownerApprovedAtMs) {
       return {
         ok: false,
         error:
@@ -307,6 +320,8 @@ export async function executeHqLiaison(
       if (!res.ok || json.ok === false) {
         if (json.partial === true) {
           draft.status = "partial";
+          draft.ownerApprovedAtMs = undefined;
+          draft.ownerApprovedBy = undefined;
           saveDrafts(all, env);
         }
         return {
@@ -317,6 +332,8 @@ export async function executeHqLiaison(
         };
       }
       draft.status = "sent";
+      draft.ownerApprovedAtMs = undefined;
+      draft.ownerApprovedBy = undefined;
       saveDrafts(all, env);
       return { ok: true, mode: endpoint.mode, receipt: json };
     } catch (error) {

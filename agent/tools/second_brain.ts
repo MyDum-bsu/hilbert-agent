@@ -88,9 +88,12 @@ function resolveProjectForTool(
 function sanitizeGuestText(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const cleaned = value
-    // Strip absolute local filesystem paths and URLs from guest-visible snippets
-    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/gu, "[path]")
-    .replace(/https?:\/\/\S+/giu, "[url]")
+    // 1. Strip complete URLs FIRST (including query strings & fragments) so path regex never splits URLs
+    .replace(/https?:\/\/[^\s"'<>()]+/giu, "[url]")
+    // 2. Strip Windows drive & UNC paths (including Unicode segments)
+    .replace(/(?:[A-Za-z]:\\|\\\\)[^\s"'<>()]+/gu, "[path]")
+    // 3. Strip POSIX absolute paths (including Unicode directory/file names like /home/Иван/docs)
+    .replace(/(?:^|(?<=[\s(["'«,:;]))(?:\/[\p{L}\p{N}._@+-]+){2,}(?:\/[\p{L}\p{N}._@+-]*)?/gu, "[path]")
     .trim();
   return cleaned ? cleaned.slice(0, maxLen) : undefined;
 }

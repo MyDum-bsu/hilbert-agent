@@ -116,6 +116,45 @@ test("hq_liaison enforces server-side owner approval, route integrity, and dispa
     );
     assert.equal(cancelSent.ok, false);
     assert.equal(approveHqDraftServerSide(token, "1001", env).ok, false);
+
+    // Partial delivery is ALSO terminal for draft transitions (clears owner approval, forbids re-approve/re-send/cancel)
+    const partialPrep = await executeHqLiaison(
+      {
+        action: "prepare_brief",
+        target: "cto",
+        route: "both",
+        title: "Partial draft test",
+        summary: "Test partial terminal state",
+      },
+      { isOwner: true, env },
+    );
+    const pToken = String(partialPrep.draft_token);
+    assert.equal(approveHqDraftServerSide(pToken, "1001", env).ok, true);
+    const partialRes = await executeHqLiaison(
+      { action: "send_brief", draft_token: pToken },
+      {
+        isOwner: true,
+        env,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ ok: false, partial: true }), {
+            status: 502,
+            headers: { "content-type": "application/json" },
+          }),
+      },
+    );
+    assert.equal(partialRes.ok, false);
+    assert.equal(partialRes.partial, true);
+    assert.equal(approveHqDraftServerSide(pToken, "1001", env).ok, false);
+    const retryPartial = await executeHqLiaison(
+      { action: "send_brief", draft_token: pToken },
+      { isOwner: true, env },
+    );
+    assert.equal(retryPartial.ok, false);
+    const cancelPartial = await executeHqLiaison(
+      { action: "cancel_brief", draft_token: pToken },
+      { isOwner: true, env },
+    );
+    assert.equal(cancelPartial.ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

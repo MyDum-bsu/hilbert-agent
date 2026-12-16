@@ -9,7 +9,6 @@
 // Всё, что ходит наружу (Bot API, зрение, транскрипция), приходит эффектами:
 // шаг тестируется без eve и без сети.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { tr } from "./i18n.ts";
 import { redactNotice, type NoticeSend } from "./outbox.ts";
@@ -215,10 +214,12 @@ export async function processMediaPart(
             localStamp(),
           );
         } else {
-          // Non-owner media stays strictly inside the isolated scope attachments directory (never owner vault).
-          const baseDir = scopedVaultDir
-            ? join(scopedVaultDir, "attachments")
-            : join(tmpdir(), "hilbert-scoped-media", "attachments");
+          // Non-owner media MUST stay strictly inside an explicitly configured isolated scope directory
+          // (fail closed — never fall back to a shared temp folder or the owner vault).
+          if (!scopedVaultDir) {
+            throw new Error("Scoped vault directory is required for non-owner media");
+          }
+          const baseDir = join(scopedVaultDir, "attachments");
           mkdirSync(baseDir, { recursive: true, mode: 0o700 });
           const safeName = basename(media.fileName || `${media.tag}.bin`).replace(
             /[^A-Za-z0-9._-]/gu,

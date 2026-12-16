@@ -993,8 +993,8 @@ async function executeHqCallbackTap(tap: HqTap): Promise<HqTapOutcome> {
   if (res.partial === true) {
     return {
       ok: false,
-      settled: false,
-      message: `Частичная доставка в Штаб (${stringOrFallback(res.error, "один из каналов не ответил")}). Нажми кнопку ещё раз, чтобы доотправить только упавший канал без дублей.`,
+      settled: true,
+      message: `Частичная доставка в Штаб (${stringOrFallback(res.error, "один из каналов не ответил")}). Черновик закрыт в статусе partial — проверь статус и при необходимости отправь отдельный бриф для недоставленного канала.`,
     };
   }
   return {

@@ -80,7 +80,7 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
       {
         project: "shared",
         title: "Public note",
-        snippet: "See /home/owner/secret.txt and https://internal.local/x",
+        snippet: "See https://example.org/private?foo=42, /home/Иван/docs and C:\\Users\\me\\docs",
         file_path: "/home/owner/vault/a.md",
         extra_secret: "should not appear",
         score: 0.91,
@@ -93,8 +93,11 @@ test("filterGuestSharedPayload is strictly fail-closed and strips private/unstru
   assert.equal(hits[0]?.title, "Public note");
   assert.equal(hits[0]?.file_path, undefined);
   assert.equal(hits[0]?.extra_secret, undefined);
-  assert.equal(String(hits[0]?.snippet).includes("/home/owner"), false);
-  assert.equal(String(hits[0]?.snippet).includes("https://internal.local"), false);
+  const snippet = String(hits[0]?.snippet ?? "");
+  assert.equal(snippet.includes("example.org"), false, snippet);
+  assert.equal(snippet.includes("foo=42"), false, snippet);
+  assert.equal(snippet.includes("Иван"), false, snippet);
+  assert.equal(snippet.includes("Users"), false, snippet);
   assert.equal(filtered.debug_path, undefined);
 });
 

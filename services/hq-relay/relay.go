@@ -504,11 +504,12 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 				// re-attempt persistence now before acknowledging 200 OK.
 				if !existing.Persisted {
 					if saveErr := s.saveStateLocked(); saveErr != nil {
+						snapshot := *existing
 						s.mu.Unlock()
 						writeJSON(w, http.StatusInternalServerError, map[string]any{
 							"ok":      false,
 							"error":   "state_persist_failed",
-							"handoff": *existing,
+							"handoff": snapshot,
 						})
 						return
 					}

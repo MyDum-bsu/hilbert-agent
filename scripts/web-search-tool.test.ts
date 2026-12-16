@@ -312,3 +312,65 @@ test("запрос к провайдеру ограничен 120 секунда
     globalThis.fetch = originalFetch;
   }
 });
+
+test("web_search does not fall back on AbortError or non-transient config TypeError", async () => {
+  const originalFetch = globalThis.fetch;
+  const prevProvider = process.env.SEARCH_PROVIDER;
+  const prevTavily = process.env.TAVILY_API_KEY;
+  const prevBrave = process.env.BRAVE_API_KEY;
+  delete process.env.SEARCH_PROVIDER;
+  process.env.TAVILY_API_KEY = "test-tavily";
+  process.env.BRAVE_API_KEY = "test-brave";
+  try {
+    // 1. AbortError -> must stop after 1 provider call
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      throw new DOMException("The operation was aborted", "AbortError");
+    };
+    const abortRes = await webSearchTool.execute(
+      { query: "test abort" },
+      { abortSignal: new AbortController().signal } as ToolContext,
+    );
+    assert.equal(calls, 1);
+    assert.ok(abortRes.error);
+
+    // 2. Non-transient TypeError (Invalid header) -> must stop after 1 provider call
+    calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      throw new TypeError("Headers.append: invalid header value");
+    };
+    const cfgRes = await webSearchTool.execute(
+      { query: "test invalid header" },
+      { abortSignal: new AbortController().signal } as ToolContext,
+    );
+    assert.equal(calls, 1);
+    assert.ok(cfgRes.error);
+
+    // 3. Transient network error ('fetch failed') -> falls back to 2nd provider
+    calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("fetch failed");
+      return new Response(JSON.stringify({ web: { results: [{ title: "ok", url: "https://example.com", description: "ok" }] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const okRes = await webSearchTool.execute(
+      { query: "test transient fallback" },
+      { abortSignal: new AbortController().signal } as ToolContext,
+    );
+    assert.equal(calls, 2);
+    assert.equal(okRes.error, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevProvider === undefined) delete process.env.SEARCH_PROVIDER;
+    else process.env.SEARCH_PROVIDER = prevProvider;
+    if (prevTavily === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = prevTavily;
+    if (prevBrave === undefined) delete process.env.BRAVE_API_KEY;
+    else process.env.BRAVE_API_KEY = prevBrave;
+  }
+});

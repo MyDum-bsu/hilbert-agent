@@ -21,26 +21,38 @@ function isTauriRuntime(): boolean {
 interface TitlebarProps {
   readonly connected: boolean;
   readonly mode: "mock" | "live";
+  readonly liveAllowed: boolean;
   readonly onToggleMode: (mode: "mock" | "live") => void;
   readonly apiBase: string;
   readonly onApiBaseChange: (url: string) => void;
+  readonly authToken: string;
+  readonly onAuthTokenChange: (token: string) => void;
 }
 
 export function Titlebar({
   connected,
   mode,
+  liveAllowed,
   onToggleMode,
   apiBase,
   onApiBaseChange,
+  authToken,
+  onAuthTokenChange,
 }: TitlebarProps) {
   const [desktop, setDesktop] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [editingUrl, setEditingUrl] = useState(false);
   const [draftUrl, setDraftUrl] = useState(apiBase);
+  const [editingToken, setEditingToken] = useState(false);
+  const [draftToken, setDraftToken] = useState(authToken);
 
   useEffect(() => {
     setDraftUrl(apiBase);
   }, [apiBase]);
+
+  useEffect(() => {
+    setDraftToken(authToken);
+  }, [authToken]);
 
   useEffect(() => {
     const tauri = isTauriRuntime();
@@ -170,6 +182,42 @@ export function Titlebar({
         </div>
 
         <div className="flex items-center gap-2">
+          {editingToken ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onAuthTokenChange(draftToken.trim());
+                setEditingToken(false);
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="password"
+                value={draftToken}
+                onChange={(e) => setDraftToken(e.target.value)}
+                onBlur={() => {
+                  onAuthTokenChange(draftToken.trim());
+                  setEditingToken(false);
+                }}
+                autoFocus
+                placeholder="HILBERT_SANDBOX_TOKEN"
+                className="plane-well px-2 py-0.5 rounded text-[11px] font-mono-tab text-[#eceae4] w-40"
+              />
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setEditingToken(true)}
+              className={`text-[11px] font-mono-tab px-1.5 py-0.5 rounded transition-colors ${
+                authToken
+                  ? "text-[#5ca37a] bg-[#5ca37a]/10 border border-[#5ca37a]/25"
+                  : "text-[#686660] hover:text-[#98968f]"
+              }`}
+              title="Set Bearer token for authenticated / LIVE sandbox"
+            >
+              {authToken ? "token ✓" : "token"}
+            </button>
+          )}
           <div className="plane-well p-0.5 rounded-md flex items-center text-[11px] font-mono-tab">
             <button
               type="button"
@@ -184,11 +232,19 @@ export function Titlebar({
             </button>
             <button
               type="button"
+              disabled={!liveAllowed}
               onClick={() => onToggleMode("live")}
+              title={
+                liveAllowed
+                  ? "Switch to live mode (uses real MCP & HQ relay)"
+                  : "Locked: start sandbox with --mode live and HILBERT_SANDBOX_TOKEN"
+              }
               className={`px-2 py-0.5 rounded-[4px] transition-colors ${
                 mode === "live"
                   ? "bg-[#d49b4b]/20 text-[#e8b86d]"
-                  : "text-[#686660] hover:text-[#98968f]"
+                  : liveAllowed
+                    ? "text-[#686660] hover:text-[#98968f]"
+                    : "text-[#4a4844] cursor-not-allowed"
               }`}
             >
               LIVE

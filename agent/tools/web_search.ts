@@ -350,6 +350,28 @@ function shapeAnswer(
   };
 }
 
+function isTransientTransportError(error: unknown, turnAborted: boolean): boolean {
+  if (turnAborted) return false;
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError") return false;
+  if (error.name === "TimeoutError") return true;
+  const msg = error.message.toLowerCase();
+  const causeCode =
+    typeof (error as { cause?: { code?: unknown } }).cause?.code === "string"
+      ? String((error as { cause?: { code?: string } }).cause?.code).toUpperCase()
+      : "";
+  if (
+    /^(?:ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_)/u.test(
+      causeCode,
+    )
+  ) {
+    return true;
+  }
+  return /(?:fetch failed|network|socket|timed out|timeout|econn|etimedout|enotfound|eai_again|epipe)/u.test(
+    msg,
+  );
+}
+
 export default defineTool({
   description:
     "Поиск в интернете (SEARCH_PROVIDER): title, url, snippet (+ answer). " +
@@ -394,7 +416,11 @@ export default defineTool({
           ]),
         });
       } catch (e) {
-        errors.push(`сеть: ${(e as Error).message}`);
+        const msg = `сеть: ${(e as Error).message}`;
+        if (!isTransientTransportError(e, ctx.abortSignal.aborted)) {
+          return { error: msg };
+        }
+        errors.push(msg);
         continue;
       }
       const failed = httpError(provider, res.status);

@@ -978,9 +978,20 @@ export class HilbertSandboxEngine {
   }
 }
 
+function parseAllowedOrigins(raw: string | undefined): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const part of (raw ?? "").split(",")) {
+    const trimmed = part.trim().replace(/\/+$/u, "");
+    if (/^https?:\/\/[^/\s]+$/u.test(trimmed)) {
+      out.add(trimmed);
+    }
+  }
+  return out;
+}
+
 function allowedCorsOrigin(
   origin: string | undefined,
-  hostHeader?: string,
+  extraOrigins?: ReadonlySet<string>,
 ): string | null {
   if (!origin) return null;
   if (
@@ -991,8 +1002,7 @@ function allowedCorsOrigin(
   ) {
     return origin;
   }
-  // Allow strict same-origin requests when served behind a reverse proxy (e.g., BB Connect).
-  if (hostHeader && (origin === `https://${hostHeader}` || origin === `http://${hostHeader}`)) {
+  if (extraOrigins?.has(origin)) {
     return origin;
   }
   return null;
@@ -1003,8 +1013,9 @@ function sendJson(
   res: ServerResponse,
   status: number,
   payload: unknown,
+  extraOrigins?: ReadonlySet<string>,
 ): void {
-  const corsOrigin = allowedCorsOrigin(req.headers.origin, req.headers.host);
+  const corsOrigin = allowedCorsOrigin(req.headers.origin, extraOrigins);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -1049,6 +1060,7 @@ export function createSandboxHttpServer(
     readonly staticDir?: string;
     readonly authToken?: string;
     readonly allowLiveMode?: boolean;
+    readonly allowedOrigins?: ReadonlySet<string>;
   } = {},
 ) {
   return createServer((req, res) => {
@@ -1062,6 +1074,7 @@ async function handleSandboxHttpRequest(
     readonly staticDir?: string;
     readonly authToken?: string;
     readonly allowLiveMode?: boolean;
+    readonly allowedOrigins?: ReadonlySet<string>;
   },
   req: IncomingMessage,
   res: ServerResponse,
@@ -1069,7 +1082,9 @@ async function handleSandboxHttpRequest(
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
     const reqOrigin = req.headers.origin;
-    const corsOrigin = allowedCorsOrigin(reqOrigin, req.headers.host);
+    const corsOrigin = allowedCorsOrigin(reqOrigin, options.allowedOrigins);
+    const replyJson = (status: number, payload: unknown) =>
+      sendJson(req, res, status, payload, options.allowedOrigins);
 
     // Reject cross-origin browser requests unconditionally BEFORE executing any route
     // (simple POSTs skip OPTIONS preflight, so Origin enforcement must guard actual requests too).
@@ -1100,7 +1115,7 @@ async function handleSandboxHttpRequest(
 
     try {
       if (pathname === "/health" && req.method === "GET") {
-        sendJson(req, res, 200, {
+        replyJson(200, {
           ok: true,
           mode: engine.mode,
           liveAllowed: Boolean(options.allowLiveMode && options.authToken),
@@ -1111,7 +1126,7 @@ async function handleSandboxHttpRequest(
       }
 
       if (pathname.startsWith("/api/") && !checkSandboxAuth(req, options.authToken)) {
-        sendJson(req, res, 401, { ok: false, error: "unauthorized" });
+        replyJson(401, { ok: false, error: "unauthorized" });
         return;
       }
 
@@ -1120,7 +1135,7 @@ async function handleSandboxHttpRequest(
         engine.mode === "live" &&
         (!options.allowLiveMode || !options.authToken)
       ) {
-        sendJson(req, res, 403, { ok: false, error: "live_mode_requires_auth" });
+        replyJson(403, { ok: false, error: "live_mode_requires_auth" });
         return;
       }
 
@@ -1130,7 +1145,7 @@ async function handleSandboxHttpRequest(
       }
 
       if (pathname === "/api/state" && req.method === "GET") {
-        sendJson(req, res, 200, {
+        replyJson(200, {
           ok: true,
           mode: engine.mode,
           liveAllowed: Boolean(options.allowLiveMode && options.authToken),
@@ -1146,7 +1161,7 @@ async function handleSandboxHttpRequest(
         if (body.mode === "live") {
           // Never allow an unauthenticated mock sandbox to escalate to live external dispatch.
           if (!options.allowLiveMode || !options.authToken) {
-            sendJson(req, res, 403, {
+            replyJson(403, {
               ok: false,
               error:
                 "Live mode is locked: start sandbox with --mode live and HILBERT_SANDBOX_TOKEN to enable real external dispatch.",
@@ -1157,7 +1172,7 @@ async function handleSandboxHttpRequest(
         } else if (body.mode === "mock") {
           engine.mode = "mock";
         }
-        sendJson(req, res, 200, { ok: true, mode: engine.mode });
+        replyJson(200, { ok: true, mode: engine.mode });
         return;
       }
 
@@ -1166,7 +1181,7 @@ async function handleSandboxHttpRequest(
         const role = body.role === "group" ? "group" : "guest_dm";
         const title = typeof body.title === "string" ? body.title : "Новый чат";
         const room = engine.createRoom({ title, role });
-        sendJson(req, res, 201, { ok: true, room });
+        replyJson(201, { ok: true, room });
         return;
       }
 
@@ -1181,7 +1196,7 @@ async function handleSandboxHttpRequest(
             ? (body.attachments as SandboxAttachment[])
             : undefined,
         });
-        sendJson(req, res, 200, { ok: true, ...result });
+        replyJson(200, { ok: true, ...result });
         return;
       }
 
@@ -1195,7 +1210,7 @@ async function handleSandboxHttpRequest(
             ? (body.payload as Record<string, unknown>)
             : {},
         );
-        sendJson(req, res, 200, { ok: true, reply });
+        replyJson(200, { ok: true, reply });
         return;
       }
 
@@ -1203,10 +1218,10 @@ async function handleSandboxHttpRequest(
       if (memMatch && req.method === "GET") {
         const mem = engine.getRoomMemory(decodeURIComponent(memMatch[1]));
         if (!mem) {
-          sendJson(req, res, 404, { ok: false, error: "Room not found" });
+          replyJson(404, { ok: false, error: "Room not found" });
           return;
         }
-        sendJson(req, res, 200, { ok: true, memory: mem });
+        replyJson(200, { ok: true, memory: mem });
         return;
       }
       if (memMatch && req.method === "PUT") {
@@ -1217,7 +1232,7 @@ async function handleSandboxHttpRequest(
             : undefined,
           coreText: typeof body.coreText === "string" ? body.coreText : undefined,
         });
-        sendJson(req, res, updated.ok ? 200 : 400, updated);
+        replyJson(updated.ok ? 200 : 400, updated);
         return;
       }
 
@@ -1231,7 +1246,7 @@ async function handleSandboxHttpRequest(
         for (const scenario of selected) {
           results.push(await engine.runScenario(scenario));
         }
-        sendJson(req, res, 200, {
+        replyJson(200, {
           ok: results.every((r) => r.passed),
           passed: results.filter((r) => r.passed).length,
           total: results.length,
@@ -1257,9 +1272,9 @@ async function handleSandboxHttpRequest(
         }
       }
 
-      sendJson(req, res, 404, { ok: false, error: "not_found" });
+      replyJson(404, { ok: false, error: "not_found" });
     } catch (error) {
-      sendJson(req, res, 500, {
+      replyJson(500, {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -1296,10 +1311,12 @@ if (
   );
 
   const engine = new HilbertSandboxEngine({ sandboxDir, mode });
+  const allowedOrigins = parseAllowedOrigins(process.env.HILBERT_SANDBOX_ALLOWED_ORIGINS);
   const server = createSandboxHttpServer(engine, {
     staticDir,
     authToken,
     allowLiveMode: mode === "live",
+    allowedOrigins,
   });
   server.listen(port, host, () => {
     console.log(

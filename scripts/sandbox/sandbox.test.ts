@@ -48,6 +48,16 @@ test("Sandbox HTTP server rejects cross-origin POST and locks live escalation wi
     assert.equal(evilPost.status, 403);
     assert.equal(engine.mode, "mock");
 
+    // 1b. DNS rebinding / matching Host header with unlisted Origin MUST ALSO be rejected with 403
+    const rebindPost = await fetch(`${base}/api/state`, {
+      method: "GET",
+      headers: {
+        Origin: "https://attacker.example",
+        Host: "attacker.example",
+      },
+    });
+    assert.equal(rebindPost.status, 403);
+
     // 2. Local POST attempting mock -> live escalation MUST be refused with 403 when locked
     const escalate = await fetch(`${base}/api/mode`, {
       method: "POST",

@@ -66,8 +66,29 @@ const ROLE_META: Record<
 
 export function App() {
   const [apiBase, setApiBase] = useState<string>(defaultApiBase);
+  const [authToken, setAuthToken] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    const hash = window.location.hash;
+    const match = /^#token=([^&]+)$/u.exec(hash);
+    if (match) {
+      const tok = decodeURIComponent(match[1]);
+      try {
+        window.sessionStorage.setItem("hilbert_sandbox_token", tok);
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch {
+        /* ignore storage restrictions */
+      }
+      return tok;
+    }
+    try {
+      return window.sessionStorage.getItem("hilbert_sandbox_token") ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [connected, setConnected] = useState(false);
   const [mode, setMode] = useState<"mock" | "live">("mock");
+  const [liveAllowed, setLiveAllowed] = useState(false);
   const [rooms, setRooms] = useState<SandboxRoom[]>([]);
   const [scenarios, setScenarios] = useState<SandboxScenario[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string>("owner_dm");
@@ -99,28 +120,51 @@ export function App() {
     [apiBase],
   );
 
+  const apiHeaders = useCallback(
+    (json = false): Record<string, string> => ({
+      ...(json ? { "Content-Type": "application/json" } : {}),
+      ...(authToken.trim() ? { Authorization: `Bearer ${authToken.trim()}` } : {}),
+    }),
+    [authToken],
+  );
+
+  const handleAuthTokenChange = useCallback((nextToken: string) => {
+    setAuthToken(nextToken);
+    try {
+      if (nextToken.trim()) window.sessionStorage.setItem("hilbert_sandbox_token", nextToken.trim());
+      else window.sessionStorage.removeItem("hilbert_sandbox_token");
+    } catch {
+      /* ignore storage restrictions */
+    }
+  }, []);
+
   const loadState = useCallback(async () => {
     try {
-      const res = await fetch(endpoint("/api/state"));
+      const res = await fetch(endpoint("/api/state"), { headers: apiHeaders(false) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as {
         mode: "mock" | "live";
+        liveAllowed?: boolean;
         rooms: SandboxRoom[];
         scenarios: SandboxScenario[];
       };
       setConnected(true);
       setMode(json.mode);
+      setLiveAllowed(Boolean(json.liveAllowed));
       setRooms(json.rooms);
       setScenarios(json.scenarios);
     } catch {
       setConnected(false);
     }
-  }, [endpoint]);
+  }, [endpoint, apiHeaders]);
 
   const loadMemory = useCallback(
     async (roomId: string) => {
       try {
-        const res = await fetch(endpoint(`/api/rooms/${encodeURIComponent(roomId)}/memory`));
+        const res = await fetch(
+          endpoint(`/api/rooms/${encodeURIComponent(roomId)}/memory`),
+          { headers: apiHeaders(false) },
+        );
         if (!res.ok) return;
         const json = (await res.json()) as { memory: RoomMemoryState };
         setMemory(json.memory);
@@ -129,7 +173,7 @@ export function App() {
         /* ignore offline */
       }
     },
-    [endpoint],
+    [endpoint, apiHeaders],
   );
 
   useEffect(() => {
@@ -162,20 +206,21 @@ export function App() {
   }, [activeRoom, selectedTurnId]);
 
   const handleToggleMode = async (next: "mock" | "live") => {
+    if (next === "live" && !liveAllowed) return;
     try {
       const res = await fetch(endpoint("/api/mode"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders(true),
         body: JSON.stringify({ mode: next }),
       });
       if (res.ok) {
         const data = (await res.json()) as { mode?: "mock" | "live" };
         if (data.mode === "mock" || data.mode === "live") setMode(data.mode);
       } else {
-        setMode("mock");
+        await loadState();
       }
     } catch {
-      setMode("mock");
+      await loadState();
     }
   };
 
@@ -190,7 +235,7 @@ export function App() {
         endpoint(`/api/rooms/${encodeURIComponent(activeRoom.id)}/messages`),
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders(true),
           body: JSON.stringify({
             text,
             senderName: activeRoom.role === "group" ? groupSender.replace(" (bot)", "") : undefined,
@@ -218,7 +263,7 @@ export function App() {
     if (!activeRoom) return;
     await fetch(endpoint(`/api/rooms/${encodeURIComponent(activeRoom.id)}/callbacks`), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(true),
       body: JSON.stringify({ action, payload }),
     });
     await loadState();
@@ -267,7 +312,7 @@ export function App() {
       endpoint(`/api/rooms/${encodeURIComponent(activeRoom.id)}/memory`),
       {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders(true),
         body: JSON.stringify({ rules: nextRules }),
       },
     );
@@ -286,7 +331,7 @@ export function App() {
     const nextRules = memory.rules.filter((_, i) => i !== idx);
     await fetch(endpoint(`/api/rooms/${encodeURIComponent(activeRoom.id)}/memory`), {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(true),
       body: JSON.stringify({ rules: nextRules }),
     });
     await loadMemory(activeRoom.id);
@@ -298,7 +343,7 @@ export function App() {
       endpoint(`/api/rooms/${encodeURIComponent(activeRoom.id)}/memory`),
       {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders(true),
         body: JSON.stringify({ coreText: coreDraft }),
       },
     );
@@ -314,7 +359,7 @@ export function App() {
     try {
       const res = await fetch(endpoint("/api/scenarios/run"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: apiHeaders(true),
         body: JSON.stringify(scenarioId ? { id: scenarioId } : {}),
       });
       if (res.ok) {
@@ -336,7 +381,7 @@ export function App() {
     if (!newRoomTitle.trim()) return;
     const res = await fetch(endpoint("/api/rooms"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: apiHeaders(true),
       body: JSON.stringify({ title: newRoomTitle.trim(), role: newRoomRole }),
     });
     if (res.ok) {
@@ -357,9 +402,12 @@ export function App() {
       <Titlebar
         connected={connected}
         mode={mode}
+        liveAllowed={liveAllowed}
         onToggleMode={handleToggleMode}
         apiBase={apiBase}
         onApiBaseChange={setApiBase}
+        authToken={authToken}
+        onAuthTokenChange={handleAuthTokenChange}
       />
 
       <div className="flex-1 min-h-0 flex">

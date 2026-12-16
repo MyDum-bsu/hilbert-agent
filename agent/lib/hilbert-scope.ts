@@ -3,7 +3,7 @@ import { join, resolve, sep } from "node:path";
 import type { AuthPrincipal, SessionAuthContext } from "eve";
 import { resolveVaultDir } from "@iva/vault-dir";
 import { dataDir } from "./data-dir.ts";
-import { sanitizeInbound } from "./security-gate.ts";
+import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 
 export type HilbertRole = "owner" | "guest_dm" | "group";
 
@@ -402,6 +402,10 @@ export function recordGroupContextMessage(
   msg: Omit<GroupContextMessage, "at">,
 ): void {
   const gated = sanitizeInbound(msg.text, MAX_GROUP_MSG_CHARS);
+  if (gated.blocked || hasInboundAttackSignal(gated)) {
+    // Fail closed: blocked or prompt-injection-flagged messages are never buffered into group context.
+    return;
+  }
   const cleanText = gated.text.replace(/\s+/gu, " ").trim().slice(0, MAX_GROUP_MSG_CHARS);
   if (!cleanText) return;
   const list = groupBuffer.get(chatId) ?? [];

@@ -162,12 +162,21 @@ export function App() {
   }, [activeRoom, selectedTurnId]);
 
   const handleToggleMode = async (next: "mock" | "live") => {
-    setMode(next);
-    await fetch(endpoint("/api/mode"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: next }),
-    }).catch(() => {});
+    try {
+      const res = await fetch(endpoint("/api/mode"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: next }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { mode?: "mock" | "live" };
+        if (data.mode === "mock" || data.mode === "live") setMode(data.mode);
+      } else {
+        setMode("mock");
+      }
+    } catch {
+      setMode("mock");
+    }
   };
 
   const handleSend = async (overrideText?: string) => {

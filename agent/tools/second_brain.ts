@@ -85,16 +85,55 @@ function resolveProjectForTool(
   return { ok: true, project: preferred };
 }
 
-function filterGuestSharedPayload(data: unknown): unknown {
-  if (typeof data !== "object" || data === null) return data;
+function sanitizeGuestText(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value
+    // Strip absolute local filesystem paths and URLs from guest-visible snippets
+    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/gu, "[path]")
+    .replace(/https?:\/\/\S+/giu, "[url]")
+    .trim();
+  return cleaned ? cleaned.slice(0, maxLen) : undefined;
+}
+
+export function filterGuestSharedPayload(data: unknown): Record<string, unknown> {
+  if (typeof data !== "object" || data === null) {
+    return { hits: [], count: 0, note: "No shared Second Brain matches." };
+  }
   const rec = data as Record<string, unknown>;
-  if (!Array.isArray(rec.hits)) return data;
-  const safeHits = rec.hits.filter((h) => {
-    if (typeof h !== "object" || h === null) return false;
-    const proj = (h as Record<string, unknown>).project;
-    return proj === undefined || proj === "shared";
-  });
-  return { ...rec, hits: safeHits };
+  const rawList = Array.isArray(rec.hits)
+    ? rec.hits
+    : Array.isArray(rec.results)
+      ? rec.results
+      : null;
+  if (!rawList) {
+    // Fail closed for non-owner scopes: never pass through unstructured text or arbitrary fields.
+    return { hits: [], count: 0, note: "No shared Second Brain matches." };
+  }
+  const safeHits: Array<Record<string, unknown>> = [];
+  for (const h of rawList) {
+    if (typeof h !== "object" || h === null) continue;
+    const item = h as Record<string, unknown>;
+    if (typeof item.project !== "string" || item.project.trim().toLowerCase() !== "shared") {
+      continue;
+    }
+    const title = sanitizeGuestText(item.title ?? item.heading, 200);
+    const snippet = sanitizeGuestText(item.snippet ?? item.text ?? item.summary ?? item.content, 600);
+    if (!title && !snippet) continue;
+    const projected: Record<string, unknown> = {
+      project: "shared",
+      ...(title ? { title } : {}),
+      ...(snippet ? { snippet } : {}),
+    };
+    if (typeof item.score === "number" && Number.isFinite(item.score)) {
+      projected.score = item.score;
+    }
+    if (typeof item.date === "string" && /^\d{4}-\d{2}-\d{2}/u.test(item.date)) {
+      projected.date = item.date.slice(0, 10);
+    }
+    safeHits.push(projected);
+    if (safeHits.length >= 20) break;
+  }
+  return { hits: safeHits, count: safeHits.length };
 }
 
 function extractToolPayload(
@@ -332,16 +371,23 @@ export async function callSecondBrain(
       };
     }
 
+    if (options.isGuestOrGroup) {
+      return {
+        ok: true,
+        trust_level: "DATA_ONLY",
+        executable: false,
+        project: "shared",
+        data: filterGuestSharedPayload(extracted.data),
+      };
+    }
     return {
       ok: true,
       trust_level: "DATA_ONLY",
       executable: false,
-      ...(options.isGuestOrGroup ? {} : { transport: httpUrl ? "http" : "stdio" }),
+      transport: httpUrl ? "http" : "stdio",
       tool: remoteToolName,
       project,
-      data: options.isGuestOrGroup
-        ? filterGuestSharedPayload(extracted.data)
-        : extracted.data,
+      data: extracted.data,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

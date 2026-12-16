@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -178,5 +179,74 @@ func TestRelayPartialRetryWithoutDuplicatingDeliveredChannel(t *testing.T) {
 	}
 	if df3Calls != 1 || bbCalls != 2 {
 		t.Fatalf("retry must not duplicate df3: expected df3=1 bb=2, got df3=%d bb=%d", df3Calls, bbCalls)
+	}
+}
+
+func TestRelayPersistFailureDoesNotReturnFakeDuplicate(t *testing.T) {
+	var bbCalls int
+	blockedDir := filepath.Join(t.TempDir(), "blocked-parent")
+	stateFile := filepath.Join(blockedDir, "handoffs.json")
+	relay, err := NewRelayServer(RelayConfig{
+		Token:     "hq-token-123",
+		StateFile: stateFile,
+		BBNotify: func(_ context.Context, _ string, _ string) error {
+			bbCalls++
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRelayServer: %v", err)
+	}
+	// Create a regular file at blockedDir AFTER startup so saveStateLocked fails on MkdirAll/WriteFile
+	if err := os.WriteFile(blockedDir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	payload := HandoffRequest{
+		Target:         "cto",
+		Route:          "bb",
+		Kind:           "cto_brief",
+		Title:          "Persist test",
+		Summary:        "Ensure unpersisted record retries persistence instead of returning 200 duplicate",
+		Body:           "Body",
+		OwnerConfirmed: true,
+		IdempotencyKey: "hf_cccccccccccccccccccccccccccccccc",
+	}
+	body, _ := json.Marshal(payload)
+
+	// 1st attempt: BB delivers, disk save fails -> 500 state_persist_failed
+	req1 := httptest.NewRequest(http.MethodPost, "/api/hq/handoff", bytes.NewReader(body))
+	req1.Header.Set("Authorization", "Bearer hq-token-123")
+	rec1 := httptest.NewRecorder()
+	relay.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on persist failure, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2nd attempt while disk STILL blocked -> MUST STILL return 500 (never fake 200 duplicate) and NOT re-call BB!
+	req2 := httptest.NewRequest(http.MethodPost, "/api/hq/handoff", bytes.NewReader(body))
+	req2.Header.Set("Authorization", "Bearer hq-token-123")
+	rec2 := httptest.NewRecorder()
+	relay.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 while persist still broken, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if bbCalls != 1 {
+		t.Fatalf("expected bbCalls=1, got %d", bbCalls)
+	}
+
+	// Unblock path -> 3rd attempt persists cleanly and returns 200 duplicate without re-calling BB
+	if err := os.Remove(blockedDir); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/api/hq/handoff", bytes.NewReader(body))
+	req3.Header.Set("Authorization", "Bearer hq-token-123")
+	rec3 := httptest.NewRecorder()
+	relay.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), `"duplicate":true`) {
+		t.Fatalf("expected 200 duplicate after persist recovery, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	if bbCalls != 1 {
+		t.Fatalf("expected bbCalls=1 after persist recovery, got %d", bbCalls)
 	}
 }

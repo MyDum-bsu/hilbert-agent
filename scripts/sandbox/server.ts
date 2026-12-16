@@ -978,7 +978,10 @@ export class HilbertSandboxEngine {
   }
 }
 
-function allowedCorsOrigin(origin: string | undefined): string | null {
+function allowedCorsOrigin(
+  origin: string | undefined,
+  hostHeader?: string,
+): string | null {
   if (!origin) return null;
   if (
     /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/u.test(origin) ||
@@ -986,6 +989,10 @@ function allowedCorsOrigin(origin: string | undefined): string | null {
     origin === "http://tauri.localhost" ||
     origin === "https://tauri.localhost"
   ) {
+    return origin;
+  }
+  // Allow strict same-origin requests when served behind a reverse proxy (e.g., BB Connect).
+  if (hostHeader && (origin === `https://${hostHeader}` || origin === `http://${hostHeader}`)) {
     return origin;
   }
   return null;
@@ -997,7 +1004,7 @@ function sendJson(
   status: number,
   payload: unknown,
 ): void {
-  const corsOrigin = allowedCorsOrigin(req.headers.origin);
+  const corsOrigin = allowedCorsOrigin(req.headers.origin, req.headers.host);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -1038,7 +1045,11 @@ async function readBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promi
 
 export function createSandboxHttpServer(
   engine: HilbertSandboxEngine,
-  options: { readonly staticDir?: string; readonly authToken?: string } = {},
+  options: {
+    readonly staticDir?: string;
+    readonly authToken?: string;
+    readonly allowLiveMode?: boolean;
+  } = {},
 ) {
   return createServer((req, res) => {
     void handleSandboxHttpRequest(engine, options, req, res);
@@ -1047,15 +1058,32 @@ export function createSandboxHttpServer(
 
 async function handleSandboxHttpRequest(
   engine: HilbertSandboxEngine,
-  options: { readonly staticDir?: string; readonly authToken?: string },
+  options: {
+    readonly staticDir?: string;
+    readonly authToken?: string;
+    readonly allowLiveMode?: boolean;
+  },
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
+    const reqOrigin = req.headers.origin;
+    const corsOrigin = allowedCorsOrigin(reqOrigin, req.headers.host);
+
+    // Reject cross-origin browser requests unconditionally BEFORE executing any route
+    // (simple POSTs skip OPTIONS preflight, so Origin enforcement must guard actual requests too).
+    if (reqOrigin && !corsOrigin) {
+      res.writeHead(403, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(JSON.stringify({ ok: false, error: "origin_forbidden" }));
+      return;
+    }
 
     if (req.method === "OPTIONS") {
-      const corsOrigin = allowedCorsOrigin(req.headers.origin);
       res.writeHead(corsOrigin ? 204 : 403, {
         ...(corsOrigin
           ? {
@@ -1075,6 +1103,7 @@ async function handleSandboxHttpRequest(
         sendJson(req, res, 200, {
           ok: true,
           mode: engine.mode,
+          liveAllowed: Boolean(options.allowLiveMode && options.authToken),
           sandboxDir: engine.sandboxDir,
           roomsCount: engine.rooms.size,
         });
@@ -1083,6 +1112,15 @@ async function handleSandboxHttpRequest(
 
       if (pathname.startsWith("/api/") && !checkSandboxAuth(req, options.authToken)) {
         sendJson(req, res, 401, { ok: false, error: "unauthorized" });
+        return;
+      }
+
+      if (
+        pathname.startsWith("/api/") &&
+        engine.mode === "live" &&
+        (!options.allowLiveMode || !options.authToken)
+      ) {
+        sendJson(req, res, 403, { ok: false, error: "live_mode_requires_auth" });
         return;
       }
 
@@ -1095,6 +1133,7 @@ async function handleSandboxHttpRequest(
         sendJson(req, res, 200, {
           ok: true,
           mode: engine.mode,
+          liveAllowed: Boolean(options.allowLiveMode && options.authToken),
           sandboxDir: engine.sandboxDir,
           rooms: [...engine.rooms.values()],
           scenarios: BUILTIN_SCENARIOS,
@@ -1104,8 +1143,19 @@ async function handleSandboxHttpRequest(
 
       if (pathname === "/api/mode" && req.method === "POST") {
         const body = await readBody(req, 4096);
-        if (body.mode === "mock" || body.mode === "live") {
-          engine.mode = body.mode;
+        if (body.mode === "live") {
+          // Never allow an unauthenticated mock sandbox to escalate to live external dispatch.
+          if (!options.allowLiveMode || !options.authToken) {
+            sendJson(req, res, 403, {
+              ok: false,
+              error:
+                "Live mode is locked: start sandbox with --mode live and HILBERT_SANDBOX_TOKEN to enable real external dispatch.",
+            });
+            return;
+          }
+          engine.mode = "live";
+        } else if (body.mode === "mock") {
+          engine.mode = "mock";
         }
         sendJson(req, res, 200, { ok: true, mode: engine.mode });
         return;
@@ -1233,6 +1283,10 @@ if (
     console.error("Refusing non-loopback bind without HILBERT_SANDBOX_TOKEN");
     process.exit(1);
   }
+  if (mode === "live" && !authToken) {
+    console.error("Refusing --mode live without HILBERT_SANDBOX_TOKEN");
+    process.exit(1);
+  }
   const sandboxDir = args.includes("--sandbox-dir")
     ? flag("--sandbox-dir", "")
     : undefined;
@@ -1242,7 +1296,11 @@ if (
   );
 
   const engine = new HilbertSandboxEngine({ sandboxDir, mode });
-  const server = createSandboxHttpServer(engine, { staticDir, authToken });
+  const server = createSandboxHttpServer(engine, {
+    staticDir,
+    authToken,
+    allowLiveMode: mode === "live",
+  });
   server.listen(port, host, () => {
     console.log(
       `[hilbert-sandbox] ready at http://${host}:${port} (mode=${engine.mode}, dir=${engine.sandboxDir})`,

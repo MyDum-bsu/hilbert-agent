@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
-import { HilbertSandboxEngine } from "./server.ts";
+import type { AddressInfo } from "node:net";
+import { createSandboxHttpServer, HilbertSandboxEngine } from "./server.ts";
 import { BUILTIN_SCENARIOS } from "./scenarios.ts";
 
 test("HilbertSandboxEngine runs all 7 built-in scenarios with strict isolation and live rules", async () => {
@@ -24,6 +25,39 @@ test("HilbertSandboxEngine runs all 7 built-in scenarios with strict isolation a
     assert.ok(guestBobMem?.rules.some((r) => r.includes("в одну строку")));
     assert.equal(guestBobMem?.coreText.includes("БГУ"), false);
   } finally {
+    rmSync(engine.sandboxDir, { recursive: true, force: true });
+  }
+});
+
+test("Sandbox HTTP server rejects cross-origin POST and locks live escalation without auth", async () => {
+  const engine = new HilbertSandboxEngine({ mode: "mock" });
+  const server = createSandboxHttpServer(engine, { allowLiveMode: false });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    // 1. Cross-origin POST MUST be rejected with 403 before executing any handler
+    const evilPost = await fetch(`${base}/api/mode`, {
+      method: "POST",
+      headers: {
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ mode: "live" }),
+    });
+    assert.equal(evilPost.status, 403);
+    assert.equal(engine.mode, "mock");
+
+    // 2. Local POST attempting mock -> live escalation MUST be refused with 403 when locked
+    const escalate = await fetch(`${base}/api/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "live" }),
+    });
+    assert.equal(escalate.status, 403);
+    assert.equal(engine.mode, "mock");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(engine.sandboxDir, { recursive: true, force: true });
   }
 });

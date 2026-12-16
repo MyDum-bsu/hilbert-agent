@@ -412,15 +412,14 @@ export default defineTool({
       try {
         json = await res.json();
       } catch (e) {
-        errors.push(`${provider.name}: некорректный JSON (${(e as Error).message})`);
-        continue;
+        // Non-transient malformed response from provider: fail immediately instead of masking format bugs.
+        return { error: `${provider.name}: некорректный JSON (${(e as Error).message})` };
       }
 
       try {
         return shapeAnswer(provider, provider.parse(json), n);
       } catch (e) {
-        errors.push(`${provider.name}: ошибка разбора ответа (${(e as Error).message})`);
-        continue;
+        return { error: `${provider.name}: ошибка разбора ответа (${(e as Error).message})` };
       }
     }
 

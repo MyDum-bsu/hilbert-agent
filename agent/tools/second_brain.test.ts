@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { callSecondBrain } from "./second_brain.ts";
+import { callSecondBrain, filterGuestSharedPayload } from "./second_brain.ts";
 import {
   DEFAULT_OPS_ALERT_COOLDOWN_MS,
   evaluateOpsAlerts,
@@ -63,6 +63,39 @@ test("live stdio sb-mcp search returns hits for owner and shared-only for guests
   );
   assert.equal(guestRes.ok, true, JSON.stringify(guestRes));
   assert.equal(guestRes.project, "shared");
+});
+
+test("filterGuestSharedPayload is strictly fail-closed and strips private/unstructured fields", () => {
+  // Unstructured text or missing hits array -> fail closed
+  const textDrop = filterGuestSharedPayload({ text: "secret /home/owner/private.md" });
+  assert.deepEqual(textDrop.hits, []);
+  assert.equal(textDrop.count, 0);
+
+  // Mixed hits: missing project and private project are dropped; paths/URLs redacted; unknown keys stripped
+  const filtered = filterGuestSharedPayload({
+    debug_path: "/home/mydum/secret",
+    hits: [
+      { title: "No project", snippet: "must drop" },
+      { project: "personal", title: "Private", snippet: "owner secret" },
+      {
+        project: "shared",
+        title: "Public note",
+        snippet: "See /home/owner/secret.txt and https://internal.local/x",
+        file_path: "/home/owner/vault/a.md",
+        extra_secret: "should not appear",
+        score: 0.91,
+      },
+    ],
+  });
+  const hits = filtered.hits as Array<Record<string, unknown>>;
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]?.project, "shared");
+  assert.equal(hits[0]?.title, "Public note");
+  assert.equal(hits[0]?.file_path, undefined);
+  assert.equal(hits[0]?.extra_secret, undefined);
+  assert.equal(String(hits[0]?.snippet).includes("/home/owner"), false);
+  assert.equal(String(hits[0]?.snippet).includes("https://internal.local"), false);
+  assert.equal(filtered.debug_path, undefined);
 });
 
 test("ops alerts fire once on ok->crit transition and suppress 30-min spam", () => {

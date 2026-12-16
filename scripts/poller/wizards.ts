@@ -60,7 +60,7 @@ import {
   type TelegramFlowState,
   type WizardStep,
 } from "../lib/tg-flow.ts";
-import { ALLOWED, DATA_DIR_ABS, ENV_PATH, log } from "./config.ts";
+import { DATA_DIR_ABS, ENV_PATH, isPollerOwner, log } from "./config.ts";
 import { reply, sc, tg } from "./transport.ts";
 
 type FlowId = number | string;
@@ -1744,7 +1744,7 @@ function wizardSender(cq: {
   const senderId = cq.from?.id;
   const from = senderId === undefined ? null : String(senderId);
   if (from === null) return { verdict: false };
-  if (ALLOWED.size === 0 || !ALLOWED.has(from)) return { verdict: true }; // swallow untrusted taps
+  if (!isPollerOwner(from)) return { verdict: true }; // swallow non-owner/untrusted taps
   return { from };
 }
 

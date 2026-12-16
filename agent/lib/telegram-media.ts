@@ -215,10 +215,10 @@ export async function processMediaPart(
             localStamp(),
           );
         } else {
-          // Non-owner media stays strictly inside the isolated scope directory (never owner vault).
+          // Non-owner media stays strictly inside the isolated scope attachments directory (never owner vault).
           const baseDir = scopedVaultDir
-            ? join(scopedVaultDir, "media")
-            : join(tmpdir(), "hilbert-scoped-media");
+            ? join(scopedVaultDir, "attachments")
+            : join(tmpdir(), "hilbert-scoped-media", "attachments");
           mkdirSync(baseDir, { recursive: true, mode: 0o700 });
           const safeName = basename(media.fileName || `${media.tag}.bin`).replace(
             /[^A-Za-z0-9._-]/gu,
@@ -230,7 +230,7 @@ export async function processMediaPart(
             throw new Error("Invalid scoped media path");
           }
           writeFileSync(targetPath, Buffer.from(bytes), { mode: 0o600 });
-          rel = `media/${scopedName}`;
+          rel = `attachments/${scopedName}`;
         }
       }
       if (!bytes)
@@ -310,9 +310,11 @@ export async function processMediaPart(
     }
 
     // Путь в ТЕКСТЕ хода, а не на диске: владелец видит его как задал
-    // (относительный `vault/...` по умолчанию), поэтому здесь сырое значение
-    // окружения, а не resolveVaultDir. Файловые шаги резолвером не ходят.
-    const path = `${process.env.ASSISTANT_VAULT_DIR || "vault"}/${rel}`;
+    // (относительный `vault/...` по умолчанию), а гостевые/групповые ходы
+    // никогда не получают глобальный ASSISTANT_VAULT_DIR владельца.
+    const path = writeToOwnerVault
+      ? `${process.env.ASSISTANT_VAULT_DIR || "vault"}/${rel}`
+      : rel;
     // Описание пишет vision-модель, но читает она чужую картинку: текст НА
     // картинке приезжает в ход её словами. Это тот же недоверенный вход, что
     // транскрипт и подпись, поэтому и гейт тот же. Порог — атак-сигнал, а не

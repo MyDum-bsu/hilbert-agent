@@ -519,10 +519,10 @@ function imageRefsInMessage(
   return refs;
 }
 
-function readVaultImage(rel: string): Uint8Array {
+function readVaultImage(rel: string, vaultDir?: string): Uint8Array {
   // Путь на диске собирает и проверяет резолвер кэша медиа — единственное место, где
   // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
-  const path = resolveAttachmentPath(rel);
+  const path = resolveAttachmentPath(rel, vaultDir);
   if (!path) throw new Error(`вложение недоступно: ${rel}`);
   const file = readFileSync(path);
   return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
@@ -621,9 +621,15 @@ export type ImageCapability = () => Promise<boolean>;
 
 export function attachImagesMiddleware(
   chatModelSeesImages: ImageCapability,
+  scopeOptions?: { readonly vaultDir?: string; readonly nonOwnerSandbox?: boolean },
 ): LanguageModelMiddleware {
   return {
     async transformParams({ params }) {
+      // Non-owner scopes MUST resolve attachments strictly inside their scoped vault;
+      // if no scoped vaultDir was provided, fail closed and never touch the owner vault.
+      if (scopeOptions?.nonOwnerSandbox && !scopeOptions.vaultDir) {
+        return params;
+      }
       // Ссылки ищем ДО пробника: ход без картинок не будит сеть, и сам пробник (он идёт
       // через makeTextModel, то есть через этот же middleware) не ждёт собственного вердикта.
       if (!Array.isArray(params.prompt)) return params;
@@ -635,7 +641,9 @@ export function attachImagesMiddleware(
       if (!(await chatModelSeesImages())) return params;
       return {
         ...params,
-        prompt: attachVaultImages(params.prompt, { readImage: readVaultImage }),
+        prompt: attachVaultImages(params.prompt, {
+          readImage: (rel) => readVaultImage(rel, scopeOptions?.vaultDir),
+        }),
       };
     },
   };
@@ -905,7 +913,10 @@ export function makeTextModel(options: {
     ),
     middleware: [
       repeatGuardMiddleware,
-      attachImagesMiddleware(options.chatModelSeesImages),
+      attachImagesMiddleware(options.chatModelSeesImages, {
+        vaultDir: options.env?.ASSISTANT_VAULT_DIR,
+        nonOwnerSandbox: options.env?.HILBERT_NON_OWNER_SANDBOX === "1",
+      }),
       toolSchemaRetryMiddleware,
       ...(targetProvider === "claude" || targetProvider === "antigravity"
         ? []

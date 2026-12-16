@@ -1,5 +1,5 @@
 import { TELEGRAM_COMPACT_ROUTE } from "#lib/telegram-compact-route.ts";
-import { isOwnerUserId, resolveOwnerUserId } from "#lib/hilbert-scope.ts";
+import { isOwnerUserId } from "#lib/hilbert-scope.ts";
 import { approveHqDraftServerSide, executeHqLiaison } from "#tools/hq_liaison.ts";
 import { localChannelUrl } from "#lib/telegram-cancel-route.ts";
 import { botCommands, helpText, startText, tr } from "#lib/i18n.ts";
@@ -56,6 +56,8 @@ import {
   ENV_PATH,
   ROOT,
   SECRET,
+  isPollerOwner,
+  pollerOwnerSet,
   log,
 } from "./config.ts";
 import { downloadTelegramFile, edit, reply, sc, tg } from "./transport.ts";
@@ -467,7 +469,7 @@ const menu = createMenu({
         (result) => result === "owned",
       ),
     log,
-    allowed: ALLOWED,
+    allowed: pollerOwnerSet(),
     handleModelCmd,
     handleThinkCmd,
     handleUpdateCheck,
@@ -704,18 +706,9 @@ function senderId(from: TelegramCallbackQuery["from"]): string {
 }
 
 function isAllowlisted(id: string): boolean {
-  if (!id) return false;
-  // When multi-user Hilbert is active (OWNER_USER_ID or HILBERT_GUEST_USER_IDS configured),
-  // poller admin commands (/restart, /model, /update, /menu) are strictly owner-only.
-  if (
-    process.env.OWNER_USER_ID?.trim() ||
-    process.env.HILBERT_GUEST_USER_IDS?.trim()
-  ) {
-    return isOwnerUserId(id, process.env);
-  }
-  const owner = resolveOwnerUserId(process.env);
-  if (ALLOWED.size > 0) return ALLOWED.has(id);
-  return owner !== null && id === owner;
+  // Poller control commands (/restart, /model, /think, /update, /menu, HQ callbacks)
+  // are strictly owner-only — never available to guests in TELEGRAM_ALLOWED_USER_IDS.
+  return isPollerOwner(id);
 }
 
 function isTrustedSender(from: TelegramCallbackQuery["from"]): boolean {
@@ -814,12 +807,16 @@ const CALLBACK_HANDLERS: Record<
       false,
     ),
   // /menu: тот же принцип consume-on-error — тап меню всегда проглатывается (в eve не уходит).
-  menu: ({ update, callback }) =>
-    settleLogged(
+  menu: async ({ update, callback }) => {
+    if (!isPollerOwner(senderId(callback.from))) {
+      return true;
+    }
+    return settleLogged(
       menu.onCallback(callback, update.update_id),
       "menu callback error:",
       true,
-    ),
+    );
+  },
   plugin: handlePluginTap,
   hq: handleHqTap,
   gotIt: handleGotItTap,
@@ -965,13 +962,27 @@ async function executeHqCallbackTap(tap: HqTap): Promise<HqTapOutcome> {
   );
   if (res.ok) {
     const receipt = (res.receipt ?? {}) as Record<string, unknown>;
+    const handoff =
+      typeof receipt.handoff === "object" && receipt.handoff !== null
+        ? (receipt.handoff as Record<string, unknown>)
+        : receipt;
     const target = approved.draft.target;
     const route = approved.draft.route;
-    const df3 = (receipt.df3 ?? {}) as Record<string, unknown>;
-    const bb = (receipt.bb ?? {}) as Record<string, unknown>;
+    const df3 = ((handoff.df3_receipt ?? receipt.df3) ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const bb = ((handoff.bb_receipt ?? receipt.bb) ?? {}) as Record<
+      string,
+      unknown
+    >;
     const parts: string[] = [];
-    if (df3.ok) parts.push("df3 ✓");
-    if (bb.ok) parts.push(`BB (${stringOrFallback(bb.thread_id, "ok")}) ✓`);
+    if (df3.ok === true || (res.mode === "df3-direct" && receipt.ok === true)) {
+      parts.push("df3 ✓");
+    }
+    if (bb.ok === true) {
+      parts.push(`BB (${stringOrFallback(bb.thread_id, "ok")}) ✓`);
+    }
     const detail = parts.length > 0 ? ` [${parts.join(", ")}]` : "";
     return {
       ok: true,

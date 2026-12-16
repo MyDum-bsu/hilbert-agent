@@ -101,6 +101,7 @@ export function approveHqDraftServerSide(
   const all = loadDrafts(env);
   const draft = all.find((d) => d.token === draftToken);
   if (!draft) return { ok: false, error: "Draft token not found." };
+  if (draft.status === "sent") return { ok: false, error: "Draft was already sent." };
   if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
   if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired." };
   if (draft.payloadSha256 !== draftPayloadHash(draft)) {
@@ -221,6 +222,12 @@ export async function executeHqLiaison(
     const all = loadDrafts(env);
     const found = all.find((d) => d.token === input.draft_token);
     if (!found) return { ok: false, error: "Draft not found" };
+    if (found.status === "sent" || found.status === "partial") {
+      return {
+        ok: false,
+        error: `Cannot cancel a draft that was already dispatched (status=${found.status}).`,
+      };
+    }
     found.status = "canceled";
     saveDrafts(all, env);
     return { ok: true, canceled: found.token };
@@ -230,6 +237,7 @@ export async function executeHqLiaison(
     const all = loadDrafts(env);
     const draft = all.find((d) => d.token === input.draft_token);
     if (!draft) return { ok: false, error: "Draft token not found." };
+    if (draft.status === "sent") return { ok: false, error: "Draft was already sent." };
     if (draft.status === "canceled") return { ok: false, error: "Draft was canceled." };
     if (Date.now() > draft.expiresAtMs) return { ok: false, error: "Draft expired; prepare a fresh brief." };
     if (draft.payloadSha256 !== draftPayloadHash(draft)) {
@@ -249,11 +257,10 @@ export async function executeHqLiaison(
           "HQ Coordination Center is not configured (set HQ_RELAY_URL + HQ_RELAY_TOKEN, or FACTORY_HANDOFF_URL + FACTORY_HANDOFF_TOKEN_FILE).",
       };
     }
-    if (endpoint.mode === "df3-direct" && draft.route === "bb") {
+    if (endpoint.mode === "df3-direct" && draft.route !== "df3") {
       return {
         ok: false,
-        error:
-          "Route 'bb' requires HQ_RELAY_URL; cannot silently reroute BB-only brief to df3-direct.",
+        error: `Route '${draft.route}' requires HQ_RELAY_URL for BB delivery; df3-direct supports only route='df3'.`,
       };
     }
 

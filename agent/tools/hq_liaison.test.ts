@@ -74,6 +74,21 @@ test("hq_liaison enforces server-side owner approval, route integrity, and dispa
     assert.equal(bbDirect.ok, false);
     assert.match(String(bbDirect.error), /HQ_RELAY_URL/u);
 
+    // Direct df3 fallback ALSO refuses route='both' so BB is never silently skipped
+    const bothDirect = await executeHqLiaison(
+      { action: "send_brief", draft_token: token },
+      {
+        isOwner: true,
+        env: {
+          ASSISTANT_DATA_DIR: dir,
+          FACTORY_HANDOFF_URL: "http://127.0.0.1:18741",
+          FACTORY_HANDOFF_TOKEN: "df3-tok",
+        },
+      },
+    );
+    assert.equal(bothDirect.ok, false);
+    assert.match(String(bothDirect.error), /HQ_RELAY_URL/u);
+
     // Approved send dispatches cleanly to hq-relay
     let receivedBody: Record<string, unknown> | null = null;
     const sent = await executeHqLiaison(
@@ -93,6 +108,14 @@ test("hq_liaison enforces server-side owner approval, route integrity, and dispa
     assert.equal(sent.ok, true);
     assert.equal(receivedBody?.["owner_confirmed"], true);
     assert.equal(receivedBody?.["target"], "cto");
+
+    // Once sent, draft is terminal: cannot be canceled or re-approved/re-sent
+    const cancelSent = await executeHqLiaison(
+      { action: "cancel_brief", draft_token: token },
+      { isOwner: true, env },
+    );
+    assert.equal(cancelSent.ok, false);
+    assert.equal(approveHqDraftServerSide(token, "1001", env).ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

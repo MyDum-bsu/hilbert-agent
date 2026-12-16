@@ -1,5 +1,6 @@
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveOwnerUserId } from "#lib/hilbert-scope.ts";
 import { TELEGRAM_ACCEPTANCE_ROUTE } from "#lib/telegram-acceptance-wire.ts";
 import { TELEGRAM_CANCEL_ROUTE } from "#lib/telegram-cancel-route.ts";
 import {
@@ -65,13 +66,30 @@ export const DIRECT_ACCEPTANCE_TIMEOUT_MS =
 export const SETTLE_MS = Number(process.env.TELEGRAM_POLL_SETTLE_MS ?? 1500);
 export const UPDATE_JOB_TTL_MS = 6 * 60 * 60 * 1000;
 
-// Trusted IDs — only they are allowed control commands (/restart etc.).
+// Trusted IDs — configured Telegram users. In Hilbert multi-user mode, ONLY the primary
+// owner (OWNER_USER_ID or the first ID in TELEGRAM_ALLOWED_USER_IDS) may invoke poller
+// admin commands (/restart, /model, /think, /menu, /update, HQ callbacks).
 export const ALLOWED = new Set(
   (process.env.TELEGRAM_ALLOWED_USER_IDS ?? "")
     .split(/[,\s]+/)
     .map((s) => s.trim())
     .filter(Boolean),
 );
+
+export function isPollerOwner(id: string): boolean {
+  if (!id) return false;
+  const owner = resolveOwnerUserId(process.env);
+  if (owner !== null) return id === owner;
+  const firstAllowed = [...ALLOWED][0];
+  return firstAllowed !== undefined && id === firstAllowed;
+}
+
+export function pollerOwnerSet(): Set<string> {
+  const owner = resolveOwnerUserId(process.env);
+  if (owner !== null) return new Set([owner]);
+  const firstAllowed = [...ALLOWED][0];
+  return firstAllowed !== undefined ? new Set([firstAllowed]) : new Set();
+}
 
 // LANG/t/HELP убраны: язык теперь динамический (getLang из i18n.ts, реагирует на
 // data/settings.json без рестарта), /help генерится helpText() из общей таблицы COMMANDS.

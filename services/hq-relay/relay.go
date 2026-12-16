@@ -88,6 +88,7 @@ type StoredHandoff struct {
 	CreatedAt      string           `json:"created_at"`
 	DF3Receipt     *DeliveryReceipt `json:"df3_receipt,omitempty"`
 	BBReceipt      *DeliveryReceipt `json:"bb_receipt,omitempty"`
+	Persisted      bool             `json:"-"`
 }
 
 type BBNotifier func(ctx context.Context, threadID, message string) error
@@ -176,6 +177,9 @@ func (s *RelayServer) loadState() error {
 	var items []StoredHandoff
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return fmt.Errorf("corrupt state file: %w", err)
+	}
+	for i := range items {
+		items[i].Persisted = true
 	}
 	s.items = items
 	return nil
@@ -486,9 +490,9 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "idempotency_in_progress"})
 		return
 	}
-	var existingIdx = -1
 	var existingRec StoredHandoff
-	for i, existing := range s.items {
+	for i := range s.items {
+		existing := &s.items[i]
 		if existing.IdempotencyKey == req.IdempotencyKey {
 			if existing.PayloadHash != hash {
 				s.mu.Unlock()
@@ -496,16 +500,30 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if existing.Status == "delivered" || existing.Status == "" {
+				// Never report a durable duplicate if a prior saveStateLocked failed;
+				// re-attempt persistence now before acknowledging 200 OK.
+				if !existing.Persisted {
+					if saveErr := s.saveStateLocked(); saveErr != nil {
+						s.mu.Unlock()
+						writeJSON(w, http.StatusInternalServerError, map[string]any{
+							"ok":      false,
+							"error":   "state_persist_failed",
+							"handoff": *existing,
+						})
+						return
+					}
+					existing.Persisted = true
+				}
+				snapshot := *existing
 				s.mu.Unlock()
 				writeJSON(w, http.StatusOK, map[string]any{
 					"ok":        true,
 					"duplicate": true,
-					"handoff":   existing,
+					"handoff":   snapshot,
 				})
 				return
 			}
-			existingIdx = i
-			existingRec = existing
+			existingRec = *existing
 			break
 		}
 	}
@@ -569,12 +587,30 @@ func (s *RelayServer) handleHandoff(w http.ResponseWriter, r *http.Request) {
 
 	if fullSuccess || partialSuccess {
 		s.mu.Lock()
-		if existingIdx >= 0 && existingIdx < len(s.items) {
-			s.items[existingIdx] = record
+		// Re-lookup by idempotency key under lock so concurrent slice trims never shift indices.
+		idx := -1
+		for i := range s.items {
+			if s.items[i].IdempotencyKey == record.IdempotencyKey {
+				idx = i
+				break
+			}
+		}
+		record.Persisted = false
+		if idx >= 0 {
+			s.items[idx] = record
 		} else {
 			s.items = append(s.items, record)
 		}
 		saveErr := s.saveStateLocked()
+		if saveErr == nil {
+			for i := range s.items {
+				if s.items[i].IdempotencyKey == record.IdempotencyKey {
+					s.items[i].Persisted = true
+					break
+				}
+			}
+			record.Persisted = true
+		}
 		s.mu.Unlock()
 		if saveErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{

@@ -85,26 +85,139 @@ function resolveProjectForTool(
   return { ok: true, project: preferred };
 }
 
-// Path/URI redaction patterns for non-owner Second Brain snippets:
-// - Spaces inside a path segment are allowed ONLY between non-space tokens (never trailing space before `/` or `\`),
-//   preventing false spanning across prose like "Use /help ... or /start" or "/a.txt and keep this /b.txt".
-// - Multi-extension filenames (e.g. report.v1.private.txt) match greedily as one unit.
 const GUEST_URI_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"]+/giu;
 const GUEST_QUOTED_PATH_RE =
   /(["'])(?:(?:[A-Za-z]:\\|\\\\)[^\r\n"'<>]+|\/[^\r\n"'<>]+\/[^\r\n"'<>]+)\1/gu;
-const GUEST_WIN_PATH_RE =
-  /(?:[A-Za-z]:\\|\\\\)(?:[^\s"'<>:\\]+(?: [^\s"'<>:\\]+){0,2}\\)*(?:[^\s"'<>:\\]+(?: [^\s"'<>:\\]+){0,2}(?:\.[A-Za-z0-9]{1,12})+(?=\.(?:\s|$)|[\s,;:!?)"'\]<>]|$)|[^\s"'<>\\]+)/gu;
-const GUEST_POSIX_PATH_RE =
-  /(?<![\p{L}\p{N}])\/(?:[^\s"'<>:/\\]+(?: [^\s"'<>:/\\]+){0,2}\/)+(?:[^\s"'<>:/\\]+(?: [^\s"'<>:/\\]+){0,2}(?:\.[A-Za-z0-9]{1,12})+(?=\.(?:\s|$)|[\s,;:!?)"'\]<>]|$)|[^\s"'<>/\\]+)/gu;
+const ALNUM_CHAR_RE = /[\p{L}\p{N}]/u;
+const STOP_PATH_CHAR_RE = /[\r\n"'<>]/u;
+const TRAILING_PUNCT_RE = /[.,;:!?)\]]+$/u;
+const FILE_EXT_RE = /\.[A-Za-z][A-Za-z0-9]{0,11}$/u;
+
+function stripTrailingPunct(token: string): string {
+  return token.replace(TRAILING_PUNCT_RE, "");
+}
+
+function readNextToken(text: string, start: number, forbidden: string): number {
+  let j = start;
+  while (j < text.length) {
+    const ch = text[j];
+    if (/\s/u.test(ch) || STOP_PATH_CHAR_RE.test(ch) || forbidden.includes(ch)) break;
+    j += 1;
+  }
+  return j;
+}
+
+function findUnquotedPathEnd(text: string, start: number, isWindows: boolean): number {
+  const sep = isWindows ? "\\" : "/";
+  const forbidden = isWindows ? ":\\" : ":/\\";
+  let pos = isWindows
+    ? text.startsWith("\\\\", start)
+      ? start + 2
+      : start + 3
+    : start + 1;
+  let sepCount = 1;
+
+  // 1. Consume directory segments (`dir/` or `dir\`), allowing arbitrary spaces INSIDE a segment
+  //    (e.g. `John Paul Van Smith/`) while forbidding leading/trailing spaces or embedded file extensions.
+  while (pos < text.length) {
+    let nextSep = -1;
+    for (let k = pos; k < text.length; k += 1) {
+      const ch = text[k];
+      if (ch === sep) {
+        nextSep = k;
+        break;
+      }
+      if (STOP_PATH_CHAR_RE.test(ch) || ch === ":" || (!isWindows && ch === "\\")) {
+        break;
+      }
+    }
+    if (nextSep <= pos) break;
+    const seg = text.slice(pos, nextSep);
+    if (
+      /^\s|\s$/u.test(seg) ||
+      /\s{2,}/u.test(seg) ||
+      /\.[A-Za-z][A-Za-z0-9]{0,11}\s/u.test(seg)
+    ) {
+      break;
+    }
+    sepCount += 1;
+    pos = nextSep + 1;
+  }
+
+  // POSIX paths require at least two `/` (e.g. `/dir/file`); single `/help` commands stay untouched.
+  if (!isWindows && sepCount < 2) return -1;
+  if (pos >= text.length || /\s/u.test(text[pos]) || STOP_PATH_CHAR_RE.test(text[pos])) {
+    return isWindows && pos > start + 3 ? pos : -1;
+  }
+
+  // 2. Consume the final filename segment:
+  //    - If the immediate non-space token already carries a file extension (e.g. `a.txt` or `report.v1.private.txt`),
+  //      stop right there so subsequent prose/versions (`is v1.2 today`) are preserved verbatim.
+  //    - Otherwise scan forward on the same line for a spaced filename ending in a letter-led extension
+  //      (e.g. `Private Notes.txt` or `John Paul Van Smith.txt`), falling back to the single token if none.
+  const tok0End = readNextToken(text, pos, forbidden);
+  if (tok0End <= pos) return -1;
+  const tok0Clean = stripTrailingPunct(text.slice(pos, tok0End));
+  if (FILE_EXT_RE.test(tok0Clean)) {
+    return pos + tok0Clean.length;
+  }
+
+  let scan = tok0End;
+  while (scan < text.length && text[scan] === " ") {
+    const nextStart = scan + 1;
+    if (nextStart >= text.length || /\s/u.test(text[nextStart])) break;
+    const nextEnd = readNextToken(text, nextStart, forbidden);
+    if (nextEnd <= nextStart) break;
+    const rawWord = text.slice(nextStart, nextEnd);
+    const cleanWord = stripTrailingPunct(rawWord);
+    if (FILE_EXT_RE.test(cleanWord)) {
+      return nextStart + cleanWord.length;
+    }
+    // Stop scanning if a punctuation boundary or non-name connector ends the candidate filename
+    if (cleanWord.length !== rawWord.length) break;
+    scan = nextEnd;
+  }
+
+  return pos + tok0Clean.length;
+}
+
+function redactUnquotedPaths(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const prev = i > 0 ? text[i - 1] : "";
+    const boundaryOk = i === 0 || !ALNUM_CHAR_RE.test(prev);
+    let end = -1;
+    if (boundaryOk) {
+      const isWinDrive =
+        i + 2 < text.length &&
+        /[A-Za-z]/u.test(text[i]) &&
+        text[i + 1] === ":" &&
+        text[i + 2] === "\\";
+      const isWinUnc = text.startsWith("\\\\", i);
+      if (isWinDrive || isWinUnc) {
+        end = findUnquotedPathEnd(text, i, true);
+      } else if (text[i] === "/") {
+        end = findUnquotedPathEnd(text, i, false);
+      }
+    }
+    if (end > i) {
+      out += "[path]";
+      i = end;
+    } else {
+      out += text[i];
+      i += 1;
+    }
+  }
+  return out;
+}
 
 function sanitizeGuestText(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== "string") return undefined;
-  const cleaned = value
+  const step1 = value
     .replace(GUEST_URI_RE, "[url]")
-    .replace(GUEST_QUOTED_PATH_RE, "$1[path]$1")
-    .replace(GUEST_WIN_PATH_RE, "[path]")
-    .replace(GUEST_POSIX_PATH_RE, "[path]")
-    .trim();
+    .replace(GUEST_QUOTED_PATH_RE, "$1[path]$1");
+  const cleaned = redactUnquotedPaths(step1).trim();
   return cleaned ? cleaned.slice(0, maxLen) : undefined;
 }
 

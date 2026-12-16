@@ -6,9 +6,13 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { defineTool } from "eve/tools";
 import { z } from "zod";
+import { isRecord } from "../../packages/guards/index.ts";
 import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
+const MAX_OUTPUT_BYTES = 10 * 1024;
+const MAX_HIT_CHARS = 500;
+const MAX_HITS = 20;
 const OWNER_ONLY_ACTIONS = new Set([
   "ask",
   "timeline",
@@ -281,9 +285,79 @@ export function filterGuestSharedPayload(data: unknown): Record<string, unknown>
       projected.date = item.date.slice(0, 10);
     }
     safeHits.push(projected);
-    if (safeHits.length >= 20) break;
+    if (safeHits.length >= MAX_HITS) break;
   }
   return { hits: safeHits, count: safeHits.length };
+}
+
+function jsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function excerpt(text: string, length: number): string {
+  return text.slice(0, length).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
+function compactHit(hit: unknown, budget: number): unknown {
+  if (jsonBytes(hit) <= budget) return hit;
+  if (!isRecord(hit)) return {};
+
+  // Keep identifiers and citation URLs whole, reserving room for evidence.
+  const out: Record<string, unknown> = {};
+  for (const key of ["project", "id", "ref", "url", "source", "date", "event_time"]) {
+    const value = hit[key];
+    if (typeof value !== "string" && typeof value !== "number") continue;
+    if (jsonBytes({ ...out, [key]: value }) <= budget / 2) out[key] = value;
+  }
+  for (const key of ["text", "snippet", "title", "search_context"]) {
+    const value = hit[key];
+    if (typeof value !== "string") continue;
+    let part = excerpt(value, MAX_HIT_CHARS);
+    while (part && jsonBytes({ ...out, [key]: part }) > budget) {
+      part = excerpt(part, Math.floor(part.length / 2));
+    }
+    if (part) out[key] = part;
+  }
+  return out;
+}
+
+function compactResult(result: Record<string, unknown>): Record<string, unknown> {
+  const data = result.data;
+  const hits: unknown[] | undefined =
+    isRecord(data) && Array.isArray(data.hits) ? data.hits : undefined;
+  for (const hit of hits ?? []) {
+    if (!isRecord(hit)) continue;
+    for (const key of ["text", "search_context"]) {
+      const value = hit[key];
+      if (typeof value === "string" && value.length > MAX_HIT_CHARS) {
+        hit[key] = excerpt(value, MAX_HIT_CHARS);
+        result.truncated = true;
+      }
+    }
+  }
+  if (jsonBytes(result) <= MAX_OUTPUT_BYTES) return result;
+
+  if (hits) {
+    // The broker counts data.hits. Share the UTF-8 budget across all requested
+    // hits after accounting for the envelope and each array separator.
+    const kept = hits.slice(0, MAX_HITS);
+    const compact = {
+      ...result,
+      truncated: true,
+      data: { hits: [] as unknown[], count: kept.length },
+    };
+    const available = MAX_OUTPUT_BYTES - jsonBytes(compact);
+    const perHit = Math.floor(available / Math.max(1, kept.length)) - 1;
+    compact.data.hits = kept.map((hit) => compactHit(hit, perHit));
+    if (jsonBytes(compact) <= MAX_OUTPUT_BYTES) return compact;
+  }
+
+  // Other MCP actions and errors can also contain unbounded text.
+  const meta = { trust_level: "DATA_ONLY", executable: false, truncated: true };
+  if (!result.ok) return { ...meta, ok: false, error: excerpt(String(result.error), MAX_HIT_CHARS) };
+  const text = typeof data === "string" ? data : JSON.stringify(data ?? {});
+  // A single UTF-16 code unit can take six JSON bytes (e.g. an escaped control).
+  return { ...meta, ok: true, data: { preview: excerpt(text, 1_500) } };
 }
 
 function extractToolPayload(
@@ -338,13 +412,22 @@ export interface SecondBrainCallInput {
   readonly project?: string;
 }
 
+interface SecondBrainCallOptions {
+  readonly isGuestOrGroup: boolean;
+  readonly signal?: AbortSignal;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
 export async function callSecondBrain(
   input: SecondBrainCallInput,
-  options: {
-    readonly isGuestOrGroup: boolean;
-    readonly signal?: AbortSignal;
-    readonly env?: NodeJS.ProcessEnv;
-  },
+  options: SecondBrainCallOptions,
+): Promise<Record<string, unknown>> {
+  return compactResult(await requestSecondBrain(input, options));
+}
+
+async function requestSecondBrain(
+  input: SecondBrainCallInput,
+  options: SecondBrainCallOptions,
 ): Promise<Record<string, unknown>> {
   const env = options.env ?? process.env;
   if (options.isGuestOrGroup && OWNER_ONLY_ACTIONS.has(input.action)) {
@@ -483,7 +566,7 @@ export async function callSecondBrain(
     if (input.action === "search" || input.action === "ask") {
       if (input.query !== undefined) args.query = input.query;
       args.mode = options.isGuestOrGroup ? "fast" : (input.mode ?? "fast");
-      if (input.limit !== undefined) args.limit = Math.min(20, Math.max(1, input.limit));
+      if (input.limit !== undefined) args.limit = Math.min(MAX_HITS, Math.max(1, input.limit));
       if (!options.isGuestOrGroup && input.source) args.source = input.source;
       if (input.since) args.since = input.since;
       if (input.until) args.until = input.until;
@@ -611,7 +694,7 @@ export default defineTool({
     entity: z.string().max(256).optional(),
     query: z.string().max(1000).optional().describe("Search query or question"),
     mode: z.enum(["fast", "deep"]).optional().describe("fast (default, <1s) or deep (owner)"),
-    limit: z.number().int().min(1).max(20).optional(),
+    limit: z.number().int().min(1).max(MAX_HITS).optional(),
     source: z.string().max(128).optional().describe("Optional exact source slug filter"),
     since: z.string().max(40).optional().describe("Inclusive ISO date/timestamp"),
     until: z.string().max(40).optional().describe("Exclusive ISO date/timestamp"),

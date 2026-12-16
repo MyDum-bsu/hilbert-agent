@@ -219,7 +219,8 @@ function handleRequest(msg) {
     writeState(state);
     log({ event: "prompt_start", sessionId: params.sessionId, activePrompts: state.activePrompts });
 
-    const finishPrompt = (stopReason = "end_turn") => {
+    const finishPrompt = () => {
+      const stopReason = config.stopReason ?? "end_turn";
       const s2 = readState();
       s2.activePrompts = Math.max(0, (s2.activePrompts ?? 1) - 1);
       writeState(s2);
@@ -316,9 +317,9 @@ function handleRequest(msg) {
       const delayMs = config.promptDelayMs ?? 0;
       if (delayMs > 0) {
         activePromptId = id;
-        activePromptTimer = setTimeout(() => finishPrompt("end_turn"), delayMs);
+        activePromptTimer = setTimeout(finishPrompt, delayMs);
       } else {
-        finishPrompt("end_turn");
+        finishPrompt();
       }
     };
 
@@ -414,6 +415,7 @@ type FakeServerConfig = {
   readonly emitReplayChunkOnResume?: boolean;
   readonly thoughtChunks?: readonly string[];
   readonly textChunks?: readonly string[];
+  readonly stopReason?: "end_turn" | "cancelled";
   readonly usage?: Record<string, number>;
   readonly promptDelayMs?: number;
   readonly permissionRequests?: readonly {
@@ -840,6 +842,58 @@ test("sandbox and default permission profiles pass proper flags and decline perm
   } finally {
     harness.cleanup();
   }
+});
+
+test("a denied built-in command with no ACP answer fails without retry", async (t) => {
+  const harness = createHarness({
+    permissionRequests: [
+      {
+        ...commandPermission,
+        toolCall: { toolCallId: "tc-1", title: "run_command" },
+      },
+    ],
+    textChunks: [],
+    stopReason: "cancelled",
+  });
+  t.after(harness.cleanup);
+  const run = async (sandboxFinalReplyOnly = false) => {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      permissions: "sandbox",
+      sandboxFinalReplyOnly,
+    });
+    const { stream } = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Digest" }] }],
+    });
+    return collectStream(stream);
+  };
+  const denial = (error: unknown): error is AntigravityAcpError =>
+    error instanceof AntigravityAcpError &&
+    error.isRetryable === false &&
+    /permission denied/iu.test(error.message);
+  await assert.rejects(run(), denial);
+  assert.ok((await run(true)).some((part) => part.type === "finish"));
+  harness.updateConfig({
+    textChunks: [" \n"],
+    stopReason: "end_turn",
+    toolUpdates: [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "sb",
+        title: "second_brain",
+        status: "completed",
+      },
+    ],
+  });
+  await assert.rejects(
+    run(),
+    (error: unknown) => denial(error) && error.toolExecuted,
+  );
+  harness.updateConfig({ permissionRequests: [], textChunks: [] });
+  assert.ok((await run()).some((part) => part.type === "finish"));
 });
 
 test("sandbox grants only allow_once for consistent iva-tools MCP requests", async (t) => {

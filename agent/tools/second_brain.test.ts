@@ -1,13 +1,29 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { extractToolResultMeta } from "eve/core/tool-broker";
+import secondBrainConnection from "../connections/second-brain.ts";
 import { callSecondBrain, filterGuestSharedPayload } from "./second_brain.ts";
 import {
   DEFAULT_OPS_ALERT_COOLDOWN_MS,
   evaluateOpsAlerts,
 } from "../lib/ops-alerts.ts";
+
+void test("Hilbert disables the raw Second Brain connection even with an MCP URL", async (t) => {
+  t.mock.property(process, "env", {
+    ...process.env,
+    SECOND_BRAIN_MCP_URL: "http://localhost/mcp",
+    HILBERT_ENABLED: "1",
+  });
+  const reason = secondBrainConnection.unconfiguredReason!;
+  assert.match(String(await reason()), /built-in second_brain/u);
+  process.env.HILBERT_ENABLED = "0";
+  assert.equal(await reason(), null);
+  delete process.env.SECOND_BRAIN_MCP_URL;
+  assert.match(String(await reason()), /SECOND_BRAIN_MCP_URL not set/u);
+});
 
 void test("guest and group scopes cannot execute owner-only Second Brain actions", async () => {
   for (const action of ["ask", "timeline", "contradictions", "cite", "stats"] as const) {
@@ -210,8 +226,7 @@ void test("ops alerts fire once on ok->crit transition and suppress 30-min spam"
   assert.equal(muted.toSend.length, 0);
 });
 
-void test("HTTP MCP validates entity and limits and separates empty shared hits from missing project", async (t) => {
-  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+function mockHttpMcp(t: TestContext, data: Record<string, unknown>) {
   const dir = mkdtempSync("/tmp/hilbert-sb-");
   const originalFetch = globalThis.fetch;
   t.after(() => {
@@ -226,7 +241,6 @@ void test("HTTP MCP validates entity and limits and separates empty shared hits 
     SECOND_BRAIN_MCP_TOKEN_FILE: dir + "/token",
   };
   const args: Record<string, unknown>[] = [];
-  let hits: unknown[] = [];
   globalThis.fetch = (_url, init) => {
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer read-only");
     const req = JSON.parse(init?.body as string) as {
@@ -254,10 +268,45 @@ void test("HTTP MCP validates entity and limits and separates empty shared hits 
       });
     if (req.method === "tools/call") {
       args.push(req.params.arguments);
-      return result({ content: [], structuredContent: { hits } });
+      return result({ content: [], structuredContent: data });
     }
     return Promise.resolve(new Response(null, { status: 202 }));
   };
+  return { env, args };
+}
+
+void test("large Second Brain digests fit inline without changing broker hit counts", async (t) => {
+  const text = 'Данные "🧠"\n'.repeat(1_000);
+  const hits = Array.from({ length: 15 }, (_, i) => ({
+    id: String(i),
+    ref: `https://example.org/${i}`,
+    text,
+    search_context: text,
+    entities: [{ name: text }],
+  }));
+  const { env } = mockHttpMcp(t, { hits, related: [{ text }] });
+  const result = await callSecondBrain(
+    { action: "search", query: "digest", mode: "deep", limit: hits.length },
+    { env, isGuestOrGroup: false },
+  );
+  assert.equal(result.ok, true);
+  const bytes = Buffer.byteLength(JSON.stringify(result));
+  assert.ok(bytes < 12 * 1024, `expected inline output, got ${bytes} bytes`);
+  assert.equal(result.truncated, true);
+  const data = result.data as { hits: typeof hits };
+  assert.equal(data.hits.length, hits.length);
+  assert.equal(extractToolResultMeta("second_brain", result).hitsCount, hits.length);
+  for (const [index, hit] of data.hits.entries()) {
+    assert.equal(hit.id, hits[index].id);
+    assert.equal(hit.ref, hits[index].ref);
+    assert.ok(hit.text.length > 0 && hit.text.length <= 500);
+    assert.ok((hit.search_context?.length ?? 0) <= 500);
+  }
+});
+
+void test("HTTP MCP validates entity and limits and separates empty shared hits from missing project", async (t) => {
+  const data: { hits: unknown[] } = { hits: [] };
+  const { env, args } = mockHttpMcp(t, data);
   const owner = { env, isGuestOrGroup: false };
   for (const action of ["timeline", "contradictions"] as const) {
     const entity = "a".repeat(256);
@@ -279,9 +328,9 @@ void test("HTTP MCP validates entity and limits and separates empty shared hits 
   const empty = await search();
   assert.equal(empty.ok, true);
   assert.deepEqual(empty.data, { hits: [], count: 0 });
-  hits = [{ title: "missing" }];
+  data.hits = [{ title: "missing" }];
   assert.equal((await search()).error, "guest_payload_missing_project");
-  hits = [
+  data.hits = [
     { title: "private", project: "owner" },
     { title: "public", project: "shared" },
   ];

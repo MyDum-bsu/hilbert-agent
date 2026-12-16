@@ -27,8 +27,12 @@ export default defineMcpClientConnection({
       return Promise.resolve(token ? { token } : null);
     },
   },
-  unconfiguredReason: () =>
-    secondBrainUrl()
+  unconfiguredReason: () => {
+    if (process.env.HILBERT_ENABLED === "1") {
+      return "Handled by the built-in second_brain tool when HILBERT_ENABLED=1";
+    }
+    return secondBrainUrl()
       ? null
-      : "SECOND_BRAIN_MCP_URL not set (use the built-in second_brain tool for stdio/HTTP fallback)",
+      : "SECOND_BRAIN_MCP_URL not set (use the built-in second_brain tool for stdio/HTTP fallback)";
+  },
 });

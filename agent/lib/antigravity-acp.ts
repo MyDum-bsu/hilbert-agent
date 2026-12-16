@@ -2844,6 +2844,19 @@ async function runAcpTurn(params: {
 
     if (signal.aborted) throw abortReasonOf(signal);
 
+    // A denied built-in can end the cascade after broker calls that would
+    // otherwise make an empty turn look successful to the tool loop.
+    if (
+      !buffered &&
+      proc.permissionDenials > 0 &&
+      assistantText.trim().length === 0
+    ) {
+      throw new AntigravityAcpError(
+        "Antigravity ACP tool permission denied and no assistant reply was returned",
+        { retryable: false, toolExecuted: toolCalled },
+      );
+    }
+
     const rawStopReason =
       isRecord(rawPromptResult) &&
       typeof rawPromptResult.stopReason === "string"

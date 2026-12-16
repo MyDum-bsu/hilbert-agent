@@ -258,6 +258,13 @@ function handleRequest(msg) {
           },
         });
       }
+      for (const update of config.toolUpdates ?? []) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: params.sessionId, update },
+        });
+      }
       if (config.hangingToolCall) {
         send({
           jsonrpc: "2.0",
@@ -414,6 +421,7 @@ type FakeServerConfig = {
     readonly options: readonly { optionId: string; kind: string; name?: string }[];
   }[];
   readonly hangUntilCancel?: boolean;
+  readonly toolUpdates?: readonly Record<string, unknown>[];
   readonly hangingToolCall?: boolean;
   readonly usageUpdate?: boolean;
   readonly ignoreCancel?: boolean;
@@ -849,10 +857,20 @@ test("sandbox grants only allow_once for consistent iva-tools MCP requests", asy
     args: input,
   };
 
+  const noArgs = { ServerName: input.ServerName, ToolName: input.ToolName };
+  const benign = { ...input, Arguments: { action: "search", query: "notes" } };
+  const conflicting = { ...input, Arguments: { action: "delete", query: "notes" } };
+  const extra = { ...input, Unexpected: true };
   const allowed = [
     call,
     { ...call, args: undefined },
     { ...call, rawInput: undefined },
+    { ...call, rawInput: noArgs, args: noArgs },
+    {
+      ...call,
+      rawInput: benign,
+      args: { ...input, Arguments: { query: "notes", action: "search" } },
+    },
   ];
   const foreign = { ...input, ServerName: "other" };
   const invalidNames = [
@@ -866,6 +884,21 @@ test("sandbox grants only allow_once for consistent iva-tools MCP requests", asy
     { ...call, rawInput: foreign },
     { ...call, args: foreign },
     { ...call, args: { ...input, ToolName: "web_search" } },
+    { ...call, rawInput: benign, args: conflicting },
+    { ...call, rawInput: conflicting, args: benign },
+    { ...call, rawInput: noArgs },
+    { ...call, args: noArgs },
+    { name: call.name, rawInput: extra },
+    { name: call.name, args: extra },
+    { ...call, rawInput: extra, args: extra },
+    ...[null, [], 0, false, "{}"].flatMap((Arguments) => {
+      const malformed = { ...input, Arguments };
+      return [
+        { name: call.name, rawInput: malformed },
+        { name: call.name, args: malformed },
+        { ...call, rawInput: malformed, args: malformed },
+      ];
+    }),
     { ...call, args: null },
     { ...call, rawInput: [] },
     { ...call, args: { ServerName: "iva-tools" } },
@@ -929,6 +962,62 @@ test("agy MCP progress uses rawInput.ToolName or args.ToolName before generic fi
       label,
     );
   }
+});
+
+test("session/update reports MCP progress and preserves native tool labels", async (t) => {
+  const input = {
+    ServerName: "iva-tools",
+    ToolName: "behavior_rules",
+    Arguments: { action: "list" },
+  };
+  const harness = createHarness({
+    toolUpdates: [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-1",
+        name: "call_mcp_tool",
+        title: "MCP Tool",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: input,
+        args: input,
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-1",
+        status: "completed",
+        args: input,
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-2",
+        name: "read_file",
+        title: "Read README.md",
+        kind: "read",
+        status: "in_progress",
+        rawInput: { ToolName: "read_file", path: "README.md" },
+      },
+    ],
+  });
+  t.after(harness.cleanup);
+  const progress: [string, string][] = [];
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    cwd: harness.dir,
+    dataDir: harness.dataDir,
+    command: process.execPath,
+    baseArgs: [harness.serverPath, harness.configPath],
+    onProgress: (label, phase) => {
+      progress.push([label, phase]);
+    },
+  });
+  await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+  });
+  assert.deepEqual(progress, [
+    ["обновляет правила…", "started"],
+    ["обновляет правила…", "completed"],
+    ["читаю файлы", "started"],
+  ]);
 });
 
 // ─── 2. Second turn reuses acpSessionId via session/resume and sends only new user message ───

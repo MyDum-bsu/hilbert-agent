@@ -35,6 +35,7 @@ import { safePath, safeReadFileBuffer, safeWriteFileAtomic, withFileLock } from 
 import type { TurnToolCall } from "../../packages/iva-core/src/types.ts";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { isDeepStrictEqual } from "node:util";
 import type {
   JSONObject,
   LanguageModelV4,
@@ -1260,6 +1261,8 @@ function authHelpMessage(rawMessage: string): string {
   );
 }
 
+const SANDBOX_MCP_INPUT_KEYS = new Set(["ServerName", "ToolName", "Arguments"]);
+
 function isAllowedSandboxMcpPermission(params: unknown): boolean {
   if (!isRecord(params) || !isRecord(params.toolCall)) return false;
   const { name, rawInput, args } = params.toolCall;
@@ -1267,15 +1270,17 @@ function isAllowedSandboxMcpPermission(params: unknown): boolean {
 
   // agy can send both representations. Never ignore a malformed or conflicting one.
   const inputs = [rawInput, args].filter((input) => input !== undefined);
-  if (inputs.length === 0 || !inputs.every(isRecord)) return false;
-  const toolName = asString(inputs[0].ToolName);
-  return (
-    toolName !== undefined &&
-    !/[\s\p{Cc}]/u.test(toolName) &&
-    inputs.every(
-      (input) => input.ServerName === "iva-tools" && input.ToolName === toolName,
-    )
-  );
+  if (inputs.length === 0) return false;
+  for (const input of inputs) {
+    if (!isRecord(input) || input.ServerName !== "iva-tools") return false;
+    if (Object.keys(input).some((key) => !SANDBOX_MCP_INPUT_KEYS.has(key))) {
+      return false;
+    }
+    if (input.Arguments !== undefined && !isRecord(input.Arguments)) return false;
+    const toolName = asString(input.ToolName);
+    if (toolName === undefined || /[\s\p{Cc}]/u.test(toolName)) return false;
+  }
+  return inputs.length === 1 || isDeepStrictEqual(rawInput, args);
 }
 
 const activeProcesses = new Set<AcpProcess>();

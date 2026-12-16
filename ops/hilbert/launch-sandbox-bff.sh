@@ -37,6 +37,7 @@ exec /usr/bin/bwrap --clearenv --unshare-pid --unshare-ipc --die-with-parent --n
   --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind /etc/ssl /etc/ssl \
   --ro-bind-try /etc/ca-certificates /etc/ca-certificates --ro-bind-try /etc/localtime /etc/localtime \
   --ro-bind-try /etc/passwd /etc/passwd --ro-bind-try /etc/group /etc/group \
+  --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --ro-bind-try /etc/alternatives /etc/alternatives \
   --ro-bind "$node24" "$node24" --ro-bind "$runtime" "$runtime" \
   --bind "$bff" "$bff" --bind "$shared" "$shared" \
   --dir "$creds" --ro-bind "$config/ui.token" "$creds/ui.token" \

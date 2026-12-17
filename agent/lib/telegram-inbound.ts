@@ -43,6 +43,7 @@ import {
 } from "./telegram-parts.ts";
 import { traceInboundReceived } from "./trace.ts";
 import { appendDaily } from "./vault-daily.ts";
+import { sendLocalReply, zeroLlmBypass } from "./zero-llm-bypass.ts";
 import { buildTelegramReplyContext } from "./telegram-reply-context.ts";
 import {
   asText,
@@ -104,13 +105,16 @@ export type TelegramInboundEffects = TelegramMediaEffects & {
   readonly startTyping: () => Promise<unknown>;
   // Апдейт наш и дальше идёт медленная работа (медиа, провайдеры, гейт) —
   // канал успевает показать статус до неё.
-  readonly onAccepted: () => Promise<void>;
+  readonly onAccepted: (scope: HilbertScope | null) => Promise<void>;
   // Работа закончилась ничем: показанный статус надо снять.
   readonly onAbandoned: () => Promise<void>;
   // Прошлый ход прервали кнопкой «Стоп»: читает пометку и гасит её.
   readonly consumeCancelledMark: () => boolean;
   // Снимок до занятия чата этим сообщением, сохраняется при завершении прошлого хода.
   readonly receivedDuringTurn?: boolean;
+  readonly isChatConfirmedIdle?: boolean;
+  readonly setReaction?: (emoji: string) => Promise<boolean>;
+  readonly ackEmoji?: string;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -611,7 +615,10 @@ function mediaTextEntries(
 async function richMediaEntries(
   effects: TelegramInboundEffects,
   reading: RichMessageReading,
-  mediaOpts: { readonly recordDaily: boolean; readonly scopedVaultDir?: string },
+  mediaOpts: {
+    readonly recordDaily: boolean;
+    readonly scopedVaultDir?: string;
+  },
 ): Promise<string[]> {
   const entries: string[] = [];
   // Пустой raw не размножает статью как подпись каждого вложенного файла.
@@ -678,7 +685,11 @@ export async function runTelegramInbound(
           isBot: message.from?.isBot,
         })
       : isGroupMessage
-        ? buildHilbertScope("group", message.chat.id, userId ?? peerOrigin.botId)
+        ? buildHilbertScope(
+            "group",
+            message.chat.id,
+            userId ?? peerOrigin.botId,
+          )
         : null;
   if (peerOrigin === null && hilbertScope === null) {
     await noAccessNote(message, effects, allowed.size === 0);
@@ -688,10 +699,9 @@ export async function runTelegramInbound(
     ensureScopeVault(hilbertScope);
   }
 
-  const senderLabel =
-    message.from?.username
-      ? `@${message.from.username}`
-      : `user:${message.from?.id ?? "unknown"}`;
+  const senderLabel = message.from?.username
+    ? `@${message.from.username}`
+    : `user:${message.from?.id ?? "unknown"}`;
   const rawPreviewText = (message.text || message.caption || "").trim();
   // Capture prior group history BEFORE recording the current message so we never echo the current turn.
   const priorGroupContext = isGroupMessage
@@ -704,7 +714,11 @@ export async function runTelegramInbound(
       text: rawPreviewText,
     });
   }
-  if (isGroupMessage && peerOrigin !== null && shouldSuppressBotLoop(message.chat.id)) {
+  if (
+    isGroupMessage &&
+    peerOrigin !== null &&
+    shouldSuppressBotLoop(message.chat.id)
+  ) {
     return null;
   }
 
@@ -721,6 +735,14 @@ export async function runTelegramInbound(
     effects.botId === undefined &&
     peerOrigin === null &&
     hilbertScope?.role === "owner";
+  if (hilbertScope && peerOrigin === null && partsRaw.length === 1) {
+    const bypass = zeroLlmBypass(message, effects);
+    if (bypass) {
+      if (recordDaily) appendDaily("[text]", message.text.trim());
+      await sendLocalReply(bypass, hilbertScope, effects);
+      return null;
+    }
+  }
   const mediaScopeOpts = {
     recordDaily,
     ...(hilbertScope && hilbertScope.role !== "owner"
@@ -781,7 +803,7 @@ export async function runTelegramInbound(
     await unreadableNotes(message, effects, partsRaw, readings);
     return null;
   }
-  await effects.onAccepted();
+  await effects.onAccepted(hilbertScope);
 
   const isGroupChat =
     message.chat.type === "group" || message.chat.type === "supergroup";

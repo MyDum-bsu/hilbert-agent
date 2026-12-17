@@ -64,6 +64,30 @@ function stubDownload(
   });
 }
 
+void test("uncached downloads use the configured Bot API origin and active token", async (t) => {
+  const original = process.env;
+  process.env = { ...original, TG_SIM_API_URL: "http://127.0.0.1:8011///" };
+  delete process.env.TELEGRAM_API_BASE_URL;
+  t.after(() => {
+    process.env = original;
+  });
+  const urls: string[] = [];
+  t.mock.method(globalThis, "fetch", (input: string) => {
+    urls.push(input);
+    return Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
+  });
+  const { effects } = harness({ botToken: "2:local" });
+  for (const base of [undefined, "http://127.0.0.1:8012/telegram///"]) {
+    if (base) process.env.TELEGRAM_API_BASE_URL = base;
+    const result = await media.processMediaPart(effects, {}, photo());
+    assert.equal(result.kind, "context");
+  }
+  assert.deepEqual(urls, [
+    "http://127.0.0.1:8011/file/bot2:local/photos/file.jpg",
+    "http://127.0.0.1:8012/telegram/file/bot2:local/photos/file.jpg",
+  ]);
+});
+
 // Гейт логирует находки в console.error — глушим, чтобы вывод тестов остался читаемым.
 function muteErrors(t: { after: (fn: () => void) => void }): string[] {
   const lines: string[] = [];

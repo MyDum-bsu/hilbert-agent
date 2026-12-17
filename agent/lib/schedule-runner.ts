@@ -1,13 +1,11 @@
 // Thin spawner shared by agent/schedules/*.ts and agent/lib/schedule-migration.ts.
 // Runs an existing cron script exactly the way the (now retired) systemd units did —
-// `flock -w 3900 <lockPath> <nodeBin> --env-file-if-exists=.env <argv...>` — under a
+// `flock -w 3900 <lockPath> <nodeBin> [--env-file=<path>] <argv...>` — under a
 // deadline (`timeoutMs: null` means none: a reminder turn lives as long as it works), and
 // records the outcome to a status file so `iva doctor` and the /menu → crons screen
 // can see it. Never throws: eve's schedule runner and the fire-and-forget migration hook
-// both need a promise that always settles. The flag is the tolerant one on purpose: the
-// parent (systemd EnvironmentFile, eve start) already carries every key of .env in its own
-// process.env, so a checkout or version tree without the file must not kill the child —
-// node prints one honest `not found. Continuing without it.` line to the tail instead.
+// both need a promise that always settles. A version tree without a local env file
+// inherits the service environment without a warning on every tick.
 import { lockCommand } from "./lock-command.ts";
 import {
   spawn,
@@ -15,8 +13,8 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { resolveDataDir } from "./data-dir.ts";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { jobTail, recordFact, recordWake } from "./job-facts.ts";
 import { jobReservation, jobState, OWNER_STARTED_AT } from "./job-state.ts";
 import {
@@ -210,6 +208,14 @@ function factError(outcome: SpawnOutcome, ok: boolean): string | null {
   return null;
 }
 
+function envFileArgs(root = process.cwd(), env: NodeJS.ProcessEnv): string[] {
+  const configured = env.IVA_ENV_FILE?.trim();
+  const file = configured
+    ? resolve(root, configured)
+    : join(resolve(root), ".env");
+  return existsSync(file) ? [`--env-file=${file}`] : [];
+}
+
 // Fire-and-forget: раннер не ждёт хода агента (он идёт, сколько нужно работе) и не падает, если
 // ребёнок не поднялся. Но и молчать о таком провале нельзя: ребёнок отвязан (detached,
 // stdio ignore), поэтому единственный его след — строка журнала и отметка в строке факта,
@@ -227,9 +233,7 @@ function spawnWake(
   const child = spawn(
     nodeBin,
     [
-      // Тот же терпимый флаг, что у самого запуска (шапка файла): родитель уже несёт
-      // ключи .env в своём окружении, и дерево без файла не должно убивать пробуждение.
-      "--env-file-if-exists=.env",
+      ...envFileArgs(root, env),
       join(root, "scripts/jobs/wake.ts"),
       name,
       String(startedAt),
@@ -467,9 +471,8 @@ function spawnChild(
     : null;
   const node = nodeBin ?? process.execPath;
   const cmd = lock?.command ?? node;
-  const args = lock
-    ? [...lock.args, node, "--env-file-if-exists=.env", ...argv]
-    : ["--env-file-if-exists=.env", ...argv];
+  const nodeArgs = [...envFileArgs(root, env), ...argv];
+  const args = lock ? [...lock.args, node, ...nodeArgs] : nodeArgs;
 
   return new Promise<SpawnOutcome>((resolve) => {
     let child: ChildProcess;

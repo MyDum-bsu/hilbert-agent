@@ -542,6 +542,38 @@ export function getChatStatus(chatKey: string): ChatRecord | null {
   return readPerChat(chatKey);
 }
 
+/** Inspect the original bytes before getChatStatus can repair or quarantine them. */
+export function isChatStatusConfirmedFree(
+  chatKey: string,
+  now = Date.now(),
+  staleMs = RUN_STALE_MS,
+): boolean {
+  try {
+    const file = statusFileOf(chatKey);
+    // A dangling symlink can also make readFile report ENOENT. It isn't a new chat.
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return true;
+    if (!entry.isFile()) return false;
+    const raw = readObject(file);
+    // Marks-only rows written by updateChatStatus have a generation. An empty
+    // object or unknown metadata alone is not affirmative evidence of idleness.
+    if (
+      !raw ||
+      (raw.status === undefined && raw.generation === undefined) ||
+      chatRecordViolations(raw).length !== 0
+    )
+      return false;
+    const record: ChatRecord = raw;
+    return (
+      chatState(record, now, staleMs) === "free" &&
+      (record.pendingInputRequestIds?.length ?? 0) === 0 &&
+      record.queuedIngressId === undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
 // Снимок всех per-chat записей для фонового обслуживания мостом.
 // Служебные lock/tmp/corrupt файлы и legacy whole-map сюда не попадают.
 export function listChatStatuses(): Array<{

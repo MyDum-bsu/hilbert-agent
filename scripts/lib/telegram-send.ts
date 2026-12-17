@@ -28,6 +28,7 @@ import {
 import { traceOutbox, type TraceScope } from "../../agent/lib/trace.ts";
 import { parseTelegramDelivery } from "../../agent/lib/telegram-delivery.ts";
 import { TELEGRAM_WIDGETS } from "../../agent/lib/telegram-widget.ts";
+import { telegramApiBaseUrl } from "../../agent/lib/telegram-reactions.ts";
 import { classifyDeliverStatus } from "./deliver-policy.ts";
 import { screenPayload } from "./telegram-buttons.ts";
 
@@ -55,6 +56,7 @@ export type TelegramSendOptions = {
   readonly threadId?: string;
   readonly sleep?: Sleep;
   readonly fetchImpl?: FetchImpl;
+  readonly apiBaseUrl?: string;
   /**
    * Чей это ход — для журнала (ADR-0010). Ночной отчёт уходит тем же швом, что и ответ
    * в диалоге, и без своего имени вьюер прочитал бы rollup как разговор в Telegram.
@@ -139,16 +141,15 @@ async function post(
   method: string,
   body: TelegramRequest,
   fetchImpl: FetchImpl,
+  apiBaseUrl?: string,
 ): Promise<PostAck> {
   try {
-    const res = await fetchImpl(
-      `https://api.telegram.org/bot${bot}/${method}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      },
-    );
+    const baseUrl = telegramApiBaseUrl(process.env, apiBaseUrl);
+    const res = await fetchImpl(`${baseUrl}/bot${bot}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
     if (res.ok) {
       const parsed: unknown = await res.json?.().catch(() => null);
       const id = (parsed as { result?: { message_id?: unknown } } | null)
@@ -204,6 +205,7 @@ function poster(
   retryTransient: boolean,
   options: {
     fetchImpl: FetchImpl;
+    apiBaseUrl?: string;
     sleep: Sleep;
     beforeAttempt?: TelegramSendOptions["beforeAttempt"];
     onAcknowledged?: TelegramSendOptions["onAcknowledged"];
@@ -218,6 +220,7 @@ function poster(
       method,
       body,
       checkedFetch(options.fetchImpl, options.beforeAttempt),
+      options.apiBaseUrl,
     );
     // A withdrawal ends the whole send: the rich -> HTML fallback and later chunks must not
     // ask beforeAttempt again, a second answer could differ from the first.
@@ -333,6 +336,7 @@ export async function sendTelegramHtml(
     threadId,
     sleep = realSleep,
     fetchImpl = fetch,
+    apiBaseUrl,
     trace,
     rich,
     beforeAttempt,
@@ -351,6 +355,7 @@ export async function sendTelegramHtml(
   const messageIds: number[] = [];
   const sendPost = poster(bot, retryTransient, {
     fetchImpl,
+    apiBaseUrl,
     sleep,
     beforeAttempt,
     onAcknowledged,
@@ -419,10 +424,15 @@ export async function sendTelegramRich(
     retryTransient = false,
     sleep = realSleep,
     fetchImpl = fetch,
+    apiBaseUrl,
     trace,
   }: TelegramRichOptions = {},
 ): Promise<{ ok: boolean; fellBack: boolean; error: string }> {
-  const sendPost = poster(bot, retryTransient, { fetchImpl, sleep });
+  const sendPost = poster(bot, retryTransient, {
+    fetchImpl,
+    apiBaseUrl,
+    sleep,
+  });
   const extra: TelegramRequest = {
     ...(silent ? { disable_notification: true } : {}),
     ...(threadId ? { message_thread_id: threadId } : {}),
@@ -529,7 +539,10 @@ export async function closeTelegramWatchSignal(
   bot: string,
   chat: string,
   { messageIds, text }: { messageIds: readonly number[]; text: string },
-  { fetchImpl = fetch }: Pick<TelegramSendOptions, "fetchImpl"> = {},
+  {
+    fetchImpl = fetch,
+    apiBaseUrl,
+  }: Pick<TelegramSendOptions, "fetchImpl" | "apiBaseUrl"> = {},
 ): Promise<{ ok: boolean; error: string; refused?: string }> {
   let refused = "";
   const closeText = redactNotice(text);
@@ -544,6 +557,7 @@ export async function closeTelegramWatchSignal(
         reply_markup: { inline_keyboard: [] },
       },
       fetchImpl,
+      apiBaseUrl,
     );
   for (const [index, message_id] of messageIds.entries()) {
     let ack: PostAck;
@@ -569,6 +583,7 @@ export async function closeTelegramWatchSignal(
         "deleteMessage",
         { chat_id: chat, message_id },
         fetchImpl,
+        apiBaseUrl,
       );
     }
     if (ack.ok || notModified(ack)) continue;

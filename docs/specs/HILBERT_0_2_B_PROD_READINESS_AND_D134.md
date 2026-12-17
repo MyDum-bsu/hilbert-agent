@@ -1,5 +1,7 @@
 # Spec 0.2.0-B · Hilbert Production Readiness, Golden Owner E2E (7/7), and D-134 Cutover Prep (Rev 4 — Locked)
 
+> **Partially Superseded by `docs/specs/HILBERT_0_3_LEAN_CLEANUP.md` (Owner Decisions `2026-12-16` & `2026-12-17`):** §2.3 nested `bwrap`/BPF-`seccomp`/Landlock/`CONNECT`-proxy in `agent/lib/antigravity-acp.ts` and §2.5 `ops/hilbert/launch-prod-core.sh` outer `bwrap` on `hilbert-prod` are superseded by upstream `ADR-0034` owner execution, stateless HTTPS Guest/Group API routing, and unified `hilbert.env` single-UID `systemd --user` units in `HILBERT_0_3_LEAN_CLEANUP.md`.
+
 - **Status:** Locked for Stage 4 Implementation (`D-133`; Stage 3 3-round review completed — all R1/R2/R3 technical blockers closed, zero `User decision needed`)
 - **Canonical Branch / Worktree:** `feat/hilbert-0.2-prod` (branched from `feat/hilbert-0.1-lean @ a32155d1` on clean `iva-agent v0.5.17`)
 - **Worktree Path:** `~/worktrees/hilbert-0.2-prod`

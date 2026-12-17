@@ -241,7 +241,10 @@ function sensitiveRules(line: string, path: string) {
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi,
   )) {
     const subnet =
-      /\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`);
+      (/\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`)) ||
+      (path === "agent/lib/antigravity-acp.ts" &&
+        /\.0\.0$/.test(ip) &&
+        line.includes(`["${ip}",`));
     const example =
       (path === ".env.example" &&
         ip === [172, 17, 0, 1].join(".") &&
@@ -249,7 +252,18 @@ function sensitiveRules(line: string, path: string) {
       ((path === lockedSpec || fixture || path.startsWith("scripts/evals/")) &&
         ["10.0.0.1", "100.64.0.0", "169.254.0.0", "fc00::", "fe80::"].includes(
           ip,
-        ));
+        )) ||
+      (path === "agent/lib/antigravity-acp.test.ts" &&
+        [
+          [10, 0, 0, 1].join("."),
+          [100, 64, 0, 1].join("."),
+          [172, 31, 255, 255].join("."),
+          [192, 168, 0, 1].join("."),
+          [192, 168, 1, 1].join("."),
+          ["fc00", "", "1"].join(":"),
+          ["fd12", "", "1"].join(":"),
+          ["fe80", "", "1"].join(":"),
+        ].includes(ip));
     if (privateIP(ip) && ip !== "169.254.169.254" && !subnet && !example)
       rules.add("private-ip");
   }
@@ -272,6 +286,7 @@ function sensitiveRules(line: string, path: string) {
       (fixture && /^(?:local|fixture|h|x|0x7f000001)$/.test(host)) ||
       (path === "agent/lib/security-gate.test.ts" &&
         host === "sparkmailappxcom") ||
+      (path === "agent/tools/web_fetch.test.ts" && host === "2130706433") ||
       (path === "scripts/lib/roll-call.test.ts" && host === "box");
     const composeService =
       doc && line.toLowerCase().includes(`compose service \`${host}\``);

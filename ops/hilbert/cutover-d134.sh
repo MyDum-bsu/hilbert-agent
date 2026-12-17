@@ -52,7 +52,7 @@ NODE
       grep -q 'ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data' "$file" || errors=1
   done
   grep -q 'HQ_RELAY_TOKEN_FILE=/run/hilbert-prod-creds/hq-relay-ro.token' "$ops/hilbert-prod.service.in" &&
-    grep -q 'HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay-rw.token' "$ops/hilbert-prod-poll.service.in" &&
+    grep -q 'HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay.token' "$ops/hilbert-prod-poll.service.in" &&
     grep -q '^Environment=TELEGRAM_MIGRATION_NO_DROP=1$' "$ops/hilbert-prod-poll.service.in" || errors=1
   verify_templates || { echo 'Production units failed verification' >&2; errors=1; }
   "$launcher" --probe || errors=1
@@ -60,11 +60,11 @@ NODE
   for file in "$HOME/.config/hilbert-prod/"{core,poll}.env; do
     [[ -s $file ]] || { echo "Production environment not provisioned: ${file##*/}" >&2; errors=1; }
   done
-  for file in "$creds/"{hq-relay-ro,hq-relay-rw,sb-mcp}.token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; do
+  for file in "$creds/"{hq-relay-ro,hq-relay,sb-mcp}.token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; do
     [[ -O $file && -f $file && ! -L $file && -r $file && -s $file && $(stat -c %a "$file") == 600 ]] &&
       grep -q '[^[:space:]]' "$file" || { echo "Missing/unsafe private file: ${file##*/}" >&2; errors=1; }
   done
-  if [[ -r $creds/hq-relay-ro.token && -r $creds/hq-relay-rw.token && $(<"$creds/hq-relay-ro.token") == "$(<"$creds/hq-relay-rw.token")" ]]; then echo 'RO and RW credentials must differ' >&2; errors=1; fi
+  if [[ -r $creds/hq-relay-ro.token && -r $creds/hq-relay.token && $(<"$creds/hq-relay-ro.token") == "$(<"$creds/hq-relay.token")" ]]; then echo 'RO and RW credentials must differ' >&2; errors=1; fi
   (( errors == 0 )) || return 1
   echo 'D-134 local checks passed (no hub access)'
 }

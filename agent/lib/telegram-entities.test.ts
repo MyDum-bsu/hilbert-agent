@@ -86,7 +86,7 @@ await test("allows only HTTP(S) and rejects controls, malformed and oversized ta
     "file:///etc/hosts",
     "//example.org",
     "https://",
-    "https://bad host/",
+    "https://example.org bad/",
     "https:example.org",
     `${max}x`,
     ...Array.from(

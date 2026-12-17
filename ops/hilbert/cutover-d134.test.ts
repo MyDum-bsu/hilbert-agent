@@ -72,6 +72,7 @@ void test("real bwrap probe hides both RW filenames and the host directory; env 
     assert.equal(env.HQ_RELAY_TOKEN_FILE,'/run/hilbert-prod-creds/hq-relay-ro.token');
     fs.accessSync(env.ANTIGRAVITY_COMMAND,fs.constants.X_OK);
     assert.ok(fs.readFileSync(env.HQ_RELAY_TOKEN_FILE,'utf8').endsWith('hq-relay-ro.token'));
+    assert.throws(()=>fs.readFileSync('${relay}/hq-relay.token'),{code:'ENOENT'});
     assert.throws(()=>fs.readFileSync('${relay}/hq-relay-rw.token'),{code:'ENOENT'});
     assert.throws(()=>fs.readFileSync('${config}/poll.env'),{code:'ENOENT'});
     assert.ok(env.GEMINI_API_KEY && env.SECOND_BRAIN_MCP_TOKEN);
@@ -114,6 +115,7 @@ void test("real bwrap probe hides both RW filenames and the host directory; env 
   for (const [kind, line] of [
     ["core", `HQ_RELAY_TOKEN=${secret}`],
     ["poll", `HQ_RELAY_TOKEN=${secret}`],
+    ["core", `HQ_RELAY_TOKEN_FILE=${relay}/hq-relay.token`],
     ["core", `HQ_RELAY_TOKEN_FILE=${relay}/hq-relay-rw.token`],
     ["poll", "TELEGRAM_MIGRATION_NO_DROP=0"],
     ["core", `X=$(touch ${home}/executed)`],

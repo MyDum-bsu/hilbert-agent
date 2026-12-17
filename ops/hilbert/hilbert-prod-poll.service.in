@@ -11,7 +11,7 @@ EnvironmentFile=%h/.config/hilbert-prod/poll.env
 Environment=PATH=%h/.local/opt/node24/bin:/usr/local/bin:/usr/bin:/bin
 Environment=HILBERT_ENABLED=1 IVA_PORT=8723 ASSISTANT_HOST=http://127.0.0.1:8723
 Environment=ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data ASSISTANT_VAULT_DIR=%h/.local/state/hilbert-prod/vault
-Environment=HQ_RELAY_URL=http://127.0.0.1:18742 HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay-rw.token
+Environment=HQ_RELAY_URL=http://127.0.0.1:18742 HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay.token
 Environment=TELEGRAM_MIGRATION_NO_DROP=1
 UnsetEnvironment=HQ_RELAY_TOKEN HILBERT_ALLOW_UNCONFINED_TEST
 ExecStartPre=%h/projects/hilbert-runtime/ops/hilbert/launch-prod-core.sh --check-env

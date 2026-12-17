@@ -90,10 +90,21 @@ void test("only standalone RU/EN/emoji acknowledgements, at most 24 characters",
   }
 });
 
-void test("/rules is an exact local command, not a prefix or a bot mention", () => {
+void test("/rules accepts only the exact command and this bot's optional username", () => {
+  const bot = { ...idle, botUsername: "hilbert_bot" };
   assert.equal(zeroLlmBypass(plain("/rules"), idle), "rules");
+  assert.equal(zeroLlmBypass(plain("/rules@hilbert_bot"), idle), null);
+  for (const [text, offset, length] of [
+    ["/rules", 0, 6],
+    ["/rules@hilbert_bot", 0, 18],
+    ["  /rules@Hilbert_Bot", 2, 18],
+  ] as const) {
+    const entities = [{ type: "bot_command", offset, length }];
+    assert.equal(zeroLlmBypass(plain(text, { entities }), bot), "rules", text);
+    assert.equal(zeroLlmBypass(plain(text, { entities: [] }), bot), "rules");
+  }
   for (const text of [
-    " /rules",
+    "\n/rules",
     "/rules ",
     "/rules\n",
     "/RULES",
@@ -102,7 +113,27 @@ void test("/rules is an exact local command, not a prefix or a bot mention", () 
     "/rules?",
     "rules",
   ]) {
-    assert.equal(zeroLlmBypass(plain(text), idle), null, text);
+    assert.equal(zeroLlmBypass(plain(text), bot), null, text);
+  }
+});
+
+void test("only one exact bot_command span can bypass, never on an ack", () => {
+  const command = { type: "bot_command", offset: 0, length: 6 };
+  const bot = { ...idle, botUsername: "hilbert_bot" };
+  for (const text of ["спасибо", "ок", "/rules@other_bot"]) {
+    const entities = [{ ...command, length: text.length }];
+    assert.equal(zeroLlmBypass(plain(text, { entities }), bot), null, text);
+  }
+  for (const entities of [
+    [null],
+    [{ ...command, offset: 1 }],
+    [{ ...command, length: 5 }],
+    [command, command],
+    [command, { ...command, type: "url" }],
+    [command, { ...command, type: "text_link" }],
+    [command, { ...command, type: "bold" }],
+  ]) {
+    assert.equal(zeroLlmBypass(plain("/rules", { entities }), idle), null);
   }
 });
 
@@ -164,9 +195,9 @@ for (const text of ["спасибо", "/rules"]) {
       { external_reply: {} },
       { reply_to_story: {} },
       { quote: {} },
-      { entities: [{ type: "url" }] },
+      { entities: [{ type: "url", offset: 0, length: text.length }] },
       { entities: [{ type: "text_link", url: "https://example.com" }] },
-      { entities: [{ type: "bold" }] },
+      { entities: [{ type: "bold", offset: 0, length: text.length }] },
       { entities: [{ type: "bot_command" }] },
       { entities: {} },
       { caption_entities: [{ type: "url" }] },

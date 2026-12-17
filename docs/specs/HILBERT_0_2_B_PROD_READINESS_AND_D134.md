@@ -2,7 +2,7 @@
 
 - **Status:** Locked for Stage 4 Implementation (`D-133`; Stage 3 3-round review completed — all R1/R2/R3 technical blockers closed, zero `User decision needed`)
 - **Canonical Branch / Worktree:** `feat/hilbert-0.2-prod` (branched from `feat/hilbert-0.1-lean @ a32155d1` on clean `iva-agent v0.5.17`)
-- **Worktree Path:** `/home/naglecpopetz_gmail_com/worktrees/hilbert-0.2-prod`
+- **Worktree Path:** `~/worktrees/hilbert-0.2-prod`
 - **Owner Decisions:** `D-118` (zero `[CODE ONLY]`), `D-132`, `D-133` (6-stage SDLC), `D-134` (`cloud-worker` live prod cutover prep), `D-135` (`MyDum-bsu -> amidrent`).
 
 ---
@@ -107,7 +107,9 @@
 - **Fail-Closed Zero-LLM Ack & Local `/rules` Bypass (`agent/lib/run-status.ts`, `agent/lib/zero-llm-bypass.ts`, `agent/lib/telegram-inbound.ts`, `agent/channels/telegram.ts`):**
   - Export `isChatStatusConfirmedFree(chatKey: string, now?: number, staleMs?: number): boolean` in `agent/lib/run-status.ts`: returns `true` ONLY on genuine `ENOENT` (brand-new chat) OR cleanly parsed `ChatRecord` where `chatState(record, now, staleMs) === "free"` AND `(record.pendingInputRequestIds?.length ?? 0) === 0` AND `record.queuedIngressId === undefined`; returns `false` on corrupt/unreadable JSON or any non-free state (`"accepted"`, `"turn"`, `"stale"`, `"awaiting-owner"`, `"retry-offered"`, `"retiring"`).
   - In `agent/channels/telegram.ts`: compute `isChatConfirmedIdle = isChatStatusConfirmedFree(chatKey) && !receivedDuringTurn` across ALL turn policies (`"queue"`, `"steer"`, etc.).
-  - In `runTelegramInbound()` (after allowlist + `hilbertScope`, before `onAccepted`): requires `effects.isChatConfirmedIdle === true`, private non-bot non-peer single-part plain text, no media/location/rich/forward/reply/URL/entity. Matches standalone ack allowlist (`<= 24` chars, no `?`, RU/EN/emoji) → daily log + `effects.setReaction("👍")` (fallback `"Принято 👍"`) + return `null` (`0` LLM turns); or exact `/rules` → send scope rules from disk (`0` LLM turns).
+  - In `runTelegramInbound()` (after allowlist + `hilbertScope`, before `onAccepted`): requires `effects.isChatConfirmedIdle === true`, private non-bot non-peer single-part plain text, no media/location/rich/forward/reply/URL.
+    - Standalone ack allowlist (`<= 24` chars, no `?`, RU/EN/emoji) requires `entities` absent or empty → daily log + `effects.setReaction("👍")` (fallback `"Принято 👍"`) + return `null` (`0` LLM turns).
+    - Exact `/rules` or `/rules@botUsername` (username matches this bot case-insensitively) → send scope rules from disk (`0` LLM turns). `entities` must be absent, empty, or a single Telegram `bot_command` starting after any leading spaces/tabs and spanning exactly the command, including the optional `@botUsername`.
 
 ### 2.5 Golden Owner E2E (`golden-owner-e2e`, 7/7) & `D-134` Cutover Readiness (`T5`)
 - **Fail-Closed Backlog & Pre-Dispatch Intake Marker (`scripts/poller/startup-state.ts`, `scripts/poller/main.ts` — `R1-02`, `R1-10`):**

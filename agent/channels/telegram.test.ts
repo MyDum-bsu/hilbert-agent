@@ -414,6 +414,7 @@ void test("an exception between acceptance and dispatch clears the start and rel
 
 void test("custom owner reactions, local /rules, non-owner exclusions and opt-out", async () => {
   const h = harness({
+    TELEGRAM_BOT_USERNAME: "Hilbert_Bot",
     HILBERT_REACTION_START_EMOJI: "👀",
     HILBERT_REACTION_DONE_EMOJI: "🎉",
     HILBERT_REACTION_ACK_EMOJI: "👌",
@@ -424,9 +425,18 @@ void test("custom owner reactions, local /rules, non-owner exclusions and opt-ou
   const dir = join(data, "custom/agent/instructions");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "hilbert-rules.md"), "- Be concise\n");
-  await h.post({ message_id: 122, text: "/rules" });
+  await h.post({
+    message_id: 122,
+    text: "/rules",
+    entities: [{ type: "bot_command", offset: 0, length: 6 }],
+  });
+  await h.post({
+    message_id: 123,
+    text: "/rules@hilbert_bot",
+    entities: [{ type: "bot_command", offset: 0, length: 18 }],
+  });
   assert.equal(h.turns.length, 1);
-  assert.ok(h.calls.some((c) => c.body.text === "• Be concise"));
+  assert.equal(h.calls.filter((c) => c.body.text === "• Be concise").length, 2);
   assert.deepEqual(reactions(h.calls), [
     [120, emoji("👀")],
     [120, emoji("🎉")],
@@ -452,6 +462,26 @@ void test("custom owner reactions, local /rules, non-owner exclusions and opt-ou
   await group.post({ chat: { id: -45, type: "group" }, text: "ок" });
   assert.deepEqual(group.turns, []);
   assert.deepEqual(reactions(group.calls), []);
+});
+
+void test("invalid command spans and additional entities go to Core", async () => {
+  const command = { type: "bot_command", offset: 0, length: 6 };
+  for (const [text, entities] of [
+    ["спасибо", [{ ...command, length: 7 }]],
+    ["/rules", [{ ...command, offset: 1 }]],
+    ["/rules", [{ ...command, length: 5 }]],
+    ["/rules", [command, { ...command, type: "url" }]],
+    ["/rules", [command, { ...command, type: "bold" }]],
+    [
+      "/rules",
+      [command, { ...command, type: "text_link", url: "https://example.org/" }],
+    ],
+  ] as const) {
+    const h = harness();
+    await h.post({ text, entities });
+    assert.equal(h.turns.length, 1, JSON.stringify({ text, entities }));
+    await (await h.start()).finish("turn.completed");
+  }
 });
 
 void test("queue and steer both decline bypass for corrupt, busy, stale, pending, retiring, retry and queued state", async () => {

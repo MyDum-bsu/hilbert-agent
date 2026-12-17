@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { listBehaviorRules } from "./hilbert-behavior.ts";
 import type { HilbertScope } from "./hilbert-scope.ts";
 import { tr } from "./i18n.ts";
@@ -77,7 +78,7 @@ export function zeroLlmBypass(
   message: TelegramInboundMessage,
   effects: Pick<
     TelegramInboundEffects,
-    "isChatConfirmedIdle" | "receivedDuringTurn" | "peerBotIds"
+    "isChatConfirmedIdle" | "receivedDuringTurn" | "peerBotIds" | "botUsername"
   >,
 ): "ack" | "rules" | null {
   const { raw, text, from } = message;
@@ -91,9 +92,7 @@ export function zeroLlmBypass(
     message.caption !== "" ||
     message.replyToMessage !== undefined ||
     raw.text !== text ||
-    Object.keys(raw).some((key) => !PLAIN_FIELDS.has(key)) ||
-    (raw.entities !== undefined &&
-      (!Array.isArray(raw.entities) || raw.entities.length !== 0))
+    Object.keys(raw).some((key) => !PLAIN_FIELDS.has(key))
   )
     return null;
   // The adapter projects malformed is_bot values as false. Require a genuine
@@ -109,8 +108,21 @@ export function zeroLlmBypass(
       String(sender.id) !== from.id)
   )
     return null;
-  if (text === "/rules") return "rules";
-  return isStandaloneAck(text) ? "ack" : null;
+  const noEntities =
+    raw.entities === undefined ||
+    (Array.isArray(raw.entities) && raw.entities.length === 0);
+  const command = /^([ \t]*)\/rules(?:@([A-Za-z0-9_]+))?$/u.exec(text);
+  if (!command) return noEntities && isStandaloneAck(text) ? "ack" : null;
+  const [, leading, target] = command;
+  if (target && target.toLowerCase() !== effects.botUsername?.toLowerCase())
+    return null;
+  if (noEntities) return "rules";
+  const offset = leading.length;
+  return isDeepStrictEqual(raw.entities, [
+    { type: "bot_command", offset, length: text.length - offset },
+  ])
+    ? "rules"
+    : null;
 }
 
 /** Only the rules file for the already authorized scope; never the system prompt. */

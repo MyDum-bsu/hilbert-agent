@@ -23,6 +23,7 @@ import {
   injectionWarning,
 } from "./telegram-gate-notice.ts";
 import { readTelegramMessageText } from "./telegram-rich-message.ts";
+import { telegramApiBaseUrl } from "./telegram-reactions.ts";
 import { imageMediaType, MAX_IMAGE_BYTES } from "./attachment-ref.ts";
 import { appendDaily, localStamp, saveBlob } from "./vault-daily.ts";
 import type { TelegramRawMedia, TelegramRawMessage } from "./telegram-parts.ts";
@@ -31,6 +32,7 @@ import { resolveVaultDir } from "@iva/vault-dir";
 export type TelegramMediaEffects = {
   readonly botId?: string;
   readonly botToken?: string;
+  readonly apiBaseUrl?: string;
   readonly request: (
     method: string,
     body?: { file_id: string },
@@ -60,6 +62,7 @@ async function fetchTelegramFile(
   request: TelegramMediaEffects["request"],
   fileId: string,
   botToken?: string,
+  baseUrl = telegramApiBaseUrl(),
 ): Promise<{ bytes: ArrayBuffer } | { tooBig: true } | null> {
   const r = await request("getFile", { file_id: fileId });
   const body = r.body as {
@@ -75,10 +78,9 @@ async function fetchTelegramFile(
   const token = botToken ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   try {
-    const dl = await fetch(
-      `https://api.telegram.org/file/bot${token}/${filePath}`,
-      { signal },
-    );
+    const dl = await fetch(`${baseUrl}/file/bot${token}/${filePath}`, {
+      signal,
+    });
     if (!dl.ok) return null;
     return { bytes: await dl.arrayBuffer() };
   } catch (error) {
@@ -139,8 +141,8 @@ export async function processMediaPart(
     let chatSeesImage = false;
     const voiceConfigured = Boolean(
       (process.env.LOCAL_ASR_URL ?? "").trim() ||
-        (process.env.DEEPGRAM_API_KEY ?? "").trim() ||
-        (process.env.GEMINI_API_KEY ?? "").trim(),
+      (process.env.DEEPGRAM_API_KEY ?? "").trim() ||
+      (process.env.GEMINI_API_KEY ?? "").trim(),
     );
     const needsTranscript =
       media.transcribe && voiceConfigured && cached?.transcript === undefined;
@@ -166,6 +168,7 @@ export async function processMediaPart(
           effects.request,
           media.fileId,
           effects.botToken,
+          effects.apiBaseUrl,
         );
         if (file && "tooBig" in file) {
           if (writeToOwnerVault) {
@@ -217,14 +220,15 @@ export async function processMediaPart(
           // Non-owner media MUST stay strictly inside an explicitly configured isolated scope directory
           // (fail closed — never fall back to a shared temp folder or the owner vault).
           if (!scopedVaultDir) {
-            throw new Error("Scoped vault directory is required for non-owner media");
+            throw new Error(
+              "Scoped vault directory is required for non-owner media",
+            );
           }
           const baseDir = join(scopedVaultDir, "attachments");
           mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-          const safeName = basename(media.fileName || `${media.tag}.bin`).replace(
-            /[^A-Za-z0-9._-]/gu,
-            "_",
-          );
+          const safeName = basename(
+            media.fileName || `${media.tag}.bin`,
+          ).replace(/[^A-Za-z0-9._-]/gu, "_");
           const scopedName = `${Date.now()}-${safeName}`;
           const targetPath = resolve(baseDir, scopedName);
           if (!targetPath.startsWith(resolve(baseDir) + sep)) {

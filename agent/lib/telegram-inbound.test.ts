@@ -2150,6 +2150,167 @@ void test("Trace: гейт вне хода в журнал не пишет", asy
   assert.equal(traceEvents().length, before);
 });
 
+await test("standalone acknowledgements are logged once and bypass acceptance, typing and the model", async () => {
+  for (const text of ["спасибо", "Понял!", "thanks", "OK", "🙏"]) {
+    const reactions: string[] = [];
+    const { calls, effects } = harness({
+      isChatConfirmedIdle: true,
+      setReaction: (emoji) => {
+        reactions.push(emoji);
+        return Promise.resolve(true);
+      },
+      consumeCancelledMark: () =>
+        assert.fail("local replies cannot consume Stop"),
+    });
+    const before = dailyText();
+    assert.equal(
+      await inbound.runTelegramInbound(privateText(text), effects),
+      null,
+    );
+    assert.deepEqual(reactions, ["👍"]);
+    assert.deepEqual(calls.sent, []);
+    assert.equal(
+      calls.accepted + calls.abandoned + calls.typing + calls.methods.length,
+      0,
+    );
+    assert.equal(
+      dailyText().slice(before.length).split(` [text]\n${text}\n`).length,
+      2,
+    );
+  }
+});
+
+await test("an absent, refusing or throwing reaction sends the fixed acknowledgement without a turn", async () => {
+  for (const setReaction of [
+    undefined,
+    () => Promise.resolve(false),
+    () => Promise.reject(new Error("offline")),
+  ]) {
+    const { calls, effects } = harness({
+      isChatConfirmedIdle: true,
+      setReaction,
+    });
+    assert.equal(
+      await inbound.runTelegramInbound(privateText("ок"), effects),
+      null,
+    );
+    assert.deepEqual(calls.sent, ["Принято 👍"]);
+    assert.equal(calls.accepted + calls.typing, 0);
+  }
+});
+
+await test("no idle proof, prior turn or additional payload preserves normal T2 dispatch", async (t) => {
+  const reactions: string[] = [];
+  const setReaction = (emoji: string) => {
+    reactions.push(emoji);
+    return Promise.resolve(true);
+  };
+  for (const text of ["ок", "/rules"]) {
+    for (const proof of [
+      {},
+      { isChatConfirmedIdle: false },
+      { isChatConfirmedIdle: true, receivedDuringTurn: true },
+    ]) {
+      const { calls, effects } = harness({ ...proof, setReaction });
+      assert.ok(await inbound.runTelegramInbound(privateText(text), effects));
+      assert.equal(calls.accepted, 1);
+    }
+  }
+  const { effects, calls } = harness({
+    isChatConfirmedIdle: true,
+    setReaction,
+  });
+  stubDownload(t, calls);
+  for (const extra of [
+    { entities: [{ type: "bold", offset: 0, length: 2 }] },
+    { reply_to_message: { text: "which?" } },
+    { forward_origin: { type: "hidden_user", sender_user_name: "Other" } },
+    { location: { latitude: 10, longitude: 20 } },
+    { rich_message: { markdown: "ок" } },
+    { photo: [{ file_id: "photo" }] },
+    { iva_parts: [{ text: "ок" }, { text: "other" }] },
+  ]) {
+    const before = calls.accepted;
+    assert.ok(
+      await inbound.runTelegramInbound(privateText("ок", extra), effects),
+    );
+    assert.equal(calls.accepted, before + 1);
+  }
+  const linked = await inbound.runTelegramInbound(
+    privateText("ок", {
+      entities: [
+        {
+          type: "text_link",
+          offset: 0,
+          length: 2,
+          url: "https://example.org/",
+        },
+      ],
+    }),
+    effects,
+  );
+  assert.ok(linked?.context?.join(" ").includes("https://example.org/"));
+  assert.equal(linked?.message, "");
+  const reply = await inbound.runTelegramInbound(
+    { ...privateText("ок"), replyToMessage: { from: { isBot: true } } },
+    effects,
+  );
+  assert.equal(reply?.replyText, "ок");
+  assert.deepEqual(reactions, []);
+});
+
+await test("/rules reads only the authorized scope on each request and cannot expose owner rules or write guest input to owner daily", async (t) => {
+  const original = process.env;
+  process.env = { ...original, HILBERT_GUEST_USER_IDS: "43" };
+  t.after(() => {
+    process.env = original;
+  });
+  const { buildHilbertScope, ensureScopeVault } =
+    await import("./hilbert-scope.ts");
+  const owner = buildHilbertScope("owner", "77", "42");
+  const guest = buildHilbertScope("guest_dm", "43", "43");
+  for (const scope of [owner, guest]) ensureScopeVault(scope);
+  const { calls, effects } = harness({
+    isChatConfirmedIdle: true,
+    setReaction: () => assert.fail("rules must not react"),
+  });
+  assert.equal(
+    await inbound.runTelegramInbound(privateText("/rules"), effects),
+    null,
+  );
+  assert.deepEqual(calls.sent, ["No rules yet."]);
+  for (const value of ["Owner only one", "Owner only two"]) {
+    writeFileSync(owner.rulesFile, `# Title\n- ${value}\n`);
+    assert.equal(
+      await inbound.runTelegramInbound(privateText("/rules"), effects),
+      null,
+    );
+    assert.equal(calls.sent.at(-1), `• ${value}`);
+  }
+  const before = dailyText();
+  writeFileSync(guest.rulesFile, "- Guest only\n");
+  const guestRules = message(
+    {
+      text: "/rules",
+      chat: { id: 43, type: "private" },
+      from: { id: 43, is_bot: false },
+    },
+    { from: { id: "43", isBot: false } },
+  );
+  assert.equal(await inbound.runTelegramInbound(guestRules, effects), null);
+  assert.equal(calls.sent.at(-1), "• Guest only");
+  assert.equal(
+    await inbound.runTelegramInbound(
+      { ...guestRules, from: { id: "99", isBot: false } },
+      effects,
+    ),
+    null,
+  );
+  assert.match(calls.sent.at(-1) ?? "", /No access/u);
+  assert.equal(dailyText(), before);
+  assert.equal(calls.accepted + calls.typing + calls.methods.length, 0);
+});
+
 await test("arrival snapshot survives completion during acceptance; Stop takes precedence", async () => {
   for (const stopped of [false, true]) {
     let running = true;

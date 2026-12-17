@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -25,6 +26,73 @@ const modulePath = fileURLToPath(new URL("./run-status.ts", import.meta.url));
 const status = (await import(
   `${pathToFileURL(modulePath).href}?test=${Date.now()}`
 )) as typeof import("./run-status.ts");
+
+test("idle proof accepts only a missing file or a clean free record, without quarantine or repair", () => {
+  const key = "idle-proof:";
+  const dir = join(dataDir, "run-status.d");
+  const file = join(dir, `${Buffer.from(key).toString("base64url")}.json`);
+  const free = () => status.isChatStatusConfirmedFree(key, 1000, 100);
+  assert.equal(free(), true);
+  mkdirSync(dir, { recursive: true });
+  for (const raw of [
+    "{",
+    "[]",
+    "null",
+    "true",
+    "{}",
+    '{"unknown":true}',
+    '{"status":"unknown"}',
+    '{"status":"idle","turnId":"stale"}',
+    '{"status":"idle","pendingInputRequestIds":null}',
+    '{"status":"idle","queuedIngressId":""}',
+    '{"status":"running"}',
+  ]) {
+    writeFileSync(file, raw);
+    assert.equal(free(), false, raw);
+    assert.equal(readFileSync(file, "utf8"), raw);
+  }
+  for (const [state, record] of [
+    ["accepted", { status: "running", ingressId: "i", updatedAt: 999 }],
+    [
+      "turn",
+      { status: "running", sessionId: "s", turnId: "t", updatedAt: 999 },
+    ],
+    ["stale", { status: "running", sessionId: "s", updatedAt: 900 }],
+    [
+      "awaiting-owner",
+      {
+        status: "idle",
+        pendingInputRequestIds: ["p"],
+        pendingInputSessionId: "s",
+      },
+    ],
+    ["retry-offered", { status: "idle", restartRetryData: "retry" }],
+    [
+      "retiring",
+      {
+        status: "idle",
+        retireAfterTurn: { sessionId: "s", turnId: "t", replayMs: 10 },
+      },
+    ],
+    ["free", { status: "idle", pendingInputRequestIds: ["orphan"] }],
+    ["free", { status: "idle", queuedIngressId: "queued" }],
+  ] as const) {
+    writeFileSync(file, JSON.stringify(record));
+    assert.equal(status.chatState(status.getChatStatus(key), 1000, 100), state);
+    assert.equal(free(), false, JSON.stringify(record));
+  }
+  status.setChatStatus(key, { status: "idle", queuedIngressId: null });
+  assert.equal(free(), true);
+  rmSync(file);
+  mkdirSync(file);
+  assert.equal(free(), false, "EISDIR is not ENOENT");
+  rmSync(file, { recursive: true });
+  symlinkSync(join(dir, "nonexistent"), file);
+  assert.equal(free(), false, "a dangling symlink isn't a brand-new chat");
+  rmSync(file);
+  status.setChatStatus(key, { turnQuestion: "a legitimate marks-only row" });
+  assert.equal(free(), true);
+});
 
 // specs/UpdateFloor.tla: NoSilentLoss. Releases before 0.3.10 kept every chat in one file.
 test("NoSilentLoss: the shared run-status.json is neither read nor touched", () => {
@@ -446,7 +514,10 @@ void test("a mismatched process start is treated as pid reuse", async (t) => {
   );
   assert.equal(code, 0, stderr);
   const result = JSON.parse(stdout) as { elapsed: number };
-  assert.ok(result.elapsed < 1_500, `pid reuse check took ${result.elapsed} ms`);
+  assert.ok(
+    result.elapsed < 1_500,
+    `pid reuse check took ${result.elapsed} ms`,
+  );
 });
 
 void test("owner proof does not evict a live lock holder", async (t) => {

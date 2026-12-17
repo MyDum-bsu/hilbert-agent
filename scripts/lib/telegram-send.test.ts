@@ -44,6 +44,50 @@ function captureRequest(
   return { url: requestUrl, body: parseRequestBody(body) };
 }
 
+void test("Bot API override covers scheduled sends, Watch edit, rich retry and deletion", async (t) => {
+  const { sendTelegramHtml, closeTelegramWatchSignal } =
+    await import("./telegram-send.ts");
+  const original = process.env;
+  process.env = { ...original, TG_SIM_API_URL: "http://127.0.0.1:8011///" };
+  delete process.env.TELEGRAM_API_BASE_URL;
+  t.after(() => {
+    process.env = original;
+  });
+  for (const base of ["http://127.0.0.1:8011", "http://127.0.0.1:8012/api"]) {
+    if (base.endsWith("api")) process.env.TELEGRAM_API_BASE_URL = `${base}///`;
+    const urls: string[] = [];
+    const fetchImpl: typeof fetch = (url, init) => {
+      const request = captureRequest(url, init);
+      urls.push(request.url);
+      const refused = urls.length === 2;
+      return Promise.resolve(
+        Response.json(
+          { ok: !refused, result: { message_id: 42 } },
+          { status: refused ? 400 : 200 },
+        ),
+      );
+    };
+    const send = await sendTelegramHtml("local", "42", "Brief", { fetchImpl });
+    assert.equal(send.ok, true);
+    const closed = await closeTelegramWatchSignal(
+      "local",
+      "42",
+      { messageIds: [42, 43], text: "closed" },
+      { fetchImpl },
+    );
+    assert.equal(closed.ok, true);
+    assert.deepEqual(
+      urls,
+      [
+        "sendMessage",
+        "editMessageText",
+        "editMessageText",
+        "deleteMessage",
+      ].map((method) => `${base}/botlocal/${method}`),
+    );
+  }
+});
+
 void test("rich 400 keeps the quoted question and button labels on the HTML wire", async () => {
   const question = "Что значит **цена** & `код` _имя_ C:\\tmp?";
   const quote = richQuoteLine(question, 120);

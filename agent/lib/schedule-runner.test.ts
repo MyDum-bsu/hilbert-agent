@@ -49,11 +49,7 @@ function parseStatus(source: string): TestStatus {
 }
 
 function scaffold() {
-  const dir = tempDir("iva-schedule-runner-");
-  // No .env on purpose: the runner spawns `node --env-file-if-exists=.env <argv>`, so a
-  // checkout or version tree without the file still starts the child. The one line node
-  // prints about the missing file is what the tail test below pins.
-  return dir;
+  return tempDir("iva-schedule-runner-");
 }
 
 function collectLogs() {
@@ -213,6 +209,7 @@ void test("lockPath given: the spawned command is flock-wrapped in the documente
   const root = scaffold();
   await writeFile(join(root, "ok.ts"), "process.exit(0);\n");
   const lockPath = join(root, ".memory.lock");
+  await writeFile(join(root, ".env"), "MARK=from-root\n");
   const statusPath = join(root, "data/rollup-status.json");
   await mkdir(join(root, "data"), { recursive: true });
 
@@ -222,6 +219,7 @@ void test("lockPath given: the spawned command is flock-wrapped in the documente
     argv: ["scripts/memory/rollup.ts", "weekly"],
     root,
     nodeBin: "/usr/bin/node-stand-in",
+    env: { ...process.env, IVA_ENV_FILE: "  " },
     lockPath,
     statusPath,
     log: () => {},
@@ -244,7 +242,7 @@ void test("lockPath given: the spawned command is flock-wrapped in the documente
     "3900",
     lockPath,
     "/usr/bin/node-stand-in",
-    "--env-file-if-exists=.env",
+    `--env-file=${join(root, ".env")}`,
     "scripts/memory/rollup.ts",
     "weekly",
   ]);
@@ -267,7 +265,7 @@ void test("no lockPath: the spawned command invokes nodeBin directly (digest cas
     nodeBin: process.execPath,
     statusPath,
     // Признак замка из окружения сервиса ребёнку без flock не достаётся.
-    env: { ...process.env, IVA_MEMORY_LOCK_HELD: "1" },
+    env: { ...process.env, IVA_MEMORY_LOCK_HELD: "1", IVA_ENV_FILE: "" },
     log: () => {},
     spawnImpl: (cmd, args, opts) => {
       seen = { cmd, args, opts };
@@ -276,14 +274,11 @@ void test("no lockPath: the spawned command invokes nodeBin directly (digest cas
   });
 
   assert.equal(seen!.cmd, process.execPath);
-  assert.deepEqual(seen!.args, [
-    "--env-file-if-exists=.env",
-    "scripts/proactive/tick.ts",
-  ]);
+  assert.deepEqual(seen!.args, ["scripts/proactive/tick.ts"]);
   assert.equal(seen!.opts.env?.IVA_MEMORY_LOCK_HELD, undefined);
 });
 
-void test("root без .env: ребёнок стартует, и node говорит об этом одной честной строкой", async () => {
+void test("no .env: the child inherits parent keys without a warning", async () => {
   const root = scaffold();
   await writeFile(
     join(root, "ok.ts"),
@@ -296,7 +291,7 @@ void test("root без .env: ребёнок стартует, и node говор
     argv: ["ok.ts"],
     root,
     nodeBin: process.execPath,
-    env: { ...process.env, MARK: "from-parent" },
+    env: { MARK: "from-parent" },
     log,
   });
 
@@ -306,17 +301,34 @@ void test("root без .env: ребёнок стартует, и node говор
     "без .env ребёнок обязан стартовать: файл больше не обязателен",
   );
   assert.equal(result.code, 0);
-  // Ровно одна строка, и она честная: файла правда нет. На проде .env есть, и строки нет.
-  const missing = lines.filter((line) =>
-    line.includes("not found. Continuing"),
-  );
-  assert.equal(missing.length, 1);
-  assert.match(
-    String(missing[0]),
-    /\.env not found\. Continuing without it\./u,
-  );
+  assert.doesNotMatch(lines.join("\n"), /not found|Continuing without it/u);
   // Ключи родителя доезжают наследством: файл только добавляет то, чего в env нет.
   assert.ok(lines.some((line) => line.includes("mark=from-parent")));
+});
+
+void test("the configured env file wins, even when missing, and is resolved from the job root", async () => {
+  const root = scaffold();
+  const custom = join(root, "custom env");
+  await writeFile(join(root, ".env"), "MARK=default\n");
+  await writeFile(custom, "MARK=custom\n");
+  for (const [configured, expected] of [
+    ["  ", "default"],
+    [` ${custom} `, "custom"],
+    ["custom env", "custom"],
+    ["missing.env", "absent"],
+  ]) {
+    const { log, lines } = collectLogs();
+    const result = await runScheduledJob({
+      name: "env-test",
+      root,
+      argv: ["-e", "console.log('mark=' + (process.env.MARK ?? 'absent'))"],
+      env: { IVA_ENV_FILE: configured },
+      log,
+    });
+    assert.equal(result.code, 0);
+    assert.ok(lines.some((line) => line.includes(`mark=${expected}`)));
+    assert.doesNotMatch(lines.join("\n"), /not found|Continuing without it/u);
+  }
 });
 
 void test(

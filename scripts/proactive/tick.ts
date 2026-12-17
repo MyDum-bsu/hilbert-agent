@@ -26,6 +26,7 @@ import { hasInboundAttackSignal, sanitizeInbound } from "#lib/security-gate.ts";
 import { readSettingsState } from "#lib/settings.ts";
 import { injectionWarning } from "#lib/telegram-gate-notice.ts";
 import { JOB_STOP_AT_ENV } from "#lib/schedule-runner.ts";
+import { telegramApiBaseUrl } from "#lib/telegram-reactions.ts";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
 import {
   noticeTranslator,
@@ -932,7 +933,9 @@ async function turnText(
   }
   if (turn.outcome.kind === "failed" || turn.cancelled) {
     const cause =
-      turn.outcome.kind === "failed" ? turn.outcome.reason : "the owner stopped the turn";
+      turn.outcome.kind === "failed"
+        ? turn.outcome.reason
+        : "the owner stopped the turn";
     if (!turn.cancelled && cause === "the model returned an empty reply") {
       log(`proactive: ${what} turn returned an empty reply`);
       return "";
@@ -1559,10 +1562,17 @@ export async function main(
     const birthdays =
       overrides.birthdays ??
       (() => (birthdayRead ??= readBirthdays(now, timeZone)));
+    const apiBaseUrl = telegramApiBaseUrl(env);
+    const timerPrefixes = env.HILBERT_WATCH_TIMER_PREFIXES;
     return await runProactiveTick(now, {
       now: clock,
       closeSignal: (ids, text) =>
-        closeTelegramWatchSignal(token, chat, { messageIds: ids, text }),
+        closeTelegramWatchSignal(
+          token,
+          chat,
+          { messageIds: ids, text },
+          { apiBaseUrl },
+        ),
       config: () =>
         loadConfig(join(dir, "settings.json"), (line) => console.log(line)),
       timeZone,
@@ -1571,7 +1581,7 @@ export async function main(
         telegramSource(env, dir),
         mailSource(),
         birthdaySource(birthdays, now, timeZone),
-        failuresSource(dir),
+        failuresSource(dir, undefined, overrides.log, timerPrefixes),
       ],
       birthdays,
       runTurn: async (prompt, kind, signal) =>
@@ -1580,13 +1590,14 @@ export async function main(
       send: (part, source, options) =>
         sendTelegramHtml(token, chat, part, {
           ...options,
+          apiBaseUrl,
           retryTransient: true,
           rich: true,
           trace: { source },
         }),
       translate: () => noticeTranslator(env),
       recordAlert: (key, essence) => recordAlert(dir, key, essence, now),
-      unfixed: () => unfixedFailures(dir, now),
+      unfixed: () => unfixedFailures(dir, now, undefined, timerPrefixes),
       // Чтение внутри `then`: синхронный бросок (EACCES) становится отказом промиса, а не обрывом тика.
       turnFailures: () =>
         Promise.resolve().then(() =>

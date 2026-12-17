@@ -192,6 +192,10 @@ export interface TelegramEventContext
 export interface TelegramInboundResultObject {
   readonly auth: AuthPrincipal | SessionAuthContext | null;
   readonly context?: readonly string[];
+  readonly message?: string;
+  readonly replyText?: string;
+  readonly inputResponses?: readonly InputResponse[];
+  readonly state?: Partial<TelegramChannelState>;
   readonly title?: string;
 }
 
@@ -919,17 +923,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
             };
             const tg = buildHandle(config, state);
             const dispatch = async () => {
-              const inbound = (await onMessage({ telegram: tg }, msg)) as
-                | {
-                    readonly auth?: SessionAuthContext | null;
-                    readonly context?: readonly string[];
-                    readonly message?: string | Record<string, unknown>;
-                    readonly inputResponses?: readonly InputResponse[];
-                    readonly title?: string;
-                    readonly state?: Partial<TelegramChannelState>;
-                  }
-                | null
-                | undefined;
+              const inbound = await onMessage({ telegram: tg }, msg);
               if (!inbound) return;
               const mergedState: TelegramChannelState = inbound.state
                 ? { ...state, ...inbound.state }
@@ -952,14 +946,16 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
               });
               const fullContext = [contextBlock, ...(inbound.context ?? [])];
               const replyText = msg.text || msg.caption;
+              const answer = inbound.replyText ?? inbound.message ?? replyText;
               const replyInputResponses =
                 inbound.inputResponses && inbound.inputResponses.length > 0
                   ? inbound.inputResponses
-                  : msg.replyToMessage?.from?.isBot === true && replyText.trim().length > 0
+                  : msg.replyToMessage?.from?.isBot === true &&
+                      answer.trim().length > 0
                     ? [
                         telegramReplyInputResponse({
                           messageId: msg.replyToMessage.messageId,
-                          text: replyText,
+                          text: answer,
                         }),
                       ]
                     : undefined;
@@ -971,7 +967,8 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 });
                 if (result.status !== "ignored" && result.status !== "no_active_session") return;
               }
-              const outboundMessage = inbound.message ?? replyText;
+              const outboundMessage =
+                inbound.message ?? inbound.replyText ?? replyText;
               await from(token).send(outboundMessage, {
                 auth: inbound.auth,
                 context: fullContext,

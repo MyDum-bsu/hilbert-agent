@@ -50,6 +50,11 @@ import {
   hasInboundAttackSignal,
   sanitizeInbound,
 } from "../../agent/lib/security-gate.ts";
+import { expandTelegramTextLinks } from "../../agent/lib/telegram-entities.ts";
+import {
+  forwardLabel,
+  gatedTextEntries,
+} from "../../agent/lib/telegram-inbound.ts";
 import {
   confirmAndDispatchHqDraft,
   executeHqLiaison,
@@ -1542,7 +1547,14 @@ export class HilbertSandboxEngine {
   }
   async sendMessage(id: string, body: Body) {
     const room = this.getRoom(id);
-    const text = typeof body.text === "string" ? body.text.trim() : "";
+    const raw = typeof body.text === "string" ? body.text : "";
+    const text = raw.trim();
+    const expanded = expandTelegramTextLinks(raw, body.entities).text.trim();
+    const label = forwardLabel({ forward_origin: body.forwardOrigin });
+    const inbound = sanitizeInbound(
+      label && text ? `${label}\n${expanded}` : expanded,
+    );
+    const gated = gatedTextEntries(inbound).filter(Boolean).join("\n\n");
     if (body.inputRequestId !== undefined || room.pendingInputRequests.length) {
       requireValid(!validateFiles(body.attachments).length);
       return this.answer(
@@ -1550,7 +1562,7 @@ export class HilbertSandboxEngine {
         body.inputRequestId,
         body.roomGen,
         undefined,
-        text,
+        gated,
       );
     }
     const files = validateFiles(body.attachments);
@@ -1618,8 +1630,7 @@ export class HilbertSandboxEngine {
           : undefined,
       });
       const accepted = { opId: op.info.opId, userMessageId: message.id };
-      const inbound = sanitizeInbound(text);
-      const prompt = [inbound.text, ...paths].filter(Boolean).join("\n");
+      const prompt = [gated, ...paths].filter(Boolean).join("\n");
       if (room.role === "group") {
         const prior = room.groupBuffer.slice();
         const blocked = inbound.blocked || hasInboundAttackSignal(inbound);
@@ -1633,7 +1644,7 @@ export class HilbertSandboxEngine {
           mentionsHilbertName(text) ||
           /@(?:hilbert|гильберт)(?![\p{L}\p{N}_])/iu.test(text) ||
           text.startsWith("/");
-        if (!blocked) this.buffer(room, sender, !!message.isBot, text);
+        if (!blocked) this.buffer(room, sender, !!message.isBot, inbound.text);
         if (blocked || loop || !addressed) {
           const decision = blocked
             ? "blocked_injection"

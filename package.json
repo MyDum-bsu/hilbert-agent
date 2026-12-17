@@ -1,6 +1,19 @@
 {
   "name": "iva",
   "version": "0.5.17",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/amidrent/hilbert-agent.git"
+  },
+  "homepage": "https://github.com/amidrent/hilbert-agent",
+  "bugs": {
+    "url": "https://github.com/amidrent/hilbert-agent/issues"
+  },
+  "author": {
+    "name": "Dmitry Mayorov (amidrent)",
+    "email": "mydum.bsu@gmail.com",
+    "url": "https://github.com/amidrent/hilbert-agent"
+  },
   "type": "module",
   "bin": {
     "iva": "bin/iva.mjs"
@@ -19,6 +32,8 @@
     "smoke": "node --test --test-concurrency=2 \"scripts/smoke/*.smoke.ts\"",
     "smoke:full": "SMOKE_RUNS=500 node --test --test-concurrency=2 \"scripts/smoke/*.smoke.ts\"",
     "live-turn": "node scripts/live-turn.ts",
+    "evals": "node scripts/evals/cli.ts",
+    "evals:golden": "node scripts/evals/golden-owner-e2e.ts",
     "poll": "node --env-file=.env scripts/telegram-poll.mjs",
     "memory": "node --env-file=.env scripts/memory/night.ts",
     "brain": "node --env-file=.env scripts/memory/brain.ts",

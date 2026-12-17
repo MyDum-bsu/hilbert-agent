@@ -1,4 +1,10 @@
-<p align="right"><b>EN</b> · <a href="./README.ru.md">RU</a></p>
+<p align="right"><b>English</b> · <a href="./README.ru.md">Русский</a></p>
+
+# hilbert-agent
+
+[Hilbert](https://github.com/amidrent/hilbert-agent) is a self-hosted research assistant for Telegram. The owner, each guest DM and each approved group have separate Markdown vaults. This fork builds on [smixs/iva-agent](https://github.com/smixs/iva-agent) `v0.5.17`. The Iva guide below, including its installer, updater and release badges, describes upstream Iva, not a Hilbert deployment.
+
+## Upstream Iva guide
 
 <div align="center">
 
@@ -282,6 +288,6 @@ Full history — [CHANGELOG.md](CHANGELOG.md).
 
 Iva gets better because people run it for real — contributors are welcome. [Open an issue](https://github.com/smixs/iva-agent/issues) with what breaks, or send a PR. Everyone who already helped: [docs/thanks.md](docs/thanks.md).
 
-## License
+## License & Attribution
 
-[MIT](LICENSE) — take it, change it, run it on a hundred servers; just don't blame anyone if something breaks.
+[MIT](LICENSE). Copyright (c) 2026 smixs (upstream [Iva](https://github.com/smixs/iva-agent)) and 2026 Dmitry Mayorov (amidrent) (Hilbert architecture & extensions).

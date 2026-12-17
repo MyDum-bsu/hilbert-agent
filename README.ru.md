@@ -1,5 +1,11 @@
 <p align="right"><a href="./README.md">English</a> · <b>Русский</b></p>
 
+# hilbert-agent
+
+[Hilbert](https://github.com/amidrent/hilbert-agent) — исследовательский ассистент для Telegram, который работает на вашем сервере. У владельца, каждого гостя в личном чате и каждой одобренной группы своё Markdown-хранилище. Форк основан на [smixs/iva-agent](https://github.com/smixs/iva-agent) `v0.5.17`. Инструкции по установке и обновлению, а также ссылки на релизы ниже относятся к исходной Иве, а не к развёртыванию Hilbert.
+
+## Руководство по исходной Иве
+
 <div align="center">
 
 <picture>
@@ -292,6 +298,6 @@ cd ~/iva && bash install.sh
 
 Ива становится лучше, потому что люди гоняют её по-настоящему - контрибуторам мы рады. [Заводите issue](https://github.com/smixs/iva-agent/issues) о том, что сломалось, или присылайте PR. Все, кто уже помог: [docs/thanks.md](docs/thanks.md).
 
-## Лицензия
+## Лицензия и атрибуция
 
-[MIT](LICENSE) - берите, меняйте, ставьте хоть на сто серверов; только не вините никого, если что-то сломается.
+[MIT](LICENSE). Copyright (c) 2026 smixs (upstream [Iva](https://github.com/smixs/iva-agent)) и 2026 Dmitry Mayorov (amidrent) (архитектура и расширения Hilbert).

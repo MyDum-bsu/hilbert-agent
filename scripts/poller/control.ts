@@ -682,9 +682,8 @@ function controlIo(deps: ControlDeps): ControlIo {
 
 function redactControlLogValue(value: unknown): unknown {
   if (typeof value !== "string") return value;
-  const envFile = process.env.IVA_ENV_FILE?.trim() || ENV_PATH;
   const secrets = configuredTelegramBots(
-    liveTelegramEnv(process.env, envFile),
+    liveTelegramEnv(process.env, ENV_PATH),
   ).map((bot) => bot.token);
   return redactSecretValues(value, secrets);
 }
@@ -1669,8 +1668,13 @@ async function answerPendingRetry(
   return true;
 }
 
+// Same live source as /model. Exposed for a read-only post-deploy check.
+export async function currentResetCopy(cmd: string) {
+  return resetMessageCopy(cmd, await readEnvFresh(ENV_PATH));
+}
+
 async function startReset(run: ResetRun) {
-  const copy = resetMessageCopy(run.cmd, await readEnvFresh(ENV_PATH));
+  const copy = await currentResetCopy(run.cmd);
   const status = await run.io.replyImpl(run.chatId, copy.pending);
   if (!run.target || !run.key) return reportUnidentified(run, status);
   return performReset({

@@ -40,7 +40,7 @@ import {
 import { runDeviceCodeLogin } from "../lib/codex-oauth.ts";
 import { compactNumber, modelSummary } from "../lib/model-summary.ts";
 import { getLang, tr } from "#lib/i18n.ts";
-import { readEnvValues, upsertEnv } from "../lib/env-file.ts";
+import { readEnvFresh, readEnvValues, upsertEnv } from "../lib/env-file.ts";
 import { createFlows } from "../lib/tg-flow.ts";
 import {
   button,
@@ -296,14 +296,14 @@ export function selectableWizardOptions(
   ].slice(0, limit);
 }
 
-function thinkingAvailable(provider: string, env: Record<string, string>) {
+function thinkingAvailable(provider: string, env: NodeJS.ProcessEnv) {
   return (
     providerSupportsReasoning(provider) &&
     (provider !== "opencode" ||
       resolveOpenCodeProtocol(env.OPENCODE_PROTOCOL) === "chat-completions")
   );
 }
-function helperModelLabel(provider: string, env: Record<string, string>) {
+function helperModelLabel(provider: string, env: NodeJS.ProcessEnv) {
   const model = env.HELPER_MODEL?.trim();
   return model === undefined
     ? provider === "claude"
@@ -314,7 +314,7 @@ function helperModelLabel(provider: string, env: Record<string, string>) {
     : model || tr("same as Iva", "как у Ивы");
 }
 export async function currentConfig({
-  readEnv = () => readEnvValues(ENV_PATH),
+  readEnv = () => readEnvFresh(ENV_PATH),
 } = {}) {
   const env = await readEnv();
   const configured = env.MODEL_PROVIDER ?? "ollama";

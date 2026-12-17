@@ -1,16 +1,23 @@
 [Unit]
-Description=Hilbert production Core (loopback, isolated RO relay)
+Description=Hilbert production Core (trusted owner, loopback, RO relay credential)
 After=network-online.target hilbert-hq-relay.service hilbert-sb-mcp.service
 
 [Service]
+# Owner shell and user services share a trusted UID. This is not OS-level isolation.
 Type=exec
 WorkingDirectory=%h/projects/hilbert-runtime
 UMask=0077
-Environment=HOST=127.0.0.1 PORT=8723 HILBERT_ENABLED=1 HILBERT_ACP_BWRAP_SCOPE=1
-Environment=ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data ASSISTANT_VAULT_DIR=%h/.local/state/hilbert-prod/vault
-Environment=HQ_RELAY_TOKEN_FILE=/run/hilbert-prod-creds/hq-relay-ro.token
-UnsetEnvironment=HQ_RELAY_TOKEN HILBERT_ALLOW_UNCONFINED_TEST
-ExecStart=%h/projects/hilbert-runtime/ops/hilbert/launch-prod-core.sh
+OOMPolicy=continue
+KillMode=control-group
+EnvironmentFile=%h/.config/hilbert-prod/hilbert.env
+Environment=IVA_ENV_FILE=%h/.config/hilbert-prod/hilbert.env HOST=127.0.0.1 PORT=8723 IVA_PORT=8723 ASSISTANT_HOST=http://127.0.0.1:8723 WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS=3600000 HILBERT_ENABLED=1 HILBERT_SANDBOX_SCOPED_AUTH=0
+Environment=ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data ASSISTANT_VAULT_DIR=%h/.local/state/hilbert-prod/vault IVA_LOCK_DIR=%h/.local/state/hilbert-prod/data/locks IVA_ROOT=%h/projects/hilbert-runtime
+Environment=HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay-ro.token
+Environment=PATH=%h/.local/opt/node24/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=HQ_RELAY_TOKEN SECOND_BRAIN_MCP_TOKEN HILBERT_ALLOW_UNCONFINED_TEST
+ExecStartPre=%h/projects/hilbert-runtime/ops/hilbert/check-prod-env.sh
+ExecStartPre=-%h/.local/opt/node24/bin/node %h/projects/hilbert-runtime/scripts/recover-interrupted-turns.ts
+ExecStart=%h/.local/opt/node24/bin/node %h/projects/hilbert-runtime/packages/iva-core/bin/eve.js start --host 127.0.0.1
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=45s

@@ -3,7 +3,8 @@ import { syncBuiltinESMExports } from "node:module";
 /* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns test registration; the async request double preserves the wizard boundary. */
 import "../fixtures/no-host-anthropic.ts";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, mock, type TestContext } from "node:test";
@@ -16,7 +17,7 @@ import {
 import fc from "fast-check";
 import { CATALOG } from "../lib/model-catalog.ts";
 import { isWizardStep, WIZARD_STEPS, type WizardStep } from "../lib/tg-flow.ts";
-import { DATA_DIR_ABS } from "./config.ts";
+import { DATA_DIR_ABS, ROOT, resolvePollerEnvPath } from "./config.ts";
 import {
   currentConfig,
   flows,
@@ -57,6 +58,49 @@ syncBuiltinESMExports();
 after(() => {
   settingsRead.mock.restore();
   syncBuiltinESMExports();
+});
+
+test("/model reads and writes only IVA_ENV_FILE even with a conflicting ROOT/.env", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "poller-env-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const envPath = join(root, "config/hilbert.env");
+  const stale = join(root, ".env");
+  assert.equal(resolvePollerEnvPath({}, root), stale);
+  assert.equal(resolvePollerEnvPath({ IVA_ENV_FILE: "  " }, root), stale);
+  assert.equal(resolvePollerEnvPath({ IVA_ENV_FILE: " config/hilbert.env " }, root), envPath);
+  // A real module import in an isolated root, free of this suite's fs mock.
+  mkdirSync(join(root, "scripts/poller"), { recursive: true });
+  mkdirSync(join(root, "config"));
+  for (const path of ["package.json", "packages", "node_modules", "agent", "scripts/lib", "scripts/poller/transport.ts"])
+    symlinkSync(join(ROOT, path), join(root, path));
+  for (const file of ["wizards.ts", "config.ts"])
+    copyFileSync(join(ROOT, "scripts/poller", file), join(root, "scripts/poller", file));
+  const check = (useFile: boolean) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import { currentConfig, resetMessageCopy, validateAndSaveWizard } from './scripts/poller/wizards.ts';
+    import { ENV_PATH } from './scripts/poller/config.ts';
+    import { readEnvFresh } from './scripts/lib/env-file.ts';
+    const config = await currentConfig();
+    assert.equal(config.provider, 'antigravity');
+    assert.equal(config.model, 'gemini-4-neon');
+    assert.match(resetMessageCopy('/new', await readEnvFresh(ENV_PATH)).complete, /Antigravity · gemini-4-neon/);
+    if (process.env.IVA_ENV_FILE) {
+      await validateAndSaveWizard({flow:'model',provider:'antigravity',model:'gemini-4-hydrogen',effort:null}, {validate: async () => ({})});
+      assert.equal((await currentConfig()).model, 'gemini-4-hydrogen');
+    }
+  `], { cwd: root, env: {
+    HOME: root, PATH: process.env.PATH,
+    ...(useFile ? { IVA_ENV_FILE: envPath, MODEL_PROVIDER: "ollama" }
+      : { MODEL_PROVIDER: "antigravity", ANTIGRAVITY_MODEL: "gemini-4-neon" }),
+  } });
+  check(false);
+  const old = "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\n";
+  writeFileSync(stale, old);
+  writeFileSync(envPath, "MODEL_PROVIDER=antigravity\nANTIGRAVITY_MODEL=gemini-4-neon\nSEARCH_PROVIDER=gemini\n", { mode: 0o600 });
+  check(true);
+  assert.equal(readFileSync(stale, "utf8"), old);
+  assert.match(readFileSync(envPath, "utf8"), /ANTIGRAVITY_MODEL=gemini-4-hydrogen\nSEARCH_PROVIDER=gemini/u);
+  assert.equal(statSync(envPath).mode & 0o777, 0o600);
 });
 
 test("reset copy rejects an invalid context window with the typed error", () => {

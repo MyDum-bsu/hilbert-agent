@@ -1,4 +1,4 @@
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveOwnerUserId } from "#lib/hilbert-scope.ts";
 import { TELEGRAM_ACCEPTANCE_ROUTE } from "#lib/telegram-acceptance-wire.ts";
@@ -25,9 +25,11 @@ export const HOST = (
 ).replace(/\/$/, "");
 export const DATA_DIR_RAW = dataDirSetting(process.env.ASSISTANT_DATA_DIR);
 export const DATA_DIR = resolveDataDir(ROOT, DATA_DIR_RAW);
-// Absolute paths for the /model wizard: .env is read fresh (this process's env goes
-// stale after the wizard edits the file) and data/ holds codex-auth.json.
-export const ENV_PATH = join(ROOT, ".env");
+// Pin reads and atomic wizard writes to the same file, independently of cwd.
+export function resolvePollerEnvPath(env: NodeJS.ProcessEnv = process.env, root = ROOT): string {
+  return resolve(root, env.IVA_ENV_FILE?.trim() || ".env");
+}
+export const ENV_PATH = resolvePollerEnvPath();
 export const DATA_DIR_ABS = DATA_DIR;
 export const ROUTE = `${HOST}/eve/v1/telegram`;
 export const ACCEPTANCE_ROUTE = `${HOST}${TELEGRAM_ACCEPTANCE_ROUTE}`;

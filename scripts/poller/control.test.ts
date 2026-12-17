@@ -118,6 +118,8 @@ type WizardsModule = {
 // и то и другое ставим ДО загрузки модуля, в свежей data-директории.
 const dataDir = tempDir("iva-control-");
 process.env.ASSISTANT_DATA_DIR = dataDir;
+const pollerEnv = join(dataDir, "hilbert.env");
+process.env.IVA_ENV_FILE = pollerEnv;
 // Экраны моста в тестах проверяются в rich-стиле (по умолчанию у пользователя classic).
 writeFileSync(
   join(dataDir, "settings.json"),
@@ -1886,6 +1888,35 @@ async function withFakeSystemctl<T>(
     process.env.PATH = previousPath;
   }
 }
+
+test("/new and /model use the same live IVA_ENV_FILE and fall back to the process if absent", async (t) => {
+  const { ENV_PATH } = await import("./config.ts");
+  const { currentConfig } = await import("./wizards.ts");
+  assert.equal(ENV_PATH, pollerEnv);
+  const previous = process.env;
+  process.env = { ...previous, MODEL_PROVIDER: "antigravity", ANTIGRAVITY_MODEL: "gemini-4-neon" };
+  t.after(() => {
+    process.env = previous;
+    rmSync(pollerEnv, { force: true });
+  });
+  for (const fromFile of [false, true]) {
+    if (fromFile) {
+      process.env.MODEL_PROVIDER = "ollama";
+      process.env.OLLAMA_MODEL = "deepseek-v4-pro";
+      writeFileSync(pollerEnv, "MODEL_PROVIDER=antigravity\nANTIGRAVITY_MODEL=gemini-4-neon\n", { mode: 0o600 });
+    }
+    idleSession();
+    await withBotApi(botOk, async (calls) => {
+      assert.equal(await handleControl(textUpdate(fromFile ? 1019 : 1018, "/new"), resetDeps().deps), true);
+      const text = edits(calls).join("\n");
+      assert.match(text, /Antigravity · gemini-4-neon/u);
+      assert.doesNotMatch(text, /ollama|deepseek/iu);
+    });
+    const config = await currentConfig();
+    assert.equal(config.provider, "antigravity");
+    assert.equal(config.model, "gemini-4-neon");
+  }
+});
 
 test("/new resets this private conversation and reports completion", async () => {
   idleSession();

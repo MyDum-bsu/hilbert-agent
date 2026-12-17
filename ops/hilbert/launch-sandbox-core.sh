@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin
 
-base=/home/naglecpopetz_gmail_com
+base="$HOME"
 node24="$base/.local/opt/node24"
 runtime="$base/projects/hilbert-runtime"
 state="$base/.local/state/hilbert-sandbox"
@@ -33,8 +33,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 done < "$config/core.env"
 [[ -n "$gemini_key" ]] || { printf 'Missing GEMINI_API_KEY in core.env\n' >&2; exit 1; }
 
-AGY_HOST_BIN="$(realpath /home/naglecpopetz_gmail_com/.local/bin/agy)"
-[[ -f "$AGY_HOST_BIN" && -x "$AGY_HOST_BIN" ]] || { printf 'Missing executable agy\n' >&2; exit 1; }
+AGY_HOST_BIN="$(realpath -e "$base/.local/bin/agy")"
+[[ -f "$AGY_HOST_BIN" && -x "$AGY_HOST_BIN" && ${AGY_HOST_BIN##*/} == agy ]] || { printf 'Missing executable agy\n' >&2; exit 1; }
 
 for dir in "$state" "$core" "$shared" "$shared/data" "$shared/data/locks" "$shared/vault"; do
   if [[ $(realpath -m "$dir") != "$dir" ]]; then
@@ -53,7 +53,7 @@ exec /usr/bin/bwrap --clearenv --unshare-pid --unshare-ipc --die-with-parent --n
   --ro-bind-try /etc/ca-certificates /etc/ca-certificates --ro-bind-try /etc/localtime /etc/localtime \
   --ro-bind-try /etc/passwd /etc/passwd --ro-bind-try /etc/group /etc/group \
   --ro-bind "$node24" "$node24" --ro-bind "$runtime" "$runtime" \
-  --dir /opt/hilbert-sandbox-bin --ro-bind "$AGY_HOST_BIN" /opt/hilbert-sandbox-bin/agy \
+  --ro-bind "$(dirname "$AGY_HOST_BIN")" /opt/hilbert-sandbox-bin \
   --bind "$core" "$core" --bind "$shared" "$shared" \
   --dir "$creds" --ro-bind "$config/core.bearer" "$creds/core.bearer" \
   --ro-bind "$relay/sb-mcp.token" "$creds/sb-mcp.token" \
@@ -70,12 +70,14 @@ exec /usr/bin/bwrap --clearenv --unshare-pid --unshare-ipc --die-with-parent --n
   --setenv HOME "$core" --setenv HOST 127.0.0.1 --setenv PORT 8725 --setenv IVA_PORT 8725 \
   --setenv ASSISTANT_HOST http://127.0.0.1:8725 --setenv ASSISTANT_BEARER_FILE "$creds/core.bearer" \
   --setenv MODEL_PROVIDER antigravity --setenv ANTIGRAVITY_MODEL gemini-4-neon \
-  --setenv ANTIGRAVITY_COMMAND /opt/hilbert-sandbox-bin/agy --setenv ANTIGRAVITY_PERMISSIONS sandbox \
+  --setenv ANTIGRAVITY_COMMAND /opt/hilbert-sandbox-bin/agy --setenv ANTIGRAVITY_PERMISSIONS autonomous \
+  --setenv ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS 1 \
+  --setenv HILBERT_GUEST_PROVIDER custom --setenv HILBERT_GUEST_MODEL gemini-4-hydrogen \
   --setenv SECOND_BRAIN_MCP_URL http://127.0.0.1:18743/mcp \
   --setenv SECOND_BRAIN_MCP_TOKEN_FILE "$creds/sb-mcp.token" \
   --setenv SEARCH_PROVIDER gemini --args 3 \
   --setenv HILBERT_ENABLED 1 --setenv HILBERT_SANDBOX_SCOPED_AUTH 1 \
-  --setenv HILBERT_SANDBOX_DISABLE_HOST_TOOLS 1 --setenv HILBERT_ACP_BWRAP_SCOPE 1 \
+  --setenv HILBERT_SANDBOX_DISABLE_HOST_TOOLS 1 \
   --setenv IVA_ACP_REQUIRE_BROKER_GRANT 1 --setenv IVA_DISABLE_SCHEDULES 1 \
   --setenv IVA_DISABLE_CATCHUP 1 --setenv IVA_DISABLE_CONNECTIONS 1 --setenv TELEGRAM_WIDGETS never \
   --chdir "$runtime" -- "$node24/bin/node" "$runtime/packages/iva-core/bin/eve.js" start \

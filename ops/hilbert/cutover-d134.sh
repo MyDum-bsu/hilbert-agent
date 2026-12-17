@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/rollback-d134.sh"
 runtime="$HOME/projects/hilbert-runtime"
 units="$HOME/.config/systemd/user"
-launcher="$ops/launch-prod-core.sh"
+export PATH="$HOME/.local/opt/node24/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
 verify_templates() (
   local dir name
@@ -12,21 +12,53 @@ verify_templates() (
   trap 'rm -rf -- "$dir"' EXIT
   for name in hilbert-prod hilbert-prod-poll; do
     install -m 0600 "$ops/$name.service.in" "$dir/$name.service" || exit 1
+    local file="$dir/$name.service"
+    grep -Fxq 'Type=exec' "$file" &&
+      grep -Fxq 'EnvironmentFile=%h/.config/hilbert-prod/hilbert.env' "$file" &&
+      grep -Fq 'IVA_ENV_FILE=%h/.config/hilbert-prod/hilbert.env' "$file" &&
+      grep -Fq 'ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data' "$file" &&
+      grep -Fxq 'ExecStartPre=%h/projects/hilbert-runtime/ops/hilbert/check-prod-env.sh' "$file" &&
+      grep -Fxq 'UnsetEnvironment=HQ_RELAY_TOKEN SECOND_BRAIN_MCP_TOKEN HILBERT_ALLOW_UNCONFINED_TEST' "$file" || exit 1
   done
-  systemd-analyze --user verify --generators=no --man=no "$dir"/*.service
+  local core="$dir/hilbert-prod.service" poll="$dir/hilbert-prod-poll.service"
+  grep -Fxq 'ExecStart=%h/.local/opt/node24/bin/node %h/projects/hilbert-runtime/packages/iva-core/bin/eve.js start --host 127.0.0.1' "$core" &&
+    grep -Fq 'WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS=3600000' "$core" &&
+    grep -Fxq 'Environment=HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay-ro.token' "$core" &&
+    grep -Fq 'HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay.token' "$poll" &&
+    grep -Fxq 'Environment=TELEGRAM_MIGRATION_NO_DROP=1' "$poll" || exit 1
+  mkdir -m 0700 "$dir/run" || exit 1
+  XDG_RUNTIME_DIR="$dir/run" systemd-analyze --user verify --generators=no --man=no "$dir"/*.service
 )
+
+verify_sandbox_mount() {
+  local file="$ops/launch-sandbox-core.sh"
+  grep -Fq -- '--ro-bind "$(dirname "$AGY_HOST_BIN")" /opt/hilbert-sandbox-bin ' "$file" &&
+    ! grep -Eq -- '--(ro-)?bind(-try)?[[:space:]]+("\$AGY_HOST_BIN"|[^[:space:]]*/agy"?[[:space:]]|.*antigravity-oauth-token|.* /opt/hilbert-sandbox-bin/agy)' "$file"
+}
+
+verify_credentials() {
+  local creds="$HOME/.config/hilbert-v4" file ro rw
+  for file in "$creds/"{hq-relay-ro,hq-relay,sb-mcp}.token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; do
+    [[ -O $file && -f $file && ! -L $file && -r $file && -s $file && $(stat -c %a "$file") == 600 ]] &&
+      grep -q '[^[:space:]]' "$file" || { echo "Missing/unsafe private file: ${file##*/}" >&2; return 1; }
+  done
+  ro=$(tr -d '[:space:]' < "$creds/hq-relay-ro.token") || return 1
+  rw=$(tr -d '[:space:]' < "$creds/hq-relay.token") || return 1
+  [[ $ro != "$rw" ]] || { echo 'RO and RW credentials must differ' >&2; return 1; }
+}
 
 check_local() {
   local errors=0 name file agy
-  local creds="$HOME/.config/hilbert-v4"
+  "$ops/check-prod-env.sh" || return 1
   [[ $(node -v) == v24.* && -x $HOME/.local/opt/node24/bin/node && -s $runtime/.output/server/index.mjs && -s $runtime/scripts/telegram-poll.mjs && ! -e $runtime/.env && ! -L $runtime/.env ]] || { echo 'Missing/unsafe hilbert-runtime build or Node 24' >&2; errors=1; }
-  for file in scripts/poller/{startup-state,main}.ts ops/hilbert/{launch-prod-core.sh,hilbert-prod.service.in,hilbert-prod-poll.service.in}; do
+  for file in scripts/poller/{startup-state,main,config,wizards,control}.ts packages/iva-core/bin/eve.js scripts/recover-interrupted-turns.ts ops/hilbert/{check-prod-env.sh,launch-sandbox-core.sh,hilbert-prod.service.in,hilbert-prod-poll.service.in}; do
     cmp -s "$root/$file" "$runtime/$file" || { echo "Runtime not provisioned for $file" >&2; errors=1; }
   done
   agy=$(realpath -e "$(command -v agy)") || errors=1
-  [[ -x $agy && -f $agy ]] || { echo 'Missing host agy' >&2; errors=1; }
-  bwrap --unshare-net --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true || errors=1
-  python3 -I -S -c 'import ctypes,sys; sys.exit(0 if ctypes.CDLL(None).syscall(444,0,0,1)>=4 else 1)' || { echo 'Landlock ABI >=4 is required' >&2; errors=1; }
+  [[ -x $agy && -f $agy ]] &&
+    timeout 15 "$agy" acp --include-default-customizations=false --help 2>&1 | grep -F -- '--include-default-customizations' >/dev/null ||
+    { echo 'Missing host agy or unsupported default customizations flag' >&2; errors=1; }
+  verify_sandbox_mount || { echo 'Unsafe Sandbox agy or OAuth mount' >&2; errors=1; }
   node --input-type=module - <<'NODE' || errors=1
 import net from 'node:net';
 import { once } from 'node:events';
@@ -46,25 +78,8 @@ NODE
   for name in hilbert-hq-relay hilbert-sb-mcp df3-hilbert-bridge df-voice-asr; do
     systemctl --user is-active --quiet "$name" || { echo "Inactive service: $name" >&2; errors=1; }
   done
-  for name in hilbert-prod hilbert-prod-poll; do
-    file="$ops/$name.service.in"
-    grep -q '^ExecStart=%h/' "$file" && grep -q '^Type=exec$' "$file" &&
-      grep -q 'ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data' "$file" || errors=1
-  done
-  grep -q 'HQ_RELAY_TOKEN_FILE=/run/hilbert-prod-creds/hq-relay-ro.token' "$ops/hilbert-prod.service.in" &&
-    grep -q 'HQ_RELAY_TOKEN_FILE=%h/.config/hilbert-v4/hq-relay.token' "$ops/hilbert-prod-poll.service.in" &&
-    grep -q '^Environment=TELEGRAM_MIGRATION_NO_DROP=1$' "$ops/hilbert-prod-poll.service.in" || errors=1
   verify_templates || { echo 'Production units failed verification' >&2; errors=1; }
-  "$launcher" --probe || errors=1
-  "$launcher" --check-env || errors=1
-  for file in "$HOME/.config/hilbert-prod/"{core,poll}.env; do
-    [[ -s $file ]] || { echo "Production environment not provisioned: ${file##*/}" >&2; errors=1; }
-  done
-  for file in "$creds/"{hq-relay-ro,hq-relay,sb-mcp}.token "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; do
-    [[ -O $file && -f $file && ! -L $file && -r $file && -s $file && $(stat -c %a "$file") == 600 ]] &&
-      grep -q '[^[:space:]]' "$file" || { echo "Missing/unsafe private file: ${file##*/}" >&2; errors=1; }
-  done
-  if [[ -r $creds/hq-relay-ro.token && -r $creds/hq-relay.token && $(<"$creds/hq-relay-ro.token") == "$(<"$creds/hq-relay.token")" ]]; then echo 'RO and RW credentials must differ' >&2; errors=1; fi
+  verify_credentials || errors=1
   (( errors == 0 )) || return 1
   echo 'D-134 local checks passed (no hub access)'
 }

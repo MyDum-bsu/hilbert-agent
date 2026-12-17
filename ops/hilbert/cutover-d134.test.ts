@@ -22,7 +22,8 @@ const run = promisify(execFile);
 const ops = import.meta.dirname;
 const cutover = join(ops, "cutover-d134.sh");
 const rollback = join(ops, "rollback-d134.sh");
-const launcher = join(ops, "launch-prod-core.sh");
+const guard = join(ops, "check-prod-env.sh");
+const sandbox = join(ops, "launch-sandbox-core.sh");
 const node = dirname(process.execPath);
 
 async function temp(t: TestContext) {
@@ -49,119 +50,143 @@ void test("no approval or ambiguous flags: reject before any local or remote act
   }
 });
 
-const telegramIdentity =
-  "TELEGRAM_BOT_TOKEN=123:test\nTELEGRAM_WEBHOOK_SECRET_TOKEN=local\nOWNER_USER_ID=1\nTELEGRAM_ALLOWED_USER_IDS=1\n";
-const shared = telegramIdentity + "ASSISTANT_BEARER=dummy\n";
-const core = shared + "GEMINI_API_KEY=dummy\n";
-
-for (const [poll, reason] of [
-  [telegramIdentity, "missing ASSISTANT_BEARER in poll.env"],
-  [
-    telegramIdentity + "ASSISTANT_BEARER=other\n",
-    "core/poller identity mismatch",
-  ],
-]) {
-  void test(`--check-env rejects ${reason} without disclosing values`, async (t) => {
-    const home = await temp(t);
-    const config = join(home, ".config/hilbert-prod");
-    await put(join(config, "core.env"), core);
-    await put(join(config, "poll.env"), poll);
-    await assert.rejects(
-      run(launcher, ["--check-env"], { env: { HOME: home } }),
-      {
-        code: 1,
-        stdout: "",
-        stderr: `hilbert-prod: ${reason}\n`,
-      },
-    );
-  });
+async function prodEnv(t: TestContext) {
+  const home = await temp(t);
+  const token = join(home, ".config/hilbert-v4/sb-mcp.token");
+  const path = join(home, ".config/hilbert-prod/hilbert.env");
+  const secret = randomUUID();
+  const entries = {
+    MODEL_PROVIDER: "antigravity", ANTIGRAVITY_MODEL: "gemini-4-neon",
+    ANTIGRAVITY_PERMISSIONS: "autonomous", ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1",
+    HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_MODEL: "gemini-4-hydrogen",
+    SEARCH_PROVIDER: "gemini", LOCAL_ASR_URL: "http://127.0.0.1:44130",
+    LOCAL_ASR_MODEL: "gigaam", LOCAL_ASR_LANGUAGE: "ru", TRANSCRIBE_TIMEOUT_MS: "180000",
+    SECOND_BRAIN_MCP_URL: "http://127.0.0.1:18743/mcp", SECOND_BRAIN_MCP_TOKEN_FILE: token,
+    HQ_RELAY_URL: "http://127.0.0.1:18742", TELEGRAM_BOT_TOKEN: "123:test",
+    TELEGRAM_WEBHOOK_SECRET_TOKEN: "local", TELEGRAM_ALLOWED_USER_IDS: "2,1,3",
+    OWNER_USER_ID: "1", ASSISTANT_BEARER: secret, GEMINI_API_KEY: "dummy",
+  };
+  const lines = Object.entries(entries).map(([k, v]) => `${k}=${v}\n`);
+  const contents = lines.join("");
+  await put(token, "fixture");
+  await put(path, contents);
+  const env = { HOME: home, PATH: `${node}:/usr/bin:/bin` };
+  const check = () => run(guard, [], { env });
+  const reject = async (text: string) => {
+    await put(path, text);
+    await assert.rejects(check(), (error: Error) => !error.message.includes(secret));
+  };
+  return { home, path, token, check, reject, lines, contents, secret, env };
 }
 
-void test("real bwrap probe hides both RW filenames and the host directory; env files are data only", async (t) => {
+void test("unified env requires each integration, exact settings and an allowed positive owner", async (t) => {
+  const { check, reject, lines, contents } = await prodEnv(t);
+  const result = await check();
+  assert.equal(result.stdout + result.stderr, "");
+  for (const line of lines) await reject(contents.replace(line, ""));
+  for (const line of lines.slice(0, 13)) await reject(contents.replace(line, `${line.split("=")[0]}=wrong\n`));
+  for (const bad of ["0", "-1", "01", "11", "1.5"]) await reject(contents.replace("OWNER_USER_ID=1", `OWNER_USER_ID=${bad}`));
+  await reject(contents + "HILBERT_GUEST_BASE_URL=http://example.org\nHILBERT_GUEST_API_KEY=key\n");
+  await reject(contents + "HILBERT_GUEST_BASE_URL=https://example.org\n");
+});
+
+void test("check-prod-env and cutover reject every unit override, inline secret and ambiguous assignment", async (t) => {
+  const { home, contents, reject, secret, env } = await prodEnv(t);
+  for (const line of [
+    "TELEGRAM_MIGRATION_NO_DROP=0", "IVA_ENV_FILE=/other", "ASSISTANT_DATA_DIR=/tmp",
+    "ASSISTANT_VAULT_DIR=/tmp", "IVA_LOCK_DIR=/tmp", "IVA_ROOT=/tmp", "HOST=localhost",
+    "PORT=8080", "IVA_PORT=8080", "ASSISTANT_HOST=http://localhost:8080", "PATH=/tmp", "HOME=/tmp",
+    "WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS=1", "HILBERT_ENABLED=0", "HILBERT_SANDBOX_SCOPED_AUTH=1",
+    "HILBERT_ALLOW_UNCONFINED_TEST=1", `HQ_RELAY_TOKEN=${secret}`, "HQ_RELAY_TOKEN_FILE=/other",
+    `SECOND_BRAIN_MCP_TOKEN=${secret}`, "MODEL_PROVIDER=antigravity", "export A=1", "A=bad\\",
+    "A='x'", "A=x # note", "A=\u0000x", `X=$(touch ${home}/executed)`, "SECOND_BRAIN_MCP_TOKEN=",
+  ]) await reject(contents + line + "\n");
+  await assert.rejects(access(join(home, "executed")));
+  await assert.rejects(run(cutover, ["--check"], { env }), /forbidden hilbert.env key: SECOND_BRAIN_MCP_TOKEN/u);
+});
+
+void test("env and SB token must be private, nonempty regular files, never symlinks", async (t) => {
+  const { token, path, check } = await prodEnv(t);
+  for (const file of [token, path]) {
+    const original = await readFile(file, "utf8");
+    await chmod(file, 0o644);
+    await assert.rejects(check(), /0600/u);
+    await chmod(file, 0o600);
+    await put(file, "  \n");
+    await assert.rejects(check());
+    await rm(file);
+    await put(file + ".other", original);
+    await symlink(file + ".other", file);
+    await assert.rejects(check(), /0600/u);
+    await rm(file);
+    await put(file, original);
+    await check();
+  }
+});
+
+void test("RO and RW credentials must be distinct and private", async (t) => {
+  const { home, token, env } = await prodEnv(t);
+  const verify = () => run("bash", ["-c", 'source "$1"; verify_credentials', "test", cutover], { env });
+  await put(join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), "fixture");
+  const rw = join(dirname(token), "hq-relay.token");
+  await put(join(dirname(token), "hq-relay-ro.token"), "read");
+  await put(rw, "read\n");
+  await assert.rejects(verify(), /must differ/u);
+  await put(rw, "write");
+  await verify();
+  await chmod(rw, 0o644);
+  await assert.rejects(verify(), /unsafe private file/u);
+});
+
+void test("systemd-analyze --user verify both real templates with checkout mounted as runtime", async () => {
+  // Do not install anything or let the verifier use the running user manager.
+  await run("bwrap", ["--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    "--tmpfs", "/tmp", "--tmpfs", join(process.env.HOME!, ".config"),
+    "--ro-bind", join(ops, "../.."), join(process.env.HOME!, "projects/hilbert-runtime"),
+    "--", "/bin/bash", "-c", 'source "$1"; verify_sandbox_mount; verify_templates', "test", cutover]);
+});
+
+void test("actual Sandbox launch keeps RO credentials private and sees atomic agy replacement", async (t) => {
   const home = await temp(t);
-  const env = { HOME: home };
+  const config = join(home, ".config/hilbert-sandbox");
   const relay = join(home, ".config/hilbert-v4");
-  const config = join(home, ".config/hilbert-prod");
-  const secret = randomUUID();
-  await put(
-    join(home, "projects/hilbert-runtime/.output/server/index.mjs"),
-    `
-    import fs from 'node:fs';
-    import assert from 'node:assert/strict';
-    const env=process.env;
-    assert.equal(env.HOST,'127.0.0.1');
-    assert.equal(env.PORT,'8723');
-    assert.equal(env.HILBERT_ACP_BWRAP_SCOPE,'1');
-    assert.equal(env.HILBERT_ENABLED,'1');
-    assert.equal(env.HQ_RELAY_TOKEN, undefined);
-    assert.equal(env.HQ_RELAY_TOKEN_FILE,'/run/hilbert-prod-creds/hq-relay-ro.token');
-    fs.accessSync(env.ANTIGRAVITY_COMMAND,fs.constants.X_OK);
-    assert.ok(fs.readFileSync(env.HQ_RELAY_TOKEN_FILE,'utf8').endsWith('hq-relay-ro.token'));
-    assert.throws(()=>fs.readFileSync('${relay}/hq-relay.token'),{code:'ENOENT'});
-    assert.throws(()=>fs.readFileSync('${relay}/hq-relay-rw.token'),{code:'ENOENT'});
-    assert.throws(()=>fs.readFileSync('${config}/poll.env'),{code:'ENOENT'});
-    assert.ok(env.GEMINI_API_KEY && env.SECOND_BRAIN_MCP_TOKEN);
-    fs.writeFileSync(env.ASSISTANT_DATA_DIR+'/test','shared');
-    fs.writeFileSync(env.ASSISTANT_VAULT_DIR+'/test','shared');
-  `,
-  );
-  await put(
-    join(home, ".gemini/antigravity-cli/antigravity-oauth-token"),
-    "fixture",
-  );
-  await put(join(relay, "sb-mcp.token"), "fixture");
+  const data = join(home, ".local/state/hilbert-sandbox/shared/data");
+  const agy = join(home, ".local/bin/agy");
   await mkdir(join(home, ".local/opt"), { recursive: true });
   await symlink(dirname(node), join(home, ".local/opt/node24"));
-  await put(join(home, ".local/bin/agy"), "#!/bin/sh\nexit 1\n", 0o700);
-  for (const name of [
-    "hq-relay-ro.token",
-    "hq-relay-rw.token",
-    "hq-relay.token",
-  ])
-    await put(join(relay, name), secret + name);
-  const probe = await run(launcher, ["--probe"], { env });
-  assert.equal(probe.stdout.trim(), "Core namespace: RO readable, RW ENOENT");
-  assert.equal(probe.stderr, "");
-  await put(join(config, "core.env"), core);
-  await put(join(config, "poll.env"), shared);
-  const checked = await run(launcher, ["--check-env"], { env });
-  assert.equal(checked.stdout + checked.stderr, "");
-  const coreRun = await run(launcher, [], {
-    env: { ...env, HQ_RELAY_TOKEN: secret },
-  });
-  assert.equal(coreRun.stdout + coreRun.stderr, "");
-  for (const tree of ["data", "vault"])
-    assert.equal(
-      await readFile(
-        join(home, ".local/state/hilbert-prod", tree, "test"),
-        "utf8",
-      ),
-      "shared",
-    );
-  for (const [kind, line] of [
-    ["core", `HQ_RELAY_TOKEN=${secret}`],
-    ["poll", `HQ_RELAY_TOKEN=${secret}`],
-    ["core", `HQ_RELAY_TOKEN_FILE=${relay}/hq-relay.token`],
-    ["core", `HQ_RELAY_TOKEN_FILE=${relay}/hq-relay-rw.token`],
-    ["poll", "TELEGRAM_MIGRATION_NO_DROP=0"],
-    ["core", `X=$(touch ${home}/executed)`],
-    ["core", "HILBERT_ALLOW_UNCONFINED_TEST=1"],
-  ]) {
-    const path = join(config, kind + ".env");
-    const original = kind === "core" ? core : shared;
-    await put(path, original + line + "\n");
-    await assert.rejects(
-      run(launcher, ["--check-env"], { env }),
-      (error: Error) => !error.message.includes(secret),
-    );
-    await put(path, original);
-  }
-  await assert.rejects(access(join(home, "executed")));
-  await chmod(join(relay, "hq-relay-ro.token"), 0o644);
-  await assert.rejects(
-    run(launcher, ["--probe"], { env }),
-    /unsafe private file/u,
-  );
+  await put(agy, "#!/bin/sh\necho v1\n", 0o700);
+  await put(agy + ".new", "#!/bin/sh\necho v2\n", 0o700);
+  await put(join(config, "core.bearer"), "bearer");
+  await put(join(config, "core.env"), "GEMINI_API_KEY=test\n");
+  for (const name of ["hq-relay", "hq-relay-ro", "sb-mcp"]) await put(join(relay, name + ".token"), name);
+  await put(join(home, "projects/hilbert-runtime/packages/iva-core/bin/eve.js"), `
+    const fs = require('node:fs'), assert = require('node:assert/strict');
+    const env = process.env;
+    const version = () => require('node:child_process').execFileSync(env.ANTIGRAVITY_COMMAND, {encoding:'utf8'}).trim();
+    assert.equal(version(), 'v1');
+    assert.equal(env.ANTIGRAVITY_PERMISSIONS, 'autonomous');
+    assert.equal(env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS, '1');
+    assert.equal(env.HILBERT_GUEST_PROVIDER, 'custom');
+    assert.equal(env.HILBERT_GUEST_MODEL, 'gemini-4-hydrogen');
+    assert.equal(env.GEMINI_API_KEY, 'test');
+    assert.equal(env.HQ_RELAY_TOKEN, undefined);
+    assert.equal(fs.existsSync('${relay}/hq-relay.token'), false);
+    assert.equal(fs.readFileSync(env.HQ_RELAY_TOKEN_FILE,'utf8'), 'hq-relay-ro');
+    assert.deepEqual(fs.readdirSync('/run/hilbert-sandbox-creds').sort(), ['core.bearer','hq-relay-ro.token','sb-mcp.token']);
+    fs.writeFileSync(env.ASSISTANT_DATA_DIR+'/ready', 'ready');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(env.ASSISTANT_DATA_DIR+'/updated')) return;
+      clearInterval(timer);
+      assert.equal(version(), 'v2');
+      assert.ok(!fs.readFileSync('/proc/self/mountinfo','utf8').includes('//deleted'));
+      console.log('v1 -> v2');
+    }, 20);
+  `);
+  const launched = run(sandbox, [], { env: { HOME: home }, timeout: 12_000 });
+  await Promise.race([t.waitFor(() => access(join(data, "ready")), { timeout: 6000 }), launched]);
+  await run("mv", ["-T", agy + ".new", agy]);
+  await put(join(data, "updated"), "ok");
+  assert.equal((await launched).stdout.trim(), "v1 -> v2");
 });
 
 void test("health proof requires the exact GET route, HTTP 200 and boolean ok", async (t) => {

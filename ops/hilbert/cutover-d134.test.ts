@@ -49,15 +49,40 @@ void test("no approval or ambiguous flags: reject before any local or remote act
   }
 });
 
+const telegramIdentity =
+  "TELEGRAM_BOT_TOKEN=123:test\nTELEGRAM_WEBHOOK_SECRET_TOKEN=local\nOWNER_USER_ID=1\nTELEGRAM_ALLOWED_USER_IDS=1\n";
+const shared = telegramIdentity + "ASSISTANT_BEARER=dummy\n";
+const core = shared + "GEMINI_API_KEY=dummy\n";
+
+for (const [poll, reason] of [
+  [telegramIdentity, "missing ASSISTANT_BEARER in poll.env"],
+  [
+    telegramIdentity + "ASSISTANT_BEARER=other\n",
+    "core/poller identity mismatch",
+  ],
+]) {
+  void test(`--check-env rejects ${reason} without disclosing values`, async (t) => {
+    const home = await temp(t);
+    const config = join(home, ".config/hilbert-prod");
+    await put(join(config, "core.env"), core);
+    await put(join(config, "poll.env"), poll);
+    await assert.rejects(
+      run(launcher, ["--check-env"], { env: { HOME: home } }),
+      {
+        code: 1,
+        stdout: "",
+        stderr: `hilbert-prod: ${reason}\n`,
+      },
+    );
+  });
+}
+
 void test("real bwrap probe hides both RW filenames and the host directory; env files are data only", async (t) => {
   const home = await temp(t);
   const env = { HOME: home };
   const relay = join(home, ".config/hilbert-v4");
   const config = join(home, ".config/hilbert-prod");
   const secret = randomUUID();
-  const shared =
-    "TELEGRAM_BOT_TOKEN=123:test\nTELEGRAM_WEBHOOK_SECRET_TOKEN=local\nOWNER_USER_ID=1\nTELEGRAM_ALLOWED_USER_IDS=1\n";
-  const core = shared + "ASSISTANT_BEARER=dummy\nGEMINI_API_KEY=dummy\n";
   await put(
     join(home, "projects/hilbert-runtime/.output/server/index.mjs"),
     `
@@ -99,7 +124,8 @@ void test("real bwrap probe hides both RW filenames and the host directory; env 
   assert.equal(probe.stderr, "");
   await put(join(config, "core.env"), core);
   await put(join(config, "poll.env"), shared);
-  await run(launcher, ["--check-env"], { env });
+  const checked = await run(launcher, ["--check-env"], { env });
+  assert.equal(checked.stdout + checked.stderr, "");
   const coreRun = await run(launcher, [], {
     env: { ...env, HQ_RELAY_TOKEN: secret },
   });

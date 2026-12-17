@@ -32,21 +32,21 @@ check_env() {
     key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
     [[ ! -v seen[$key] && $value != *hq-relay-rw* && $value != *hq-relay.token* ]] || fail "unsafe $kind.env"
     case "$key" in
-      TELEGRAM_BOT_TOKEN|TELEGRAM_WEBHOOK_SECRET_TOKEN|TELEGRAM_ALLOWED_USER_IDS|OWNER_USER_ID)
+      TELEGRAM_BOT_TOKEN|TELEGRAM_WEBHOOK_SECRET_TOKEN|TELEGRAM_ALLOWED_USER_IDS|OWNER_USER_ID|ASSISTANT_BEARER)
         if [[ $kind == core ]]; then shared[$key]=$value
         else [[ ${shared[$key]:-} == "$value" ]] || fail 'core/poller identity mismatch'; fi ;;
-      TELEGRAM_ALLOWED_GROUP_IDS|HILBERT_GUEST_USER_IDS|TELEGRAM_BOT_USERNAME|ASSISTANT_TIMEZONE|ASSISTANT_BEARER) ;;
+      TELEGRAM_ALLOWED_GROUP_IDS|HILBERT_GUEST_USER_IDS|TELEGRAM_BOT_USERNAME|ASSISTANT_TIMEZONE) ;;
       GEMINI_API_KEY) [[ $kind == core ]] || fail 'unexpected poll.env assignment' ;;
       *) fail "forbidden $kind.env assignment" ;;
     esac
     seen[$key]=$value
     if [[ $kind == core ]]; then secret_args+=(--setenv "$key" "$value"); fi
   done < "$file"
-  for key in TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET_TOKEN TELEGRAM_ALLOWED_USER_IDS OWNER_USER_ID; do
+  for key in TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET_TOKEN TELEGRAM_ALLOWED_USER_IDS OWNER_USER_ID ASSISTANT_BEARER; do
     [[ -v seen[$key] ]] || fail "missing $key in $kind.env"
   done
   [[ ${seen[OWNER_USER_ID]} =~ ^[1-9][0-9]*$ && ,${seen[TELEGRAM_ALLOWED_USER_IDS]}, == *",${seen[OWNER_USER_ID]},"* ]] || fail "invalid owner in $kind.env"
-  if [[ $kind == core ]]; then [[ -v seen[GEMINI_API_KEY] && -v seen[ASSISTANT_BEARER] ]] || fail 'incomplete core.env'; fi
+  if [[ $kind == core ]]; then [[ -v seen[GEMINI_API_KEY] ]] || fail 'incomplete core.env'; fi
 }
 
 case ${1:-start} in

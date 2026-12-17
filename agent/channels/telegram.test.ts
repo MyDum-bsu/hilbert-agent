@@ -5,6 +5,8 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { AuthPrincipal } from "eve";
 import type { RouteHandlerArgs, Session } from "eve/channels";
 import type { TelegramChannelState } from "eve/channels/telegram";
@@ -62,7 +64,7 @@ let sequence = 0;
 // The only Core boundary is from(...).send/respond: count every requested turn.
 function harness(
   overrides: NodeJS.ProcessEnv = {},
-  reply?: (call: Call) => Response,
+  reply?: (call: Call) => Response | Promise<Response>,
   live = false,
 ) {
   const calls: Call[] = [];
@@ -264,6 +266,28 @@ void test("loopback: uncached media, outbound reply, 🔥 → ⚡ and same-chat 
     [103, emoji("👍")],
   ]);
   assert.deepEqual(escaped, []);
+});
+
+void test("chat stays busy until the delayed ⚡ reaction settles", async () => {
+  const chatKey = "42:";
+  const freeWhilePending: boolean[] = [];
+  const h = harness({}, async ({ url, body }) => {
+    if (
+      url.endsWith("/setMessageReaction") &&
+      isDeepStrictEqual(body.reaction, emoji("⚡"))
+    ) {
+      freeWhilePending.push(isChatStatusConfirmedFree(chatKey));
+      await delay(40);
+      freeWhilePending.push(isChatStatusConfirmedFree(chatKey));
+    }
+    return Response.json({ ok: true, result: true });
+  });
+  await h.post({ message_id: 106, text: "hello" });
+  const turn = await h.start();
+  assert.equal(isChatStatusConfirmedFree(chatKey), false);
+  await turn.finish("turn.completed");
+  assert.deepEqual(freeWhilePending, [false, false]);
+  assert.equal(isChatStatusConfirmedFree(chatKey), true);
 });
 
 void test("rejected completion clears the start, rejected acknowledgement sends only local text", async () => {

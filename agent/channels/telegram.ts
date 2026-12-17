@@ -580,14 +580,14 @@ export function createTelegramChannel(
     turnId?: string,
   ) => {
     try {
+      await reactions.finish(tg, sessionId, turnId, mode === "completed");
+    } finally {
       await finishTelegramStatus(
         withStatusTransport({ telegram: tg }),
         sessionId,
         mode,
         turnId,
       );
-    } finally {
-      await reactions.finish(tg, sessionId, turnId, mode === "completed");
     }
   };
   const runWithState = <T>(

@@ -86,6 +86,26 @@ export function stepModelChoice(
   });
 }
 
+export function stepSandboxEnv(
+  auth: Parameters<typeof isNonOwnerAuth>[0],
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv | undefined {
+  if (!isNonOwnerAuth(auth)) return undefined;
+  const scope = resolveScopeFromAuth(auth, env);
+  // Malformed guest attributes must never fall back to the owner's vault.
+  if (scope.role === "owner") throw new Error("Invalid non-owner scope");
+  ensureScopeVault(scope);
+  return {
+    ...env,
+    ASSISTANT_VAULT_DIR: scope.vaultDir,
+    ANTIGRAVITY_PERMISSIONS: "sandbox",
+    HILBERT_NON_OWNER_SANDBOX: "1",
+    ...(env.HILBERT_ALLOW_UNCONFINED_TEST === "1"
+      ? {}
+      : { HILBERT_ACP_BWRAP_SCOPE: "1" }),
+  };
+}
+
 export default defineAgent({
   allowsTool: isToolAllowedForHilbertScope,
   // Модель строится на каждом шаге хода, а не при сборке: OpenCode Go требует ID диалога в
@@ -99,18 +119,7 @@ export default defineAgent({
     events: {
       "step.started": (event, ctx) => {
         const choice = stepModelChoice(ctx);
-        const nonOwner = isNonOwnerAuth(ctx.session.auth);
-        let scopedEnv: NodeJS.ProcessEnv | undefined;
-        if (nonOwner) {
-          const scope = resolveScopeFromAuth(ctx.session.auth);
-          ensureScopeVault(scope);
-          scopedEnv = {
-            ...process.env,
-            ASSISTANT_VAULT_DIR: scope.vaultDir,
-            ANTIGRAVITY_PERMISSIONS: "sandbox",
-            HILBERT_NON_OWNER_SANDBOX: "1",
-          };
-        }
+        const scopedEnv = stepSandboxEnv(ctx.session.auth);
         return {
           model: withReplayableReasoning(
             makeTextModel({

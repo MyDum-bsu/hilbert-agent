@@ -172,6 +172,7 @@ const LIMIT = /usage\s+limit\s+reached|rate[ _-]?limit|\b429\b/iu;
 const TOOL_SCHEMA = /invalid[ _-]?json[ _-]?schema/iu;
 const BILLING = /insufficient[ _-]?credits|billing|\b402\b/iu;
 const CONTEXT = /context\s+length|too\s+many\s+tokens|maximum\s+context/iu;
+const PERMISSION_DENIED = /\b(?:ACP )?tool permission denied\b/iu;
 const SILENT = /produced no output for|produced nothing for/iu;
 const UNREACHABLE = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/u;
 const PROVIDER_SIDE =
@@ -360,6 +361,13 @@ const RULES: readonly Rule[] = [
     say: () => ({
       en: "The conversation got too long for the model. /new starts over.",
       ru: "Разговор стал слишком длинным для модели. /new начнёт заново.",
+    }),
+  },
+  {
+    when: ({ evidence }) => PERMISSION_DENIED.test(evidence),
+    say: () => ({
+      en: "Security rules blocked the action, so I couldn’t finish the request. Send the relevant text or a public link and I’ll review it in read-only mode.",
+      ru: "Правила безопасности запретили действие, поэтому я не смог завершить запрос. Пришли нужный текст или публичную ссылку — я изучу материал в режиме чтения.",
     }),
   },
   { when: ({ details }) => details.answerStarted === true, say: midAnswerText },

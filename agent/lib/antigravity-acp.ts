@@ -18,6 +18,9 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import dns from "node:dns/promises";
+import { once } from "node:events";
+import net, { type Socket } from "node:net";
 import {
   accessSync,
   constants,
@@ -30,6 +33,8 @@ import {
   realpathSync,
   chmodSync,
   existsSync,
+  mkdtempSync,
+  rmSync,
 } from "node:fs";
 import { safePath, safeReadFileBuffer, safeWriteFileAtomic, withFileLock } from "./safe-fs.ts";
 import type { TurnToolCall } from "../../packages/iva-core/src/types.ts";
@@ -522,6 +527,140 @@ export function openAcpSeccompFd(): number {
   }
 }
 
+// Only ordinary global unicast answers are eligible. In particular mapped IPv4,
+// NAT64, link-local and ULA addresses fall outside the IPv6 allocation below.
+const nonPublic = new net.BlockList();
+for (const [address, bits] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.31.196.0", 24], ["192.52.193.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
+  ["192.175.48.0", 24], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
+  ["224.0.0.0", 3],
+] as const) nonPublic.addSubnet(address, bits, "ipv4");
+for (const [address, bits] of [
+  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["2620:4f:8000::", 48], ["3fff::", 20],
+] as const) nonPublic.addSubnet(address, bits, "ipv6");
+const globalV6 = new net.BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+
+function publicAddress({ address, family }: { address: string; family: number }): boolean {
+  if (address.includes("%") || net.isIP(address) !== family) return false;
+  if (family === 4) return !nonPublic.check(address, "ipv4");
+  return family === 6 && globalV6.check(address, "ipv6") && !nonPublic.check(address, "ipv6");
+}
+
+function googleConnectHost(header: string): string | undefined {
+  const [line, ...headers] = header.split("\r\n");
+  const host = /^CONNECT ([a-zA-Z0-9.-]{1,253}):443 HTTP\/1\.[01]$/u.exec(line)?.[1].toLowerCase();
+  if (!host || !host.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label)))
+    return undefined;
+  if (host !== "accounts.google.com" && !host.endsWith(".googleapis.com") && !host.endsWith(".googleusercontent.com"))
+    return undefined;
+  // Never forward HTTP headers, nor accept alternate routing/body framing.
+  let seenHost = false;
+  for (const field of headers) {
+    const match = /^([A-Za-z0-9-]+):[ \t]*([\x20-\x7e]*)$/u.exec(field);
+    if (!match || /^(?:transfer-encoding|content-length)$/iu.test(match[1])) return undefined;
+    if (match[1].toLowerCase() === "host") {
+      const authority = match[2].trim().toLowerCase();
+      if (seenHost || (authority !== host && authority !== `${host}:443`)) return undefined;
+      seenHost = true;
+    }
+  }
+  return host;
+}
+
+function rejectConnect(client: Socket, status = "403 Forbidden"): void {
+  client.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => client.destroy());
+}
+
+function bridgeTcp(client: Socket, host: string, port: number, tunnelHead?: Buffer): void {
+  // Both inputs are literal addresses: never ask the resolver a second time.
+  const upstream = net.createConnection({ host, port, family: net.isIP(host) });
+  client.once("close", () => upstream.destroy());
+  upstream.once("error", () => {
+    if (tunnelHead && !client.bytesWritten) rejectConnect(client, "502 Bad Gateway");
+    else client.destroy();
+  });
+  upstream.once("connect", () => {
+    client.setTimeout(0);
+    if (tunnelHead) {
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (tunnelHead.length) upstream.write(tunnelHead);
+    }
+    client.pipe(upstream).pipe(client);
+  });
+}
+
+async function openGoogleTunnel(client: Socket, host: string, head: Buffer): Promise<void> {
+  const answers = await dns.lookup(host, { all: true });
+  if (client.destroyed) return;
+  if (!answers.length || !answers.every(publicAddress)) return rejectConnect(client);
+  const target = answers.find((answer) => answer.family === 4) ?? answers[0];
+  bridgeTcp(client, target.address, 443, head);
+}
+
+function acceptGoogleConnect(client: Socket): void {
+  let pending = Buffer.alloc(0);
+  function read(chunk: Buffer) {
+    pending = Buffer.concat([pending, chunk]);
+    const end = pending.indexOf("\r\n\r\n");
+    if (end === -1 && pending.length < 8192) return;
+    client.pause();
+    client.off("data", read);
+    if (end === -1 || end + 4 > 8192) return rejectConnect(client);
+    const host = googleConnectHost(pending.toString("latin1", 0, end));
+    if (!host) return rejectConnect(client);
+    void openGoogleTunnel(client, host, pending.subarray(end + 4)).catch(() => rejectConnect(client));
+  }
+  client.on("data", read);
+}
+
+/** One turn, two private endpoints. A tool-free checkpoint has no broker target. */
+export async function createAcpSandboxNetwork(brokerUrl?: string) {
+  const port = Number(/^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/u.exec(brokerUrl ?? "")?.[1]);
+  if (brokerUrl !== undefined && (!port || port > 65535))
+    throw new AntigravityAcpError("Invalid ACP loopback broker address");
+  const dir = mkdtempSync("/tmp/hilbert-net-");
+  const servers: net.Server[] = [];
+  const clients = new Set<Socket>();
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const server of servers) server.close();
+    for (const client of clients) client.destroy();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  async function listen(name: string, handle: (client: Socket) => void) {
+    const path = join(dir, name);
+    const server = net.createServer((client) => {
+      clients.add(client);
+      client.once("close", () => clients.delete(client));
+      client.on("error", () => client.destroy());
+      client.setTimeout(10_000, () => client.destroy());
+      handle(client);
+    });
+    server.maxConnections = 64;
+    servers.push(server);
+    server.listen(path);
+    await once(server, "listening");
+    chmodSync(path, 0o600);
+  }
+  try {
+    chmodSync(dir, 0o700);
+    await listen("egress-proxy.sock", acceptGoogleConnect);
+    await listen("broker.sock", (client) => {
+      if (!port) client.destroy();
+      else bridgeTcp(client, "127.0.0.1", port);
+    });
+    return { dir, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
 // agy's language server listens on 127.0.0.1:0. Landlock can check the port
 // inside bind's sockaddr and keeps the restriction across exec and forks.
 const ACP_LANDLOCK_BIND_GUARD = `
@@ -545,6 +684,19 @@ def checked(operation, result):
         sys.exit(f"ACP {operation} failed: {os.strerror(err)} (errno {err})")
     return result
 
+listeners = []
+if os.environ.get("HILBERT_NON_OWNER_SANDBOX") == "1":
+    import socket
+    def forward(name):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(64)
+        listeners.append((listener, "/run/hilbert-net/" + name + ".sock"))
+        return "http://127.0.0.1:%d" % listener.getsockname()[1]
+    os.environ["HTTPS_PROXY"] = os.environ["https_proxy"] = forward("egress-proxy")
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+    os.environ["IVA_BROKER_URL"] = forward("broker")
+
 ruleset = RulesetAttr(handled_access_fs=0, handled_access_net=LANDLOCK_ACCESS_NET_BIND_TCP)
 rule = NetPortAttr(allowed_access=LANDLOCK_ACCESS_NET_BIND_TCP, port=0)
 fd = checked("landlock_create_ruleset", libc.syscall(444, ctypes.byref(ruleset), ctypes.sizeof(ruleset), 0))
@@ -554,11 +706,55 @@ try:
     checked("landlock_restrict_self", libc.syscall(446, fd, 0))
 finally:
     os.close(fd)
+# A separate process survives execv; both sides inherit the bind guard.
+# Do not retain ACP stdio or leave a forwarder alive after agy exits.
+parent = os.getpid()
+if listeners and os.fork() == 0:
+    checked("PR_SET_PDEATHSIG", libc.prctl(1, 9, 0, 0, 0))
+    if os.getppid() != parent:
+        os._exit(1)
+    with open(os.devnull, "r+b") as null:
+        for stdio in range(3):
+            os.dup2(null.fileno(), stdio)
+    import asyncio
+    async def copy(reader, writer):
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+        writer.write_eof()
+    async def relay(reader, writer, path):
+        upstream = None
+        try:
+            source, upstream = await asyncio.open_unix_connection(path)
+            await asyncio.gather(copy(reader, upstream), copy(source, writer))
+        except OSError:
+            pass
+        finally:
+            writer.close()
+            if upstream:
+                upstream.close()
+    async def serve(listener, path):
+        async def handle(reader, writer):
+            await relay(reader, writer, path)
+        server = await asyncio.start_server(handle, sock=listener)
+        await server.serve_forever()
+    async def main():
+        await asyncio.gather(*(serve(s, path) for s, path in listeners))
+    asyncio.run(main())
+    os._exit(0)
 os.execv(sys.argv[1], sys.argv[1:])
 `;
 
-export function acpBwrapArgs(vault: string, home: string, root: string): string[] {
-  for (const path of [vault, home, root]) {
+export function acpBwrapArgs(
+  vault: string,
+  home: string,
+  root: string,
+  hostAgyPath = AGY_PATH,
+  networkDir?: string,
+): string[] {
+  // Three-argument callers prepare a nested namespace with agy already mounted.
+  // The production turn always supplies its verified host executable.
+  for (const path of [vault, home, root, ...(networkDir === undefined ? [] : [networkDir])]) {
     if (!isAbsolute(path) || realpathSync(path) !== path || path === "/")
       throw new Error("Invalid ACP mount");
   }
@@ -586,6 +782,13 @@ export function acpBwrapArgs(vault: string, home: string, root: string): string[
     "usr/lib",
     "/lib",
   ];
+  if (networkDir !== undefined) {
+    args.push(
+      "--unshare-net",
+      "--bind", networkDir, "/run/hilbert-net",
+      "--setenv", "HILBERT_NON_OWNER_SANDBOX", "1",
+    );
+  }
   if (existsSync("/lib64")) args.push("--symlink", "usr/lib64", "/lib64");
   for (const name of [
     "ssl",
@@ -609,7 +812,7 @@ export function acpBwrapArgs(vault: string, home: string, root: string): string[
     "--dir",
     "/opt/hilbert-sandbox-bin",
     "--ro-bind",
-    AGY_PATH,
+    hostAgyPath,
     AGY_PATH,
     "--ro-bind",
     vault,
@@ -1301,6 +1504,7 @@ class AcpProcess {
   private onNotification: ((method: string, params: unknown) => void) | null =
     null;
   permissionDenials = 0;
+  readonly deniedTools: string[] = [];
 
   constructor(params: {
     readonly command: string;
@@ -1515,6 +1719,14 @@ class AcpProcess {
     }
 
     this.permissionDenials += 1;
+    // Titles and raw inputs may contain commands, URLs or secrets.
+    const name = isRecord(params) && isRecord(params.toolCall)
+      ? asString(params.toolCall.name)
+      : undefined;
+    if (
+      name && /^[a-zA-Z0-9_-]{1,64}$/u.test(name) &&
+      this.deniedTools.length < 32 && !this.deniedTools.includes(name)
+    ) this.deniedTools.push(name);
     const reject = options.find((opt) => {
       const kind = asString(opt.kind) ?? "";
       return kind === "reject_once" || kind === "reject_always";
@@ -2035,7 +2247,7 @@ function buildCallWarnings(
 
 async function resolveMcpServers(
   option: AcpMcpServersOption | undefined,
-): Promise<JsonRecord[]> {
+): Promise<AcpMcpServer[]> {
   if (option === undefined) return [];
   const list = typeof option === "function" ? await option() : option;
   return list.map((server) => ({
@@ -2047,6 +2259,23 @@ async function resolveMcpServers(
       value: entry.value,
     })),
   }));
+}
+
+// Split the host target from the per-turn capability. session/new and
+// session/resume must not overwrite the launcher's namespace-local broker URL.
+function isolatedMcpBridge(servers: AcpMcpServer[]) {
+  if (!servers.length) return { servers, brokerUrl: undefined }; // Tool-free checkpoint
+  const [bridge] = servers;
+  if (servers.length !== 1 || bridge.name !== "iva-tools")
+    throw new AntigravityAcpError("Invalid non-owner ACP bridge");
+  const urls = bridge.env.filter((entry) => entry.name === "IVA_BROKER_URL");
+  const tokens = bridge.env.filter((entry) => entry.name === "IVA_BROKER_TOKEN");
+  if (urls.length !== 1 || !urls[0].value || tokens.length !== 1 || !tokens[0].value.trim())
+    throw new AntigravityAcpError("Missing or ambiguous ACP broker grant");
+  return {
+    brokerUrl: urls[0].value,
+    servers: [{ ...bridge, env: bridge.env.filter((entry) => entry.name !== "IVA_BROKER_URL") }],
+  };
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -2365,6 +2594,7 @@ async function runAcpTurn(params: {
 
   let unsubscribe: (() => void) | undefined;
   let proc: AcpProcess | undefined;
+  let network: Awaited<ReturnType<typeof createAcpSandboxNetwork>> | undefined;
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -2373,11 +2603,13 @@ async function runAcpTurn(params: {
     if (signal.aborted) throw abortReasonOf(signal);
 
     const inheritedEnv = modelOptions.env ?? process.env;
-    const confined = inheritedEnv.HILBERT_ACP_BWRAP_SCOPE === "1";
-    const permissions = confined ? "sandbox" : parsePermissionProfile(
-      modelOptions.permissions,
-      inheritedEnv,
-    );
+    const nonOwner = inheritedEnv.HILBERT_NON_OWNER_SANDBOX === "1";
+    const confined =
+      inheritedEnv.HILBERT_ACP_BWRAP_SCOPE === "1" ||
+      (nonOwner && inheritedEnv.HILBERT_ALLOW_UNCONFINED_TEST !== "1");
+    const permissions = confined || nonOwner
+      ? "sandbox"
+      : parsePermissionProfile(modelOptions.permissions, inheritedEnv);
     const resolvedBinary = resolveAntigravityBinary(
       inheritedEnv,
       modelOptions.command,
@@ -2396,7 +2628,7 @@ async function runAcpTurn(params: {
       safePath(modelOptions.cwd, "CORE.md", true);
     }
     const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
-    const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
+    let mcpServers = await resolveMcpServers(modelOptions.mcpServers);
 
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -2411,22 +2643,33 @@ async function runAcpTurn(params: {
       callOptions.reasoning,
     );
 
-    const args = buildAcpArgs(
-      modelOptions.baseArgs ?? [],
-      permissions,
-      modelOptions.disableTelemetry ?? false,
-      modelOptions.addDirs ?? [],
-    );
-
-    const home = confined
-      ? ensureScopeAcpHome(
-          inheritedEnv.HILBERT_NON_OWNER_SANDBOX === "1" ? basename(cwd) : "owner",
-          inheritedEnv.HOME!,
-        )
-      : "";
+    let args: string[];
+    if (confined) {
+      const hostAgyPath = realpathSync(resolvedBinary.command);
+      if (!isExecutableFile(hostAgyPath)) throw new AntigravityAcpError("Invalid ACP executable");
+      const folder = nonOwner ? basename(cwd) : "owner";
+      if (nonOwner && folder === "owner") throw new AntigravityAcpError("Invalid non-owner ACP workspace");
+      const home = ensureScopeAcpHome(folder, inheritedEnv.HOME!);
+      if (nonOwner) {
+        const bridge = isolatedMcpBridge(mcpServers);
+        mcpServers = bridge.servers;
+        network = await createAcpSandboxNetwork(bridge.brokerUrl);
+        if (signal.aborted) throw abortReasonOf(signal);
+      }
+      args = acpBwrapArgs(
+        cwd, home, inheritedEnv.IVA_ROOT ?? process.cwd(), hostAgyPath, network?.dir,
+      );
+    } else {
+      args = buildAcpArgs(
+        modelOptions.baseArgs ?? [],
+        permissions,
+        modelOptions.disableTelemetry ?? false,
+        modelOptions.addDirs ?? [],
+      );
+    }
     proc = new AcpProcess({
       command: confined ? "/usr/bin/bwrap" : resolvedBinary.command,
-      args: confined ? acpBwrapArgs(cwd, home, inheritedEnv.IVA_ROOT ?? process.cwd()) : args,
+      args,
       cwd,
       seccomp: confined,
       env: confined ? {} : childEnv,
@@ -2796,21 +3039,40 @@ async function runAcpTurn(params: {
           ]
         : rawPromptBlocks;
 
+    // A denied built-in can end the cascade after successful broker calls.
+    // Recover in the existing session only; never replay the user's turn.
+    const deniedWithoutReply = () =>
+      !buffered && proc!.permissionDenials > 0 && assistantText.trim().length === 0;
+    const denialError = () => new AntigravityAcpError(
+      "Antigravity ACP tool permission denied and no assistant reply was returned",
+      { retryable: false, toolExecuted: toolCalled },
+    );
     streamingActive = true;
     let rawPromptResult: unknown;
+    let recoveryAttempted = false;
     try {
-      rawPromptResult = await proc.request(
-        "session/prompt",
-        {
-          sessionId: acpSessionId,
-          prompt: promptBlocks,
-        },
-        promptTimeoutMs,
-        { resetOnActivity: true },
-      );
+      let prompt = promptBlocks;
+      for (;;) {
+        rawPromptResult = await proc.request(
+          "session/prompt",
+          { sessionId: acpSessionId, prompt },
+          promptTimeoutMs,
+          { resetOnActivity: true },
+        );
+        if (recoveryAttempted || signal.aborted || proc.isExited || !deniedWithoutReply()) break;
+        recoveryAttempted = true;
+        prompt = [{
+          type: "text",
+          text: "A tool was denied. Finish the original request using only available iva-tools MCP tools " +
+            "(web_fetch, web_search, second_brain, hq_liaison, read_file, memory_search). " +
+            "Never invoke run_command, shell, git clone or curl. Do not repeat completed actions. " +
+            "If you cannot verify something, explain the limitation and give a final answer.",
+        }];
+      }
     } catch (error) {
       if (signal.aborted) throw abortReasonOf(signal);
       proc.notify("session/cancel", { sessionId: acpSessionId });
+      if (recoveryAttempted && deniedWithoutReply()) throw denialError();
       if (toolCalled) {
         if (error instanceof AntigravityAcpError) {
           throw new AntigravityAcpError(error.message, {
@@ -2844,18 +3106,7 @@ async function runAcpTurn(params: {
 
     if (signal.aborted) throw abortReasonOf(signal);
 
-    // A denied built-in can end the cascade after broker calls that would
-    // otherwise make an empty turn look successful to the tool loop.
-    if (
-      !buffered &&
-      proc.permissionDenials > 0 &&
-      assistantText.trim().length === 0
-    ) {
-      throw new AntigravityAcpError(
-        "Antigravity ACP tool permission denied and no assistant reply was returned",
-        { retryable: false, toolExecuted: toolCalled },
-      );
-    }
+    if (deniedWithoutReply()) throw denialError();
 
     const rawStopReason =
       isRecord(rawPromptResult) &&
@@ -2966,6 +3217,7 @@ async function runAcpTurn(params: {
     // lingering child processes once the stream completes.
     const permissionDenials = proc.permissionDenials;
     await proc.close();
+    network?.close();
 
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -2986,6 +3238,7 @@ async function runAcpTurn(params: {
           stopReason: rawStopReason,
           resumed: didResume,
           permissionDenials,
+          ...(recoveryAttempted ? { recoveryAttempted, deniedTools: proc.deniedTools } : {}),
         },
       },
     });
@@ -3001,7 +3254,11 @@ async function runAcpTurn(params: {
     try {
       await proc?.close();
     } finally {
-      releaseLock?.();
+      try {
+        network?.close();
+      } finally {
+        releaseLock?.();
+      }
     }
   }
 }

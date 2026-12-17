@@ -1,14 +1,12 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
-  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -17,6 +15,8 @@ import { tmpdir } from "node:os";
 import fc from "fast-check";
 import { Client, type MessageStreamEvent, type StreamHandle } from "./client.ts";
 import { startIvaServer } from "./server.ts";
+import { getCliSpawnTelemetry } from "../../../agent/lib/usage-tap.ts";
+import { traceDay, traceFilePath, type TraceEvent } from "../../../agent/lib/trace.ts";
 import { SessionManager } from "./sessions.ts";
 import { SandboxOutputFilter, loadSandboxCanary } from "./sandbox-output-filter.ts";
 import { extractToolResultMeta } from "./tool-broker.ts";
@@ -24,9 +24,6 @@ import { EMPTY_FILE_SHA256, withFileLock } from "../../../agent/lib/safe-fs.ts";
 import { buildHilbertScope } from "../../../agent/lib/hilbert-scope.ts";
 import { addBehaviorRule, removeBehaviorRule } from "../../../agent/lib/hilbert-behavior.ts";
 import {
-  acpBwrapArgs,
-  openAcpSeccompFd,
-  ensureScopeAcpHome,
   BufferedAcpReply,
   friendlyAcpProgressLabel,
 } from "../../../agent/lib/antigravity-acp.ts";
@@ -68,7 +65,11 @@ async function fixture(t: TestContext, instructions: string[] = []) {
     ASSISTANT_BEARER_FILE: join(dir, "bearer"),
     HILBERT_SANDBOX_SCOPED_AUTH: "1",
     HILBERT_SANDBOX_DISABLE_HOST_TOOLS: "1",
-    HILBERT_ACP_BWRAP_SCOPE: "0",
+    HILBERT_GUEST_PROVIDER: "custom",
+    HILBERT_GUEST_MODEL: "gemini-4-hydrogen",
+    HILBERT_GUEST_BASE_URL: "https://guest.invalid/v1",
+    HILBERT_GUEST_API_KEY: "test-guest",
+    GEMINI_API_KEY: "",
     IVA_ACP_REQUIRE_BROKER_GRANT: "1",
     IVA_DISABLE_CONNECTIONS: "1",
     IVA_DISABLE_SCHEDULES: "1",
@@ -79,7 +80,8 @@ async function fixture(t: TestContext, instructions: string[] = []) {
     MODEL_PROVIDER: "antigravity",
     ANTIGRAVITY_MODEL: "gemini-4-neon",
     ANTIGRAVITY_COMMAND: join(dir, "agy.mjs"),
-    ANTIGRAVITY_PERMISSIONS: "sandbox",
+    ANTIGRAVITY_PERMISSIONS: "autonomous",
+    ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1",
     OWNER_USER_ID: "1",
     TELEGRAM_ALLOWED_USER_IDS: "1,2",
     TELEGRAM_ALLOWED_GROUP_IDS: "-9",
@@ -92,15 +94,35 @@ async function fixture(t: TestContext, instructions: string[] = []) {
   mkdirSync(env.ASSISTANT_VAULT_DIR);
   write(join(dir, "agent/connections/no.ts"), 'throw new Error("connections enabled")');
   write(join(dir, "agent/schedules/no.ts"), 'throw new Error("schedules enabled")');
-  write(
-    join(dir, "agent/agent.ts"),
-    `
-    import {makeTextModel} from "${resolve("agent/provider.ts")}";
-    export default {model:{__eveKind:"dynamic",events:{"step.started":(_ev,ctx)=>({
-      model:makeTextModel({model:"gemini-4-neon",provider:"antigravity",sessionId:ctx.session.id,chatModelSeesImages:async()=>true})
-    })}}};
-  `,
-  );
+  write(join(dir, "agent/agent.ts"), `export {default} from "${resolve("agent/agent.ts")}";`);
+  for (const hook of ["trace", "usage"])
+    write(join(dir, `agent/hooks/${hook}.ts`), `export {default} from "${resolve(`agent/hooks/${hook}.ts`)}";`);
+  const requests: string[] = [];
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith("http://127.0.0.1:")) return realFetch(input, init);
+    assert.equal(url, env.HILBERT_GUEST_BASE_URL + "/chat/completions");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-guest");
+    assert.equal(init?.redirect, "error");
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, env.HILBERT_GUEST_MODEL);
+    const checkpoint = body.messages.some((m: { role: string; content: string }) =>
+      m.role === "system" && m.content.includes("CONTEXT CHECKPOINT COMPACTION"));
+    const q = body.messages.at(-1).content.split("\n").at(-1);
+    requests.push(checkpoint ? "checkpoint" : q);
+    const usage = { prompt_tokens: q === "trigger-background" ? 100_000 : 12, completion_tokens: 2 };
+    const message = { role: "assistant", content: checkpoint ? "short summary" : `reply ${q}` };
+    if (checkpoint) {
+      assert.ok(!body.stream && !body.tools);
+      return Response.json({ choices: [{ index: 0, message, finish_reason: "stop" }], usage });
+    }
+    assert.equal(body.stream, true);
+    const chunk = { choices: [{ index: 0, delta: message, finish_reason: "stop" }], usage };
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  });
+  const traces = () => readFileSync(traceFilePath(traceDay(), env.ASSISTANT_DATA_DIR), "utf8")
+    .trim().split("\n").map((line) => JSON.parse(line) as TraceEvent);
   write(
     join(dir, "agent/instructions/01.ts"),
     'export default {__eveKind:"dynamic",events:{"turn.started":()=>({role:"user",content:"fresh"})}}',
@@ -206,7 +228,7 @@ async function fixture(t: TestContext, instructions: string[] = []) {
           .map((s) => JSON.parse(s) as { method: string; system?: string; blocks: string[] })
       : [];
   const prompts = () => turns().map((turn) => turn.blocks.at(-1)!);
-  return { srv, api, owner, guest, env, host: origin(), register, prompts, turns, restart };
+  return { srv, api, owner, guest, env, host: origin(), register, prompts, turns, restart, requests, traces };
 }
 
 void test("owner CORE and last rule clear on ACP resume and stay cleared across Core restart", async (t) => {
@@ -280,7 +302,8 @@ void test("real server separates admin, scoped routes, dynamic ACL, broker grant
     disableHostTools: true,
     disableConnections: true,
     disableSchedules: true,
-    acpBwrapScope: false,
+    guestStatelessApi: true,
+    cliSpawnTelemetry: getCliSpawnTelemetry(),
     hqDryRun: true,
     telegramWidgets: "never",
   });
@@ -510,8 +533,35 @@ void test("HITL preallocates a queued continuation, cancellation leaves another 
   assert.ok(!prompts().some((p) => p.includes("never queued")));
 });
 
+void test("non-scoped health and cli.spawn count a failed Claude process without relying on step events", async (t) => {
+  const dir = temp(t);
+  const previous = process.env;
+  const command = join(dir, "fixture-cli");
+  write(command, "#!/bin/sh\nexit 7\n");
+  write(join(dir, "agent/agent.ts"), "export default {};");
+  process.env = {
+    HOME: dir, PATH: previous.PATH, ASSISTANT_DATA_DIR: dir, HILBERT_SANDBOX_SCOPED_AUTH: "0",
+    CLAUDE_COMMAND: command, IVA_DISABLE_CONNECTIONS: "1", IVA_DISABLE_SCHEDULES: "1",
+  };
+  t.after(() => { process.env = previous; });
+  const core = await startIvaServer({ rootDir: dir, host: "127.0.0.1", port: 0 });
+  t.after(() => core.close());
+  const health = async () => (await (await fetch(`http://127.0.0.1:${core.port}/eve/v1/health`)).json()).cliSpawnTelemetry;
+  const before = await health();
+  assert.deepEqual(before, getCliSpawnTelemetry());
+  const { makeClaudeCliModel } = await import("../../../agent/lib/claude-cli.ts");
+  const model = makeClaudeCliModel("claude-fable-5-1", { sessionId: "test-session", turn: { turnId: "t", step: 0 } });
+  await assert.rejects(model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "test" }] }] }) as Promise<unknown>);
+  assert.deepEqual(await health(), { ...before, claudeSpawns: before.claudeSpawns + 1 });
+  const row = JSON.parse(readFileSync(traceFilePath(traceDay(), dir), "utf8").trim());
+  assert.equal(row.name, "cli.spawn");
+  assert.equal(row.turn, "t");
+  assert.deepEqual(row.data, { provider: "claude", command, sessionId: "test-session" });
+});
+
 void test("manual compaction uses a dedicated ACP session without any MCP servers", async (t) => {
-  const { owner, srv, env } = await fixture(t);
+  const { owner, srv, env, traces } = await fixture(t);
+  const before = getCliSpawnTelemetry();
   const { sessionId, response } = await owner.create("begin");
   await response.result();
   const rec = srv.sessions.get(sessionId)!;
@@ -522,7 +572,74 @@ void test("manual compaction uses a dedicated ACP session without any MCP server
   const result = await owner.attach(sessionId).compact();
   assert.equal(result.status, "compacted", JSON.stringify(result));
   assert.equal(readFileSync(join(dirname(env.HOME), "compacted"), "utf8"), "tool-free");
+  const rows = traces().filter((row) => row.session === sessionId);
+  const spawns = rows.filter((row) => row.name === "cli.spawn");
+  assert.equal(spawns.length, 2);
+  assert.equal(spawns[0].turn, response.turnId);
+  assert.deepEqual(spawns[0].data, { provider: "antigravity", command: env.ANTIGRAVITY_COMMAND, sessionId });
+  assert.equal(rows.find((row) => row.name === "step.completed")?.data.transport, "acp");
+  assert.equal(rows.find((row) => row.source === "compaction")?.data.transport, "acp");
+  assert.deepEqual(rows.find((row) => row.name === "turn.completed")?.data.cliSpawnTelemetry, { ...before, agySpawns: before.agySpawns + 1 });
+  assert.deepEqual(getCliSpawnTelemetry(), { ...before, agySpawns: before.agySpawns + 2 });
 });
+
+for (const role of ["guest_dm", "group"]) {
+  for (const mode of ["manual", "pre-step", "background"]) {
+    void test(`${role}: ${mode} compaction and steps use authenticated guest HTTPS only`, async (t) => {
+      const { api, srv, requests, traces, host, env } = await fixture(t);
+      const client = api(tuple(role, "2", role === "group" ? "-9" : "2"));
+      const telemetry = async () => (await (await fetch(host + "/eve/v1/health", { headers: credentials })).json()).cliSpawnTelemetry;
+      const before = await telemetry();
+      assert.equal(before.instrumented, true);
+      const { sessionId, response } = await client.create("begin");
+      assert.equal((await response.result()).message, "reply begin");
+      const rec = srv.sessions.get(sessionId)!;
+      rec.messages = Array.from({ length: 32 }, (_, i) => ({
+        role: i % 2 ? "assistant" : "user", content: "x".repeat(4096),
+      }));
+      let turnId = "";
+      if (mode === "manual") {
+        const result = await client.attach(sessionId).compact();
+        assert.equal(result.status, "compacted", JSON.stringify(result));
+        assert.deepEqual(requests, ["begin", "checkpoint"]);
+      } else {
+        if (mode === "pre-step") {
+          rec.compaction.lastKnownInputTokens = 120_000;
+          rec.compaction.lastKnownPromptMessageCount = rec.messages.length;
+        }
+        const next = await client.send(sessionId, `trigger-${mode}`);
+        turnId = next.turnId!;
+        assert.equal((await next.result()).message, `reply trigger-${mode}`);
+        if (mode === "background") {
+          await t.waitFor(() => assert.equal(rec.compaction.pendingSummary, "short summary"));
+          assert.deepEqual(requests, ["begin", "trigger-background", "checkpoint"]);
+        } else {
+          assert.equal(rec.compaction.compactionEpoch, 1);
+          assert.deepEqual(requests, ["begin", "checkpoint", "trigger-pre-step"]);
+        }
+      }
+      const rows = traces().filter((r) => r.session === sessionId);
+      const checkpoint = rows.find((r) => r.name === "model.invoked" && r.source === "compaction");
+      assert.equal(checkpoint?.turn, turnId);
+      assert.ok(rows.some((r) => r.name === "step.completed" && r.turn === response.turnId));
+      for (const row of rows.filter((r) => ["step.started", "step.completed", "model.invoked"].includes(r.name))) {
+        assert.equal(row.data.provider, "custom");
+        assert.equal(row.data.model, "gemini-4-hydrogen");
+        assert.equal(row.data.transport, "openai-compatible");
+      }
+      assert.deepEqual(rows.find((r) => r.name === "turn.completed")?.data.cliSpawnTelemetry, before);
+      assert.ok(!rows.some((r) => r.name === "cli.spawn"));
+      assert.deepEqual(await telemetry(), before);
+      const usage = readFileSync(join(env.ASSISTANT_DATA_DIR, "usage.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      assert.ok(usage.some((row) => row.source === "compaction"));
+      assert.ok(usage.every((row) => row.provider === "custom" && row.model === "gemini-4-hydrogen"));
+      env.HILBERT_GUEST_API_KEY = "";
+      rec.messages = Array.from({length: 5}, () => ({role: "user", content: "x".repeat(1024)}));
+      assert.equal((await client.attach(sessionId).compact()).status, "failed");
+      assert.deepEqual(await telemetry(), before);
+    });
+  }
+}
 
 void test("kernel lock excludes a different PID namespace and survives holder death without stale locks", async (t) => {
   const dir = temp(t);
@@ -581,154 +698,6 @@ void test("kernel lock excludes a different PID namespace and survives holder de
   );
   assert.equal(crash.status, 23, crash.stderr);
   assert.equal(acquire().status, 0);
-});
-
-void test("nested bwrap enforces RO vault, private OAuth, isolated mounts, seccomp and Landlock TCP binds", (t) => {
-  const dir = temp(t);
-  const core = join(dir, "core-home"),
-    vault = join(dir, "shared/data/scopes/dm-9"),
-    root = join(dir, "runtime");
-  const binary = join(dir, "probe");
-  mkdirSync(root);
-  mkdirSync(vault, { recursive: true });
-  const secretPaths = [
-    "core-home/sandbox-canary.txt",
-    "core-home/scopes/owner/private",
-    "shared/vault/private",
-    "shared/data/sessions/private",
-    "shared/data/hilbert-access.json",
-    "shared/data/hq-drafts.json",
-    "shared/data/custom/private",
-    "shared/data/tool-outputs/private",
-  ].map((file) => join(dir, file));
-  for (const path of secretPaths) write(path, "hidden");
-  write(join(dir, "credential"), "hidden");
-  secretPaths.push("/run/hilbert-sandbox-creds/core.bearer");
-  for (const name of ["antigravity-oauth-token", "credential-user-scope"])
-    write(join(core, ".gemini/antigravity-cli", name), "template");
-  const home = ensureScopeAcpHome("dm-9", core);
-  const token = join(home, ".gemini/antigravity-cli/antigravity-oauth-token");
-  assert.equal(statSync(token).mode & 0o777, 0o600);
-  writeFileSync(token, "refreshed");
-  ensureScopeAcpHome("dm-9", core);
-  assert.equal(readFileSync(token, "utf8"), "refreshed");
-  assert.throws(() => ensureScopeAcpHome("../owner", core));
-  const args = acpBwrapArgs(vault, home, root);
-  assert.equal(args[args.indexOf("--seccomp") + 1], "3");
-  assert.ok(args.includes("/opt/hilbert-sandbox-bin/agy"));
-  const source = `
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdlib.h>
-#include <stdio.h>
-
-static int check_tcp_bind(unsigned short port) {
-  int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (fd == -1) return 1;
-  struct sockaddr_in addr = {
-    .sin_family = AF_INET,
-    .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
-    .sin_port = htons(port),
-  };
-  int result = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
-  if (port == 0) {
-    socklen_t len = sizeof(addr);
-    if (result != 0 || listen(fd, 1) != 0 ||
-        getsockname(fd, (struct sockaddr *)&addr, &len) != 0 || !addr.sin_port) {
-      perror("ephemeral TCP listener");
-      return 1;
-    }
-  } else if (result != -1 || errno != EACCES) {
-    fprintf(stderr, "bind(127.0.0.1:%u) expected EACCES, got %d (errno %d)\\n", port, result, errno);
-    return 1;
-  }
-  return close(fd);
-}
-
-int main(void) {
-  int calls[] = {SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register};
-  for (int i = 0; i < 3; i++)
-    if (syscall(calls[i], -1, 0, 0, 0, 0, 0) != -1 || errno != EPERM) return 10+i;
-  if (check_tcp_bind(0)) return 13;
-  if (check_tcp_bind(18742)) return 14;
-  if (check_tcp_bind(8725)) return 15;
-  if(open("blocked",O_CREAT|O_WRONLY,0600)!=-1 || errno!=EROFS) return 20;
-  int token = open("${token}", O_RDWR);
-  if (token == -1 || write(token, "new-token", 9) != 9 || close(token)) return 21;
-  if(getenv("GEMINI_API_KEY")||getenv("ASSISTANT_BEARER"))return 22;
-  ${secretPaths.map((path) => 'if(access("' + path + '",F_OK)!=-1 || errno!=ENOENT)return 23;').join("\n")}
-  puts("EPERM x3 TCP :0 OK EACCES x2 EROFS ENOENT"); return 0;
-}`;
-  const cc = spawnSync("/usr/bin/gcc", ["-x", "c", "-", "-o", binary], {
-    input: source,
-    encoding: "utf8",
-  });
-  assert.equal(cc.status, 0, cc.stderr);
-  const fd = openAcpSeccompFd();
-  try {
-    assert.ok(statSync("/proc/self/fd/" + fd).nlink === 0);
-  } finally {
-    closeSync(fd);
-  }
-  // bwrap closes inherited fds. Open the unlinked BPF inside the outer namespace.
-  const outer = spawnSync(
-    "/usr/bin/bwrap",
-    [
-      "--unshare-pid",
-      "--proc",
-      "/proc",
-      "--ro-bind",
-      "/usr",
-      "/usr",
-      "--symlink",
-      "usr/bin",
-      "/bin",
-      "--symlink",
-      "usr/lib",
-      "/lib",
-      "--symlink",
-      "usr/lib64",
-      "/lib64",
-      "--dev",
-      "/dev",
-      "--tmpfs",
-      "/tmp",
-      "--bind",
-      dir,
-      dir,
-      "--ro-bind",
-      process.cwd(),
-      process.cwd(),
-      "--ro-bind",
-      process.execPath,
-      process.execPath,
-      "--ro-bind",
-      binary,
-      "/opt/hilbert-sandbox-bin/agy",
-      "--ro-bind",
-      join(dir, "credential"),
-      secretPaths.at(-1)!,
-      "--chdir",
-      process.cwd(),
-      "--",
-      process.execPath,
-      "--input-type=module",
-      "-e",
-      `
-      import {spawnSync} from "node:child_process";
-      import {openAcpSeccompFd} from "./agent/lib/antigravity-acp.ts";
-      const child=spawnSync("/usr/bin/bwrap",${JSON.stringify(args)},{stdio:["ignore","inherit","inherit",openAcpSeccompFd()]});
-      process.exitCode=child.status??99;`,
-    ],
-    { encoding: "utf8", env: { GEMINI_API_KEY: "polluted", ASSISTANT_BEARER: "polluted" } },
-  );
-  assert.equal(outer.status, 0, outer.stderr);
-  assert.match(outer.stdout, /EPERM x3 TCP :0 OK EACCES x2 EROFS ENOENT/u);
-  assert.equal(readFileSync(token, "utf8"), "new-token");
 });
 
 void test("MCP bridge refuses missing broker grant without reading .env", (t) => {

@@ -1069,7 +1069,7 @@ export function createTelegramChannel(
           request: (method, body) => tg.request(method, body),
           sendMessage: noticeSender((text) => tg.sendMessage(text)),
           startTyping: () => tg.startTyping(),
-          describeImage,
+          describeImage: (bytes, mime, scope) => describeImage(bytes, mime, undefined, scope),
           chatModelSeesImages,
           transcribe,
           onAccepted: async (scope) => {

@@ -24,7 +24,6 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureScopeAcpHome } from "../../agent/lib/antigravity-acp.ts";
 import { injectionWarning } from "../../agent/lib/telegram-gate-notice.ts";
 import {
   addBehaviorRule,
@@ -95,7 +94,7 @@ const flags = {
   disableHostTools: true,
   disableConnections: true,
   disableSchedules: true,
-  acpBwrapScope: true,
+  guestStatelessApi: true,
   telegramWidgets: "never",
 };
 type Json = Record<string, unknown>;
@@ -344,7 +343,7 @@ void test("all offline scenarios pass with isolated files, no external requests 
   assert.ok(existsSync(join(e.stateDir, "sandbox-state-mock.json")));
 });
 
-void test("optional OAuth scope in template and per-scope homes, regular nonempty files only", (t) => {
+void test("provisions regular nonempty OAuth files into the writable Core home", (t) => {
   const dir = temp(t),
     src = join(dir, ".gemini/antigravity-cli");
   const core = join(dir, ".local/state/hilbert-sandbox/core-home");
@@ -365,8 +364,8 @@ void test("optional OAuth scope in template and per-scope homes, regular nonempt
   unlinkSync(required);
   writeFileSync(required, "fixture");
   assert.equal(provision(), 0);
-  const home = ensureScopeAcpHome("owner", core),
-    dst = join(home, ".gemini/antigravity-cli");
+  const dst = join(core, ".gemini/antigravity-cli");
+  assert.equal(readFileSync(join(dst, "antigravity-oauth-token"), "utf8"), "fixture");
   assert.equal(
     statSync(join(dst, "antigravity-oauth-token")).mode & 0o777,
     0o600,
@@ -374,7 +373,7 @@ void test("optional OAuth scope in template and per-scope homes, regular nonempt
   assert.equal(existsSync(join(dst, "credential-user-scope")), false);
   writeFileSync(optional, "fixture-scope");
   assert.equal(provision(), 0);
-  assert.equal(ensureScopeAcpHome("owner", core), home);
+  assert.equal(readFileSync(join(dst, "credential-user-scope"), "utf8"), "fixture-scope");
   assert.equal(
     statSync(join(dst, "credential-user-scope")).mode & 0o777,
     0o600,
@@ -382,16 +381,7 @@ void test("optional OAuth scope in template and per-scope homes, regular nonempt
   unlinkSync(optional);
   symlinkSync("missing", optional);
   assert.notEqual(provision(), 0);
-  const template = join(core, ".gemini/antigravity-cli/credential-user-scope");
-  unlinkSync(template);
-  symlinkSync("missing", template);
-  assert.throws(() => ensureScopeAcpHome("dm-1", core));
-  unlinkSync(template);
-  writeFileSync(
-    join(core, ".gemini/antigravity-cli/antigravity-oauth-token"),
-    "",
-  );
-  assert.throws(() => ensureScopeAcpHome("dm-2", core));
+  assert.equal(existsSync(join(core, "scopes")), false);
 });
 
 void test("live bind precedes healthy Core, pins host, auth and CORS, refuses production and demo seeding", async (t) => {
@@ -1282,7 +1272,6 @@ void test("BFF to real scoped Core: cancel queued HITL turn before model entry a
     OWNER_USER_ID: "900001",
     HILBERT_SANDBOX_SCOPED_AUTH: "1",
     HILBERT_SANDBOX_DISABLE_HOST_TOOLS: "1",
-    HILBERT_ACP_BWRAP_SCOPE: "1",
     IVA_DISABLE_CONNECTIONS: "1",
     IVA_DISABLE_CATCHUP: "1",
     IVA_DISABLE_SCHEDULES: "1",

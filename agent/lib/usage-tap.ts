@@ -18,7 +18,9 @@
 // описание картинки и пробник идут дальше, как будто учёта нет.
 import type { LanguageModelMiddleware, LanguageModelUsage } from "ai";
 import { createHash } from "node:crypto";
-import { resolveModelProvider } from "./model-provider.ts";
+import { getActiveBrokerEnv } from "eve/core/tool-loop";
+import type { ModelProviderName } from "./model-provider.ts";
+import { appendTrace } from "./trace.ts";
 import {
   appendUsage,
   readUsageTokens,
@@ -37,8 +39,48 @@ type ProviderUsage = Awaited<
   ReturnType<WrapGenerateOptions["doGenerate"]>
 >["usage"];
 
-// Модель и провайдер не приходят в вызов — тот же строгий выбор, что у хука и runtime.
-const { name: PROVIDER, model: TEXT_MODEL } = resolveModelProvider();
+export function transportOfProvider(provider: ModelProviderName) {
+  switch (provider) {
+    case "antigravity": return "acp";
+    case "claude": return "claude-cli";
+    case "codex": return "codex";
+    default: return "openai-compatible";
+  }
+}
+
+// Per-process counters are independent of the trace writer and of session lifetimes.
+let agySpawns = 0;
+let claudeSpawns = 0;
+export function getCliSpawnTelemetry() {
+  return { instrumented: true, agySpawns, claudeSpawns } as const;
+}
+
+export function recordCliSpawn(
+  provider: "antigravity" | "claude", command: string, sessionId?: string, turnId?: string,
+): void {
+  if (provider === "antigravity") agySpawns++;
+  else claudeSpawns++;
+  const active = getActiveBrokerEnv();
+  const session = sessionId || active?.sessionId || "";
+  appendTrace({
+    kind: "model", name: "cli.spawn", session, turn: turnId ?? active?.turnId,
+    data: { provider, command, sessionId: session },
+  });
+}
+
+export function traceModelInvocation(
+  source: "vision" | "compaction" | "step",
+  provider: ModelProviderName,
+  model: string,
+  label?: UsageLabel,
+): void {
+  const active = label ?? getActiveBrokerEnv();
+  appendTrace({
+    kind: "model", name: "model.invoked", source,
+    session: active?.sessionId, turn: active?.turnId,
+    data: { provider, model, transport: transportOfProvider(provider), stepIndex: label?.step },
+  });
+}
 
 // Начало system-промпта компактации eve (harness/compaction-prompt.js). Другого признака у
 // вызова нет: eve зовёт generateText с тем же объектом модели, что ведёт ход. Совпадение
@@ -137,6 +179,7 @@ function cacheMarked(block: unknown): boolean {
 
 type TapRow = {
   readonly source: "compaction" | "vision";
+  readonly provider?: string;
   readonly model: string;
   readonly label?: UsageLabel;
 };
@@ -155,13 +198,14 @@ export function recordTapUsage(
     console.error(`[usage] расход ${row.source} пропущен: мусор в usage`);
     return false;
   }
+  const active = row.label ?? getActiveBrokerEnv();
   const record = usageRecord(
     {
       source: row.source,
-      provider: PROVIDER,
+      provider: row.provider ?? "unknown",
       model: row.model,
-      sessionId: row.label?.sessionId ?? "",
-      turnId: `${row.label?.turnId ?? ""}#${row.source}`,
+      sessionId: active?.sessionId ?? "",
+      turnId: `${active?.turnId ?? ""}#${row.source}`,
       step: row.label?.step ?? 0,
     },
     tokens,
@@ -180,8 +224,9 @@ export function recordTapUsage(
 export function recordVisionUsage(
   model: string,
   tokens: UsageTokens | null,
+  provider?: ModelProviderName,
 ): boolean {
-  return recordTapUsage({ source: "vision", model }, tokens);
+  return recordTapUsage({ source: "vision", model, provider }, tokens);
 }
 
 /**
@@ -191,9 +236,10 @@ export function recordVisionUsage(
 export async function recordVisionStreamUsage(
   model: string,
   usage: PromiseLike<LanguageModelUsage>,
+  provider?: ModelProviderName,
 ): Promise<boolean> {
   try {
-    return recordVisionUsage(model, sdkUsageTokens(await usage));
+    return recordVisionUsage(model, sdkUsageTokens(await usage), provider);
   } catch (error) {
     console.error("[usage] расход vision не прочитан:", error);
     return false;
@@ -207,13 +253,17 @@ export async function recordVisionStreamUsage(
  */
 export function compactionUsageMiddleware(
   label?: UsageLabel,
-  model = TEXT_MODEL,
+  model?: string,
+  provider?: ModelProviderName,
 ): LanguageModelMiddleware {
   return {
-    transformParams({ params }) {
+    transformParams({ params, model: activeModel }) {
       try {
+        const checkpoint = isCompactionPrompt(params.prompt);
+        if (provider && (label || checkpoint))
+          traceModelInvocation(checkpoint ? "compaction" : "step", provider, model ?? activeModel.modelId, label);
         if (label) takeUsageRequest(label);
-        if (label && !isCompactionPrompt(params.prompt)) {
+        if (label && !checkpoint) {
           const stable = params.prompt.filter(
             (message, i) =>
               message.role !== "user" || i !== params.prompt.length - 1,
@@ -240,11 +290,11 @@ export function compactionUsageMiddleware(
       }
       return Promise.resolve(params);
     },
-    async wrapGenerate({ doGenerate, params }) {
+    async wrapGenerate({ doGenerate, params, model: activeModel }) {
       const result = await doGenerate();
       if (isCompactionPrompt(params.prompt))
         recordTapUsage(
-          { source: "compaction", model, label },
+          { source: "compaction", provider: provider ?? activeModel.provider, model: model ?? activeModel.modelId, label },
           providerUsageTokens(result.usage),
         );
       return result;

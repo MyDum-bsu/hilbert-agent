@@ -49,16 +49,7 @@ export const GUEST_DM_ALLOWED_TOOLS = new Set<string>([
   "ask_question",
 ]);
 
-export const GROUP_ALLOWED_TOOLS = new Set<string>([
-  "behavior_rules",
-  "second_brain",
-  "web_search",
-  "web_fetch",
-  "send_gif",
-  "load_skill",
-  "todo",
-  "ask_question",
-]);
+export const GROUP_ALLOWED_TOOLS = new Set(GUEST_DM_ALLOWED_TOOLS);
 
 function splitIds(raw: string | undefined): string[] {
   return (raw ?? "")

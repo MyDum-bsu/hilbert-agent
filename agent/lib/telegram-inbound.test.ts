@@ -914,6 +914,37 @@ await test("/digest в группе — только задачи, как в 0.4
   ]);
 });
 
+for (const role of ["guest_dm", "group"] as const) {
+  await test(`${role} inbound photo forwards scope to vision without owner probe or key fallback`, async (t) => {
+    const previous = process.env;
+    process.env = { ...previous, HILBERT_GUEST_USER_IDS: "43", TELEGRAM_ALLOWED_GROUP_IDS: "-9",
+      HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_API_KEY: "", GEMINI_API_KEY: "" };
+    t.after(() => { process.env = previous; });
+    const { describeImage } = await import("../vision.ts");
+    const { getCliSpawnTelemetry } = await import("./usage-tap.ts");
+    const before = getCliSpawnTelemetry();
+    const seen: string[] = [];
+    const { calls, effects } = harness({
+      chatModelSeesImages: () => assert.fail("owner probe"),
+      describeImage: (bytes, mime, scope) => {
+        seen.push(scope?.role ?? "missing");
+        return describeImage(bytes, mime, undefined, scope);
+      },
+    });
+    const errors = muteErrors(t);
+    stubDownload(t, calls);
+    const chat = role === "guest_dm" ? { id: 43, type: "private" } : { id: -9, type: "supergroup" };
+    const result = await inbound.runTelegramInbound(message({
+      chat, caption: "@iva_bot describe", photo: [{ file_id: "guest-photo" }],
+    }, { from: { id: "43", isBot: false } }), effects);
+    assert.deepEqual(seen, [role]);
+    assert.equal(result?.auth?.attributes.hilbert_role, role);
+    assert.match(errors.join("\n"), /Missing guest API key/u);
+    assert.equal(calls.downloads, 1);
+    assert.deepEqual(getCliSpawnTelemetry(), before);
+  });
+}
+
 await test("фото: vision в контексте, повтор того же файла не качает и не смотрит заново", async (t) => {
   const { calls, effects } = harness();
   stubDownload(t, calls);

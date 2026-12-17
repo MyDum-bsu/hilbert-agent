@@ -30,10 +30,12 @@ import {
 // ВАЖНО: в отличие от transcript.ts НЕ фильтруем finishReason="tool-calls" — расход есть на
 // КАЖДОМ шаге модели, включая tool-call раунды.
 
-// Модель провайдера приходит в завершённом событии шага; провайдер общий для всех узлов графа.
+// Prefer the resolved step metadata. Older event sources omit it.
 const { name: PROVIDER, model: TEXT_MODEL } = resolveModelProvider();
 
 interface StepData {
+  provider?: string;
+  model?: string;
   request?: UsageRequest;
   providerModelId?: string;
   stepIndex: number;
@@ -109,8 +111,8 @@ function record(data: StepData, owner: StepOwner): void {
   const row = usageRecord(
     {
       source,
-      provider: owner.provider,
-      model: owner.model,
+      provider: data.provider ?? owner.provider,
+      model: data.model ?? owner.model,
       sessionId,
       turnId: data.turnId ?? "",
       step: data.stepIndex ?? 0,

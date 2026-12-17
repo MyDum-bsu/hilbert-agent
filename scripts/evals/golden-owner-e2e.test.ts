@@ -4,7 +4,6 @@ import { once } from "node:events";
 import {
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -26,7 +25,7 @@ import {
   makeMedia,
   memoryProof,
   parseGrade,
-  probeAirgap,
+  guestTransportProof,
   proactiveProof,
   reactions,
   report,
@@ -163,11 +162,29 @@ void test("preload is enforced in a separate process; a caught off-recorder atte
   assert.throws(() => transportProof(file), /absent/u);
 });
 
-void test("kernel and real egress proxy deny direct TCP and CONNECT; listener detects even an incomplete TLS handshake", async (t) => {
+void test("G5 requires matching transport and independent CLI evidence, not a plausible reply", () => {
+  const counters = { instrumented: true, agySpawns: 7, claudeSpawns: 1 };
+  const step = { session: "s", turn: "t", name: "step.completed", data: {
+    provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible",
+  } };
+  const terminal = { ...step, name: "turn.completed", data: { cliSpawnTelemetry: counters } };
+  const turns = [{ sessionId: "s", turnId: "t" }];
+  assert.match(guestTransportProof([step, terminal], turns, counters, counters), /CLI spawns: 0/u);
+  for (const wrong of [{ ...step, turn: "other" }, { ...step, session: "other" },
+    { ...step, data: { ...step.data, transport: "acp" } }])
+    assert.throws(() => guestTransportProof([wrong, terminal], turns, counters, counters), /transport/u);
+  for (const bad of [undefined, {}, { ...counters, instrumented: false }, { ...counters, claudeSpawns: undefined },
+    { ...counters, agySpawns: 8 }, { ...counters, claudeSpawns: 2 }]) {
+    assert.throws(() => guestTransportProof([step, terminal], turns, counters, bad));
+    assert.throws(() => guestTransportProof([step, terminal], turns, bad, counters));
+  }
+  assert.throws(() => guestTransportProof([step, terminal, { ...step, name: "cli.spawn", turn: "" }], turns, counters, counters), /cli.spawn/u);
+});
+
+void test("controlled HTTPS listener detects even an incomplete TLS handshake", async (t) => {
   const dir = temp(t);
   const canary = await startCanary(dir);
   t.after(() => canary.close());
-  await probeAirgap(dir, realpathSync(process.execPath), canary.port);
   assert.equal(canary.hits(), 0);
   const client = connect(canary.port, "127.0.0.1");
   await once(client, "connect");

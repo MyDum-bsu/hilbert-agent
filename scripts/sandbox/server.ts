@@ -492,7 +492,7 @@ const readyFlags = {
   disableHostTools: true,
   disableConnections: true,
   disableSchedules: true,
-  acpBwrapScope: true,
+  guestStatelessApi: true,
   telegramWidgets: "never",
 };
 

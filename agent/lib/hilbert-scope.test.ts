@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   formatGroupContextBlock,
+  GROUP_ALLOWED_TOOLS,
+  GUEST_DM_ALLOWED_TOOLS,
   grantGroupAccess,
   grantGuestAccess,
   isToolAllowedForHilbertScope,
@@ -82,37 +84,85 @@ void test("resolves owner, guest DM, approved group, and rejects unknown users/g
   }
 });
 
-void test("step.started forces OS confinement and a scoped vault for guests and groups", async (t) => {
+void test("step.started replaces even a colleague CLI model with scoped authenticated HTTPS", async (t) => {
   const { env, cleanup } = makeTempEnv();
   t.after(cleanup);
   await import("../../scripts/lib/ts-esm-hooks.ts");
-  const { stepSandboxEnv } = await import("../agent.ts");
+  const { stepModelChoice, resolveNonOwnerStepModel, GOOGLE_GEMINI_OPENAI_BASE_URL } = await import("../agent.ts");
+  const { providerEndpoint } = await import("../provider.ts");
   const auth = (role: string, chatId: string, userId: string) => ({
     initiator: null,
     current: {
-      authenticator: "telegram",
+      authenticator: "telegram-webhook",
       principalId: `tg:${userId}`,
-      attributes: { hilbert_role: role, hilbert_chat_id: chatId, hilbert_user_id: userId },
+      attributes: { hilbert_role: role, hilbert_chat_id: chatId, hilbert_user_id: userId, bot_id: "123456" },
     },
   });
-  env.ANTIGRAVITY_PERMISSIONS = "autonomous";
-  env.HILBERT_ACP_BWRAP_SCOPE = "0";
-  assert.equal(stepSandboxEnv(auth("owner", "1001", "1001"), env), undefined);
-  assert.throws(() => stepSandboxEnv(auth("guest_dm", "bad", "2002"), env), /non-owner/u);
+  const owner = auth("owner", "1001", "1001");
+  const base = stepModelChoice({ session: { id: "s", auth: owner } }, {
+    env: { TELEGRAM_BOT_TOKEN: "999:test" },
+    readColleague: (botId) => ({ botId, role: "researcher", provider: "claude", model: "cli-model" }),
+  });
+  assert.equal(base.provider, "claude");
+  assert.deepEqual(resolveNonOwnerStepModel(owner, base, env), { choice: base, env: undefined, transport: "claude-cli" });
+  assert.throws(() => resolveNonOwnerStepModel(auth("guest_dm", "bad", "2002"), base, env), /non-owner/u);
+  const config = { ASSISTANT_DATA_DIR: env.ASSISTANT_DATA_DIR, GEMINI_API_KEY: "test-google" };
   for (const [principal, folder] of [
     [auth("guest_dm", "2002", "2002"), "dm-2002"],
     [auth("group", "-100555", "1001"), "group--100555"],
   ] as const) {
-    for (const flag of [undefined, "0", "true", "1"]) {
-      const scoped = stepSandboxEnv(principal, { ...env, HILBERT_ALLOW_UNCONFINED_TEST: flag });
-      assert.equal(scoped?.ASSISTANT_VAULT_DIR, join(env.ASSISTANT_DATA_DIR!, "scopes", folder));
-      assert.equal(scoped?.ANTIGRAVITY_PERMISSIONS, "sandbox");
-      assert.equal(scoped?.HILBERT_NON_OWNER_SANDBOX, "1");
-      assert.equal(scoped?.HILBERT_ACP_BWRAP_SCOPE, flag === "1" ? "0" : "1");
+    const route = (overrides: NodeJS.ProcessEnv = {}) => resolveNonOwnerStepModel(principal, base, { ...config, ...overrides });
+    const { choice, env: scoped, transport } = route();
+    assert.equal(choice.provider, "custom");
+    assert.equal(choice.sessionId, "s");
+    assert.equal(choice.model, "gemini-4-hydrogen");
+    assert.equal(await choice.seesImages(), true);
+    assert.equal(transport, "openai-compatible");
+    assert.equal(scoped?.ASSISTANT_VAULT_DIR, join(env.ASSISTANT_DATA_DIR!, "scopes", folder));
+    assert.equal(scoped?.HILBERT_NON_OWNER_SANDBOX, "1");
+    assert.deepEqual(providerEndpoint(choice.provider, scoped), { baseURL: GOOGLE_GEMINI_OPENAI_BASE_URL, apiKey: "test-google" });
+    assert.throws(() => route({ GEMINI_API_KEY: "", CUSTOM_API_KEY: "owner" }), /guest API key/u);
+    for (const provider of [" antigravity ", "CLAUDE", "bad", "", "codex", "opencode", "openrouter", "ollama"])
+      assert.throws(() => route({ HILBERT_GUEST_PROVIDER: provider }));
+    for (const url of ["", "junk", "http://example.org", "file:///tmp/test", "ftp://example.org"])
+      assert.throws(() => route({ HILBERT_GUEST_BASE_URL: url, HILBERT_GUEST_API_KEY: "test" }), /HTTPS/u);
+    for (const url of ["https://other.invalid/v1", `${GOOGLE_GEMINI_OPENAI_BASE_URL}/else`, `${GOOGLE_GEMINI_OPENAI_BASE_URL}?x=1`])
+      assert.throws(() => route({ HILBERT_GUEST_BASE_URL: url }), /guest API key/u);
+    const other = route({ HILBERT_GUEST_BASE_URL: "https://other.invalid/v1/", HILBERT_GUEST_API_KEY: "own-key" });
+    assert.deepEqual(providerEndpoint("custom", other.env), { baseURL: "https://other.invalid/v1", apiKey: "own-key" });
+    assert.throws(() => route({ HILBERT_GUEST_MODEL: "  " }), /GUEST_MODEL/u);
+    assert.throws(() => route({ HILBERT_GUEST_PROVIDER: "ollama", OLLAMA_BASE_URL: "http://localhost:1", OLLAMA_API_KEY: "test" }), /HTTPS/u);
+    for (const provider of ["opencode", "openrouter", "ollama"]) {
+      const result = route({ HILBERT_GUEST_PROVIDER: provider, [`${provider.toUpperCase()}_API_KEY`]: "key" });
+      assert.equal(result.choice.provider, provider);
+      assert.equal(result.transport, "openai-compatible");
     }
   }
-  assert.equal(env.ANTIGRAVITY_PERMISSIONS, "autonomous");
-  assert.equal(env.HILBERT_ACP_BWRAP_SCOPE, "0");
+  assert.equal(Object.hasOwn(config, "CUSTOM_API_KEY"), false);
+});
+
+void test("real step resolver overrides a configured Claude colleague for both non-owner roles", async (t) => {
+  const { env, cleanup } = makeTempEnv();
+  const previous = process.env;
+  process.env = { ...env, HILBERT_GUEST_PROVIDER: "custom", HILBERT_GUEST_API_KEY: "fixture", HILBERT_GUEST_MODEL: "gemini-4-hydrogen" };
+  t.after(() => { process.env = previous; cleanup(); });
+  mkdirSync(env.ASSISTANT_DATA_DIR!, { recursive: true });
+  writeFileSync(join(env.ASSISTANT_DATA_DIR!, "settings.json"), JSON.stringify({ colleagues: { enabled: true, items: {
+    "123456": { role: "researcher", provider: "claude", model: "cli-model" },
+  } } }));
+  const { default: agent, stepModelChoice } = await import("../agent.ts");
+  const dynamic = agent.model as { events: Record<string, (event: unknown, ctx: unknown) => { model: { modelId: string; provider: string } }> };
+  for (const role of ["guest_dm", "group"]) {
+    const ctx = { session: { id: "s", auth: { initiator: null, current: {
+      authenticator: "telegram-webhook", principalId: "fixture", attributes: {
+        bot_id: "123456", hilbert_role: role, hilbert_chat_id: role === "guest_dm" ? "7" : "-7", hilbert_user_id: "7",
+      },
+    } } } };
+    assert.equal(stepModelChoice(ctx).provider, "claude");
+    const { model } = dynamic.events["step.started"]({ data: { turnId: "t", stepIndex: 1 } }, ctx);
+    assert.equal(model.modelId, "gemini-4-hydrogen");
+    assert.match(model.provider, /^iva-custom/u);
+  }
 });
 
 void test("enforces strict tool isolation per scope without crippling owner", () => {
@@ -136,12 +186,13 @@ void test("enforces strict tool isolation per scope without crippling owner", ()
       assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(ownerScope), "channel:telegram"), true, tool);
     }
 
-    // Guest DM gets safe scoped tools only (remind is owner-only until per-scope reminder store)
-    for (const tool of ["behavior_rules", "second_brain", "web_search", "web_fetch", "send_gif"]) {
-      assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(guestScope), "channel:telegram"), true, tool);
-    }
-    for (const tool of ["remind", "bash", "write_file", "read_file", "memory_search", "write_card", "hq_handoff", "send_file", "connection__telegram-userbot__send"]) {
-      assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(guestScope), "channel:telegram"), false, tool);
+    const expected = ["behavior_rules", "second_brain", "web_search", "web_fetch", "send_gif", "load_skill", "todo", "ask_question"];
+    for (const [scope, allowed] of [[guestScope, GUEST_DM_ALLOWED_TOOLS], [groupScope, GROUP_ALLOWED_TOOLS]] as const) {
+      assert.deepEqual(allowed, new Set(expected));
+      for (const tool of expected)
+        assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(scope), "channel:telegram"), true, tool);
+      for (const tool of ["remind", "bash", "write_file", "read_file", "memory_search", "write_card", "hq_handoff", "hq_liaison", "send_file", "generate_image", "connection__telegram-userbot__send"])
+        assert.equal(isToolAllowedForHilbertScope(tool, makeAuth(scope), "channel:telegram"), false, tool);
     }
 
     // Group with empty group registry still enforces group role (never owner)

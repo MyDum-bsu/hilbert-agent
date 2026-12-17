@@ -97,6 +97,11 @@ export interface SessionCompactionState {
 
 export interface ToolLoopStepModel {
   readonly model: LanguageModel;
+  readonly invocation?: {
+    readonly provider: string;
+    readonly model: string;
+    readonly transport: "acp" | "claude-cli" | "codex" | "openai-compatible";
+  };
   readonly contextWindowTokens: number;
   readonly compactionThresholdTokens: number;
   readonly providerModelId?: string;
@@ -658,7 +663,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
     emit({
       type: "step.started",
       timestamp: new Date().toISOString(),
-      data: { turnId, stepIndex, providerModelId: stepModel.providerModelId },
+      data: { turnId, stepIndex, providerModelId: stepModel.providerModelId, ...stepModel.invocation },
     });
 
     // Last allowed step: no tools, and a call-only note asks for the summary that names the ceiling.
@@ -883,6 +888,7 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
         stepIndex,
         finishReason: stepFinishReason,
         providerModelId: stepModel.providerModelId,
+        ...stepModel.invocation,
         usage: stepUsage,
       },
     });

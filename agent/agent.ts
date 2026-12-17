@@ -4,7 +4,9 @@ import {
 } from "../packages/context-window/index.ts";
 import { colleagueBotIdOfTurn, usesHelperModel } from "./lib/eve-auth.ts";
 import { readColleague, type ColleagueEntry } from "./lib/colleagues.ts";
-import { MODEL_PROVIDERS } from "./lib/model-provider.ts";
+import { MODEL_PROVIDER_NAMES, MODEL_PROVIDERS, type ModelProviderName } from "./lib/model-provider.ts";
+import { readAuth } from "./lib/codex-auth.ts";
+import { resolveDataDir } from "./lib/data-dir.ts";
 import {
   ensureScopeVault,
   isNonOwnerAuth,
@@ -17,15 +19,20 @@ import { defineAgent, defineDynamic } from "eve";
 // codex = подписка ChatGPT (Responses API + OAuth); ollama/opencode = OpenAI-совместимый chat.
 import {
   providerName,
+  providerEndpoint,
   compatibleThinkingEffort,
   providerConfig as cfg,
   providerReplaysReasoning,
   withReplayableReasoning,
   makeTextModel,
-} from "./provider.js";
-import { stepUsageLabel } from "./lib/usage-tap.js";
-import { compactionThresholdPercent } from "./lib/compaction.js";
-import { chatModelSeesImages } from "./vision.js";
+} from "./provider.ts";
+import { stepUsageLabel, transportOfProvider } from "./lib/usage-tap.ts";
+import { compactionThresholdPercent } from "./lib/compaction.ts";
+import { chatModelSeesImages } from "./vision.ts";
+
+export { transportOfProvider };
+export const GOOGLE_GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+export const CLI_SUBPROCESS_PROVIDERS = new Set(["antigravity", "claude"]);
 
 export function stepModelChoice(
   ctx: Parameters<typeof usesHelperModel>[0] & { session: { id: string } },
@@ -86,24 +93,61 @@ export function stepModelChoice(
   });
 }
 
-export function stepSandboxEnv(
+export function resolveNonOwnerStepModel(
   auth: Parameters<typeof isNonOwnerAuth>[0],
+  baseChoice: ReturnType<typeof stepModelChoice>,
   env: NodeJS.ProcessEnv = process.env,
-): NodeJS.ProcessEnv | undefined {
-  if (!isNonOwnerAuth(auth)) return undefined;
+) {
+  if (!isNonOwnerAuth(auth))
+    return { choice: baseChoice, env: undefined, transport: transportOfProvider(baseChoice.provider) };
   const scope = resolveScopeFromAuth(auth, env);
-  // Malformed guest attributes must never fall back to the owner's vault.
   if (scope.role === "owner") throw new Error("Invalid non-owner scope");
   ensureScopeVault(scope);
-  return {
+
+  const rawProvider = (env.HILBERT_GUEST_PROVIDER ?? "custom").trim().toLowerCase();
+  if (CLI_SUBPROCESS_PROVIDERS.has(rawProvider)) throw new Error("Non-owner CLI provider forbidden");
+  if (!(MODEL_PROVIDER_NAMES as readonly string[]).includes(rawProvider))
+    throw new Error("Invalid HILBERT_GUEST_PROVIDER");
+  const provider = rawProvider as ModelProviderName;
+  const model = (env.HILBERT_GUEST_MODEL ?? (provider === "custom"
+    ? "gemini-4-hydrogen" : MODEL_PROVIDERS[provider].defaultModel)).trim();
+  if (!model) throw new Error("Missing HILBERT_GUEST_MODEL");
+  const scopedEnv = {
     ...env,
     ASSISTANT_VAULT_DIR: scope.vaultDir,
-    ANTIGRAVITY_PERMISSIONS: "sandbox",
     HILBERT_NON_OWNER_SANDBOX: "1",
-    ...(env.HILBERT_ALLOW_UNCONFINED_TEST === "1"
-      ? {}
-      : { HILBERT_ACP_BWRAP_SCOPE: "1" }),
   };
+  const { baseURL, apiKey } = provider === "custom"
+    ? guestCustomEndpoint(env)
+    : providerEndpoint(provider, scopedEnv);
+  if (!URL.canParse(baseURL) || new URL(baseURL).protocol !== "https:")
+    throw new Error("Guest model requires an HTTPS endpoint");
+  if (provider === "codex") {
+    const authDir = resolveDataDir(process.cwd(), env.ASSISTANT_DATA_DIR);
+    if (!readAuth(authDir)?.access_token?.trim()) throw new Error("Missing guest Codex credentials");
+  } else if (!apiKey?.trim()) {
+    throw new Error("Missing guest API key");
+  }
+  return {
+    choice: {
+      provider, model,
+      contextWindow: providerContextWindow(provider, model),
+      seesImages: () => Promise.resolve(provider === "codex" || /^gemini-/iu.test(model)),
+      sessionId: baseChoice.sessionId,
+    },
+    env: {
+      ...scopedEnv,
+      ...(provider === "custom" ? { CUSTOM_BASE_URL: baseURL, CUSTOM_API_KEY: apiKey } : {}),
+    } as NodeJS.ProcessEnv,
+    transport: transportOfProvider(provider),
+  };
+}
+
+function guestCustomEndpoint(env: NodeJS.ProcessEnv) {
+  const baseURL = (env.HILBERT_GUEST_BASE_URL ?? GOOGLE_GEMINI_OPENAI_BASE_URL).trim().replace(/\/+$/u, "");
+  const apiKey = env.HILBERT_GUEST_API_KEY?.trim() ||
+    (baseURL === GOOGLE_GEMINI_OPENAI_BASE_URL ? env.GEMINI_API_KEY?.trim() : undefined);
+  return { baseURL, apiKey };
 }
 
 export default defineAgent({
@@ -118,9 +162,11 @@ export default defineAgent({
   model: defineDynamic({
     events: {
       "step.started": (event, ctx) => {
-        const choice = stepModelChoice(ctx);
-        const scopedEnv = stepSandboxEnv(ctx.session.auth);
+        const { choice, env: scopedEnv, transport } = resolveNonOwnerStepModel(
+          ctx.session.auth, stepModelChoice(ctx),
+        );
         return {
+          invocation: { provider: choice.provider, model: choice.model, transport },
           model: withReplayableReasoning(
             makeTextModel({
               ...choice,
@@ -128,7 +174,7 @@ export default defineAgent({
               chatModelSeesImages: choice.seesImages,
               usage: stepUsageLabel(event, choice.sessionId),
             }),
-            providerReplaysReasoning(choice.provider),
+            providerReplaysReasoning(choice.provider, scopedEnv),
           ),
           modelContextWindowTokens: choice.contextWindow,
           modelCompactionThresholdPercent: compactionThresholdPercent(

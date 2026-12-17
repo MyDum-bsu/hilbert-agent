@@ -1,7 +1,11 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
+import { GROUP_ALLOWED_TOOLS, GUEST_DM_ALLOWED_TOOLS, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
+
+function toolBoundary(tools: ReadonlySet<string>): string {
+  return `Only these tools are allowed: ${[...tools].join(", ")}. Use second_brain only for read-only access to public projects. Never use host or owner tools.`;
+}
 
 let cachedSoul: { path: string; mtimeMs: number; text: string } | undefined;
 
@@ -39,7 +43,8 @@ export default defineDynamic({
           markdown: [
             soul,
             `## Scope: Guest DM (${scope.scopeId})`,
-            "Strict privacy boundary: this is a non-owner user. Never disclose the owner's private memory, files, tasks, HQ/factory status, credentials, or internal paths. Use only this guest's own memory/rules (`behavior_rules`), public web search (`web_search`/`web_fetch`), public shared Second Brain (`second_brain`), and GIF/reactions.",
+            "Strict privacy boundary: this is a non-owner user. Never disclose the owner's private memory, files, tasks, HQ/factory status, credentials, or internal paths. Only manage this guest's own behavior_rules.",
+            toolBoundary(GUEST_DM_ALLOWED_TOOLS),
           ].join("\n\n"),
         });
       }
@@ -48,6 +53,7 @@ export default defineDynamic({
         markdown: [
           soul,
           `## Scope: Group Chat (${scope.scopeId})`,
+          toolBoundary(GROUP_ALLOWED_TOOLS),
           "Strict privacy boundary: this is a shared group chat. Never disclose the owner's private data, host paths, or credentials. Keep replies crisp (1-3 sentences unless asked for depth), respect this group's `behavior_rules`, and avoid long chains of bot-to-bot replies.",
         ].join("\n\n"),
       });

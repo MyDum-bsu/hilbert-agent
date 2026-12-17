@@ -96,7 +96,8 @@ export type TelegramInboundTurn = {
   replyText?: string;
 };
 
-export type TelegramInboundEffects = TelegramMediaEffects & {
+export type TelegramInboundEffects = Omit<TelegramMediaEffects, "describeImage"> & {
+  readonly describeImage: (bytes: ArrayBuffer, mimeType?: string, scope?: HilbertScope) => Promise<string>;
   readonly botId?: string;
   readonly selfBotId?: string;
   readonly botUsername?: string;
@@ -743,6 +744,18 @@ export async function runTelegramInbound(
       return null;
     }
   }
+  // Bind the access decision once for single, album and embedded rich media.
+  // Non-writing bot/peer DMs must not implicitly select the owner's CLI either.
+  const mediaEffects: TelegramInboundEffects = recordDaily ? effects : {
+    ...effects,
+    describeImage: (bytes, mime) => {
+      const scope = hilbertScope && hilbertScope.role !== "owner"
+        ? hilbertScope
+        : buildHilbertScope("guest_dm", message.chat.id, userId ?? "");
+      return effects.describeImage(bytes, mime, scope);
+    },
+    chatModelSeesImages: () => Promise.resolve(false),
+  };
   const mediaScopeOpts = {
     recordDaily,
     ...(hilbertScope && hilbertScope.role !== "owner"
@@ -991,7 +1004,7 @@ export async function runTelegramInbound(
       recordDaily,
     );
     const attachments = await richMediaEntries(
-      effects,
+      mediaEffects,
       singleReading.rich,
       mediaScopeOpts,
     );
@@ -1000,7 +1013,7 @@ export async function runTelegramInbound(
 
   if (singleReading && media) {
     await startTypingIfAddressed();
-    const result = await processMediaPart(effects, raw, media, {
+    const result = await processMediaPart(mediaEffects, raw, media, {
       dropSilent: !operationalPreContext.length,
       ...mediaScopeOpts,
     });
@@ -1052,14 +1065,14 @@ export async function runTelegramInbound(
           .entries,
       );
       context.push(
-        ...(await richMediaEntries(effects, reading.rich, mediaScopeOpts)),
+        ...(await richMediaEntries(mediaEffects, reading.rich, mediaScopeOpts)),
       );
       continue;
     }
     const partMedia = mediaFromRaw(partRaw);
     if (partMedia) {
       const result = await processMediaPart(
-        effects,
+        mediaEffects,
         partRaw,
         partMedia,
         mediaScopeOpts,

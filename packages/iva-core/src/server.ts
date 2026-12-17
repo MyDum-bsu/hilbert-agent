@@ -1,9 +1,11 @@
 import { createEveAuth, MixedSandboxHeaders } from "../../../agent/lib/eve-auth.ts";
 import {
   replaceSandboxAcl,
+  isNonOwnerAuth,
   verifiedScopeBinding,
   resolveScopeFromAuth,
 } from "../../../agent/lib/hilbert-scope.ts";
+import { compactionUsageMiddleware, getCliSpawnTelemetry } from "../../../agent/lib/usage-tap.ts";
 import { loadSandboxCanary, SandboxOutputFilter } from "./sandbox-output-filter.ts";
 import { summaryEvent } from "./sessions.ts";
 import type { TurnSummary } from "./types.ts";
@@ -54,7 +56,7 @@ function ensureTsResolveHook(): void {
   });
 }
 import { Cron } from "croner";
-import type { LanguageModel, ModelMessage } from "ai";
+import { wrapLanguageModel, type LanguageModel, type ModelMessage } from "ai";
 import { extractBearerToken, routeAuth } from "./auth.ts";
 import {
   COMPACTION_CHECKPOINT_MARKER,
@@ -533,17 +535,25 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     hookCtx: HookContext,
   ): Promise<ToolLoopStepModel> => {
     const m = app.agentConfig.model;
+    const usage = { sessionId: hookCtx.session.id, turnId, step: stepIndex };
     let compactionModel = app.agentConfig.compaction?.model;
-    if (scoped && process.env.MODEL_PROVIDER === "antigravity") {
+    // Manual, pre-step and background checkpoints share this selection. Never
+    // inherit a configured owner checkpoint model, including outside Sandbox.
+    if (isNonOwnerAuth(hookCtx.session.auth)) {
+      const { resolveNonOwnerStepModel, stepModelChoice } = await import("../../../agent/agent.ts");
+      const { makeTextModel } = await import("../../../agent/provider.ts");
+      const { choice, env } = resolveNonOwnerStepModel(hookCtx.session.auth, stepModelChoice(hookCtx));
+      compactionModel = makeTextModel({ ...choice, env, usage, chatModelSeesImages: () => Promise.resolve(false) });
+    } else if (scoped && process.env.MODEL_PROVIDER === "antigravity") {
       const { makeAntigravityModel } = await import("../../../agent/provider.ts");
       const scope = resolveScopeFromAuth(hookCtx.session.auth);
-      compactionModel = makeAntigravityModel(process.env.ANTIGRAVITY_MODEL ?? "gemini-4-neon", {
-        withTools: false,
-        env: {
-          ...process.env,
-          ASSISTANT_VAULT_DIR: scope.vaultDir,
-          HILBERT_NON_OWNER_SANDBOX: scope.role === "owner" ? "0" : "1",
-        },
+      const model = process.env.ANTIGRAVITY_MODEL ?? "gemini-4-neon";
+      compactionModel = wrapLanguageModel({
+        model: makeAntigravityModel(model, {
+          withTools: false, usage,
+          env: { ...process.env, ASSISTANT_VAULT_DIR: scope.vaultDir },
+        }),
+        middleware: compactionUsageMiddleware(usage, model, "antigravity"),
       });
     }
     if (m && typeof m === "object" && (m as DynamicResolver).__eveKind === "dynamic") {
@@ -554,6 +564,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           hookCtx,
         )) as {
           model: LanguageModel;
+          invocation?: ToolLoopStepModel["invocation"];
           modelContextWindowTokens?: number;
           modelCompactionThresholdPercent?: number;
         };
@@ -562,6 +573,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         const ratio = rawPct > 1 ? rawPct / 100 : rawPct;
         return {
           model: resolved.model,
+          invocation: resolved.invocation,
           contextWindowTokens: windowTokens,
           compactionThresholdTokens: Math.min(300_000, Math.floor(windowTokens * ratio)),
           providerModelId: typeof resolved.model === "object" && resolved.model !== null && "modelId" in resolved.model
@@ -1797,7 +1809,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     }
     if (!scoped && method === "GET" && (pathname === "/" || pathname === "/eve/v1/health")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, runtime: "iva-core" }));
+      res.end(JSON.stringify({ ok: true, runtime: "iva-core", cliSpawnTelemetry: getCliSpawnTelemetry() }));
       return;
     }
 
@@ -1832,7 +1844,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           disableHostTools: env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS === "1",
           disableConnections: env.IVA_DISABLE_CONNECTIONS === "1",
           disableSchedules: env.IVA_DISABLE_SCHEDULES === "1",
-          acpBwrapScope: env.HILBERT_ACP_BWRAP_SCOPE === "1",
+          guestStatelessApi: true,
+          cliSpawnTelemetry: getCliSpawnTelemetry(),
           telegramWidgets: env.TELEGRAM_WIDGETS ?? "",
         }),
       );

@@ -3,10 +3,51 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { APICallError } from "ai";
+import { readFileSync } from "node:fs";
+import { tempDir } from "../scripts/fixtures/temp-dir.ts";
+import { buildHilbertScope } from "./lib/hilbert-scope.ts";
+import { traceDay, traceFilePath } from "./lib/trace.ts";
+import { getCliSpawnTelemetry } from "./lib/usage-tap.ts";
 
 // codex-ветка chatModelSeesImages отвечает без сети — на нём и проверяем её.
 process.env.MODEL_PROVIDER = "codex";
-const { chatModelSeesImages, makeVisionProbe } = await import("./vision.ts");
+const { chatModelSeesImages, makeVisionProbe, describeImage } = await import("./vision.ts");
+
+for (const role of ["guest_dm", "group"] as const) {
+  await test(`${role} vision uses only guest HTTPS, including when the key is missing`, async (t) => {
+    const old = process.env;
+    const data = tempDir("guest-vision-");
+    process.env = {
+      ...old, ASSISTANT_DATA_DIR: data, HILBERT_GUEST_PROVIDER: "custom",
+      HILBERT_GUEST_BASE_URL: "https://guest.invalid/v1", HILBERT_GUEST_API_KEY: "vision-key",
+      HILBERT_GUEST_MODEL: "gemini-4-hydrogen", GEMINI_API_KEY: "owner-key",
+    };
+    t.after(() => { process.env = old; });
+    const before = getCliSpawnTelemetry();
+    const scope = buildHilbertScope(role, role === "group" ? "-8" : "8", "8");
+    const mock = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(String(url), "https://guest.invalid/v1/chat/completions");
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer vision-key");
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.model, "gemini-4-hydrogen");
+      assert.equal(body.messages[0].content[1].type, "image_url");
+      return Response.json({ choices: [{ index: 0, message: { role: "assistant", content: "a bird" }, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 3 } });
+    });
+    const describe = () => describeImage(new Uint8Array([1, 2, 3]).buffer, "image/jpeg", undefined, scope);
+    assert.equal(await describe(), "a bird");
+    const row = JSON.parse(readFileSync(traceFilePath(traceDay(), data), "utf8").trim());
+    assert.deepEqual(row.data, { provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible" });
+    assert.equal(row.source, "vision");
+    delete process.env.HILBERT_GUEST_API_KEY;
+    await assert.rejects(describe(), /guest API key/u);
+    for (const provider of ["claude", "antigravity"]) {
+      process.env.HILBERT_GUEST_PROVIDER = provider;
+      await assert.rejects(describe(), /CLI provider forbidden/u);
+    }
+    assert.equal(mock.mock.callCount(), 1);
+    assert.deepEqual(getCliSpawnTelemetry(), before);
+  });
+}
 
 type Answer = Awaited<ReturnType<Parameters<typeof makeVisionProbe>[0]>>;
 

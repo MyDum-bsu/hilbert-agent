@@ -10,6 +10,7 @@ import {
   TRACE_TRUNCATION_MARKER,
 } from "../lib/trace.js";
 import { parentTurnId, subagentTurnId } from "../lib/usage.js";
+import { getCliSpawnTelemetry } from "../lib/usage-tap.ts";
 import { isRecord } from "../../packages/guards/index.ts";
 import { REDACTED } from "../../packages/secret-redaction/index.ts";
 import { SECRET_ARGUMENTS as USERBOT_SECRET_ARGUMENTS } from "../connections/telegram-userbot.ts";
@@ -38,6 +39,9 @@ const DELTA_EVENTS = new Set([
 const SCALAR_FIELDS = [
   "sequence",
   "stepIndex",
+  "provider",
+  "model",
+  "transport",
   "finishReason",
   "status",
   "code",
@@ -505,6 +509,8 @@ function record(
   if (DELTA_EVENTS.has(event.type)) return;
   const data = isRecord(event.data) ? event.data : {};
   const projected = project(data);
+  if (event.type === "turn.completed")
+    projected.data.cliSpawnTelemetry = getCliSpawnTelemetry();
   appendTrace({
     kind: "eve",
     name: event.type,

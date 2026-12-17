@@ -215,7 +215,7 @@ export function providerReplaysReasoning(
   if (!MODEL_PROVIDERS[provider].replaysReasoning) return false;
   if (provider !== "opencode") return true;
   const protocol =
-    provider === providerName
+    provider === providerName && env === process.env
       ? providerConfig.opencodeProtocol
       : resolveOpenCodeProtocol(env.OPENCODE_PROTOCOL);
   return protocol === "chat-completions";
@@ -340,15 +340,18 @@ async function isCodexAuthFailure(response: Response): Promise<boolean> {
 
 async function codexRequestHeaders(
   init: RequestInit | undefined,
+  authDir?: string,
 ): Promise<Headers> {
   const headers = new Headers(init?.headers);
-  for (const [key, value] of Object.entries(await codexAuthHeaders()))
+  for (const [key, value] of Object.entries(await codexAuthHeaders(authDir)))
     headers.set(key, value);
   return headers;
 }
 
-export const codexFetch: typeof fetch = async (input, init) => {
-  let headers = await codexRequestHeaders(init);
+export const codexFetch: typeof fetch = (input, init) => fetchCodex(input, init);
+
+async function fetchCodex(input: Parameters<typeof fetch>[0], init?: RequestInit, authDir?: string) {
+  let headers = await codexRequestHeaders(init, authDir);
   let body = init?.body;
   if (
     typeof body === "string" &&
@@ -385,8 +388,8 @@ export const codexFetch: typeof fetch = async (input, init) => {
     return response;
 
   try {
-    await forceRefreshAccessToken();
-    headers = await codexRequestHeaders(init);
+    await forceRefreshAccessToken(authDir);
+    headers = await codexRequestHeaders(init, authDir);
   } catch (cause) {
     throw codexAuthExpiredError(cause);
   }
@@ -394,7 +397,7 @@ export const codexFetch: typeof fetch = async (input, init) => {
   const retry = await fetch(input, { ...init, headers, body });
   if (retry.status === 401) throw codexAuthExpiredError();
   return retry;
-};
+}
 
 // Провайдер-опции codex на этапе СБОРКИ тела (не пост-фактум в codexFetch): store:false
 // и reasoning-усилие из THINKING_EFFORT по умолчанию; явные опции вызова сильнее.
@@ -465,11 +468,14 @@ export function codexProviderOptions(
 export function makeCodexModel(
   model: string = providerConfig.textModel,
   sessionId?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   const openai = createOpenAI({
     baseURL: CODEX_BASE_URL,
     apiKey: "chatgpt-subscription",
-    fetch: codexFetch,
+    fetch: env.HILBERT_NON_OWNER_SANDBOX === "1"
+      ? (input, init) => fetchCodex(input, { ...init, redirect: "error" }, resolveDataDir(process.cwd(), env.ASSISTANT_DATA_DIR))
+      : codexFetch,
   });
   return wrapLanguageModel({
     model: openai.responses(model),
@@ -931,7 +937,7 @@ export function makeTextModel(options: {
       adjacentUserMessagesMiddleware,
       // Порядок свободен: кодирование идемпотентно, других читателей toolName в цепочке нет.
       toolNameWireMiddleware(MODEL_PROVIDERS[targetProvider].toolNameMax),
-      compactionUsageMiddleware(options.usage, targetModel),
+      compactionUsageMiddleware(options.usage, targetModel, targetProvider),
       // prettier-ignore
       ...(process.env.IVA_LIVE_WIRE === "1" ? [liveWireObserver(targetModel)] : []),
     ],
@@ -957,7 +963,9 @@ export function makeOpenCodeModel(
     baseURL: PROVIDERS.opencode.baseURL,
     apiKey,
     headers: providerRequestHeaders(sessionId, "opencode"),
-    fetch: opencodeFetch,
+    fetch: env.HILBERT_NON_OWNER_SANDBOX === "1"
+      ? ((input, init) => opencodeFetch(input, { ...init, redirect: "error" })) as typeof fetch
+      : opencodeFetch,
   };
   return protocol === "responses"
     ? createOpenAI(config).responses(model)
@@ -1121,6 +1129,7 @@ export function makeAntigravityModel(
     sessionId?: string;
     env?: NodeJS.ProcessEnv;
     withTools?: boolean;
+    usage?: UsageLabel;
   } = {},
 ) {
   const env = options.env ?? process.env;
@@ -1130,9 +1139,10 @@ export function makeAntigravityModel(
   return makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
     dataDir: resolve(root, dataDir()),
-    cwd: env.HILBERT_ACP_BWRAP_SCOPE === "1" || existsSync(vault) ? vault : root,
+    cwd: existsSync(vault) ? vault : root,
     sandboxFinalReplyOnly: env.HILBERT_SANDBOX_SCOPED_AUTH === "1" && options.withTools !== false,
-    currentTurnId: () => getActiveBrokerEnv()?.turnId,
+    traceSessionId: options.usage?.sessionId,
+    currentTurnId: () => getActiveBrokerEnv()?.turnId ?? options.usage?.turnId,
     observeBroker: (listener) => {
       const observers = getActiveBrokerEnv()?.observers;
       observers?.add(listener);
@@ -1168,7 +1178,9 @@ function makeBareTextModel(
   // (stream-json), потому что API-адреса у неё нет вовсе.
   // Antigravity — официальный немодифицированный `agy acp` (ACP v1, ADR-0034).
   // Go выбирает провод явно; остальные API-ключи говорят chat/completions.
-  if (targetProvider === "codex") return makeCodexModel(model, sessionId);
+  if (env.HILBERT_NON_OWNER_SANDBOX === "1" && (targetProvider === "antigravity" || targetProvider === "claude"))
+    throw new Error("Non-owner CLI provider forbidden");
+  if (targetProvider === "codex") return makeCodexModel(model, sessionId, env);
   if (targetProvider === "claude")
     return makeClaudeCliModel(model, {
       sessionId,
@@ -1176,11 +1188,11 @@ function makeBareTextModel(
       attemptMiddleware: modelFirstChunkDeadlineMiddleware,
     });
   if (targetProvider === "antigravity")
-    return makeAntigravityModel(model, { sessionId, env });
+    return makeAntigravityModel(model, { sessionId, env, usage });
   if (targetProvider === "opencode")
     return makeOpenCodeModel(
       model,
-      targetProvider === providerName
+      targetProvider === providerName && env === process.env
         ? providerConfig.opencodeProtocol!
         : resolveOpenCodeProtocol(env.OPENCODE_PROTOCOL),
       sessionId,
@@ -1195,6 +1207,9 @@ function makeBareTextModel(
     name: `iva-${targetProvider}`,
     baseURL: endpoint.baseURL,
     apiKey: endpoint.apiKey,
+    ...(env.HILBERT_NON_OWNER_SANDBOX === "1"
+      ? { fetch: (input, init) => fetch(input, { ...init, redirect: "error" }) }
+      : {}),
     // Без этого стрим OpenAI-совместимых провайдеров НЕ несёт usage (нет stream_options:
     // {include_usage:true}) → событие step.completed приходит без поля usage, и учёт токенов
     // (agent/hooks/usage.ts) пуст. Включаем, чтобы провайдер отдавал расход в финальном чанке.

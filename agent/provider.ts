@@ -221,11 +221,11 @@ export function providerReplaysReasoning(
   return protocol === "chat-completions";
 }
 
-function providerEndpoint(
+export function providerEndpoint(
   provider: ModelProviderName,
   env: NodeJS.ProcessEnv = process.env,
 ): { readonly baseURL: string; readonly apiKey: string | undefined } {
-  if (provider === providerName) {
+  if (provider === providerName && env === process.env) {
     return {
       baseURL: providerConfig.baseURL,
       apiKey: providerConfig.apiKey,
@@ -1142,6 +1142,7 @@ export function makeAntigravityModel(
     },
     thinkingEffort: antigravityThinkingEffort(env),
     permissions: antigravityPermissions(env),
+    disableDefaultCustomizations: env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS === "1",
     env,
     compactionEpoch: () => getActiveBrokerEnv()?.compactionEpoch,
     compactionThresholdTokens: compactionThreshold(providerConfig.contextWindow),

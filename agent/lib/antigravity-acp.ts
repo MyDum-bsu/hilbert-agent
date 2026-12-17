@@ -177,6 +177,8 @@ export type AntigravityAcpModelOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Pass `--disable-telemetry` to `agy acp`. */
   readonly disableTelemetry?: boolean;
+  /** Skip user-wide IDE rules, plugins and default MCP customizations. */
+  readonly disableDefaultCustomizations?: boolean;
   /** Extra `--add-dir` paths passed to `agy acp`. */
   readonly addDirs?: readonly string[];
   /** Timeout for `session/prompt` in milliseconds (default 300_000). */
@@ -433,6 +435,7 @@ function buildAcpArgs(
   permissions: AcpPermissionProfile,
   disableTelemetry: boolean,
   addDirs: readonly string[],
+  disableDefaultCustomizations: boolean,
 ): string[] {
   const args = [...baseArgs, "acp"];
   if (permissions === "autonomous") {
@@ -446,6 +449,7 @@ function buildAcpArgs(
   for (const dir of addDirs) {
     args.push("--add-dir", dir);
   }
+  if (disableDefaultCustomizations) args.push("--include-default-customizations=false");
   return args;
 }
 
@@ -2665,6 +2669,8 @@ async function runAcpTurn(params: {
         permissions,
         modelOptions.disableTelemetry ?? false,
         modelOptions.addDirs ?? [],
+        modelOptions.disableDefaultCustomizations ??
+          inheritedEnv.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS === "1",
       );
     }
     proc = new AcpProcess({

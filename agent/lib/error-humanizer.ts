@@ -22,6 +22,7 @@ export interface ProviderErrorText {
 interface ProviderErrorInput {
   readonly message: string;
   readonly details?: unknown;
+  readonly cause?: unknown;
   /** MODEL_PROVIDER установки: по нему сообщение называет, с кем пропала связь. */
   readonly provider?: string | undefined;
   /** Текст сообщения владельца, на который шёл ответ: цитата при обрыве посреди ответа. */
@@ -98,8 +99,12 @@ const EVIDENCE_FIELDS = [
   "apiErrorMessage",
 ] as const;
 
-function evidenceOf(message: string, details: Record<string, unknown>): string {
-  const lines = [message.replace(RETRY_WRAPPER, "")];
+function evidenceOf(error: ProviderErrorInput, details: Record<string, unknown>): string {
+  const lines = [error.message.replace(RETRY_WRAPPER, "")];
+  for (const cause of [details.cause, error.cause]) {
+    const message = typeof cause === "string" ? cause : asRecord(cause).message;
+    if (typeof message === "string") lines.push(message);
+  }
   for (const field of EVIDENCE_FIELDS) {
     const value = details[field];
     if (typeof value === "number") lines.push(`status ${String(value)}`);
@@ -173,6 +178,8 @@ const TOOL_SCHEMA = /invalid[ _-]?json[ _-]?schema/iu;
 const BILLING = /insufficient[ _-]?credits|billing|\b402\b/iu;
 const CONTEXT = /context\s+length|too\s+many\s+tokens|maximum\s+context/iu;
 const PERMISSION_DENIED = /\b(?:ACP )?tool permission denied\b/iu;
+const ACP_RUNTIME =
+  /Antigravity ACP server exited unexpectedly|Antigravity CLI \([^)]+\) was not found|Failed to start [^\n]*\bagy\b[^\n]*acp|\bbwrap:/iu;
 const SILENT = /produced no output for|produced nothing for/iu;
 const UNREACHABLE = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED/u;
 const PROVIDER_SIDE =
@@ -370,6 +377,13 @@ const RULES: readonly Rule[] = [
       ru: "Правила безопасности запретили действие, поэтому я не смог завершить запрос. Пришли нужный текст или публичную ссылку — я изучу материал в режиме чтения.",
     }),
   },
+  {
+    when: ({ name, evidence }) => name.en === "Antigravity" && ACP_RUNTIME.test(evidence),
+    say: () => ({
+      ru: "Сбой запуска модели (ACP_EXIT): процесс Antigravity не запустился или аварийно завершился. Попробуй повторить запрос или проверь логи сервиса.",
+      en: "Model runtime failure (ACP_EXIT): Antigravity process failed to start or exited unexpectedly. Retry shortly or check service logs.",
+    }),
+  },
   { when: ({ details }) => details.answerStarted === true, say: midAnswerText },
   { when: ({ evidence }) => SILENT.test(evidence), say: silentText },
   {
@@ -397,7 +411,7 @@ export function humanizeProviderError(
   const details = detailsRecord(input.details);
   const situation: Situation = {
     authProvider: modelAuthFailure(input, input.provider),
-    evidence: evidenceOf(input.message, details),
+    evidence: evidenceOf(input, details),
     details,
     name: providerName(input.provider),
     question: input.question ?? "",

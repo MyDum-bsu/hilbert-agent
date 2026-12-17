@@ -37,6 +37,29 @@ test("tool permission denial explains read-only alternatives before silence or g
   assert.doesNotMatch(humanizeProviderError({ message: "filesystem permission denied" }).en, /read-only/u);
 });
 
+test("Antigravity ACP startup, exit and nested runtime failures are actionable in RU and EN", () => {
+  for (const input of [
+    { message: "Antigravity CLI (agy) was not found on PATH. Install it from https://antigravity.google/download or set ANTIGRAVITY_COMMAND.", cause: new Error("spawn agy ENOENT") },
+    { message: "Failed to start /opt/bin/agy acp: spawn /opt/bin/agy EACCES" },
+    { message: "Antigravity ACP server exited unexpectedly (code=1, signal=null)" },
+    { message: "Model produced no output for 90s", details: { cause: new Error("bwrap: execvp agy: No such file or directory") } },
+    { message: "wrapped", details: { cause: "bwrap: execvp agy: ENOENT" } },
+    { message: "wrapped", cause: new Error("Antigravity ACP server exited unexpectedly (code=1, signal=null)") },
+  ]) {
+    assert.deepEqual(humanizeProviderError({ ...input, provider: "antigravity" }), {
+      ru: "Сбой запуска модели (ACP_EXIT): процесс Antigravity не запустился или аварийно завершился. Попробуй повторить запрос или проверь логи сервиса.",
+      en: "Model runtime failure (ACP_EXIT): Antigravity process failed to start or exited unexpectedly. Retry shortly or check service logs.",
+    });
+  }
+});
+
+test("Claude spawn errors never inherit Antigravity diagnostics", () => {
+  for (const message of ["spawn claude ENOENT", "bwrap: execvp claude: ENOENT"]) {
+    const { ru, en } = humanizeProviderError({ provider: "claude", message });
+    assert.doesNotMatch(ru + en, /ACP_EXIT|Antigravity/u);
+  }
+});
+
 test("humanizes the production upstream failure", () => {
   assert.deepEqual(humanizeProviderError({ message: REAL_UPSTREAM_ERROR }), {
     en: "The provider has a failure on its side. Write again in a couple of minutes.",

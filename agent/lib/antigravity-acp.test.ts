@@ -1139,6 +1139,28 @@ test("first turn calls session/new with systemPrompt.append, mcpServers, model, 
   }
 });
 
+test("autonomous ACP honors the customization env and explicit overrides", async (t) => {
+  const harness = createHarness({ textChunks: ["Done."] });
+  t.after(harness.cleanup);
+  for (const options of [
+    { env: { ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1" } },
+    { env: {}, disableDefaultCustomizations: true },
+    { env: { ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1" }, disableDefaultCustomizations: false },
+  ]) {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      ...options,
+    });
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }] });
+  }
+  const plain = ["acp", "--dangerously-skip-permissions"];
+  const isolated = [...plain, "--include-default-customizations=false"];
+  assert.deepEqual(harness.readLogs().filter((entry) => entry.event === "boot").map((entry) => entry.argv), [isolated, isolated, plain]);
+});
+
 test("sandbox and default permission profiles pass proper flags and decline permission requests", async () => {
   const harness = createHarness({
     permissionRequests: [commandPermission],

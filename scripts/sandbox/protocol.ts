@@ -81,6 +81,14 @@ export interface SandboxMessage {
   readonly sender: "user" | "assistant" | "system";
   readonly kind?: "bot_decision";
   readonly originalText?: string;
+  /** Bot API offsets refer to the original, untrimmed UTF-16 text. */
+  readonly entities?: readonly {
+    readonly type: string;
+    readonly offset: number;
+    readonly length: number;
+    readonly url?: string;
+  }[];
+  readonly forwardOrigin?: Readonly<Record<string, unknown>>;
   readonly replyToId?: string;
   readonly replyToPreview?: {
     readonly senderName: string;

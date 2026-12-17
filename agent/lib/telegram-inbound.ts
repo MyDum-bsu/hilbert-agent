@@ -89,6 +89,10 @@ export type TelegramInboundAuth = {
 export type TelegramInboundTurn = {
   auth: TelegramInboundAuth | null;
   context?: string[];
+  /** Empty when context already carries the complete user message. */
+  message?: string;
+  /** Gated freeform answer; HITL continuations do not consume context. */
+  replyText?: string;
 };
 
 export type TelegramInboundEffects = TelegramMediaEffects & {
@@ -168,7 +172,7 @@ function forwardChatLabel(origin: Record<string, unknown>): string | null {
 
 // Метка пересылки для одной части сообщения; null — части переслали не откуда-то,
 // а написали здесь.
-function forwardLabel(raw: TelegramRawMessage): string | null {
+export function forwardLabel(raw: TelegramRawMessage): string | null {
   const origin = asRecord(raw.forward_origin);
   if (!origin) return null;
   const type = asText(origin.type);
@@ -317,8 +321,9 @@ function messageViewForRaw(
   return {
     ...message,
     raw,
-    text: reading.text,
-    caption: reading.caption,
+    // Hidden link targets must not turn into group mentions or commands.
+    text: reading.rich ? reading.text : asText(raw.text),
+    caption: asText(raw.caption),
     attachments:
       telegramLocation(raw) ||
       raw.contact ||
@@ -514,12 +519,12 @@ async function unreadableNotes(
 
 // Текстовая часть после гейта: помеченный вход едет с предупреждением, усечённый —
 // с пометкой и ссылкой на полную запись в Vault.
-function gatedTextEntries(
+export function gatedTextEntries(
   sanitized: ReturnType<typeof sanitizeInbound>,
   dailyPath?: string,
 ): string[] {
   const entries: string[] = [];
-  if (sanitized.blocked) entries.push(injectionWarning());
+  if (hasInboundAttackSignal(sanitized)) entries.push(injectionWarning());
   entries.push(sanitized.text);
   const notice = inboundTruncationNotice(sanitized, dailyPath);
   if (notice) entries.push(notice);
@@ -530,19 +535,17 @@ function gatedTextEntries(
 // моста. Строка одна на оба пути, иначе они разъезжаются.
 function logInboundFindings(
   sanitized: ReturnType<typeof sanitizeInbound>,
-): boolean {
-  const flagged = sanitized.blocked || sanitized.flags.length > 0;
+): void {
   // Журнал — только для настоящей тревоги: blocked или attack-signal
   // (role-markers/overrides). Флаги lookalikes/invisible стоят на каждом русском
   // сообщении — тревога на каждый ход утопила бы настоящие находки.
-  if (sanitized.blocked || hasInboundAttackSignal(sanitized)) {
+  if (hasInboundAttackSignal(sanitized)) {
     console.error(
       "[security] inbound flagged:",
       sanitized.reason,
       sanitized.flags.join(","),
     );
   }
-  return flagged;
 }
 
 type CarrierTextEntries = {
@@ -569,7 +572,9 @@ function carrierTextEntries(
 ): CarrierTextEntries {
   const userText = text.trim();
   if (!userText) return { entries: [], flagged: false };
-  const labelled = label === null ? userText : `${label}\n${userText}`;
+  // Gate the exact wire text before allowing a clean passthrough. In
+  // particular, trim() would otherwise hide an invisible leading BOM.
+  const labelled = label === null ? text : `${label}\n${userText}`;
   const dailyText = dailyMessageText(userText, raw);
   const dailyPath = recordDaily
     ? appendDaily(
@@ -578,10 +583,28 @@ function carrierTextEntries(
       )
     : undefined;
   const sanitized = sanitizeInbound(labelled);
-  const flagged = logInboundFindings(sanitized);
+  logInboundFindings(sanitized);
   return {
     entries: gatedTextEntries(sanitized, dailyPath),
-    flagged: flagged && (sanitized.blocked || sanitized.text !== labelled),
+    flagged: hasInboundAttackSignal(sanitized) || sanitized.text !== labelled,
+  };
+}
+
+// processMediaPart already supplies the gated caption in context. Add only
+// attribution and any missing warning there; HITL needs the caption itself.
+function mediaTextEntries(
+  context: string[],
+  caption: string,
+  label: string | null,
+) {
+  const source = label ? gatedTextEntries(sanitizeInbound(label)) : [];
+  const text = caption.trim();
+  const gated = text ? sanitizeInbound(text) : null;
+  const warning =
+    gated && hasInboundAttackSignal(gated) ? [injectionWarning()] : [];
+  return {
+    entries: [...source, ...warning, ...context],
+    answer: gated ? [...source, ...gatedTextEntries(gated)] : [],
   };
 }
 
@@ -693,9 +716,6 @@ export async function runTelegramInbound(
       : readTelegramMessageText(partRaw),
   );
   const singleReading = partsRaw.length === 1 ? readings[0] : null;
-  const carrierReading =
-    singleReading ??
-    readTelegramMessageText(raw, message.text, message.caption);
   // Only verified owner private messages write into the owner's daily vault log and media vault.
   const recordDaily =
     effects.botId === undefined &&
@@ -733,7 +753,7 @@ export async function runTelegramInbound(
           : shouldDispatch(
               singleLocationContext === null
                 ? message
-                : messageViewForRaw(message, raw, carrierReading),
+                : messageViewForRaw(message, raw, readings[0]),
               effects.botUsername,
               colleaguesEnabled,
             )
@@ -831,7 +851,7 @@ export async function runTelegramInbound(
       // модели как обычная реплика — гейт его не выбрасывает (security-gate.ts).
       logInboundFindings(sanitized);
       return {
-        warning: sanitized.blocked ? injectionWarning() : null,
+        warning: hasInboundAttackSignal(sanitized) ? injectionWarning() : null,
         text: sanitized.text,
         notice: inboundTruncationNotice(sanitized, dailyPath),
       };
@@ -878,56 +898,62 @@ export async function runTelegramInbound(
     preContext.push(replyContext.item);
   }
 
-  // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
-  const auth = () => buildAuth(message, effects.botId, peerOrigin, hilbertScope);
-  const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
-    preContext.length
-      ? { ...res, context: [...preContext, ...(res.context ?? [])] }
-      : res;
+  // Only the carrier entries replace the wire message. Quotes and operational
+  // context alone must not swallow an ordinary reply on send or reroute.
+  const turn = (entries?: string[], answer?: string[]): TelegramInboundTurn => {
+    const context = [...preContext, ...(entries ?? [])];
+    const result: TelegramInboundTurn = {
+      auth: buildAuth(message, effects.botId, peerOrigin, hilbertScope),
+      ...(entries !== undefined ? { message: "" } : {}),
+      ...(context.length ? { context } : {}),
+    };
+    if (message.replyToMessage?.from?.isBot === true) {
+      // A command answers with its gated text, not the instruction prepared
+      // for a new turn. Other branches reuse their gated carrier entries.
+      const gated =
+        answer ?? gatedTextEntries(sanitizeInbound(singleReading?.text ?? ""));
+      result.replyText = gated.filter(Boolean).join("\n\n");
+    }
+    return result;
+  };
 
   // 1b. Команды, которые роутятся в модель (/help, /restart, /new — обрабатывает поллер-мост
   //     out-of-band и сюда НЕ доставляет; здесь — только те, что нужны модели).
-  const cmdText = (
-    singleReading?.rich ? singleReading.text : message.text || ""
-  ).trim();
-  if (cmdText.startsWith("/")) {
-    const cmd = cmdText.split(/\s+/)[0].replace(/@\w+$/, "").toLowerCase();
-    const rest = cmdText.slice(cmdText.split(/\s+/)[0].length).trim();
+  const cmdText = (singleReading?.text || message.text || "").trim();
+  const label = forwardLabel(raw);
+  if (singleReading && !media && label === null && cmdText.startsWith("/")) {
+    const token = cmdText.split(/\s+/)[0];
+    const cmd = token.replace(/@\w+$/, "").toLowerCase();
     if (cmd === "/task") {
-      if (recordDaily) appendDaily("[text]", dailyMessageText(cmdText, raw));
+      const dailyPath = recordDaily
+        ? appendDaily("[text]", dailyMessageText(cmdText, raw))
+        : undefined;
+      const rest = cmdText.slice(token.length).trim();
+      const sanitized = sanitizeInbound(rest);
+      logInboundFindings(sanitized);
+      const text = sanitized.text
+        ? tr(
+            `Add to the task list: ${sanitized.text}`,
+            `Добавь в список задач: ${sanitized.text}`,
+          )
+        : tr("Ask which task to add.", "Спроси, какую задачу добавить.");
       await startTypingIfAddressed();
-      return withPre({
-        auth: auth(),
-        context: [
-          rest
-            ? tr(
-                `Add to the task list: ${rest}`,
-                `Добавь в список задач: ${rest}`,
-              )
-            : tr("Ask which task to add.", "Спроси, какую задачу добавить."),
-        ],
-      });
+      return turn(gatedTextEntries({ ...sanitized, text }, dailyPath));
     }
     if (cmd === "/tasks") {
       if (recordDaily) appendDaily("[text]", dailyMessageText(cmdText, raw));
       await startTypingIfAddressed();
-      return withPre({
-        auth: auth(),
-        context: [
-          tr(
-            "Show my task list (call the tasks tool).",
-            "Покажи мой список задач (вызови инструмент tasks).",
-          ),
-        ],
-      });
+      return turn([
+        tr(
+          "Show my task list (call the tasks tool).",
+          "Покажи мой список задач (вызови инструмент tasks).",
+        ),
+      ]);
     }
     if (cmd === "/digest") {
       if (recordDaily) appendDaily("[text]", dailyMessageText(cmdText, raw));
       await startTypingIfAddressed();
-      return withPre({
-        auth: auth(),
-        context: [digestRequest(message)],
-      });
+      return turn([digestRequest(message)]);
     }
     // прочие команды — пусть отвечает модель обычным ходом (fall through)
   }
@@ -938,20 +964,19 @@ export async function runTelegramInbound(
     await startTypingIfAddressed();
     const carrier = carrierTextEntries(
       singleReading.text,
-      forwardLabel(raw),
+      label,
       raw,
       recordDaily,
     );
-    return withPre({
-      auth: auth(),
-      context: [
-        ...carrier.entries,
-        ...(await richMediaEntries(effects, singleReading.rich, mediaScopeOpts)),
-      ],
-    });
+    const attachments = await richMediaEntries(
+      effects,
+      singleReading.rich,
+      mediaScopeOpts,
+    );
+    return turn([...carrier.entries, ...attachments], carrier.entries);
   }
 
-  if (partsRaw.length === 1 && media) {
+  if (singleReading && media) {
     await startTypingIfAddressed();
     const result = await processMediaPart(effects, raw, media, {
       dropSilent: !operationalPreContext.length,
@@ -961,22 +986,23 @@ export async function runTelegramInbound(
       await effects.onAbandoned();
       return null;
     }
-    return withPre({ auth: auth(), context: result.context });
+    const { entries, answer } = mediaTextEntries(
+      result.context,
+      singleReading.caption,
+      label,
+    );
+    return turn(entries, answer);
   }
 
   if (singleLocationContext !== null) {
     await startTypingIfAddressed();
-    return withPre({
-      auth: auth(),
-      context: [singleLocationContext],
-    });
+    return turn([singleLocationContext]);
   }
 
   // 3. Текст → daily (у тапа — короткая цитата) + полный inbound security-гейт.
-  if (partsRaw.length === 1) {
-    const label = forwardLabel(raw);
+  if (singleReading) {
     const carrier = carrierTextEntries(
-      singleReading?.text ?? "",
+      singleReading.text,
       label,
       raw,
       recordDaily,
@@ -988,9 +1014,9 @@ export async function runTelegramInbound(
     // Обычный текст без сигналов — оставляем штатный поток нетронутым (context не переопределяем).
     // Пересылку переопределяем всегда: eve несёт модели голый текст, и без контекстной
     // записи метка до модели не доедет.
-    if ((carrier.flagged || label !== null) && carrier.entries.length)
-      return withPre({ auth: auth(), context: carrier.entries });
-    return withPre({ auth: auth() });
+    const override =
+      singleReading.expandedTextLinks || carrier.flagged || label !== null;
+    return turn(override ? carrier.entries : undefined, carrier.entries);
   }
 
   await startTypingIfAddressed();
@@ -1003,13 +1029,22 @@ export async function runTelegramInbound(
         ...carrierTextEntries(reading.text, label, partRaw, recordDaily)
           .entries,
       );
-      context.push(...(await richMediaEntries(effects, reading.rich, mediaScopeOpts)));
+      context.push(
+        ...(await richMediaEntries(effects, reading.rich, mediaScopeOpts)),
+      );
       continue;
     }
     const partMedia = mediaFromRaw(partRaw);
     if (partMedia) {
-      const result = await processMediaPart(effects, partRaw, partMedia, mediaScopeOpts);
-      context.push(...result.context);
+      const result = await processMediaPart(
+        effects,
+        partRaw,
+        partMedia,
+        mediaScopeOpts,
+      );
+      context.push(
+        ...mediaTextEntries(result.context, reading.caption, label).entries,
+      );
       continue;
     }
 
@@ -1024,19 +1059,10 @@ export async function runTelegramInbound(
       await unreadableNote(message, effects, [partRaw], [reading]); // как у одиночного
       continue;
     }
-    const carrier = carrierTextEntries(userText, label, partRaw, recordDaily);
-    const carrierText = carrierReading.text.trim();
-    // Пересланная часть не «чистый носитель»: eve донесёт её текст без метки,
-    // поэтому помеченную запись отдаём контекстом даже на нулевой части.
-    const isCleanCarrierText =
-      partIndex === 0 &&
-      userText === carrierText &&
-      !carrier.flagged &&
-      label === null;
-    if (!isCleanCarrierText) context.push(...carrier.entries);
+    // Include the carrier too: the entire ordered batch replaces the wire text.
+    context.push(
+      ...carrierTextEntries(userText, label, partRaw, recordDaily).entries,
+    );
   }
-  return withPre({
-    auth: auth(),
-    ...(context.length ? { context } : {}),
-  });
+  return turn(context, context);
 }

@@ -56,7 +56,11 @@ export {
   telegramTurnPolicy,
 };
 
-type ReceiptContext = { receipt: string | null; handled: boolean };
+type ReceiptContext = {
+  receipt: string | null;
+  handled: boolean;
+  reroute: TelegramReroute | null;
+};
 type CompletedLedger = { botId: string; updates: number[] };
 type AcceptedWebhookOptions = {
   completedUpdatesFile?: string;
@@ -95,11 +99,10 @@ function telegramReroute(body: unknown): TelegramReroute | null {
   if (update?.kind !== "message") return null;
   const message = update.message;
   if (message.replyToMessage?.from?.isBot !== true) return null;
-  const text = message.text || message.caption;
-  if (text.trim().length === 0 && message.attachments.length === 0) return null;
   const privateChat = message.chat.type === "private";
   return {
-    message: text,
+    // Routing metadata may be read before admission, never the reply payload.
+    message: "",
     state: {
       botUsername: null,
       chatId: message.chat.id,
@@ -406,7 +409,7 @@ export function wrapTelegramQueueOnMessage(
       Reflect.deleteProperty(raw, TELEGRAM_QUEUE_RECEIPT_FIELD);
     }
 
-    const result = await onMessage(context, message);
+    const inbound = await onMessage(context, message);
     // Trace: чем кончился inbound-пайплайн и каким апдейтом вызван начинающийся ход.
     // Место выбрано снаружи пайплайна: только здесь видны и сообщение, и его результат,
     // а сам пайплайн остаётся с одной точкой журнала (ADR-0010).
@@ -414,14 +417,21 @@ export function wrapTelegramQueueOnMessage(
     traceInboundOutcome(
       message,
       chatKeyOf(message.chat.id, message.messageThreadId, colleagueId),
-      result?.context,
-      result !== null && result !== undefined,
+      inbound?.context,
+      inbound !== null && inbound !== undefined,
     );
     const active = receiptContext.getStore();
-    if (result === null && receipt !== null && active?.receipt === receipt) {
+    if (inbound && active?.reroute) {
+      // An explicit empty message means the gated text is already in context.
+      active.reroute.message =
+        inbound.message !== undefined
+          ? inbound.message
+          : (inbound.replyText ?? "");
+    }
+    if (inbound === null && receipt !== null && active?.receipt === receipt) {
       active.handled = true;
     }
-    return result;
+    return inbound;
   };
 }
 
@@ -652,7 +662,7 @@ export async function handleAcceptedTelegramWebhook<TState>(
     botScopedKey(address, colleagueId);
 
   const processing = receiptContext.run(
-    { receipt, handled: false },
+    { receipt, handled: false, reroute },
     async () => {
       const background: Promise<unknown>[] = [];
       let accepted = false;

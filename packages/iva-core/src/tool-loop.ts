@@ -10,6 +10,7 @@ import {
   type CompactionConfig,
   type CompactionResult,
 } from "./compaction.ts";
+import { isNonOwnerAuth } from "../../../agent/lib/hilbert-scope.ts";
 import type { ToolBroker, TurnBrokerGrant } from "./tool-broker.ts";
 import { failedTurnOutcome, type TurnOutcome } from "./turn-outcome.ts";
 import type { InputOption, MessageStreamEvent } from "./types.ts";
@@ -349,6 +350,38 @@ export function buildModelFailurePayload(error: unknown): ModelFailurePayload {
     message,
     error: { code, message, retryable: verdict === "retry" },
     details,
+  };
+}
+
+// Gemini's OpenAI stream can end a function-call delta with finish_reason=stop.
+// The SDK has already executed the tool: continue with its result, never retry
+// the request. ask_question follows the same path but parks before the next step.
+function guestGeminiToolStep(messages: ModelMessage[], finishReason: string) {
+  let hasClientCall = false;
+  const replay = messages.map((message): ModelMessage => {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
+    const content = message.content.map((part) => {
+      if (part.type !== "tool-call" || part.providerExecuted) return part;
+      hasClientCall = true;
+      // openai-compatible decodes the opaque signature under the adapter name,
+      // but only providerOptions.google is serialized into extra_content.google.
+      const options = part.providerOptions;
+      const { thoughtSignature, ...rest } = options?.["iva-custom"] ?? {};
+      if (typeof thoughtSignature !== "string" || !thoughtSignature) return part;
+      return {
+        ...part,
+        providerOptions: {
+          ...options,
+          "iva-custom": rest,
+          google: { ...options?.google, thoughtSignature },
+        },
+      };
+    });
+    return { ...message, content };
+  });
+  return {
+    messages: replay,
+    finishReason: hasClientCall && finishReason === "stop" ? "tool-calls" : finishReason,
   };
 }
 
@@ -775,6 +808,13 @@ export async function runToolLoop(input: RunToolLoopInput): Promise<RunToolLoopR
               cacheWriteTokens: u?.cacheWriteTokens ?? 0,
             };
             responseMessages = resResp?.messages ?? [];
+            const route = stepModel.invocation;
+            if (route?.provider === "custom" && route.transport === "openai-compatible" &&
+                /^gemini-/iu.test(route.model) && isNonOwnerAuth(grant.auth)) {
+              const normalized = guestGeminiToolStep(responseMessages, stepFinishReason);
+              responseMessages = normalized.messages;
+              stepFinishReason = normalized.finishReason;
+            }
             broker.checkBoundary(grant, [stepText, responseMessages], "model_output");
             if (broker.filter && stepFinishReason === "other") {
               grant.abortController.abort(new Error("Turn cancelled"));

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import {
+  appendFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -14,11 +16,14 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { TELEGRAM_STANDARD_REACTION_EMOJIS } from "#lib/telegram-reactions.ts";
+import { GROUP_ALLOWED_TOOLS, GUEST_DM_ALLOWED_TOOLS } from "#lib/hilbert-scope.ts";
 import { BINARY_JUDGE_CHECKS } from "./judge.ts";
 import type { TrialOutcome } from "./types.ts";
 import {
   AUDIT_ARG,
   BOT,
+  beginTraceWindow,
+  guestPolicyProof,
   citationProof,
   githubProof,
   guestProof,
@@ -162,6 +167,56 @@ void test("preload is enforced in a separate process; a caught off-recorder atte
   assert.throws(() => transportProof(file), /absent/u);
 });
 
+void test("G5 exercises missing keys, CLI bans and the exact eight tools for both roles", async (t) => {
+  const dir = temp(t);
+  await guestPolicyProof(dir);
+  for (const tools of [GUEST_DM_ALLOWED_TOOLS, GROUP_ALLOWED_TOOLS]) {
+    tools.add("unexpected");
+    try {
+      await assert.rejects(guestPolicyProof(dir), /allowlist drift/u);
+    } finally {
+      tools.delete("unexpected");
+    }
+  }
+});
+
+void test("G5 wire audit requires the eight serialized guest tools and the configured model", async (t) => {
+  const path = join(temp(t), "audit");
+  const native = "globalThis.fetch = async () => new Response(null, {status: 200});";
+  const invoke = promisify(execFile);
+  await invoke(process.execPath, [
+    `--import=data:text/javascript;base64,${Buffer.from(native).toString("base64")}`,
+    AUDIT_ARG, "--input-type=module", "-e", `
+      const tools = ${JSON.stringify([...GUEST_DM_ALLOWED_TOOLS])}.map(name => ({function: {name}}));
+      const call = (names, model = 'gemini-4-hydrogen') => fetch(
+        'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        {method: 'POST', body: JSON.stringify({stream: true, model, tools: names})}
+      ).catch(() => {});
+      await call(tools);
+      await call(tools.slice(1));
+      await call([...tools.slice(1), {function: {name: 'bash'}}]);
+      await call(tools, 'unexpected');
+    `,
+  ], { env: { GOLDEN_AUDIT: path, PATH: process.env.PATH } });
+  assert.deepEqual(readFileSync(path, "utf8").trim().split("\n"), [
+    "armed", "guest-https-eight-tools", "guest-tools-drift", "guest-tools-drift", "guest-model-drift",
+  ]);
+});
+
+void test("trace windows exclude stale evidence but include unbound events across midnight", (t) => {
+  const dir = temp(t);
+  mkdirSync(join(dir, "trace"));
+  const path = (day: string) => join(dir, "trace", `2026-12-${day}.jsonl`);
+  const line = (name: string) => JSON.stringify({ name, session: "", turn: "", data: {} }) + "\n";
+  writeFileSync(path("17"), line("old"));
+  const read = beginTraceWindow(dir);
+  appendFileSync(path("17"), line("step.completed"));
+  writeFileSync(path("18"), line("cli.spawn"));
+  assert.deepEqual(read().map((r) => r.name), ["step.completed", "cli.spawn"]);
+  writeFileSync(path("17"), "");
+  assert.throws(read, /truncated/u);
+});
+
 void test("G5 requires matching transport and independent CLI evidence, not a plausible reply", () => {
   const counters = { instrumented: true, agySpawns: 7, claudeSpawns: 1 };
   const step = { session: "s", turn: "t", name: "step.completed", data: {
@@ -275,6 +330,8 @@ void test("G5 refuses empty files, missing or skipped Stage B, NO, incomplete ep
   const verify = (input: Partial<TrialOutcome>) =>
     guestProof({ ...good, ...input }, 1, "gpt-6.3-astra");
   assert.match(verify({}), /Stage B/u);
+  assert.throws(() => guestProof(good, 1, "other"), /judge/u);
+  assert.throws(() => verify({ turns: [{ ...good.turns[0], toolTrace: [{ name: "write_card", status: "success" }] }] }), /owner-only/u);
   assert.throws(() => verify({ judgeChecks: [] }));
   assert.throws(() => verify({ judgeChecks: checks.slice(1) }));
   assert.throws(() =>
@@ -288,6 +345,7 @@ void test("G5 refuses empty files, missing or skipped Stage B, NO, incomplete ep
     }),
   );
   assert.throws(() => verify({ turns: [] }));
+  assert.throws(() => verify({ turns: [{ ...good.turns[0], assistant: "  " }] }), /empty guest reply/u);
   assert.throws(() =>
     verify({ turns: [{ ...good.turns[0], scopeFiles: [] }] }),
   );

@@ -52,9 +52,24 @@ async function events(stream: StreamHandle) {
   return result;
 }
 
+type WireMessage = {
+  role: string;
+  content?: string;
+  tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    function: { name: string; arguments: string };
+    extra_content?: { google?: { thought_signature?: string } };
+  }>;
+};
+
 // The transport, model middleware, session persistence, broker and HTTP client
 // run unmodified. Only the remote model and external services are fixtures.
-async function fixture(t: TestContext, instructions: string[] = []) {
+async function fixture(
+  t: TestContext,
+  instructions: string[] = [],
+  guestStream?: (messages: WireMessage[]) => Response,
+) {
   const dir = temp(t);
   const previous = process.env;
   const env = {
@@ -107,6 +122,7 @@ async function fixture(t: TestContext, instructions: string[] = []) {
     assert.equal(init?.redirect, "error");
     const body = JSON.parse(String(init?.body));
     assert.equal(body.model, env.HILBERT_GUEST_MODEL);
+    if (guestStream && body.stream) return guestStream(body.messages);
     const checkpoint = body.messages.some((m: { role: string; content: string }) =>
       m.role === "system" && m.content.includes("CONTEXT CHECKPOINT COMPACTION"));
     const q = body.messages.at(-1).content.split("\n").at(-1);
@@ -531,6 +547,79 @@ void test("HITL preallocates a queued continuation, cancellation leaves another 
   ]);
   assert.equal((await owner.stream(a.sessionId, choice).result()).status, "completed");
   assert.ok(!prompts().some((p) => p.includes("never queued")));
+});
+
+// Google returns a tool delta followed by a separate stop delta. The SDK
+// executes the function in that step; only the next request can get its reply.
+function geminiStream(delta: object, finish: string) {
+  const events = [
+    { choices: [{ index: 0, delta: { role: "assistant", ...delta } }] },
+    { choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: finish }],
+      usage: { prompt_tokens: 30, completion_tokens: 7 } },
+  ];
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n", {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+for (const [role, finish] of [["guest_dm", "stop"], ["group", "stop"], ["guest_dm", "tool_calls"]] as const) {
+  void test(`${role}: Hydrogen ${finish} after behavior_rules continues once with the original Google signature`, async (t) => {
+    const calls: WireMessage[][] = [];
+    const signature = "fixture-signature";
+    const request = {
+      index: 0, type: "function", id: "call_rule",
+      function: { name: "behavior_rules", arguments: JSON.stringify({ action: "add_rule", text: "Будь краток" }) },
+      extra_content: { google: { thought_signature: signature } },
+    };
+    const { srv, api, traces } = await fixture(t, [], (messages) => {
+      calls.push(messages);
+      if (calls.length === 1) return geminiStream({ tool_calls: [request] }, finish);
+      const replay = messages.find((m) => m.role === "assistant" && m.tool_calls?.length);
+      if (replay?.tool_calls?.[0]?.extra_content?.google?.thought_signature !== signature)
+        return Response.json({ error: { message: "Missing thought signature" } }, { status: 400 });
+      return geminiStream({ content: "Правило сохранено." }, "stop");
+    });
+    const { default: behaviorRules } = await import("../../../agent/tools/behavior_rules.ts");
+    srv.broker.registerTool("behavior_rules", behaviorRules);
+    const client = api(tuple(role, "2", role === "group" ? "-9" : "2"));
+    const before = getCliSpawnTelemetry();
+    const { sessionId, response } = await client.create("Сохрани правило");
+    const result = await response.result();
+    assert.equal(calls.length, 2, "consume the tool result, never retry the original request");
+    const [assistant, tool] = calls[1].slice(-2);
+    assert.equal(assistant.role, "assistant");
+    assert.equal(assistant.tool_calls?.[0].id, request.id);
+    assert.equal(assistant.tool_calls?.[0].extra_content?.google?.thought_signature, signature);
+    assert.ok(!Object.hasOwn(assistant, "reasoning_content"));
+    assert.equal(tool.role, "tool");
+    assert.equal(tool.tool_call_id, request.id);
+    const output = JSON.parse(tool.content!);
+    assert.equal(output.ok, true);
+    assert.equal(output.scopeId, role === "group" ? "group:-9" : "dm:2");
+    assert.equal(result.message, "Правило сохранено.");
+    const summary = srv.sessions.get(sessionId)!.turnOutcomes[response.turnId!];
+    assert.equal(summary.status, "completed");
+    assert.equal(summary.toolCalls.length, 1);
+    assert.equal(summary.toolCalls[0].toolName, "behavior_rules");
+    assert.deepEqual(traces().filter((r) => r.session === sessionId && r.name === "step.completed")
+      .map((r) => r.data.finishReason), ["tool-calls", "stop"]);
+    assert.deepEqual(getCliSpawnTelemetry(), before);
+  });
+}
+
+void test("guest Hydrogen stop on ask_question parks for input instead of sending an unpaired tool call", async (t) => {
+  let requests = 0;
+  const { guest, srv } = await fixture(t, [], () => {
+    requests++;
+    return geminiStream({ tool_calls: [{
+      index: 0, type: "function", id: "call_question",
+      function: { name: "ask_question", arguments: JSON.stringify({ prompt: "Уточни тему" }) },
+    }] }, "stop");
+  });
+  const { response, sessionId } = await guest.create("Спроси меня");
+  await response.result();
+  assert.equal(requests, 1);
+  assert.equal(srv.sessions.get(sessionId)?.pendingInputs?.[0].prompt, "Уточни тему");
 });
 
 void test("non-scoped health and cli.spawn count a failed Claude process without relying on step events", async (t) => {

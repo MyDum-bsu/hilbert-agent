@@ -82,6 +82,39 @@ void test("resolves owner, guest DM, approved group, and rejects unknown users/g
   }
 });
 
+void test("step.started forces OS confinement and a scoped vault for guests and groups", async (t) => {
+  const { env, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  await import("../../scripts/lib/ts-esm-hooks.ts");
+  const { stepSandboxEnv } = await import("../agent.ts");
+  const auth = (role: string, chatId: string, userId: string) => ({
+    initiator: null,
+    current: {
+      authenticator: "telegram",
+      principalId: `tg:${userId}`,
+      attributes: { hilbert_role: role, hilbert_chat_id: chatId, hilbert_user_id: userId },
+    },
+  });
+  env.ANTIGRAVITY_PERMISSIONS = "autonomous";
+  env.HILBERT_ACP_BWRAP_SCOPE = "0";
+  assert.equal(stepSandboxEnv(auth("owner", "1001", "1001"), env), undefined);
+  assert.throws(() => stepSandboxEnv(auth("guest_dm", "bad", "2002"), env), /non-owner/u);
+  for (const [principal, folder] of [
+    [auth("guest_dm", "2002", "2002"), "dm-2002"],
+    [auth("group", "-100555", "1001"), "group--100555"],
+  ] as const) {
+    for (const flag of [undefined, "0", "true", "1"]) {
+      const scoped = stepSandboxEnv(principal, { ...env, HILBERT_ALLOW_UNCONFINED_TEST: flag });
+      assert.equal(scoped?.ASSISTANT_VAULT_DIR, join(env.ASSISTANT_DATA_DIR!, "scopes", folder));
+      assert.equal(scoped?.ANTIGRAVITY_PERMISSIONS, "sandbox");
+      assert.equal(scoped?.HILBERT_NON_OWNER_SANDBOX, "1");
+      assert.equal(scoped?.HILBERT_ACP_BWRAP_SCOPE, flag === "1" ? "0" : "1");
+    }
+  }
+  assert.equal(env.ANTIGRAVITY_PERMISSIONS, "autonomous");
+  assert.equal(env.HILBERT_ACP_BWRAP_SCOPE, "0");
+});
+
 void test("enforces strict tool isolation per scope without crippling owner", () => {
   const { env, cleanup } = makeTempEnv();
   try {

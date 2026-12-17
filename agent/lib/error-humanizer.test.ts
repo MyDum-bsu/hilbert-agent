@@ -23,6 +23,20 @@ test("humanizes the production usage-limit error and preserves its reset interva
   });
 });
 
+test("tool permission denial explains read-only alternatives before silence or generic failures", () => {
+  for (const input of [
+    { message: "Antigravity ACP tool permission denied and no assistant reply was returned" },
+    { message: "TOOL PERMISSION DENIED: run_command private-data" },
+    { message: "produced no output for 30s", details: { upstreamMessage: "ACP tool permission denied", answerStarted: true } },
+  ]) {
+    const { ru, en } = humanizeProviderError({ ...input, provider: "antigravity" });
+    assert.match(ru, /безопасности.*публичную ссылку.*чтения/u);
+    assert.match(en, /Security rules.*public link.*read-only/u);
+    assert.doesNotMatch(ru + en, /не разобрал|ACP|run_command|private-data|\/model/u);
+  }
+  assert.doesNotMatch(humanizeProviderError({ message: "filesystem permission denied" }).en, /read-only/u);
+});
+
 test("humanizes the production upstream failure", () => {
   assert.deepEqual(humanizeProviderError({ message: REAL_UPSTREAM_ERROR }), {
     en: "The provider has a failure on its side. Write again in a couple of minutes.",

@@ -4,6 +4,8 @@ import { launchIvaCommand } from "./update-flow.ts";
 import { real } from "../lib/version-layout.ts";
 import { createHelperOutcomeScan } from "./helper-outcomes.ts";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { writeFileAtomicSync } from "#lib/fs-atomic.ts";
 import { fileURLToPath } from "node:url";
 import { isColleaguesEnabled, parseColleaguesConfig } from "#lib/colleagues.ts";
 import { readSettings } from "#lib/settings.ts";
@@ -259,6 +261,48 @@ export async function processTelegramUpdate(
   return { offset: nextOffset, ingressBlocked: false };
 }
 
+const INTAKE_SCHEMA = "iva-telegram-intake/v1";
+
+// The process lease serializes pollers; a synchronous read/replace serializes
+// concurrent bot loops in this process. Never dispatch on a durability error.
+function recordIntake(
+  items: readonly TelegramUpdateBatchItem[],
+  file: string,
+): void {
+  const ids = items.map((item) =>
+    "update" in item ? item.update.update_id : item.updateId,
+  );
+  let firstUpdateId = ids[0];
+  try {
+    const prior = JSON.parse(readFileSync(file, "utf8")) as {
+      schema?: string;
+      firstUpdateId: number | null;
+    };
+    if (
+      prior?.schema !== INTAKE_SCHEMA ||
+      !(
+        prior.firstUpdateId === null ||
+        Number.isSafeInteger(prior.firstUpdateId)
+      )
+    ) {
+      throw new Error("Invalid Telegram intake marker");
+    }
+    firstUpdateId = prior.firstUpdateId;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  writeFileAtomicSync(
+    file,
+    JSON.stringify({
+      schema: INTAKE_SCHEMA,
+      firstUpdateId,
+      lastUpdateId: ids.at(-1),
+      updatedAt: new Date().toISOString(),
+    }) + "\n",
+    { mode: 0o600 },
+  );
+}
+
 // Пачка getUpdates по порядку. Апдейт, не прошедший проверку, подтверждается сдвигом offset
 // и одной строкой журнала: повтор не сделает его понятным, а задержанный offset держит весь
 // вход (16.10.2026, c1: стоп черновика крутил пачку три минуты). Без update_id сдвигать
@@ -270,7 +314,9 @@ export async function processTelegramBatch(
     processImpl = processTelegramUpdate,
     saveOffsetImpl = saveOffset,
     logImpl = log,
+    intakeFile = join(DATA_DIR, "telegram-intake-seen.json"),
   }: {
+    intakeFile?: string;
     processImpl?: (
       update: TelegramQueueUpdate,
       offset: number,
@@ -279,6 +325,7 @@ export async function processTelegramBatch(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<{ offset: number; ingressBlocked: boolean }> {
+  if (items.length > 0) recordIntake(items, intakeFile);
   let current = offset;
   for (const item of items) {
     if ("update" in item) {
@@ -374,6 +421,7 @@ const PRIMARY_ALLOWED_UPDATES = [
 export type BotPollLoopOptions = {
   readonly bot: TelegramBotConfig;
   readonly initialOffset: number;
+  readonly intakeFile?: string;
   readonly assertLease: () => void;
   readonly tgImpl?: (
     method: string,
@@ -426,6 +474,7 @@ export function networkErrorBackoffMs(consecutiveErrors: number): number {
 export async function runBotPollLoop({
   bot,
   initialOffset,
+  intakeFile,
   assertLease,
   tgImpl = tg,
   pollTimeoutSeconds = () => IDLE_POLL_SECONDS,
@@ -585,6 +634,7 @@ export async function runBotPollLoop({
     if (items.length === 0) continue;
     const batch = await processTelegramBatch(items, offset, {
       processImpl: processOne,
+      intakeFile,
       saveOffsetImpl: persistOffset,
       logImpl,
     });

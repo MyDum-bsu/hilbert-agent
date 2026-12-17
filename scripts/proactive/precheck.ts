@@ -571,6 +571,9 @@ const SHOW =
 class SystemctlFailed extends Error {}
 class SystemctlMissing extends Error {}
 
+const hilbertTimers = (prefixes: string | undefined) =>
+  prefixes !== undefined || process.env.HILBERT_ENABLED === "1";
+
 function missingUserBus(stderr: string): boolean {
   const { DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR } = process.env;
   return (
@@ -586,10 +589,8 @@ function missingUserBus(stderr: string): boolean {
 
 async function systemctl(run: Systemctl, ...args: string[]) {
   const { code, stdout, stderr = "" } = await run(args);
-  if (
-    code === "missing" ||
-    (typeof code === "number" && code !== 0 && missingUserBus(stderr))
-  )
+  if (code === "missing") throw new SystemctlMissing("systemctl not found");
+  if (typeof code === "number" && code !== 0 && missingUserBus(stderr))
     throw new SystemctlMissing("systemctl unavailable");
   if (code !== 0)
     throw new SystemctlFailed(
@@ -653,17 +654,24 @@ async function unitStates(run: Systemctl, timerPrefixes: string | undefined) {
   }
   const listed = await systemctl(run, "list-timers", "--all", "--no-legend");
   const prefixes = timerPrefixes?.split(/[,\s]+/u).filter(Boolean) ?? [];
-  if (!prefixes.length) prefixes.push("hilbert-");
+  // Plain Iva excludes its own services and watches external timer exit codes.
+  const scoped = hilbertTimers(timerPrefixes);
+  if (scoped && !prefixes.length) prefixes.push("hilbert-");
   // Filter the timer name, not the service it activates (they can differ).
   const timers = new Set(
     tokens(listed).flatMap((row) => {
       const i = row.findIndex((t) => t.endsWith(".timer"));
-      if (i < 0 || !prefixes.some((prefix) => row[i].startsWith(prefix)))
+      if (
+        i < 0 ||
+        (scoped && !prefixes.some((prefix) => row[i].startsWith(prefix)))
+      )
         return [];
       return row
         .slice(i + 1)
         .map((t) => t.replace(/,$/u, ""))
-        .filter((t) => t.endsWith(".service"));
+        .filter(
+          (t) => t.endsWith(".service") && (scoped || !t.startsWith("iva")),
+        );
     }),
   );
   const plugins = tokens(await systemctl(run, ...PLUGIN_UNITS.split(" ")));
@@ -700,7 +708,7 @@ async function unitStates(run: Systemctl, timerPrefixes: string | undefined) {
         unit,
         timer,
         failing:
-          crashed ||
+          (crashed && (!timer || scoped)) ||
           (timer ? !["", "0"].includes(status) : plugins.some(failed)),
         essence: timer && !["", "0"].includes(status) ? status : result,
         ...note,
@@ -736,6 +744,11 @@ export function failuresSource(
       states = await unitStates(run, timerPrefixes);
     } catch (error) {
       if (error instanceof SystemctlMissing) {
+        if (
+          error.message === "systemctl not found" &&
+          !hilbertTimers(timerPrefixes)
+        )
+          return { items: [], error: error.message, silent: true };
         log("proactive: timers precheck unavailable (no user systemd bus)");
         return NOT_CONNECTED;
       }

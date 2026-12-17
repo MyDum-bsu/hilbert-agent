@@ -93,6 +93,14 @@ export async function prepareTelegramStartup(
     loadOffsetImpl(),
     loadMarker(markerFile, readFileImpl),
   ]);
+  if (
+    process.env.TELEGRAM_MIGRATION_NO_DROP === "1" &&
+    offset.offset === null
+  ) {
+    throw new Error(
+      "TELEGRAM_MIGRATION_NO_DROP=1 requires a migrated telegram-offset.json; refusing to drop pending updates",
+    );
+  }
   const decision = decideTelegramStartup(offset, marker);
   if (decision.action === "ambiguous") {
     throw new Error(

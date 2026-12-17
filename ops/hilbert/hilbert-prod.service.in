@@ -1,0 +1,19 @@
+[Unit]
+Description=Hilbert production Core (loopback, isolated RO relay)
+After=network-online.target hilbert-hq-relay.service hilbert-sb-mcp.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/projects/hilbert-runtime
+UMask=0077
+Environment=HOST=127.0.0.1 PORT=8723 HILBERT_ENABLED=1 HILBERT_ACP_BWRAP_SCOPE=1
+Environment=ASSISTANT_DATA_DIR=%h/.local/state/hilbert-prod/data ASSISTANT_VAULT_DIR=%h/.local/state/hilbert-prod/vault
+Environment=HQ_RELAY_TOKEN_FILE=/run/hilbert-prod-creds/hq-relay-ro.token
+UnsetEnvironment=HQ_RELAY_TOKEN HILBERT_ALLOW_UNCONFINED_TEST
+ExecStart=%h/projects/hilbert-runtime/ops/hilbert/launch-prod-core.sh
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=default.target

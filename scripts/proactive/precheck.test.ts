@@ -34,7 +34,12 @@ after(() => rmSync(DATA, { recursive: true, force: true }));
 const unavailable =
   "proactive: timers precheck unavailable (no user systemd bus)";
 
-test("missing binary is unavailable, not a failed check or a successful systemd probe", async () => {
+test("missing binary is unavailable, not a failed check or a successful systemd probe", async (t) => {
+  const original = process.env;
+  process.env = { ...original, HILBERT_ENABLED: "1" };
+  t.after(() => {
+    process.env = original;
+  });
   const log: string[] = [];
   const run: Systemctl = () => Promise.resolve({ code: "missing", stdout: "" });
   assert.deepEqual(
@@ -158,14 +163,21 @@ test("systemd proof counts watched units, with the same timer filter for Watch a
     "n/a n/a df3-job.timer df3-job.service",
     "n/a n/a unrelated.timer other.service",
   ].join("\n");
-  for (const [prefixes, expected] of [
-    [undefined, ["job.service"]],
-    [" ,  ", ["job.service"]],
-    [" hilbert-, df3- ", ["job.service", "df3-job.service"]],
-    ["df- df3-", ["df-job.service", "df3-job.service"]],
-    ["none-", []],
+  for (const [enabled, prefixes, expected] of [
+    [
+      "0",
+      undefined,
+      ["job.service", "df-job.service", "df3-job.service", "other.service"],
+    ],
+    ["1", undefined, ["job.service"]],
+    ["0", " ,  ", ["job.service"]],
+    ["1", " hilbert-, df3- ", ["job.service", "df3-job.service"]],
+    ["0", "df- df3-", ["df-job.service", "df3-job.service"]],
+    ["1", "none-", []],
   ] as const) {
-    process.env.HILBERT_WATCH_TIMER_PREFIXES = prefixes;
+    process.env.HILBERT_ENABLED = enabled;
+    if (prefixes === undefined) delete process.env.HILBERT_WATCH_TIMER_PREFIXES;
+    else process.env.HILBERT_WATCH_TIMER_PREFIXES = prefixes;
     const log: string[] = [];
     const calls: string[] = [];
     const run: Systemctl = (args) => {
@@ -179,7 +191,7 @@ test("systemd proof counts watched units, with the same timer filter for Watch a
       const stdout = services
         .map(
           (name) =>
-            `Id=${name}\nExecMainStatus=0\nResult=signal\nExecMainExitTimestamp=@123`,
+            `Id=${name}\nExecMainStatus=${prefixes === undefined && enabled === "0" ? 1 : 0}\nResult=signal\nExecMainExitTimestamp=@123`,
         )
         .join("\n\n");
       return Promise.resolve({ code: 0, stdout });

@@ -4,6 +4,7 @@ import { safePath, safeReadFileUtf8, safeWriteFileAtomic } from "./safe-fs.ts";
 import { join, resolve, sep } from "node:path";
 import type { AgentConfig, AuthPrincipal, SessionAuthContext } from "eve";
 import { resolveVaultDir } from "@iva/vault-dir";
+import { botIdFromToken } from "../../packages/telegram-bots/index.ts";
 import { dataDir } from "./data-dir.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 
@@ -248,22 +249,28 @@ export function revokeGroupAccess(chatId: string, env = process.env): boolean {
   return true;
 }
 
-export function allowedGuestUserIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
-  const owner = resolveOwnerUserId(env);
-  const reg = registryForAdmission(env);
-  const set = new Set<string>();
-  if (!reg) return set;
-  for (const id of splitIds(env.TELEGRAM_ALLOWED_USER_IDS)) {
-    if (id !== owner) set.add(id);
-  }
-  for (const id of splitIds(env.HILBERT_GUEST_USER_IDS)) {
-    if (id !== owner) set.add(id);
-  }
-  for (const id of Object.keys(reg.guests)) {
-    if (SAFE_ID_RE.test(id) && id !== owner) set.add(id);
-  }
+export function envGuestUserIds(env = process.env): ReadonlySet<string> {
+  const ids = new Set([...splitIds(env.TELEGRAM_ALLOWED_USER_IDS), ...splitIds(env.HILBERT_GUEST_USER_IDS)]);
+  ids.delete(resolveOwnerUserId(env) ?? "");
+  return ids;
+}
+
+export function envGroupChatIds(env = process.env): ReadonlySet<string> {
+  return new Set([...splitIds(env.TELEGRAM_ALLOWED_GROUP_IDS), ...splitIds(env.OWNER_FACTORY_GROUP_ID)]);
+}
+
+export function allowedGuestUserIds(env = process.env, reg = registryForAdmission(env)): ReadonlySet<string> {
+  if (!reg) return new Set();
+  const set = new Set([...envGuestUserIds(env), ...Object.keys(reg.guests)]);
+  set.delete(resolveOwnerUserId(env) ?? "");
   for (const id of Object.keys(reg.revokedGuests ?? {})) set.delete(id);
   return set;
+}
+
+export function isRevokedGuestUser(userId: string, env = process.env): boolean {
+  if (isOwnerUserId(userId, env)) return false;
+  const reg = registryForAdmission(env);
+  return !reg || Object.hasOwn(reg.revokedGuests ?? {}, userId);
 }
 
 export function isRevokedGroupChat(chatId: string, env = process.env): boolean {
@@ -276,13 +283,7 @@ export function allowedGroupChatIds(
   reg = registryForAdmission(env),
 ): ReadonlySet<string> {
   if (!reg) return new Set();
-  const set = new Set<string>(splitIds(env.TELEGRAM_ALLOWED_GROUP_IDS));
-  for (const id of splitIds(env.OWNER_FACTORY_GROUP_ID)) {
-    set.add(id);
-  }
-  for (const id of Object.keys(reg.groups)) {
-    if (SAFE_ID_RE.test(id)) set.add(id);
-  }
+  const set = new Set([...envGroupChatIds(env), ...Object.keys(reg.groups)]);
   for (const id of Object.keys(reg.revokedGroups ?? {})) set.delete(id);
   return set;
 }
@@ -481,27 +482,24 @@ const guestSkills = new Map([
 
 export const GUEST_ALLOWED_SKILLS: ReadonlySet<string> = new Set(guestSkills.keys());
 
-export function isSkillAllowedForHilbertScope(
-  skillName: string,
-  auth: SessionAuthContext | null,
-  _channelKind: string,
-): boolean {
+export const isSkillAllowedForHilbertScope: NonNullable<AgentConfig["allowsSkill"]> = (
+  skillName, auth,
+) => {
   if (isNonOwnerAuth(auth)) return GUEST_ALLOWED_SKILLS.has(skillName);
   const role = readAttr(auth?.current ?? auth?.initiator, "hilbert_role");
   if (!role && process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return false;
   return !role || role === "owner" || GUEST_ALLOWED_SKILLS.has(skillName);
-}
+};
 
-export function includeStaticInstructionsForHilbertScope(
-  auth: SessionAuthContext | null,
-  _channelKind: string,
-): boolean {
+export const includeStaticInstructionsForHilbertScope: NonNullable<AgentConfig["includeStaticInstructions"]> = (
+  auth,
+) => {
   const role = readAttr(auth?.current ?? auth?.initiator, "hilbert_role");
   return !isNonOwnerAuth(auth) && (Boolean(role) || process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1");
-}
+};
 
 export const projectSkillForHilbertScope: NonNullable<AgentConfig["transformSkill"]> = (
-  skillName, skill, auth, _channelKind,
+  skillName, skill, auth,
 ) => {
   if (!isNonOwnerAuth(auth)) return skill;
   const projected = guestSkills.get(skillName);
@@ -580,11 +578,32 @@ export function verifiedScopeBinding(auth?: SessionAuthContext | null): string |
   return binding;
 }
 
+export function isVerifiedOwnerDmAuth(
+  auth: SessionAuthContext | null | undefined,
+  env = process.env,
+): boolean {
+  if (env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return false;
+  const owner = resolveOwnerUserId(env);
+  const principal = auth?.current ?? auth?.initiator;
+  if (!owner || !GUEST_USER_ID_RE.test(owner) ||
+      principal?.authenticator !== "telegram-webhook" || principal.principalType !== "user" ||
+      principal.issuer !== "telegram" || principal.principalId !== `telegram:${owner}`) return false;
+  const a = principal.attributes;
+  if (!a || a.hilbert_role !== "owner" || a.chat_type !== "private" ||
+      a.user_id !== owner || a.chat_id !== owner ||
+      a.hilbert_user_id !== owner || a.hilbert_chat_id !== owner ||
+      "peer_bot_id" in a || "iva_turn" in a || "iva_helper" in a) return false;
+  if (!("bot_id" in a)) return true;
+  const primary = botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+  return primary !== null && a.bot_id === primary;
+}
+
 export function isToolAllowedForHilbertScope(
   toolName: string,
   auth: SessionAuthContext | null,
   channelKind: string,
 ): boolean {
+  if (toolName === "manage_access") return isVerifiedOwnerDmAuth(auth);
   const scoped = process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1";
   const restrictHostTools = scoped || process.env.HILBERT_SANDBOX_DISABLE_HOST_TOOLS === "1";
   if (

@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { GROUP_ALLOWED_TOOLS, GUEST_DM_ALLOWED_TOOLS, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
+import { GROUP_ALLOWED_TOOLS, GUEST_DM_ALLOWED_TOOLS, isVerifiedOwnerDmAuth, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
 
 function toolBoundary(tools: ReadonlySet<string>): string {
   return `Only these tools are allowed: ${[...tools].join(", ")}. Use second_brain only for read-only access to public projects. Never use host or owner tools.`;
@@ -26,7 +26,8 @@ export default defineDynamic({
   events: {
     "turn.started": (_event, ctx) => {
       const scope = resolveScopeFromAuth(ctx.session.auth);
-      const soul = loadHilbertSoul();
+      const soul = scope.role === "owner" ? loadHilbertSoul()
+        : loadHilbertSoul().replace(" или (для владельца при сложных карточках) `write_card`", "");
 
       if (scope.role === "owner") {
         return defineInstructions({
@@ -34,6 +35,7 @@ export default defineDynamic({
             soul,
             "## Scope: Owner Private Chat",
             "You are talking to the owner. Full memory, Second Brain, web search, media, schedules, and HQ/CTO liaison tools are available.",
+            ...(isVerifiedOwnerDmAuth(ctx.session.auth) ? ["Use `manage_access` to change guest and group access and daily guest limits immediately without a restart."] : []),
           ].join("\n\n"),
         });
       }

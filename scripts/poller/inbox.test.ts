@@ -9,7 +9,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { grantGroupAccess, grantGuestAccess, revokeGroupAccess, revokeGuestAccess } from "#lib/hilbert-scope.ts";
+import { ALLOWED } from "./config.ts";
 import fc from "fast-check";
 import {
   acknowledgeQueueItems,
@@ -23,6 +25,7 @@ import {
 } from "../lib/telegram-queue.ts";
 import {
   admitTelegramUpdate,
+  expandAllowedUsersForHilbertUpdate,
   inboxKeyFor,
   promoteReadyInbox,
   selectReadyInboxBatch,
@@ -513,6 +516,85 @@ void test("property: terminal results never loop while transient results never l
     ),
     { seed: SEED, numRuns: 300 },
   );
+});
+
+function liveAdmission(t: TestContext) {
+  const previous = process.env;
+  const snapshot = [...ALLOWED];
+  const root = mkdtempSync(join(traceRoot, "acl-"));
+  process.env = {
+    ...previous, ASSISTANT_DATA_DIR: root, TELEGRAM_ALLOWED_USER_IDS: "1,2", OWNER_USER_ID: "1",
+    HILBERT_GUEST_USER_IDS: "", TELEGRAM_ALLOWED_GROUP_IDS: "-4", OWNER_FACTORY_GROUP_ID: "",
+  };
+  ALLOWED.clear();
+  ALLOWED.add("1").add("2");
+  t.after(() => {
+    process.env = previous;
+    ALLOWED.clear();
+    for (const id of snapshot) ALLOWED.add(id);
+  });
+  const owned: number[] = [];
+  const admit = (candidate: TelegramQueueUpdate, allowedUserIds: ReadonlySet<string> = ALLOWED) =>
+    admitTelegramUpdate(candidate, {
+      allowedUserIds, bot: { botId: "99", isPrimary: true },
+      colleaguesEnabledImpl: () => true, peerBotIdsImpl: () => new Set(["88"]),
+      enqueueImpl: (_key, item) => {
+        owned.push(item.update_id);
+        return Promise.resolve();
+      },
+    });
+  return { admit, owned };
+}
+
+void test("live inbox grants guests immediately and subtracts revoked IDs from the startup snapshot", async (t) => {
+  const { admit, owned } = liveAdmission(t);
+  const guest = update(301, "hello");
+  guest.message!.chat = { id: 42, type: "private" };
+  const button = callback(302);
+  button.callback_query!.message!.chat = guest.message!.chat;
+  assert.equal(await admit(guest), "terminal-drop");
+  grantGuestAccess("42");
+  assert.equal(await admit(guest), "owned");
+  assert.equal(await admit(button), "owned");
+  const custom = new Set(["1"]);
+  assert.equal(expandAllowedUsersForHilbertUpdate(guest, custom), custom);
+  assert.equal(await admit(guest, custom), "terminal-drop");
+  revokeGuestAccess("42");
+  assert.equal(await admit(guest), "terminal-drop");
+  assert.equal(await admit(button), "terminal-drop");
+  const fromEnv = callback(303, 2);
+  fromEnv.callback_query!.message!.chat = { id: 2, type: "private" };
+  assert.equal(await admit(fromEnv), "owned");
+  revokeGuestAccess("2");
+  assert.equal(await admit(fromEnv), "terminal-drop");
+  assert.equal(await admit(inlineCallback(304, 2)), "terminal-drop");
+  assert.deepEqual(ALLOWED, new Set(["1", "2"]));
+  assert.deepEqual(owned, [301, 302, 303]);
+});
+
+void test("inbox drops revoked groups for members, owner, callbacks and configured peer bots before any bypass", async (t) => {
+  const { admit, owned } = liveAdmission(t);
+  const member = update(311, "group");
+  member.message!.chat = { id: -7, type: "supergroup" };
+  const peer = update(312, "peer");
+  peer.message!.chat = member.message!.chat;
+  peer.message!.from = { id: 88, is_bot: true };
+  const owner = update(313, "owner");
+  owner.message!.chat = member.message!.chat;
+  owner.message!.from = { id: 1, is_bot: false };
+  const button = callback(314);
+  button.callback_query!.message!.chat = member.message!.chat;
+  assert.equal(await admit(member), "terminal-drop");
+  grantGroupAccess("-7");
+  for (const item of [member, peer, owner, button]) assert.equal(await admit(item), "owned");
+  revokeGroupAccess("-7");
+  for (const item of [member, peer, owner, button]) assert.equal(await admit(item), "terminal-drop");
+  peer.message!.chat = { id: -4, type: "group" };
+  revokeGroupAccess("-4");
+  assert.equal(await admit(peer), "terminal-drop");
+  assert.deepEqual(owned, [311, 312, 313, 314]);
+  grantGroupAccess("-4");
+  assert.equal(await admit(peer), "owned");
 });
 
 void test("admission owns trusted input and drops group noise before any offset may move", async () => {

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { sandboxBinding, sandboxScope, scopeAuthAttributes } from "./hilbert-scope.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   extractBearerToken,
@@ -7,6 +9,11 @@ import {
   vercelOidc,
   type AuthFn,
 } from "eve/channels/auth";
+import {
+  botIdFromToken,
+  TELEGRAM_BOT_ID_HEADER,
+  validTelegramBotId,
+} from "../../packages/telegram-bots/index.ts";
 
 const SERVICE_AUTH = {
   attributes: {},
@@ -75,16 +82,50 @@ export function usesHelperModel(
   );
 }
 
+/**
+ * Числовой botId коллеги для текущего хода (Telegram-ход коллеги или его Reminder-ход),
+ * либо null для основного бота Ивы.
+ */
+export function colleagueBotIdOfTurn(
+  ctx: Parameters<typeof isHelperTurn>[0],
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const primaryBotId = botIdFromToken(env.TELEGRAM_BOT_TOKEN);
+  for (const auth of [
+    ctx?.session?.auth?.current,
+    ctx?.session?.auth?.initiator,
+  ]) {
+    if (
+      auth?.authenticator !== "telegram-webhook" &&
+      auth?.authenticator !== "iva-bearer"
+    ) {
+      continue;
+    }
+    const raw = auth.attributes?.bot_id;
+    if (!validTelegramBotId(raw)) continue;
+    if (primaryBotId !== null && raw === primaryBotId) continue;
+    return raw;
+  }
+  return null;
+}
+
 /** Service attributes are accepted only after bearer authentication. */
 function serviceAuth(
   request: Request,
 ): NonNullable<Awaited<ReturnType<AuthFn<Request>>>> {
   const turn = request.headers.get("x-iva-turn");
   if (turn === null || !TURN_KINDS.has(turn)) return SERVICE_AUTH;
-  const attributes = {
+  const rawBotId = request.headers.get(TELEGRAM_BOT_ID_HEADER)?.trim();
+  const primaryBotId = botIdFromToken(process.env.TELEGRAM_BOT_TOKEN);
+  const colleagueBotId =
+    validTelegramBotId(rawBotId) && rawBotId !== primaryBotId
+      ? rawBotId
+      : undefined;
+  const attributes: Record<string, string> = {
     iva_turn: turn,
     iva_max_steps: String(TURN_MAX_STEPS[turn]),
     iva_max_input_tokens: String(TURN_MAX_INPUT_TOKENS),
+    ...(colleagueBotId === undefined ? {} : { bot_id: colleagueBotId }),
   };
   if (turn !== "helper") return { ...SERVICE_AUTH, attributes };
   const id = request.headers.get("x-iva-helper");
@@ -102,26 +143,51 @@ function equalSecret(left: string, right: string): boolean {
 }
 
 /** Authenticate Iva's internal Eve clients with the shared bearer from `.env`. */
-export function assistantBearerAuth(expectedToken?: string): AuthFn<Request> {
+export function assistantBearerAuth(
+  expectedToken?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): AuthFn<Request> {
   const expected = expectedToken?.trim();
   return (request) => {
-    if (request.headers.get("x-iva-turn") === "helper") serviceAuth(request);
-    if (!expected) return null;
     const received = extractBearerToken(request.headers.get("authorization"));
-    return received && equalSecret(received, expected)
-      ? serviceAuth(request)
-      : null;
+    if (!expected || !received || !equalSecret(received, expected)) return null;
+    if (env.HILBERT_SANDBOX_SCOPED_AUTH !== "1") return serviceAuth(request);
+
+    const { headers, method } = request;
+    if (headers.has("x-iva-turn") || headers.has("x-iva-helper")) return null;
+    const path = new URL(request.url).pathname;
+    const prefix = "x-hilbert-sandbox-";
+    const keys = [...headers.keys()].filter((key) => key.startsWith(prefix));
+    if (
+      (method === "GET" && path === "/eve/v1/health") ||
+      (method === "POST" && path === "/eve/v1/sandbox/acl")
+    ) {
+      if (keys.length) throw new MixedSandboxHeaders();
+      return { ...SERVICE_AUTH, authenticator: "hilbert-sandbox-admin" };
+    }
+    if (!/^\/eve\/v1\/session(?:\/|$)/u.test(path) || keys.length !== 4) return null;
+    const get = (name: string) => headers.get(prefix + name) ?? "";
+    const scope = sandboxScope(get("role"), get("chat-id"), get("user-id"), get("chat-type"), env);
+    if (!scope) return null;
+    return {
+      authenticator: "hilbert-sandbox",
+      principalId: sandboxBinding(scope),
+      principalType: "user",
+      attributes: { ...scopeAuthAttributes(scope), chat_type: get("chat-type") },
+    };
   };
 }
 
-type EveAuthEnvironment = {
-  readonly ASSISTANT_BEARER?: string;
-  readonly EVE_DEV?: string;
-};
+export class MixedSandboxHeaders extends Error {
+  readonly status = 400;
+}
 
-export function createEveAuth(env: EveAuthEnvironment = process.env) {
+export function createEveAuth(env: NodeJS.ProcessEnv = process.env) {
+  const path = env.ASSISTANT_BEARER_FILE?.trim();
+  const bearer = assistantBearerAuth(path ? readFileSync(path, "utf8") : env.ASSISTANT_BEARER, env);
+  if (env.HILBERT_SANDBOX_SCOPED_AUTH === "1") return [bearer];
   return [
-    assistantBearerAuth(env.ASSISTANT_BEARER),
+    bearer,
     vercelOidc(),
     // Eve sets EVE_DEV=1 itself. Production never trusts the request Host as authentication.
     ...(env.EVE_DEV === "1" ? [localDev()] : []),

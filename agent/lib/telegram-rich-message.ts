@@ -21,6 +21,7 @@ import {
   type TelegramRawMessage,
 } from "./telegram-parts.ts";
 import { isRecord } from "../../packages/guards/index.ts";
+import { expandTelegramTextLinks } from "./telegram-entities.ts";
 
 export interface RichMessageReading {
   /** Markdown в исходном порядке; пусто, когда текста нет. Листья экранированы. */
@@ -36,6 +37,8 @@ export interface TelegramMessageTextReading {
   readonly text: string;
   /** Обычная подпись нужна медиа-шагу отдельно от текста сообщения. */
   readonly caption: string;
+  /** The channel must not append the unexpanded Telegram carrier. */
+  readonly expandedTextLinks: boolean;
   /** Результат rich-reader есть только когда обычного текста нет. */
   readonly rich: RichMessageReading | null;
 }
@@ -564,13 +567,19 @@ export function readTelegramMessageText(
   text = asText(field(raw, "text")),
   caption = asText(field(raw, "caption")),
 ): TelegramMessageTextReading {
-  const plain = text.trim() ? text : caption;
-  if (plain.trim()) return { text: plain, caption, rich: null };
+  const body = expandTelegramTextLinks(text, field(raw, "entities"));
+  const cap = expandTelegramTextLinks(caption, field(raw, "caption_entities"));
+  const plain = body.text.trim() ? body.text : cap.text;
+  const reading = {
+    caption: cap.text,
+    expandedTextLinks: body.expanded || cap.expanded,
+  };
+  if (plain.trim()) return { ...reading, text: plain, rich: null };
   const value = field(raw, "rich_message");
   if (value === undefined || value === null)
-    return { text: "", caption, rich: null };
+    return { ...reading, text: "", rich: null };
   const rich = readRichMessage(value);
   return rich.text.trim() || rich.media.length || rich.truncated
-    ? { text: rich.text, caption, rich }
-    : { text: "", caption, rich: null };
+    ? { ...reading, text: rich.text, rich }
+    : { ...reading, text: "", rich: null };
 }

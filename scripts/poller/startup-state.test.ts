@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import fc from "fast-check";
 import { writeFileAtomic } from "#lib/fs-atomic.ts";
+import { parseOffsetFile } from "../lib/offset-store.ts";
 import {
   acquireTelegramProcessLock,
   type TelegramProcessLease,
@@ -70,6 +71,34 @@ void test("first run publishes its marker before permitting one backlog drop", a
     }),
     /marker exists without an offset/u,
   );
+});
+
+void test("migration never authorizes a backlog drop, including without a marker", async (t) => {
+  const { markerFile, lease } = await temporaryStartup(t);
+  const env = process.env;
+  process.env = { ...env, TELEGRAM_MIGRATION_NO_DROP: "1" };
+  t.after(() => {
+    process.env = env;
+  });
+  const missing = () =>
+    prepareTelegramStartup(lease, {
+      markerFile,
+      loadOffsetImpl: () => Promise.resolve({ offset: null }),
+      createMarkerImpl: () => assert.fail("must not authorize a first run"),
+    });
+  await assert.rejects(missing(), /TELEGRAM_MIGRATION_NO_DROP/u);
+  await assert.rejects(stat(markerFile), { code: "ENOENT" });
+  for (const offset of [0, 43]) {
+    assert.deepEqual(
+      await prepareTelegramStartup(lease, {
+        markerFile,
+        loadOffsetImpl: () =>
+          Promise.resolve(parseOffsetFile(JSON.stringify({ offset }))),
+      }),
+      { firstRun: false, offset },
+    );
+    await assert.rejects(missing(), /TELEGRAM_MIGRATION_NO_DROP/u);
+  }
 });
 
 void test("an existing offset upgrades by writing a private marker without dropping", async (t) => {

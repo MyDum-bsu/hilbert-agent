@@ -1,7 +1,7 @@
 import { defineTool } from "eve/tools";
 import { z } from "zod";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, join, relative, sep } from "node:path";
 import { resolveVaultDir } from "@iva/vault-dir";
 import {
   ALIASES_MAX,
@@ -34,7 +34,7 @@ import {
   type ParsedFrontmatter,
 } from "../lib/frontmatter.ts";
 import { brokenLinksIn } from "../lib/vault-links.ts";
-import { writeFileAtomicSync } from "../lib/fs-atomic.ts";
+import { safeReadFileUtf8, safeWriteFileAtomic } from "../lib/safe-fs.ts";
 import { commitVaultWrite } from "../lib/vault-commit.ts";
 import { localStamp } from "../lib/vault-daily.ts";
 import { vaultDirErrorText } from "../lib/vault-error.ts";
@@ -217,7 +217,7 @@ function cardPath(vault: string, file: string): string {
 
 function readCards(vault: string): CardRecord[] {
   return listCardFiles(vault).flatMap((file) => {
-    const content = readFileSync(file, "utf8");
+    const content = safeReadFileUtf8(vault, file);
     const parsed = parseFrontmatterOrSkip(content, file);
     if (!parsed) return [];
     const title = extractH1(parsed.body) ?? basename(file, ".md");
@@ -294,7 +294,6 @@ function newCard(vault: string, input: FactInput, date: string): CardRecord {
     TYPE_DIR[input.type],
     `${slugify(title)}.md`,
   );
-  mkdirSync(dirname(file), { recursive: true });
   const fields: FmFields = {
     type: input.type,
     description: sanitizeField(input.description ?? input.text),
@@ -421,8 +420,8 @@ async function writeFact(input: FactInput) {
   if ("error" in changed)
     return { ok: false, error: `Card ${card.path}: ${changed.error}` };
   const next = renderCardDocument(card.parsed, changed.fields, changed.body);
-  if (!existing || next !== readFileSync(card.file, "utf8")) {
-    writeFileAtomicSync(card.file, next);
+  if (!existing || next !== safeReadFileUtf8(vault, card.file)) {
+    safeWriteFileAtomic(vault, card.file, next);
     await save(vault, [card.file], `card ${basename(card.file, ".md")}: fact`);
   }
   return factReply(card.path, changed.dropped);
@@ -497,7 +496,8 @@ async function writeTruth(input: z.infer<typeof truthInput>) {
   if (linkError) return { ok: false, error: linkError };
   const date = localStamp().date;
   const { body, fields } = truthChange(card, input, history, date);
-  writeFileAtomicSync(
+  safeWriteFileAtomic(
+    vault,
     card.file,
     renderCardDocument(card.parsed, fields, body, ["truth_pending"]),
   );
@@ -601,7 +601,8 @@ async function mergeCards(input: z.infer<typeof mergeInput>) {
   const knowledge = carriedKnowledge(duplicate);
   if (knowledge)
     body = `${body.trimEnd()}\n\n## Из ${duplicate.title}\n\n${knowledge}\n`;
-  writeFileAtomicSync(
+  safeWriteFileAtomic(
+    vault,
     target.file,
     renderCardDocument(target.parsed, mergedFields(target, duplicate), body),
   );
@@ -610,7 +611,8 @@ async function mergeCards(input: z.infer<typeof mergeInput>) {
     status: "superseded",
     superseded_by: `[[${target.path}]]`,
   };
-  writeFileAtomicSync(
+  safeWriteFileAtomic(
+    vault,
     duplicate.file,
     renderCardDocument(
       duplicate.parsed,
@@ -641,7 +643,7 @@ export default defineTool({
       inputGuidance,
     ].join("\n"),
   inputSchema: actionableInput,
-  async execute(raw) {
+  async execute(raw, ctx) {
     if (raw.operation === "merge" && raw.status !== undefined)
       return {
         ok: false,
@@ -653,6 +655,7 @@ export default defineTool({
     try {
       // Одна правка Card за раз (и с ночью): параллельные ходы не сливаются в коммит.
       return await withCardLock(resolveVaultDir(process.cwd()), async () => {
+        ctx?.abortSignal?.throwIfAborted();
         if (input.operation === "fact") return await writeFact(input);
         if (input.operation === "truth") return await writeTruth(input);
         return await mergeCards(input);

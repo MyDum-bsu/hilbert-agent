@@ -17,11 +17,13 @@
 //      короткой паузы (1500 мс) снимается вся detached-группа процесса (`SIGTERM -> SIGKILL`).
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { recordCliSpawn } from "./usage-tap.ts";
+import type { TurnToolCall } from "../../packages/iva-core/src/types.ts";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { isDeepStrictEqual } from "node:util";
 import type {
   JSONObject,
   LanguageModelV4,
@@ -35,26 +37,14 @@ import type {
   SharedV4FileData,
   SharedV4Warning,
 } from "@ai-sdk/provider";
-import { dataDir as defaultDataDir, resolveDataDir } from "./data-dir.ts";
-import { resolveScopeVaultDir } from "./access-registry.ts";
-import { resolveVaultToolRoot } from "./vault-file-search.ts";
-import type { TelegramRole } from "./telegram-scope.ts";
-import { ownerFactoryGroupId } from "./telegram-allowlist.ts";
+import {
+  MAX_ATTACHED_IMAGE_BYTES,
+  MAX_ATTACHED_IMAGES,
+  MAX_IMAGE_BYTES,
+} from "./attachment-ref.ts";
+import { dataDir as defaultDataDir } from "./data-dir.ts";
 import { writeFileAtomicSync } from "./fs-atomic.ts";
 import { generateViaStream } from "./generate-via-stream.ts";
-import {
-  OWNER_DM_RELAY_TOOL_NAMES,
-  OWNER_FACTORY_TOOL_NAMES,
-  startFactoryHandoffRelay,
-  type OwnerFactoryCall,
-} from "./factory-handoff-relay.ts";
-import {
-  OWNER_DM_PRIVILEGED_TOOL_NAMES,
-  startPrivilegedToolRelay,
-  type PrivilegedToolCall,
-} from "./privileged-tool-relay.ts";
-
-const OWNER_DM_PRIVILEGED_TOOL_SET: ReadonlySet<string> = new Set(OWNER_DM_PRIVILEGED_TOOL_NAMES);
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ANTIGRAVITY_PROVIDER_ID = "iva-antigravity";
@@ -104,9 +94,15 @@ export type AcpTextBlock = {
 
 export type AcpPromptBlock = AcpTextBlock | AcpImageBlock;
 
+export type CompactHistoryImage = {
+  readonly data: Uint8Array | string;
+  readonly mimeType: string;
+};
+
 export type CompactHistoryEntry = {
   readonly role: "user" | "assistant" | "tool";
   readonly text: string;
+  readonly images?: readonly CompactHistoryImage[];
 };
 
 export type ExtractedPromptParts = {
@@ -114,6 +110,7 @@ export type ExtractedPromptParts = {
   readonly latestUserText: string;
   readonly latestUserImages: readonly AcpImageBlock[];
   readonly history: readonly CompactHistoryEntry[];
+  readonly conversationEntries: readonly CompactHistoryEntry[];
   readonly compactHistoryText: string;
 };
 
@@ -121,6 +118,10 @@ export type AcpSessionRecord = {
   readonly acpSessionId: string;
   readonly model: string;
   readonly thoughtLevel?: string;
+  readonly compactionEpoch?: number;
+  readonly pendingCheckpointSummary?: string;
+  readonly lastPeakInputTokens?: number;
+  readonly systemPromptHash?: string;
   readonly updatedAt: string;
 };
 
@@ -134,38 +135,15 @@ export type AcpUsage = {
 };
 
 export type AntigravityAcpModelOptions = {
+  readonly currentTurnId?: string | (() => string | undefined);
+  /** Bind ephemeral, tool-free checkpoints without enabling ACP session reuse. */
+  readonly traceSessionId?: string;
+  readonly sandboxFinalReplyOnly?: boolean;
+  readonly observeBroker?: (listener: (call: TurnToolCall) => void) => () => void;
   /** Logical eve session ID; enables durable ACP session reuse and per-session serialization. */
   readonly sessionId?: string;
   /** Optional thinking effort (`low` | `medium` | `high` | `xhigh`). */
   readonly thinkingEffort?: AcpThinkingEffort;
-  /** Best-effort per-turn routing telemetry emitted before the stream closes. */
-  readonly onTurnModelResolved?: (info: {
-    readonly routedModel: string;
-    readonly requestedModel: string;
-    readonly primaryModel: string;
-    readonly effort?: AcpThinkingEffort;
-    readonly fallbackUsed: boolean;
-  }) => void;
-  /** Hard bound after routing, explicit pins, and provider capability negotiation. */
-  readonly maxEffort?: AcpThinkingEffort;
-  /** Use a canonical scoped cwd and a credential-free child environment. */
-  readonly scoped?: boolean;
-  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string };
-  /** Installation-owned builtins only; never resolve ordinary/plugin MCP specs under Landlock. */
-  readonly landlockMcp?: () => Promise<{
-    readonly servers: readonly AcpMcpServer[];
-    readonly readOnly: readonly string[];
-    readonly ownerFactoryCall?: OwnerFactoryCall;
-    readonly ownerRelayTools?: readonly string[];
-    readonly superbotMediaRelay?: {
-      readonly allowedTools: ReadonlySet<string>;
-      readonly callTool: PrivilegedToolCall;
-    };
-    readonly ivaToolRelay?: {
-      readonly allowedTools: ReadonlySet<string>;
-      readonly callTool: PrivilegedToolCall;
-    };
-  }>;
   /** Optional MCP servers (or lazy factory) forwarded via official `mcpServers` on `session/new` and `session/resume`. */
   readonly mcpServers?: AcpMcpServersOption;
   /** Working directory for `agy acp` sessions (defaults to `process.cwd()`). */
@@ -184,7 +162,7 @@ export type AntigravityAcpModelOptions = {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Pass `--disable-telemetry` to `agy acp`. */
   readonly disableTelemetry?: boolean;
-  /** Pass `--include-default-customizations=false` to isolate `agy acp` from host skills/rules. */
+  /** Skip user-wide IDE rules, plugins and default MCP customizations. */
   readonly disableDefaultCustomizations?: boolean;
   /** Extra `--add-dir` paths passed to `agy acp`. */
   readonly addDirs?: readonly string[];
@@ -196,6 +174,15 @@ export type AntigravityAcpModelOptions = {
   readonly cancelGraceMs?: number;
   /** Grace period between SIGTERM and SIGKILL on process shutdown (default 1_000ms). */
   readonly exitGraceMs?: number;
+  /** Durable compaction epoch from Iva session store (or lazy getter); forces fresh session/new when incremented. */
+  readonly compactionEpoch?: number | (() => number | undefined);
+  /** Per-request input-token threshold above which the ACP session rotates cleanly (default 250_000). */
+  readonly compactionThresholdTokens?: number;
+  /** Structured side-channel callback for ACP tool_call/plan progress (T3 Code pattern). */
+  readonly onProgress?: (
+    label: string,
+    phase: "started" | "completed" | "failed",
+  ) => void;
 };
 
 const VALID_PERMISSIONS: ReadonlySet<string> = new Set([
@@ -252,6 +239,7 @@ export class AntigravityAcpError extends Error {
   readonly code?: number;
   readonly authRequired: boolean;
   readonly isRetryable: boolean;
+  readonly toolExecuted: boolean;
 
   constructor(
     message: string,
@@ -259,6 +247,7 @@ export class AntigravityAcpError extends Error {
       readonly code?: number;
       readonly authRequired?: boolean;
       readonly retryable?: boolean;
+      readonly toolExecuted?: boolean;
       readonly cause?: unknown;
     },
   ) {
@@ -269,6 +258,7 @@ export class AntigravityAcpError extends Error {
     this.code = options?.code;
     this.authRequired = options?.authRequired ?? false;
     this.isRetryable = options?.retryable ?? false;
+    this.toolExecuted = options?.toolExecuted ?? false;
   }
 }
 
@@ -301,14 +291,12 @@ function isAllowlistedEnvKey(key: string): boolean {
 export function buildAcpChildEnv(
   inherited: Readonly<Record<string, string | undefined>> = process.env,
   extraPathEntries: readonly string[] = [],
-  scopedVault?: string,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(inherited)) {
     if (
       key !== "PATH" &&
-      (scopedVault === undefined ? isAllowlistedEnvKey(key) :
-        ["HOME", "USER", "LOGNAME", "LANG", "TERM"].includes(key) || key.startsWith("LC_")) &&
+      isAllowlistedEnvKey(key) &&
       typeof value === "string" &&
       value.length > 0
     ) {
@@ -316,7 +304,6 @@ export function buildAcpChildEnv(
     }
   }
 
-  if (scopedVault !== undefined) out.ASSISTANT_VAULT_DIR = scopedVault;
   const pathEntries: string[] = [];
   const pushPath = (entry: string | undefined): void => {
     const trimmed = (entry ?? "").trim();
@@ -417,18 +404,7 @@ function parsePermissionProfile(
 function resolveThinkingEffort(
   explicit: AcpThinkingEffort | undefined,
   callReasoning: LanguageModelV4CallOptions["reasoning"],
-  providerOptions?: LanguageModelV4CallOptions["providerOptions"],
 ): AcpThinkingEffort | undefined {
-  const agOptions = isRecord(providerOptions?.antigravity)
-    ? providerOptions.antigravity
-    : undefined;
-  const routed =
-    typeof agOptions?.thinkingEffort === "string"
-      ? agOptions.thinkingEffort.trim().toLowerCase()
-      : undefined;
-  if (routed && VALID_THINKING_EFFORTS.has(routed)) {
-    return routed as AcpThinkingEffort;
-  }
   if (explicit !== undefined) return explicit;
   if (
     typeof callReasoning === "string" &&
@@ -439,39 +415,12 @@ function resolveThinkingEffort(
   return undefined;
 }
 
-type AcpModelRouting = {
-  readonly requestedModel: string;
-  readonly primaryModel: string;
-  readonly fallbackModel: string;
-};
-
-function trimmedModelId(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0
-    ? value.trim()
-    : undefined;
-}
-
-function resolveAcpModelRouting(
-  model: string,
-  providerOptions?: LanguageModelV4CallOptions["providerOptions"],
-): AcpModelRouting {
-  const agOptions = isRecord(providerOptions?.antigravity)
-    ? providerOptions.antigravity
-    : undefined;
-  const baseModel = model.trim();
-  return {
-    requestedModel: trimmedModelId(agOptions?.model) ?? baseModel,
-    primaryModel: trimmedModelId(agOptions?.primaryModel) ?? baseModel,
-    fallbackModel: trimmedModelId(agOptions?.fallbackModel) ?? baseModel,
-  };
-}
-
 function buildAcpArgs(
   baseArgs: readonly string[],
   permissions: AcpPermissionProfile,
   disableTelemetry: boolean,
   addDirs: readonly string[],
-  disableDefaultCustomizations = false,
+  disableDefaultCustomizations: boolean,
 ): string[] {
   const args = [...baseArgs, "acp"];
   if (permissions === "autonomous") {
@@ -482,12 +431,10 @@ function buildAcpArgs(
   if (disableTelemetry) {
     args.push("--disable-telemetry");
   }
-  if (disableDefaultCustomizations) {
-    args.push("--include-default-customizations=false");
-  }
   for (const dir of addDirs) {
     args.push("--add-dir", dir);
   }
+  if (disableDefaultCustomizations) args.push("--include-default-customizations=false");
   return args;
 }
 
@@ -509,91 +456,6 @@ function ensureDirectory(candidate: string): string {
     );
   }
   return resolved;
-}
-
-function unlockedLaunch(options: AntigravityAcpModelOptions, env: NodeJS.ProcessEnv, args: string[]) {
-  const binary = resolveAntigravityBinary(env, options.command);
-  if (options.scoped && !options.cwd)
-    throw new AntigravityAcpError("Scoped ACP requires a working directory");
-  const cwd = ensureDirectory(options.cwd ?? process.cwd());
-  if (options.scoped && realpathSync(cwd) !== cwd)
-    throw new AntigravityAcpError("Scoped ACP working directory has been redirected");
-  return { command: binary.command, args, cwd,
-    env: buildAcpChildEnv(env, binary.extraPathEntries, options.scoped ? cwd : undefined) };
-}
-
-function within(path: string, root: string): boolean {
-  return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
-}
-
-function overlaps(a: string, b: string): boolean {
-  return within(a, b) || within(b, a);
-}
-
-function lockedLaunch(
-  options: AntigravityAcpModelOptions, env: NodeJS.ProcessEnv, args: string[], readOnly: readonly string[],
-) {
-  const root = process.cwd();
-  // This resolver checks every existing component (including dangling links).
-  const configuredVault = env.ASSISTANT_VAULT_DIR ?? resolveVaultToolRoot();
-  if (configuredVault.trim() !== configuredVault) throw new AntigravityAcpError("Invalid configured vault");
-  const owner = ensureDirectory(resolveScopeVaultDir(configuredVault, "owner"));
-  const scope = options.scope;
-  const id = scope?.id ?? "owner";
-  const validRole = !scope ? !options.scoped :
-    (scope.role === "owner" && id === "owner") ||
-    (scope.role === "guest_dm" && id.startsWith("dm-")) ||
-    (scope.role === "group" && id.startsWith("group--"));
-  if (!validRole) throw new AntigravityAcpError("Invalid ACP vault scope");
-  const cwd = ensureDirectory(resolveScopeVaultDir(owner, id));
-  if ((options.cwd !== undefined && options.cwd !== cwd) || (scope && scope.vault !== cwd) || basename(owner) === "scopes")
-    throw new AntigravityAcpError("ACP cwd does not match the configured vault scope");
-
-  const protectedPaths = [defaultDataDir(), resolveDataDir(root, env.ASSISTANT_DATA_DIR)];
-  for (const home of [homedir(), env.HOME]) {
-    // An unmapped container uid may get HOME=/. It has no home subtree;
-    // / itself and the system home directories are always forbidden below.
-    if (home && isAbsolute(home) && resolve(home) !== sep) protectedPaths.push(resolve(home));
-  }
-  for (const path of [...protectedPaths]) {
-    if (statSync(path, { throwIfNoEntry: false })) protectedPaths.push(realpathSync(path));
-  }
-  for (const vault of [owner, cwd]) {
-    if (dirname(vault) === sep || within(root, vault) ||
-        (within(vault, root) && vault !== join(root, "vault") && vault !== join(root, "scopes", id)) ||
-        /^\/(?:home|root|usr|etc|run|boot|proc|sys|dev|bin|sbin|lib|lib64)(?:\/|$)/u.test(vault) ||
-        /^\/var\/(?:lib|tmp|log|cache|spool)$/u.test(vault) ||
-        protectedPaths.some(path => overlaps(path, vault)))
-      throw new AntigravityAcpError("Unsafe ACP vault directory");
-  }
-
-  // Never discover a program (or infer a grant for its target) via host PATH/HOME.
-  const configured = options.command ?? env.ANTIGRAVITY_COMMAND ?? env.AGY_COMMAND ?? "agy";
-  const system = ["/usr/local/bin/agy", "/usr/bin/agy"];
-  const cli = configured === "agy" ? system.find(isExecutableFile) : configured;
-  if (!cli || !(within(cli, cwd) || system.includes(cli)) || !isExecutableFile(cli) || realpathSync(cli) !== cli)
-    throw new AntigravityAcpError("Expected a canonical executable agy in a trusted bin directory or the turn vault");
-  const grants = within(cli, cwd) ? readOnly : [...readOnly, cli];
-  for (const path of grants) {
-    if (realpathSync(path) !== path || protectedPaths.some(p => overlaps(path, p)) || overlaps(path, owner) || overlaps(path, cwd))
-      throw new AntigravityAcpError("Unsafe ACP read-only grant");
-  }
-  const wrapper = join(root, "scripts", "landlock-exec.py");
-  if (realpathSync(wrapper) !== wrapper || !statSync(wrapper).isFile())
-    throw new AntigravityAcpError("Expected the installed Landlock wrapper");
-  const python = ["/usr/bin/python3", "/usr/local/bin/python3"].find(path => {
-    if (!isExecutableFile(path)) return false;
-    const target = realpathSync(path);
-    return dirname(target) === dirname(path) && /^python3(?:\.\d+)?$/u.test(basename(target));
-  });
-  if (!python) throw new AntigravityAcpError("Trusted python3 not found for Landlock launch");
-  return {
-    command: python,
-    args: ["-I", "-S", wrapper, "--rw", cwd, ...grants.flatMap(p => ["--ro", p]), "--", cli, ...args],
-    cwd,
-    // HOME supplies vault-local XDG/agy defaults. Never mkdir through vault links as the parent.
-    env: { PATH: "/usr/bin:/usr/local/bin", HOME: cwd, TMPDIR: cwd, ASSISTANT_VAULT_DIR: cwd },
-  };
 }
 
 // ─── Prompt Extraction ───────────────────────────────────────────────────────
@@ -618,23 +480,28 @@ function base64FromFileData(mediaType: string, data: SharedV4FileData): string {
 
 function extractUserMessageContent(
   content: Extract<LanguageModelV4Message, { role: "user" }>["content"],
-  collectImages: boolean,
-): { readonly text: string; readonly images: readonly AcpImageBlock[] } {
+  imageHandling: "latest" | "history",
+): { readonly text: string; readonly images: readonly CompactHistoryImage[] } {
   const textParts: string[] = [];
-  const images: AcpImageBlock[] = [];
+  const images: CompactHistoryImage[] = [];
   for (const part of content) {
     if (part.type === "text") {
       if (part.text.length > 0) textParts.push(part.text);
     } else if (part.type === "file") {
       const mimeType = part.mediaType.trim();
       if (mimeType.toLowerCase().startsWith("image/")) {
-        if (collectImages) {
+        if (imageHandling === "latest") {
           images.push({
-            type: "image",
             data: base64FromFileData(mimeType, part.data),
             mimeType,
           });
-        } else {
+        } else if (part.data.type === "data") {
+          images.push({
+            data: part.data.data,
+            mimeType,
+          });
+        }
+        if (imageHandling === "history") {
           textParts.push(`[image: ${mimeType}]`);
         }
       } else if (part.data.type === "text" && part.data.text.length > 0) {
@@ -644,6 +511,25 @@ function extractUserMessageContent(
     }
   }
   return { text: textParts.join("\n"), images };
+}
+
+function compactHistoryImageToAcpImageBlock(
+  image: CompactHistoryImage,
+): AcpImageBlock {
+  return {
+    type: "image",
+    data: base64FromFileData(image.mimeType, {
+      type: "data",
+      data: image.data,
+    }),
+    mimeType: image.mimeType,
+  };
+}
+
+function compactHistoryImageByteLength(image: CompactHistoryImage): number {
+  if (image.data instanceof Uint8Array) return image.data.byteLength;
+  const base64 = image.data.replace(/^data:[^,]*;base64,/u, "");
+  return Buffer.byteLength(base64, "base64");
 }
 
 function extractAssistantMessageText(
@@ -693,20 +579,57 @@ function extractToolMessageText(
   return parts.join("\n");
 }
 
+function compactHistoryEntryFromMessage(
+  message: Exclude<LanguageModelV4Message, { role: "system" }>,
+): CompactHistoryEntry | undefined {
+  if (message.role === "user") {
+    const { text, images } = extractUserMessageContent(
+      message.content,
+      "history",
+    );
+    if (text.length === 0) return undefined;
+    return {
+      role: "user",
+      text,
+      ...(images.length > 0 ? { images } : {}),
+    };
+  }
+  if (message.role === "assistant") {
+    const text = extractAssistantMessageText(message.content);
+    return text.length > 0 ? { role: "assistant", text } : undefined;
+  }
+  const text = extractToolMessageText(message.content);
+  return text.length > 0 ? { role: "tool", text } : undefined;
+}
+
+function isCompactHistoryEntry(
+  entry: CompactHistoryEntry | undefined,
+): entry is CompactHistoryEntry {
+  return entry !== undefined;
+}
+
+function formatHistoryEntry(entry: CompactHistoryEntry): string {
+  const speaker =
+    entry.role === "user"
+      ? "User"
+      : entry.role === "assistant"
+        ? "Assistant"
+        : "Tool";
+  return `${speaker}: ${entry.text}`;
+}
+
+function wrapFormattedHistory(lines: readonly string[]): string {
+  if (lines.length === 0) return "";
+  return `<conversation_history>\n${lines.join("\n\n")}\n</conversation_history>`;
+}
+
 function formatCompactHistory(entries: readonly CompactHistoryEntry[]): string {
   if (entries.length === 0) return "";
   const recent = entries.slice(-MAX_HISTORY_MESSAGES);
   const formatted: string[] = [];
   let totalChars = 0;
   for (let index = recent.length - 1; index >= 0; index -= 1) {
-    const entry = recent[index];
-    const speaker =
-      entry.role === "user"
-        ? "User"
-        : entry.role === "assistant"
-          ? "Assistant"
-          : "Tool";
-    const line = `${speaker}: ${entry.text}`;
+    const line = formatHistoryEntry(recent[index]);
     if (
       formatted.length > 0 &&
       totalChars + line.length + 1 > MAX_HISTORY_CHARS
@@ -717,8 +640,13 @@ function formatCompactHistory(entries: readonly CompactHistoryEntry[]): string {
     totalChars += line.length + 1;
   }
   formatted.reverse();
-  if (formatted.length === 0) return "";
-  return `<conversation_history>\n${formatted.join("\n\n")}\n</conversation_history>`;
+  return wrapFormattedHistory(formatted);
+}
+
+function formatCompleteHistory(
+  entries: readonly CompactHistoryEntry[],
+): string {
+  return wrapFormattedHistory(entries.map(formatHistoryEntry));
 }
 
 /**
@@ -729,6 +657,7 @@ function formatCompactHistory(entries: readonly CompactHistoryEntry[]): string {
  */
 export function extractPromptParts(
   prompt: LanguageModelV4Prompt,
+  { currentTurnId }: { currentTurnId?: string } = {},
 ): ExtractedPromptParts {
   const systemSections: string[] = [];
   const nonSystem: Exclude<LanguageModelV4Message, { role: "system" }>[] = [];
@@ -748,40 +677,40 @@ export function extractPromptParts(
   let trailingStart = nonSystem.length;
   if (nonSystem.length > 0) {
     const lastRole = nonSystem[nonSystem.length - 1].role;
+    const tagged =
+      !!currentTurnId && nonSystem.at(-1)?.providerOptions?.iva?.turnId === currentTurnId;
     if (lastRole === "user" || lastRole === "tool") {
       trailingStart = nonSystem.length - 1;
       while (
         trailingStart > 0 &&
-        nonSystem[trailingStart - 1].role === lastRole
+        (tagged
+          ? nonSystem[trailingStart - 1].providerOptions?.iva?.turnId === currentTurnId
+          : nonSystem[trailingStart - 1].role === lastRole)
       ) {
         trailingStart -= 1;
       }
     }
   }
 
-  const history: CompactHistoryEntry[] = [];
-  for (let index = 0; index < trailingStart; index += 1) {
-    const message = nonSystem[index];
-    if (message.role === "user") {
-      const { text } = extractUserMessageContent(message.content, false);
-      if (text.length > 0) history.push({ role: "user", text });
-    } else if (message.role === "assistant") {
-      const text = extractAssistantMessageText(message.content);
-      if (text.length > 0) history.push({ role: "assistant", text });
-    } else {
-      const text = extractToolMessageText(message.content);
-      if (text.length > 0) history.push({ role: "tool", text });
-    }
-  }
+  const entriesByIndex = nonSystem.map((message) =>
+    compactHistoryEntryFromMessage(message),
+  );
+  const history = entriesByIndex
+    .slice(0, trailingStart)
+    .filter(isCompactHistoryEntry);
+  const conversationEntries = entriesByIndex.filter(isCompactHistoryEntry);
 
   const latestTexts: string[] = [];
   const latestImages: AcpImageBlock[] = [];
   for (let index = trailingStart; index < nonSystem.length; index += 1) {
     const message = nonSystem[index];
     if (message.role === "user") {
-      const { text, images } = extractUserMessageContent(message.content, true);
+      const { text, images } = extractUserMessageContent(
+        message.content,
+        "latest",
+      );
       if (text.length > 0) latestTexts.push(text);
-      latestImages.push(...images);
+      latestImages.push(...images.map(compactHistoryImageToAcpImageBlock));
     } else if (message.role === "tool") {
       const text = extractToolMessageText(message.content);
       if (text.length > 0) latestTexts.push(text);
@@ -793,20 +722,9 @@ export function extractPromptParts(
     latestUserText: latestTexts.join("\n\n"),
     latestUserImages: latestImages,
     history,
+    conversationEntries,
     compactHistoryText: formatCompactHistory(history),
   };
-}
-
-// Eve can fold historical system entries into one instruction prefix. It has
-// no per-entry scope provenance on this wire. Only the trailing user delivery
-// (including its context and files) is portable into a scoped ACP session;
-// ACP owns its tool loop and its own scope-local session history.
-function scopedDelivery(prompt: LanguageModelV4Prompt): LanguageModelV4Prompt {
-  let start = prompt.length;
-  while (start > 0 && prompt[start - 1].role === "user") start--;
-  if (start === prompt.length)
-    throw new AntigravityAcpError("Scoped ACP requires a current user delivery");
-  return prompt.slice(start);
 }
 
 function buildJsonFormatInstructions(
@@ -837,12 +755,15 @@ function buildPromptBlocks(
   extracted: ExtractedPromptParts,
   options: {
     readonly includeHistory: boolean;
+    readonly historyText?: string;
+    readonly historyImages?: readonly AcpImageBlock[];
     readonly responseFormat?: LanguageModelV4CallOptions["responseFormat"];
   },
 ): AcpPromptBlock[] {
   const sections: string[] = [];
-  if (options.includeHistory && extracted.compactHistoryText.length > 0) {
-    sections.push(extracted.compactHistoryText);
+  const historyText = options.historyText ?? extracted.compactHistoryText;
+  if (options.includeHistory && historyText.length > 0) {
+    sections.push(historyText);
   }
   if (extracted.latestUserText.length > 0) {
     sections.push(extracted.latestUserText);
@@ -856,6 +777,7 @@ function buildPromptBlocks(
   if (combinedText.length > 0) {
     blocks.push({ type: "text", text: combinedText });
   }
+  blocks.push(...(options.historyImages ?? []));
   blocks.push(...extracted.latestUserImages);
 
   if (blocks.length === 0) {
@@ -891,10 +813,20 @@ function parsePersistedSessions(
     const updatedAt = asString(entry.updatedAt);
     if (!acpSessionId || !model || !updatedAt) continue;
     const thoughtLevel = asString(entry.thoughtLevel);
+    const compactionEpoch = asNonNegativeInt(entry.compactionEpoch);
+    const pendingCheckpointSummary = asString(entry.pendingCheckpointSummary);
+    const lastPeakInputTokens = asNonNegativeInt(entry.lastPeakInputTokens);
+    const systemPromptHash = asString(entry.systemPromptHash);
     result[eveSessionId] = {
       acpSessionId,
       model,
       ...(thoughtLevel !== undefined ? { thoughtLevel } : {}),
+      ...(compactionEpoch !== undefined ? { compactionEpoch } : {}),
+      ...(pendingCheckpointSummary !== undefined
+        ? { pendingCheckpointSummary }
+        : {}),
+      ...(lastPeakInputTokens !== undefined ? { lastPeakInputTokens } : {}),
+      ...(systemPromptHash !== undefined ? { systemPromptHash } : {}),
       updatedAt,
     };
   }
@@ -975,6 +907,20 @@ export class AcpSessionStore {
       model: record.model,
       ...(record.thoughtLevel !== undefined && record.thoughtLevel.length > 0
         ? { thoughtLevel: record.thoughtLevel }
+        : {}),
+      ...(record.compactionEpoch !== undefined
+        ? { compactionEpoch: record.compactionEpoch }
+        : {}),
+      ...(record.pendingCheckpointSummary !== undefined &&
+      record.pendingCheckpointSummary.length > 0
+        ? { pendingCheckpointSummary: record.pendingCheckpointSummary }
+        : {}),
+      ...(record.lastPeakInputTokens !== undefined
+        ? { lastPeakInputTokens: record.lastPeakInputTokens }
+        : {}),
+      ...(record.systemPromptHash !== undefined &&
+      record.systemPromptHash.length > 0
+        ? { systemPromptHash: record.systemPromptHash }
         : {}),
       updatedAt: record.updatedAt ?? new Date().toISOString(),
     };
@@ -1107,28 +1053,26 @@ function authHelpMessage(rawMessage: string): string {
   );
 }
 
-const TRUSTED_SANDBOX_MCP_SERVERS: ReadonlySet<string> = new Set([
-  "iva-tools",
-  "superbot-tools",
-]);
-const ACP_MCP_TOOL_NAME_RE = /^mcp_([a-z0-9-]+)_([a-zA-Z0-9_-]+)$/u;
+const SANDBOX_MCP_INPUT_KEYS = new Set(["ServerName", "ToolName", "Arguments"]);
 
-function isAllowedSandboxMcpPermissionRequest(
-  params: unknown,
-  allowedMcpServers: ReadonlySet<string>,
-): boolean {
-  if (allowedMcpServers.size === 0 || !isRecord(params)) return false;
-  const toolCall = params.toolCall;
-  if (!isRecord(toolCall)) return false;
-  // Built-in shell/file/fetch tools use kinds such as "execute", "edit", "read",
-  // or "fetch". Official ACP MCP calls carry kind === "other" and structured name
-  // `mcp_<server>_<tool>`. Never infer trust from free-form `title` or `args`.
-  if (asString(toolCall.kind) !== "other") return false;
-  const name = asString(toolCall.name);
-  if (name === undefined) return false;
-  const match = ACP_MCP_TOOL_NAME_RE.exec(name);
-  if (match === null) return false;
-  return allowedMcpServers.has(match[1]);
+function isAllowedSandboxMcpPermission(params: unknown): boolean {
+  if (!isRecord(params) || !isRecord(params.toolCall)) return false;
+  const { name, rawInput, args } = params.toolCall;
+  if (name !== "call_mcp_tool") return false;
+
+  // agy can send both representations. Never ignore a malformed or conflicting one.
+  const inputs = [rawInput, args].filter((input) => input !== undefined);
+  if (inputs.length === 0) return false;
+  for (const input of inputs) {
+    if (!isRecord(input) || input.ServerName !== "iva-tools") return false;
+    if (Object.keys(input).some((key) => !SANDBOX_MCP_INPUT_KEYS.has(key))) {
+      return false;
+    }
+    if (input.Arguments !== undefined && !isRecord(input.Arguments)) return false;
+    const toolName = asString(input.ToolName);
+    if (toolName === undefined || /[\s\p{Cc}]/u.test(toolName)) return false;
+  }
+  return inputs.length === 1 || isDeepStrictEqual(rawInput, args);
 }
 
 const activeProcesses = new Set<AcpProcess>();
@@ -1136,7 +1080,6 @@ const activeProcesses = new Set<AcpProcess>();
 class AcpProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly permissions: AcpPermissionProfile;
-  private readonly allowedSandboxMcpServers: ReadonlySet<string>;
   private readonly exitGraceMs: number;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly stdoutDecoder = new StringDecoder("utf8");
@@ -1150,6 +1093,7 @@ class AcpProcess {
   private onNotification: ((method: string, params: unknown) => void) | null =
     null;
   permissionDenials = 0;
+  readonly deniedTools: string[] = [];
 
   constructor(params: {
     readonly command: string;
@@ -1157,18 +1101,19 @@ class AcpProcess {
     readonly cwd: string;
     readonly env: Readonly<Record<string, string>>;
     readonly permissions: AcpPermissionProfile;
-    readonly allowedSandboxMcpServers?: ReadonlySet<string>;
     readonly exitGraceMs: number;
+    readonly sessionId: string;
+    readonly turnId?: string;
   }) {
     this.permissions = params.permissions;
-    this.allowedSandboxMcpServers = params.allowedSandboxMcpServers ?? new Set();
     this.exitGraceMs = params.exitGraceMs;
     const detached = process.platform !== "win32";
+    recordCliSpawn("antigravity", params.command, params.sessionId, params.turnId);
     this.child = spawn(params.command, [...params.args], {
       cwd: params.cwd,
       env: { ...params.env },
-      stdio: ["pipe", "pipe", "pipe"],
       detached,
+      stdio: ["pipe", "pipe", "pipe"],
     });
     activeProcesses.add(this);
 
@@ -1203,7 +1148,7 @@ class AcpProcess {
         this.failAll(
           new AntigravityAcpError(
             `Antigravity ACP server exited unexpectedly (code=${String(code)}, signal=${String(signal)})${suffix}`,
-            { code: code ?? undefined, retryable: code !== 126 },
+            { retryable: true },
           ),
         );
       }
@@ -1212,10 +1157,6 @@ class AcpProcess {
 
   get isExited(): boolean {
     return this.exited;
-  }
-
-  get isWritable(): boolean {
-    return !this.exited && !this.closed && this.child.stdin.writable;
   }
 
   setNotificationHandler(
@@ -1349,33 +1290,29 @@ class AcpProcess {
         ? params.options.filter(isRecord)
         : [];
 
-    if (this.permissions === "autonomous") {
-      const allow = options.find((opt) => {
-        const kind = asString(opt.kind) ?? "";
-        return kind === "allow_always" || kind === "allow_once";
-      });
+    const autonomous = this.permissions === "autonomous";
+    if (
+      autonomous ||
+      (this.permissions === "sandbox" && isAllowedSandboxMcpPermission(params))
+    ) {
+      const allow = options.find(
+        (opt) => opt.kind === "allow_once" || (autonomous && opt.kind === "allow_always"),
+      );
       const optionId = asString(allow?.optionId);
       if (optionId !== undefined) {
         return { outcome: "selected", optionId };
       }
     }
 
-    if (
-      this.permissions === "sandbox" &&
-      isAllowedSandboxMcpPermissionRequest(params, this.allowedSandboxMcpServers)
-    ) {
-      // Strictly least-privilege: approve per-call via allow_once only, never
-      // allow_always, and only for trusted builtin MCP servers attached to this turn.
-      const allowOnce = options.find(
-        (opt) => (asString(opt.kind) ?? "") === "allow_once",
-      );
-      const optionId = asString(allowOnce?.optionId);
-      if (optionId !== undefined) {
-        return { outcome: "selected", optionId };
-      }
-    }
-
     this.permissionDenials += 1;
+    // Titles and raw inputs may contain commands, URLs or secrets.
+    const name = isRecord(params) && isRecord(params.toolCall)
+      ? asString(params.toolCall.name)
+      : undefined;
+    if (
+      name && /^[a-zA-Z0-9_-]{1,64}$/u.test(name) &&
+      this.deniedTools.length < 32 && !this.deniedTools.includes(name)
+    ) this.deniedTools.push(name);
     const reject = options.find((opt) => {
       const kind = asString(opt.kind) ?? "";
       return kind === "reject_once" || kind === "reject_always";
@@ -1513,8 +1450,7 @@ class AcpProcess {
     } catch {
       /* ignore */
     }
-    // A failed spawn (e.g. ENOENT) has no pid and will never emit `exit`.
-    if (this.exited || this.child.pid === undefined) {
+    if (this.exited) {
       activeProcesses.delete(this);
       return;
     }
@@ -1611,6 +1547,58 @@ function toLanguageModelUsage(
   };
 }
 
+export class BufferedAcpReply {
+  private candidateText = "";
+  private readonly acpTools = new Map<string, string>();
+  private readonly brokerTools = new Map<string, TurnToolCall>();
+  private readonly demote: (text: string) => void;
+  constructor(demote: (text: string) => void = () => {}) {
+    this.demote = demote;
+  }
+  chunk(text: string) {
+    this.candidateText += text;
+  }
+  private invalidate() {
+    if (this.candidateText) this.demote(this.candidateText);
+    this.candidateText = "";
+  }
+  acp(kind: "tool_call" | "tool_call_update", update: JsonRecord) {
+    const id = asString(update.toolCallId) ?? asString(update.id) ?? randomUUID();
+    if (kind === "tool_call" || !this.acpTools.has(id)) this.invalidate();
+    this.acpTools.set(id, asString(update.status) ?? "in_progress");
+  }
+  broker(call: TurnToolCall) {
+    if (call.status === "running" || !this.brokerTools.has(call.execId)) this.invalidate();
+    this.brokerTools.set(call.execId, call);
+  }
+  finish(raw: string): string {
+    const text = this.candidateText.trim();
+    switch (mapStopReason(raw).unified) {
+      case "length":
+        return [text, "Ответ получился слишком длинным и прервался. Могу продолжить."]
+          .filter(Boolean)
+          .join("\n\n");
+      case "content-filter":
+        return "Не могу выполнить эту просьбу.";
+      case "other":
+        return "";
+      case "stop": {
+        if (text) return text;
+        const calls = [...this.brokerTools.values()];
+        if (
+          [...this.acpTools.values()].some((status) => status !== "completed") ||
+          calls.some((c) => c.status !== "completed" || c.isError || !c.resultMeta.appOk)
+        )
+          return "Не удалось закончить задачу. Попробуй ещё раз.";
+        if (calls.some((c) => c.generatedImagePath || c.hqDraftToken)) return "";
+        return "Готово — если нужны детали, уточни.";
+      }
+      default:
+        return "Не удалось закончить задачу.";
+    }
+  }
+}
+
 function mapStopReason(raw: string | undefined): LanguageModelV4FinishReason {
   if (raw === "max_tokens" || raw === "max_turn_requests") {
     return { unified: "length", raw };
@@ -1632,6 +1620,42 @@ function extractChunkText(update: JsonRecord): string {
     return update.text;
   }
   return "";
+}
+
+export function friendlyAcpProgressLabel(
+  kind: "tool_call" | "tool_call_update" | "plan",
+  update: JsonRecord,
+): string {
+  if (kind === "plan") return "обновляю план";
+  const rawName = (
+    (isRecord(update.rawInput) ? asString(update.rawInput.ToolName) : undefined) ??
+    (isRecord(update.args) ? asString(update.args.ToolName) : undefined) ??
+    asString(update.toolName) ??
+    asString(update.title) ??
+    asString(update.kind) ??
+    ""
+  ).toLowerCase();
+  if (/second_brain/u.test(rawName)) return "ищет в Second Brain…";
+  if (/hq_liaison/u.test(rawName)) return "проверяет Штаб…";
+  if (/behavior_rules/u.test(rawName)) return "обновляет правила…";
+  if (/generate_image/u.test(rawName)) return "генерирует изображение…";
+  if (/web_search/u.test(rawName)) return "ищет в интернете…";
+  if (/update_steps|plan/u.test(rawName)) return "обновляю план";
+  if (/memory_search|write_card/u.test(rawName)) return "работаю с памятью";
+  if (/web_search|search_web|web_fetch/u.test(rawName)) return "ищу в интернете";
+  if (/helper|invoke_subagent|subagent/u.test(rawName)) return "работаю с помощником";
+  if (/remind|schedule/u.test(rawName)) return "настраиваю напоминание";
+  if (/send_file/u.test(rawName)) return "отправляю файл";
+  if (/load_skill/u.test(rawName)) return "читаю инструкцию";
+  if (/read_file|grep|glob/u.test(rawName)) return "читаю файлы";
+  if (/write_file|edit_file/u.test(rawName)) return "правлю файлы";
+  if (/run_command|bash|terminal/u.test(rawName)) return "выполняю команду";
+  if (/telegram/u.test(rawName)) return "проверяю Telegram";
+  return "работаю над задачей";
+}
+
+function hashSystemPrompt(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
 function formatAcpActivityProgress(
@@ -1707,18 +1731,9 @@ function extractOfferedThoughtLevels(
 export function resolveAcpThoughtLevel(
   desired: AcpThinkingEffort | undefined,
   modelConfigResult: unknown,
-  maxEffort?: AcpThinkingEffort,
 ): string | undefined {
-  let offered = extractOfferedThoughtLevels(modelConfigResult);
-  if (maxEffort !== undefined) {
-    const allowed = THOUGHT_LEVEL_ORDER.slice(0, THOUGHT_LEVEL_ORDER.indexOf(maxEffort) + 1);
-    if (!desired || !allowed.includes(desired)) desired = maxEffort;
-    if (offered !== undefined) {
-      offered = offered.filter(level => allowed.some(candidate => candidate === level));
-      if (offered.length === 0) throw new AntigravityAcpError("Model offers no permitted thought level");
-    }
-  }
   if (desired === undefined) return undefined;
+  const offered = extractOfferedThoughtLevels(modelConfigResult);
   if (offered === undefined) return desired;
   if (offered.length === 0) return undefined;
   if (offered.includes(desired)) return desired;
@@ -1748,7 +1763,6 @@ class AcpStreamEmitter {
   private readonly controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>;
   private activeKind: "text" | "reasoning" | null = null;
   private activeId: string | null = null;
-  private emittedText = false;
 
   constructor(
     controller: ReadableStreamDefaultController<LanguageModelV4StreamPart>,
@@ -1758,7 +1772,6 @@ class AcpStreamEmitter {
 
   pushText(delta: string): void {
     if (delta.length === 0) return;
-    this.emittedText = true;
     if (this.activeKind === "reasoning") this.closeActive();
     if (this.activeKind !== "text") {
       const id = `txt-${randomUUID()}`;
@@ -1787,10 +1800,6 @@ class AcpStreamEmitter {
       id: this.activeId!,
       delta,
     });
-  }
-
-  get hasEmittedText(): boolean {
-    return this.activeKind === "text" || this.emittedText;
   }
 
   closeActive(): void {
@@ -1824,7 +1833,7 @@ function buildCallWarnings(
 
 async function resolveMcpServers(
   option: AcpMcpServersOption | undefined,
-) {
+): Promise<AcpMcpServer[]> {
   if (option === undefined) return [];
   const list = typeof option === "function" ? await option() : option;
   return list.map((server) => ({
@@ -1836,86 +1845,6 @@ async function resolveMcpServers(
       value: entry.value,
     })),
   }));
-}
-
-function hasAnyRelayEnv(server: AcpMcpServer): boolean {
-  return server.env.some(({ name }) => /^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_/u.test(name));
-}
-
-type OwnerRelayKind = "owner_dm" | "owner_factory_group";
-
-// Only consult the installation-built MCP spec, never inherited env or prompt data.
-function classifyOwnerRelayPins(
-  server: AcpMcpServer,
-  vault: string,
-): OwnerRelayKind | null {
-  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
-  const user = pins.get("IVA_USER_ID") ?? "";
-  const chat = pins.get("IVA_CHAT_ID") ?? "";
-  if (
-    pins.size !== server.env.length || pins.get("IVA_SCOPE_ROLE") !== "owner" ||
-    pins.get("IVA_SCOPE_ID") !== "owner" || pins.get("IVA_SCOPE_VAULT") !== vault ||
-    !/^[1-9]\d*$/u.test(user) || hasAnyRelayEnv(server)
-  ) return null;
-  if (chat === user && pins.get("IVA_OWNER_FACTORY_GROUP") !== "1") return "owner_dm";
-  const factoryGroup = ownerFactoryGroupId({
-    OWNER_FACTORY_GROUP_ID: pins.get("OWNER_FACTORY_GROUP_ID"),
-  });
-  return pins.get("IVA_OWNER_FACTORY_GROUP") === "1" &&
-    factoryGroup !== null && chat === factoryGroup
-    ? "owner_factory_group"
-    : null;
-}
-
-/**
- * Resolves the explicit per-turn tool allowlist for the Landlock parent HTTP relay.
- * Separates pinned owner DMs (factory tools + `build_owner_digest`) from owner factory groups
- * (factory tools only), and returns `null` for non-owner or improperly pinned turns.
- */
-export function resolveLandlockOwnerRelayTools(
-  server: AcpMcpServer,
-  vault: string,
-  requestedTools?: readonly string[],
-): readonly string[] | null {
-  const kind = classifyOwnerRelayPins(server, vault);
-  if (kind === null) return null;
-  const ceiling: readonly string[] =
-    kind === "owner_dm" ? OWNER_DM_RELAY_TOOL_NAMES : OWNER_FACTORY_TOOL_NAMES;
-  if (requestedTools === undefined) return [...ceiling];
-  const ceilingSet = new Set(ceiling);
-  const filtered: string[] = [];
-  for (const name of requestedTools) {
-    if (ceilingSet.has(name) && !filtered.includes(name)) filtered.push(name);
-  }
-  return filtered;
-}
-
-function hasScopedRelayPins(server: AcpMcpServer, role: TelegramRole, vault: string): boolean {
-  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
-  const chat = pins.get("IVA_CHAT_ID") ?? "";
-  return (
-    pins.size === server.env.length &&
-    pins.get("IVA_SCOPE_ROLE") === role &&
-    pins.get("IVA_SCOPE_VAULT") === vault &&
-    chat.length > 0 &&
-    !hasAnyRelayEnv(server)
-  );
-}
-
-export function hasOwnerDmRelayPins(server: AcpMcpServer, vault: string): boolean {
-  const pins = new Map(server.env.map(({ name, value }) => [name, value]));
-  const user = pins.get("IVA_USER_ID") ?? "";
-  const chat = pins.get("IVA_CHAT_ID") ?? "";
-  return (
-    pins.size === server.env.length &&
-    pins.get("IVA_SCOPE_ROLE") === "owner" &&
-    pins.get("IVA_SCOPE_ID") === "owner" &&
-    pins.get("IVA_SCOPE_VAULT") === vault &&
-    pins.get("IVA_OWNER_FACTORY_GROUP") !== "1" &&
-    /^[1-9]\d*$/u.test(user) &&
-    chat === user &&
-    !hasAnyRelayEnv(server)
-  );
 }
 
 function parseSessionId(raw: unknown, method: string): string {
@@ -1939,6 +1868,268 @@ function isRecoverableResumeError(error: unknown, proc: AcpProcess): boolean {
   return error instanceof AntigravityAcpError;
 }
 
+const EVE_COMPACTION_SYSTEM_PREFIX =
+  "You are performing a CONTEXT CHECKPOINT COMPACTION.";
+const EVE_COMPACTION_CHECKPOINT_MARKER = "Summary of our conversation so far:";
+
+function isEveCompactionCheckpoint(extracted: ExtractedPromptParts): boolean {
+  return (
+    extracted.systemPrompt.startsWith(EVE_COMPACTION_SYSTEM_PREFIX) &&
+    extracted.latestUserText.includes("<previous-checkpoint>") &&
+    extracted.latestUserText.includes("<conversation>")
+  );
+}
+
+type PendingCompactionCheckpoint = {
+  readonly summary: string;
+  readonly preCompactionEntries: readonly CompactHistoryEntry[];
+  readonly preCompactionEntriesAfterCheckpointCount: number;
+};
+
+type CompactionSnapshot = {
+  readonly entries: readonly CompactHistoryEntry[];
+  readonly entriesAfterCheckpointCount: number;
+};
+
+const pendingCompactionCheckpoints = new Map<
+  string,
+  PendingCompactionCheckpoint
+>();
+const appliedCompactionCheckpointSummaries = new Map<string, string>();
+const COMPACTION_COMPARED_ENTRY_COUNT = 3;
+const durableConversationEntriesBySession = new Map<
+  string,
+  CompactionSnapshot
+>();
+
+function rememberDurableConversationEntries(
+  key: string,
+  snapshot: CompactionSnapshot,
+): void {
+  if (durableConversationEntriesBySession.has(key)) {
+    durableConversationEntriesBySession.delete(key);
+  } else if (
+    durableConversationEntriesBySession.size >= MAX_PERSISTED_ACP_SESSIONS
+  ) {
+    const oldest = durableConversationEntriesBySession.keys().next().value;
+    if (oldest !== undefined) {
+      durableConversationEntriesBySession.delete(oldest);
+    }
+  }
+  durableConversationEntriesBySession.set(key, {
+    entries: snapshot.entries.slice(),
+    entriesAfterCheckpointCount: snapshot.entriesAfterCheckpointCount,
+  });
+}
+
+function rememberAppliedCompactionCheckpoint(
+  key: string,
+  summary: string,
+): void {
+  if (appliedCompactionCheckpointSummaries.has(key)) {
+    appliedCompactionCheckpointSummaries.delete(key);
+  } else if (
+    appliedCompactionCheckpointSummaries.size >= MAX_PERSISTED_ACP_SESSIONS
+  ) {
+    const oldest = appliedCompactionCheckpointSummaries.keys().next().value;
+    if (oldest !== undefined) {
+      appliedCompactionCheckpointSummaries.delete(oldest);
+    }
+  }
+  appliedCompactionCheckpointSummaries.set(key, summary);
+}
+
+function pendingCompactionCheckpointKey(
+  storeFilePath: string,
+  eveSessionId: string,
+): string {
+  return `${storeFilePath}\0${eveSessionId}`;
+}
+
+function compactionCheckpointIndex(
+  history: readonly CompactHistoryEntry[],
+  summary: string,
+): number {
+  const expectedSummary = summary.trim();
+  if (expectedSummary.length === 0) return -1;
+  for (let index = 0; index < history.length - 1; index += 1) {
+    const marker = history[index];
+    const checkpoint = history[index + 1];
+    if (
+      marker.role === "user" &&
+      marker.text.trim() === EVE_COMPACTION_CHECKPOINT_MARKER &&
+      checkpoint.role === "assistant" &&
+      checkpoint.text.trim() === expectedSummary
+    ) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function compactionEvidenceEntriesAfterCheckpoint(
+  entries: readonly CompactHistoryEntry[],
+  summary: string,
+): readonly CompactHistoryEntry[] | undefined {
+  const index = compactionCheckpointIndex(entries, summary);
+  return index < 0
+    ? undefined
+    : entries.slice(index + 2, index + 2 + COMPACTION_COMPARED_ENTRY_COUNT);
+}
+
+function compactionSnapshotEntries(
+  entries: readonly CompactHistoryEntry[],
+): CompactionSnapshot {
+  for (let index = 0; index < entries.length - 1; index += 1) {
+    const marker = entries[index];
+    const checkpoint = entries[index + 1];
+    if (
+      marker.role === "user" &&
+      marker.text.trim() === EVE_COMPACTION_CHECKPOINT_MARKER &&
+      checkpoint.role === "assistant"
+    ) {
+      return {
+        entries: entries
+          .slice(index, index + 2 + COMPACTION_COMPARED_ENTRY_COUNT)
+          .map((entry) => ({ role: entry.role, text: entry.text })),
+        entriesAfterCheckpointCount: Math.max(0, entries.length - (index + 2)),
+      };
+    }
+  }
+  return { entries: [], entriesAfterCheckpointCount: 0 };
+}
+
+const COMPACTION_IMAGE_MARKER_LINE = /^\s*\[image: [^\]\r\n]+\]\s*$/u;
+
+function compactHistoryTextWithoutImageMarkers(text: string): string {
+  return text
+    .split(/\r?\n/u)
+    .filter((line) => !COMPACTION_IMAGE_MARKER_LINE.test(line))
+    .join("\n");
+}
+
+function sameCompactHistoryEntry(
+  left: CompactHistoryEntry,
+  right: CompactHistoryEntry,
+): boolean {
+  return (
+    left.role === right.role &&
+    compactHistoryTextWithoutImageMarkers(left.text) ===
+      compactHistoryTextWithoutImageMarkers(right.text)
+  );
+}
+
+function compactionEntriesAfterCheckpointCount(
+  entries: readonly CompactHistoryEntry[],
+  summary: string,
+): number | undefined {
+  const index = compactionCheckpointIndex(entries, summary);
+  return index < 0 ? undefined : Math.max(0, entries.length - (index + 2));
+}
+
+function preCompactionEntriesRemain(
+  preCompactionEntries: readonly CompactHistoryEntry[],
+  preCompactionEntriesAfterCheckpointCount: number,
+  currentEntries: readonly CompactHistoryEntry[],
+  summary: string,
+): boolean {
+  const before = compactionEvidenceEntriesAfterCheckpoint(
+    preCompactionEntries,
+    summary,
+  );
+  const current = compactionEvidenceEntriesAfterCheckpoint(
+    currentEntries,
+    summary,
+  );
+  const currentEntriesAfterCheckpointCount =
+    compactionEntriesAfterCheckpointCount(currentEntries, summary);
+  if (
+    before === undefined ||
+    current === undefined ||
+    currentEntriesAfterCheckpointCount === undefined ||
+    before.length === 0 ||
+    current.length === 0
+  ) {
+    return true;
+  }
+  if (
+    currentEntriesAfterCheckpointCount <
+      preCompactionEntriesAfterCheckpointCount ||
+    current.length < before.length
+  ) {
+    return false;
+  }
+
+  const comparedCount = Math.min(
+    COMPACTION_COMPARED_ENTRY_COUNT,
+    before.length,
+    current.length,
+  );
+  for (let index = 0; index < comparedCount; index += 1) {
+    if (!sameCompactHistoryEntry(before[index], current[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function historyWithoutCompactionCheckpoint(
+  history: readonly CompactHistoryEntry[],
+  summary: string,
+): readonly CompactHistoryEntry[] {
+  const index = compactionCheckpointIndex(history, summary);
+  if (index < 0) return history;
+  return [...history.slice(0, index), ...history.slice(index + 2)];
+}
+
+function acpImageByteLength(image: AcpImageBlock): number {
+  return Buffer.byteLength(image.data, "base64");
+}
+
+function selectRotatedHistoryImages(
+  history: readonly CompactHistoryEntry[],
+  latestUserImages: readonly AcpImageBlock[],
+): readonly AcpImageBlock[] {
+  const remainingCount = MAX_ATTACHED_IMAGES - latestUserImages.length;
+  let remainingBytes =
+    MAX_ATTACHED_IMAGE_BYTES -
+    latestUserImages.reduce(
+      (total, image) => total + acpImageByteLength(image),
+      0,
+    );
+  if (remainingCount <= 0 || remainingBytes <= 0) return [];
+
+  const candidates: CompactHistoryImage[] = [];
+  for (const entry of history) {
+    if (entry.images !== undefined) candidates.push(...entry.images);
+  }
+  const newestFirst = candidates.slice(-remainingCount).reverse();
+  const selectedNewestFirst: CompactHistoryImage[] = [];
+  for (const image of newestFirst) {
+    const byteLength = compactHistoryImageByteLength(image);
+    if (byteLength === 0 || byteLength > MAX_IMAGE_BYTES) continue;
+    if (byteLength > remainingBytes) break;
+    remainingBytes -= byteLength;
+    selectedNewestFirst.push(image);
+  }
+  return selectedNewestFirst.reverse().map(compactHistoryImageToAcpImageBlock);
+}
+
+function buildCheckpointSessionSystemPrompt(
+  baseSystemPrompt: string,
+  summary: string,
+): string {
+  const checkpoint = [
+    "<compacted_conversation_checkpoint>",
+    EVE_COMPACTION_CHECKPOINT_MARKER,
+    summary,
+    "</compacted_conversation_checkpoint>",
+  ].join("\n");
+  return baseSystemPrompt.length > 0
+    ? `${baseSystemPrompt}\n\n${checkpoint}`
+    : checkpoint;
+}
+
 // ─── Core Turn Execution ─────────────────────────────────────────────────────
 
 async function runAcpTurn(params: {
@@ -1950,21 +2141,28 @@ async function runAcpTurn(params: {
 }): Promise<void> {
   const { model, callOptions, modelOptions, signal, controller } = params;
   const normalizedSessionId = (modelOptions.sessionId ?? "").trim();
-  const isDurable =
+  const hasLogicalSession =
     normalizedSessionId.length > 0 &&
     callOptions.responseFormat?.type !== "json";
+  const currentTurnId =
+    typeof modelOptions.currentTurnId === "function"
+      ? modelOptions.currentTurnId()
+      : modelOptions.currentTurnId;
+  const extracted = extractPromptParts(callOptions.prompt, { currentTurnId });
+  const isCompactionCheckpoint =
+    hasLogicalSession && isEveCompactionCheckpoint(extracted);
+  const isDurable = hasLogicalSession && !isCompactionCheckpoint;
 
+  // Only durable turns share one ACP session and therefore need serialization.
+  // A checkpoint compaction always creates its own ephemeral ACP session; putting
+  // it behind the durable turn would reintroduce the user-visible wait this
+  // queue exists to avoid.
   const releaseLock = isDurable
     ? await acquireSessionTurnLock(normalizedSessionId, signal)
     : undefined;
 
+  let unsubscribe: (() => void) | undefined;
   let proc: AcpProcess | undefined;
-  let relay: Awaited<ReturnType<typeof startFactoryHandoffRelay>> | undefined;
-  let mediaRelay: Awaited<ReturnType<typeof startPrivilegedToolRelay>> | undefined;
-  let ivaRelay: Awaited<ReturnType<typeof startPrivilegedToolRelay>> | undefined;
-  const closeRelays = async () => {
-    await Promise.allSettled([relay?.close(), mediaRelay?.close(), ivaRelay?.close()]);
-  };
   let acpSessionId: string | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -1973,16 +2171,19 @@ async function runAcpTurn(params: {
     if (signal.aborted) throw abortReasonOf(signal);
 
     const inheritedEnv = modelOptions.env ?? process.env;
-    const permissions = parsePermissionProfile(
-      modelOptions.permissions,
+    if (inheritedEnv.HILBERT_NON_OWNER_SANDBOX === "1")
+      throw new AntigravityAcpError("Non-owner CLI provider forbidden");
+    const permissions = parsePermissionProfile(modelOptions.permissions, inheritedEnv);
+    const resolvedBinary = resolveAntigravityBinary(
       inheritedEnv,
+      modelOptions.command,
     );
-    const locked = inheritedEnv.IVA_LANDLOCK_SANDBOX === "1";
-    const extracted = extractPromptParts(
-      modelOptions.scoped ? scopedDelivery(callOptions.prompt) : callOptions.prompt,
+    const childEnv = buildAcpChildEnv(
+      inheritedEnv,
+      resolvedBinary.extraPathEntries,
     );
-    const builtins = locked ? await modelOptions.landlockMcp?.() : undefined;
-    const mcpServers = await resolveMcpServers(locked ? builtins?.servers : modelOptions.mcpServers);
+    const cwd = ensureDirectory(modelOptions.cwd ?? process.cwd());
+    const mcpServers = await resolveMcpServers(modelOptions.mcpServers);
 
     if (signal.aborted) throw abortReasonOf(signal);
 
@@ -1995,43 +2196,42 @@ async function runAcpTurn(params: {
     const thinkingEffort = resolveThinkingEffort(
       modelOptions.thinkingEffort,
       callOptions.reasoning,
-      callOptions.providerOptions,
     );
-    const modelRouting = resolveAcpModelRouting(
-      model,
-      callOptions.providerOptions,
-    );
-    const requestedModel = modelRouting.requestedModel;
-    const primaryModel = modelRouting.primaryModel;
-    const fallbackModel = modelRouting.fallbackModel;
-    let activeModel = requestedModel;
-    let actualModelUsed = requestedModel;
-    let fallbackUsed = false;
 
     const args = buildAcpArgs(
       modelOptions.baseArgs ?? [],
       permissions,
       modelOptions.disableTelemetry ?? false,
       modelOptions.addDirs ?? [],
-      modelOptions.disableDefaultCustomizations ?? false,
+      modelOptions.disableDefaultCustomizations ??
+        inheritedEnv.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS === "1",
     );
-
-    const allowedSandboxMcpServers = new Set(
-      mcpServers
-        .map((server) => server.name)
-        .filter((name) => TRUSTED_SANDBOX_MCP_SERVERS.has(name)),
-    );
-
-    const launch = locked
-      ? lockedLaunch(modelOptions, inheritedEnv, args, builtins?.readOnly ?? [])
-      : unlockedLaunch(modelOptions, inheritedEnv, args);
-    const { cwd } = launch;
+    proc = new AcpProcess({
+      command: resolvedBinary.command,
+      sessionId: modelOptions.traceSessionId ?? normalizedSessionId,
+      turnId: currentTurnId,
+      args,
+      cwd,
+      env: childEnv,
+      permissions,
+      exitGraceMs,
+    });
 
     const emitter = new AcpStreamEmitter(controller);
     let streamingActive = false;
     let streamedUsage: AcpUsage | undefined;
+    let peakUpdateInputTokens = 0;
+    let assistantText = "";
+    let toolCalled = false;
+    const buffered = modelOptions.sandboxFinalReplyOnly === true && !isCompactionCheckpoint;
+    const reply = new BufferedAcpReply((text) => emitter.pushReasoning(text));
+    if (buffered)
+      unsubscribe = modelOptions.observeBroker?.((call) => {
+        toolCalled = true;
+        reply.broker(call);
+      });
 
-    const notificationHandler = (method: string, notificationParams: unknown): void => {
+    proc.setNotificationHandler((method, notificationParams) => {
       if (!streamingActive) return;
       if (
         method !== "session/update" ||
@@ -2043,7 +2243,10 @@ async function runAcpTurn(params: {
       const update = notificationParams.update;
       const kind = asString(update.sessionUpdate);
       if (kind === "agent_message_chunk") {
-        emitter.pushText(extractChunkText(update));
+        const chunkText = extractChunkText(update);
+        assistantText += chunkText;
+        if (buffered) reply.chunk(chunkText);
+        else emitter.pushText(chunkText);
       } else if (kind === "agent_thought_chunk") {
         emitter.pushReasoning(extractChunkText(update));
       } else if (
@@ -2051,32 +2254,34 @@ async function runAcpTurn(params: {
         kind === "tool_call_update" ||
         kind === "plan"
       ) {
+        if (kind === "tool_call" || kind === "tool_call_update") {
+          toolCalled = true;
+          if (buffered) reply.acp(kind, update);
+        }
         const progress = formatAcpActivityProgress(kind, update);
         if (progress.length > 0) emitter.pushReasoning(progress);
+        const status = asString(update.status);
+        const phase =
+          status === "failed"
+            ? "failed"
+            : status === "completed"
+              ? "completed"
+              : "started";
+        modelOptions.onProgress?.(friendlyAcpProgressLabel(kind, update), phase);
       } else if (kind === "usage_update") {
         const parsed = parseAcpUsage(update.usage ?? update);
-        if (parsed !== undefined) streamedUsage = parsed;
+        if (parsed !== undefined) {
+          streamedUsage = parsed;
+          const stepIn = parsed.inputTokens ?? 0;
+          if (stepIn > peakUpdateInputTokens) peakUpdateInputTokens = stepIn;
+        }
       }
-    };
-
-    const startProcess = (): AcpProcess => {
-      const started = new AcpProcess({
-        ...launch,
-        permissions,
-        allowedSandboxMcpServers,
-        exitGraceMs,
-      });
-      started.setNotificationHandler(notificationHandler);
-      return started;
-    };
-    proc = startProcess();
+    });
 
     const triggerAbort = (): void => {
-      void closeRelays();
-      const current = proc;
-      if (current === undefined) return;
+      if (proc === undefined) return;
       if (acpSessionId !== undefined) {
-        current.notify("session/cancel", { sessionId: acpSessionId });
+        proc.notify("session/cancel", { sessionId: acpSessionId });
         if (cancelGraceTimer === undefined) {
           cancelGraceTimer = setTimeout(() => {
             void proc?.close();
@@ -2084,7 +2289,7 @@ async function runAcpTurn(params: {
           cancelGraceTimer.unref();
         }
       } else {
-        void current.close();
+        void proc.close();
       }
     };
 
@@ -2095,102 +2300,115 @@ async function runAcpTurn(params: {
       throw abortReasonOf(signal);
     }
 
-    const initializeProcess = async (target: AcpProcess): Promise<void> => {
-      await target.request(
-        "initialize",
-        {
-          protocolVersion: ACP_PROTOCOL_VERSION,
-          clientCapabilities: {},
-          clientInfo: { name: "iva", version: "1.0.0" },
-        },
-        controlTimeoutMs,
-      );
-      if (signal.aborted) throw abortReasonOf(signal);
-    };
-    await initializeProcess(proc);
+    await proc.request(
+      "initialize",
+      {
+        protocolVersion: ACP_PROTOCOL_VERSION,
+        clientCapabilities: {},
+        clientInfo: { name: "iva", version: "1.0.0" },
+      },
+      controlTimeoutMs,
+    );
+    if (signal.aborted) throw abortReasonOf(signal);
 
-    const store = isDurable ? resolveSessionStore(modelOptions) : undefined;
-    const savedSession =
+    const store = hasLogicalSession
+      ? resolveSessionStore(modelOptions)
+      : undefined;
+    const pendingCompactionKey =
       isDurable && store !== undefined
-        ? store.get(normalizedSessionId)
+        ? pendingCompactionCheckpointKey(store.filePath, normalizedSessionId)
         : undefined;
-
-    if (locked && modelOptions.scope) {
-      const superbotTargets = mcpServers.filter(s => s.name === "superbot-tools");
-      if (superbotTargets.length === 1) {
-        const superbotTarget = superbotTargets[0];
-        const allowedOwnerTools =
-          modelOptions.scope.role === "owner" && builtins?.ownerFactoryCall !== undefined
-            ? resolveLandlockOwnerRelayTools(superbotTarget, cwd, builtins?.ownerRelayTools)
-            : null;
-        const canMedia =
-          builtins?.superbotMediaRelay !== undefined &&
-          hasScopedRelayPins(superbotTarget, modelOptions.scope.role, cwd);
-        if (allowedOwnerTools !== null && allowedOwnerTools.length > 0 && builtins?.ownerFactoryCall) {
-          relay = await startFactoryHandoffRelay(builtins.ownerFactoryCall, {
-            allowedTools: allowedOwnerTools,
-          });
-          if (signal.aborted) throw abortReasonOf(signal);
-        }
-        if (canMedia) {
-          const canOwnerDmTools =
-            modelOptions.scope.role === "owner" &&
-            modelOptions.scope.id === "owner" &&
-            hasOwnerDmRelayPins(superbotTarget, cwd);
-          const effectiveAllowedTools = canOwnerDmTools
-            ? builtins.superbotMediaRelay!.allowedTools
-            : new Set(
-                [...builtins.superbotMediaRelay!.allowedTools].filter(
-                  (tool) => !OWNER_DM_PRIVILEGED_TOOL_SET.has(tool),
-                ),
-              );
-          mediaRelay = await startPrivilegedToolRelay(
-            effectiveAllowedTools,
-            builtins.superbotMediaRelay!.callTool,
+    const pendingCompaction =
+      pendingCompactionKey === undefined
+        ? undefined
+        : pendingCompactionCheckpoints.get(pendingCompactionKey);
+    const pendingCompactionSummary = pendingCompaction?.summary.trim();
+    const isRepeatedAppliedCompaction =
+      pendingCompactionKey !== undefined &&
+      pendingCompactionSummary !== undefined &&
+      appliedCompactionCheckpointSummaries.get(pendingCompactionKey) ===
+        pendingCompactionSummary;
+    const repeatedCompactionInputRemains =
+      pendingCompaction !== undefined &&
+      isRepeatedAppliedCompaction &&
+      preCompactionEntriesRemain(
+        pendingCompaction.preCompactionEntries,
+        pendingCompaction.preCompactionEntriesAfterCheckpointCount,
+        extracted.conversationEntries,
+        pendingCompaction.summary,
+      );
+    const pendingCompactionCheckpointIndex =
+      pendingCompaction === undefined
+        ? -1
+        : compactionCheckpointIndex(
+            extracted.conversationEntries,
+            pendingCompaction.summary,
           );
-          if (signal.aborted) throw abortReasonOf(signal);
-        }
-        if (relay) {
-          superbotTarget.env.push(
-            { name: "IVA_FACTORY_RELAY_URL", value: relay.url },
-            { name: "IVA_FACTORY_RELAY_TOKEN", value: relay.token },
-          );
-        }
-        if (mediaRelay) {
-          superbotTarget.env.push(
-            { name: "IVA_MEDIA_RELAY_URL", value: mediaRelay.url },
-            { name: "IVA_MEDIA_RELAY_TOKEN", value: mediaRelay.token },
-          );
-        }
-      }
-      if (modelOptions.scope.role === "owner" && builtins?.ivaToolRelay) {
-        const ivaTargets = mcpServers.filter(s => s.name === "iva-tools");
-        if (ivaTargets.length === 1 && hasScopedRelayPins(ivaTargets[0], "owner", cwd)) {
-          ivaRelay = await startPrivilegedToolRelay(
-            builtins.ivaToolRelay.allowedTools,
-            builtins.ivaToolRelay.callTool,
-          );
-          if (signal.aborted) throw abortReasonOf(signal);
-          ivaTargets[0].env.push(
-            { name: "IVA_TOOL_RELAY_URL", value: ivaRelay.url },
-            { name: "IVA_TOOL_RELAY_TOKEN", value: ivaRelay.token },
-          );
-        }
-      }
+    const rotateForAppliedCompaction =
+      pendingCompaction !== undefined &&
+      pendingCompactionCheckpointIndex >= 0 &&
+      (!isRepeatedAppliedCompaction || !repeatedCompactionInputRemains);
+    let rejectedPendingSummary: string | undefined;
+    if (
+      pendingCompactionKey !== undefined &&
+      pendingCompaction !== undefined &&
+      !rotateForAppliedCompaction &&
+      pendingCompactionCheckpointIndex >= 0
+    ) {
+      // A checkpoint visible in the prompt but rejected for rotation is spent.
+      // When the checkpoint is absent, this is an intervening old-history turn
+      // racing the background pass: keep the prepared summary so the next turn,
+      // where Eve applies that checkpoint, can still rotate the ACP session.
+      rejectedPendingSummary = pendingCompactionSummary;
+      pendingCompactionCheckpoints.delete(pendingCompactionKey);
     }
+    const storedBefore =
+      isDurable && store !== undefined ? store.get(normalizedSessionId) : undefined;
+    const diskPendingSummary =
+      pendingCompactionSummary === undefined
+        ? storedBefore?.pendingCheckpointSummary?.trim()
+        : undefined;
+    const rawCompactionEpoch =
+      typeof modelOptions.compactionEpoch === "function"
+        ? modelOptions.compactionEpoch()
+        : modelOptions.compactionEpoch;
+    const resolvedCompactionEpoch = asNonNegativeInt(rawCompactionEpoch);
+    const epochChanged =
+      resolvedCompactionEpoch !== undefined &&
+      storedBefore !== undefined &&
+      resolvedCompactionEpoch > (storedBefore.compactionEpoch ?? 0);
+    const thresholdTokens = modelOptions.compactionThresholdTokens ?? 250_000;
+    const contextOverThreshold =
+      storedBefore !== undefined &&
+      (storedBefore.lastPeakInputTokens ?? 0) >= thresholdTokens;
+    const durablePendingSummary = pendingCompactionSummary ?? diskPendingSummary;
+    const rotateForDurableCompaction =
+      rotateForAppliedCompaction ||
+      epochChanged ||
+      contextOverThreshold ||
+      (diskPendingSummary !== undefined &&
+        compactionCheckpointIndex(extracted.conversationEntries, diskPendingSummary) >= 0);
+    const savedSession =
+      isDurable && store !== undefined && !rotateForDurableCompaction
+        ? storedBefore
+        : undefined;
+    let promptSucceeded = false;
+    const currentSystemPromptHash = hashSystemPrompt(extracted.systemPrompt);
 
-    const createNewSession = async (target: AcpProcess): Promise<string> => {
+    const createNewSession = async (
+      systemPrompt = extracted.systemPrompt,
+    ): Promise<string> => {
       const newParams: JsonRecord = { cwd, mcpServers };
-      if (extracted.systemPrompt.length > 0) {
+      if (systemPrompt.length > 0) {
         newParams._meta = {
           antigravity: {
             systemPrompt: {
-              append: extracted.systemPrompt,
+              append: systemPrompt,
             },
           },
         };
       }
-      const rawNew = await target.request(
+      const rawNew = await proc!.request(
         "session/new",
         newParams,
         controlTimeoutMs,
@@ -2198,194 +2416,333 @@ async function runAcpTurn(params: {
       return parseSessionId(rawNew, "session/new");
     };
 
-    const openSession = async (
-      target: AcpProcess,
-      resumeSessionId?: string,
-    ): Promise<{ readonly sessionId: string; readonly didResume: boolean }> => {
-      if (resumeSessionId !== undefined) {
-        try {
-          const rawResumed = await target.request(
-            "session/resume",
-            {
-              sessionId: resumeSessionId,
-              cwd,
-              mcpServers,
-            },
-            controlTimeoutMs,
-          );
-          return {
-            sessionId: parseSessionId(rawResumed, "session/resume"),
-            didResume: true,
-          };
-        } catch (resumeError) {
-          if (signal.aborted) throw abortReasonOf(signal);
-          if (!isRecoverableResumeError(resumeError, target)) {
-            throw resumeError;
-          }
-          // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
+    let didResume = false;
+    if (savedSession !== undefined) {
+      try {
+        const rawResumed = await proc.request(
+          "session/resume",
+          {
+            sessionId: savedSession.acpSessionId,
+            cwd,
+            mcpServers,
+          },
+          controlTimeoutMs,
+        );
+        acpSessionId = parseSessionId(rawResumed, "session/resume");
+        didResume = true;
+      } catch (resumeError) {
+        if (signal.aborted) throw abortReasonOf(signal);
+        if (!isRecoverableResumeError(resumeError, proc)) {
+          throw resumeError;
         }
+        // ResumeFallback: stale or deleted ACP session falls back cleanly to a fresh session/new.
+        acpSessionId = await createNewSession();
+        didResume = false;
       }
-      return { sessionId: await createNewSession(target), didResume: false };
-    };
-
-    const opened = await openSession(proc, savedSession?.acpSessionId);
-    acpSessionId = opened.sessionId;
-    let didResume = opened.didResume;
-    const originallyResumed = opened.didResume;
+    } else {
+      acpSessionId = await createNewSession(
+        rotateForDurableCompaction && durablePendingSummary !== undefined
+          ? buildCheckpointSessionSystemPrompt(
+              extracted.systemPrompt,
+              durablePendingSummary,
+            )
+          : extracted.systemPrompt,
+      );
+      didResume = false;
+    }
 
     if (signal.aborted) throw abortReasonOf(signal);
 
-    let resolvedThoughtLevel: AcpThinkingEffort | undefined;
-    const applyModelConfig = async (modelId: string): Promise<unknown> => {
-      if (modelId.length === 0) return undefined;
-      return proc!.request(
+    const trimmedModel = model.trim();
+    let modelConfigResult: unknown;
+    if (trimmedModel.length > 0) {
+      modelConfigResult = await proc.request(
         "session/set_config_option",
         {
-          sessionId: acpSessionId!,
+          sessionId: acpSessionId,
           configId: "model",
-          value: modelId,
+          value: trimmedModel,
         },
         controlTimeoutMs,
       );
-    };
-    const applyThoughtLevel = async (modelConfigResult: unknown): Promise<void> => {
-      resolvedThoughtLevel = resolveAcpThoughtLevel(
-        thinkingEffort,
-        modelConfigResult,
-        modelOptions.maxEffort,
-      ) as AcpThinkingEffort | undefined;
-      if (resolvedThoughtLevel !== undefined) {
-        try {
-          await proc!.request(
-            "session/set_config_option",
-            {
-              sessionId: acpSessionId!,
-              configId: "thought_level",
-              value: resolvedThoughtLevel,
-            },
-            controlTimeoutMs,
-          );
-        } catch (error) {
-          if (modelOptions.maxEffort !== undefined || !isUnsupportedThoughtLevelError(error)) throw error;
-        }
+    }
+    const resolvedThoughtLevel = resolveAcpThoughtLevel(
+      thinkingEffort,
+      modelConfigResult,
+    );
+    if (resolvedThoughtLevel !== undefined) {
+      try {
+        await proc.request(
+          "session/set_config_option",
+          {
+            sessionId: acpSessionId,
+            configId: "thought_level",
+            value: resolvedThoughtLevel,
+          },
+          controlTimeoutMs,
+        );
+      } catch (error) {
+        if (!isUnsupportedThoughtLevelError(error)) throw error;
       }
-    };
+    }
 
-    const persistSession = (): void => {
-      if (!isDurable || store === undefined) return;
-      if (acpSessionId === undefined) {
-        throw new AntigravityAcpError("Antigravity ACP session was not opened");
-      }
+    if (signal.aborted) throw abortReasonOf(signal);
+
+    const saveDurableRecord = (
+      sessionIdToSave: string,
+      extra?: {
+        readonly pendingCheckpointSummary?: string;
+        readonly clearConsumedSummary?: string;
+        readonly lastPeakInputTokens?: number;
+      },
+    ): void => {
+      if (store === undefined) return;
+      const latestOnDisk = store.get(normalizedSessionId);
+      const existingSummary = latestOnDisk?.pendingCheckpointSummary?.trim();
+      const keptPendingSummary =
+        extra?.pendingCheckpointSummary !== undefined
+          ? extra.pendingCheckpointSummary
+          : existingSummary !== undefined &&
+              existingSummary.length > 0 &&
+              existingSummary !== extra?.clearConsumedSummary
+            ? existingSummary
+            : undefined;
+      const effectiveEpoch =
+        resolvedCompactionEpoch !== undefined
+          ? Math.max(
+              resolvedCompactionEpoch,
+              latestOnDisk?.compactionEpoch ??
+                storedBefore?.compactionEpoch ??
+                0,
+            )
+          : (latestOnDisk?.compactionEpoch ?? storedBefore?.compactionEpoch);
       store.set(normalizedSessionId, {
-        acpSessionId,
-        model: actualModelUsed || "default",
+        acpSessionId: sessionIdToSave,
+        model: trimmedModel || "default",
         ...(resolvedThoughtLevel !== undefined
           ? { thoughtLevel: resolvedThoughtLevel }
           : {}),
+        ...(effectiveEpoch !== undefined
+          ? { compactionEpoch: effectiveEpoch }
+          : {}),
+        ...(keptPendingSummary !== undefined
+          ? { pendingCheckpointSummary: keptPendingSummary }
+          : {}),
+        ...(extra?.lastPeakInputTokens !== undefined
+          ? { lastPeakInputTokens: extra.lastPeakInputTokens }
+          : {}),
+        ...(promptSucceeded
+          ? { systemPromptHash: currentSystemPromptHash }
+          : didResume && storedBefore?.systemPromptHash
+            ? { systemPromptHash: storedBefore.systemPromptHash }
+            : {}),
       });
     };
 
-    const restartExitedProcess = async (): Promise<void> => {
-      if (proc === undefined || proc.isWritable) return;
-      const previousSessionId = acpSessionId;
-      const previousProcess = proc;
-      await previousProcess.close();
-      proc = startProcess();
-      await initializeProcess(proc);
-      const reopened = await openSession(proc, previousSessionId);
-      acpSessionId = reopened.sessionId;
-      didResume = reopened.didResume;
-    };
-
-    const switchToPrimaryModel = async (): Promise<void> => {
-      fallbackUsed = true;
-      const targetModel = fallbackModel.length > 0 ? fallbackModel : primaryModel;
-      activeModel = targetModel;
-      actualModelUsed = targetModel;
-      streamedUsage = undefined;
-      if (signal.aborted) throw abortReasonOf(signal);
-      await restartExitedProcess();
-      if (signal.aborted) throw abortReasonOf(signal);
-      const modelConfigResult = await applyModelConfig(activeModel);
-      await applyThoughtLevel(modelConfigResult);
-      persistSession();
-    };
-
-    const canFallbackToPrimary = (error: unknown): error is AntigravityAcpError =>
-      requestedModel !== primaryModel &&
-      !fallbackUsed &&
-      error instanceof AntigravityAcpError &&
-      !signal.aborted &&
-      !error.authRequired &&
-      !emitter.hasEmittedText;
-
-    let initialModelConfigResult: unknown;
-    try {
-      initialModelConfigResult = await applyModelConfig(activeModel);
-    } catch (error) {
-      if (!canFallbackToPrimary(error)) throw error;
-      await switchToPrimaryModel();
+    if (isDurable && !rotateForDurableCompaction) {
+      saveDurableRecord(acpSessionId, {
+        clearConsumedSummary: rejectedPendingSummary,
+        lastPeakInputTokens: storedBefore?.lastPeakInputTokens,
+      });
     }
-    if (!fallbackUsed) await applyThoughtLevel(initialModelConfigResult);
 
-    if (signal.aborted) throw abortReasonOf(signal);
-    persistSession();
+    const rotatedHistory =
+      rotateForDurableCompaction && durablePendingSummary !== undefined
+        ? historyWithoutCompactionCheckpoint(
+            extracted.history,
+            durablePendingSummary,
+          )
+        : undefined;
+    const rawPromptBlocks = buildPromptBlocks(extracted, {
+      includeHistory: !didResume,
+      ...(rotatedHistory !== undefined
+        ? {
+            historyText: formatCompleteHistory(rotatedHistory),
+            historyImages: selectRotatedHistoryImages(
+              rotatedHistory,
+              extracted.latestUserImages,
+            ),
+          }
+        : {}),
+      responseFormat: callOptions.responseFormat,
+    });
+    // On session/resume, if dynamic system instructions/skills changed since session/new,
+    // prepend a compact update header so resumed ACP sessions never run on stale rules/skills.
+    const promptBlocks: AcpPromptBlock[] =
+      didResume && storedBefore?.systemPromptHash !== currentSystemPromptHash
+        ? [
+            {
+              type: "text",
+              text: `<updated_turn_context replacement="full">\n${extracted.systemPrompt}\n</updated_turn_context>`,
+            },
+            ...rawPromptBlocks,
+          ]
+        : rawPromptBlocks;
 
-    const buildCurrentPromptBlocks = () =>
-      buildPromptBlocks(extracted, {
-        includeHistory:
-          !modelOptions.scoped && (!originallyResumed || !didResume),
-        responseFormat: callOptions.responseFormat,
-      });
-    let promptBlocks = buildCurrentPromptBlocks();
-
-    const executePrompt = async (blocks: typeof promptBlocks): Promise<unknown> => {
-      streamingActive = true;
-      try {
-        return await proc!.request(
+    // A denied built-in can end the cascade after successful broker calls.
+    // Recover in the existing session only; never replay the user's turn.
+    const deniedWithoutReply = () =>
+      !buffered && proc!.permissionDenials > 0 && assistantText.trim().length === 0;
+    const denialError = () => new AntigravityAcpError(
+      "Antigravity ACP tool permission denied and no assistant reply was returned",
+      { retryable: false, toolExecuted: toolCalled },
+    );
+    streamingActive = true;
+    let rawPromptResult: unknown;
+    let recoveryAttempted = false;
+    try {
+      let prompt = promptBlocks;
+      for (;;) {
+        rawPromptResult = await proc.request(
           "session/prompt",
-          {
-            sessionId: acpSessionId!,
-            prompt: blocks,
-          },
+          { sessionId: acpSessionId, prompt },
           promptTimeoutMs,
           { resetOnActivity: true },
         );
-      } finally {
-        streamingActive = false;
-        if (cancelGraceTimer !== undefined) {
-          clearTimeout(cancelGraceTimer);
-          cancelGraceTimer = undefined;
-        }
+        if (recoveryAttempted || signal.aborted || proc.isExited || !deniedWithoutReply()) break;
+        recoveryAttempted = true;
+        prompt = [{
+          type: "text",
+          text: "A tool was denied. Finish the original request using only available iva-tools MCP tools " +
+            "(web_fetch, web_search, second_brain, hq_liaison, read_file, memory_search). " +
+            "Never invoke run_command, shell, git clone or curl. Do not repeat completed actions. " +
+            "If you cannot verify something, explain the limitation and give a final answer.",
+        }];
       }
-    };
-
-    let rawPromptResult: unknown;
-    try {
-      rawPromptResult = await executePrompt(promptBlocks);
     } catch (error) {
       if (signal.aborted) throw abortReasonOf(signal);
       proc.notify("session/cancel", { sessionId: acpSessionId });
-      if (!canFallbackToPrimary(error)) throw error;
-      await switchToPrimaryModel();
-      if (signal.aborted) throw abortReasonOf(signal);
-      promptBlocks = buildCurrentPromptBlocks();
-      rawPromptResult = await executePrompt(promptBlocks);
+      if (recoveryAttempted && deniedWithoutReply()) throw denialError();
+      if (toolCalled) {
+        if (error instanceof AntigravityAcpError) {
+          throw new AntigravityAcpError(error.message, {
+            code: error.code,
+            authRequired: error.authRequired,
+            retryable: false,
+            toolExecuted: true,
+            cause: error.cause,
+          });
+        }
+        throw new AntigravityAcpError(
+          error instanceof Error ? error.message : String(error),
+          { retryable: false, toolExecuted: true, cause: error },
+        );
+      }
+      if (
+        assistantText.trim().length > 0 &&
+        error instanceof AntigravityAcpError &&
+        /Antigravity ACP session\/prompt timed out/iu.test(error.message)
+      ) {
+        throw new AntigravityAcpError(error.message, { retryable: false });
+      }
+      throw error;
+    } finally {
+      streamingActive = false;
+      if (cancelGraceTimer !== undefined) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = undefined;
+      }
     }
 
     if (signal.aborted) throw abortReasonOf(signal);
+
+    if (deniedWithoutReply()) throw denialError();
 
     const rawStopReason =
       isRecord(rawPromptResult) &&
       typeof rawPromptResult.stopReason === "string"
         ? rawPromptResult.stopReason
         : "end_turn";
+    promptSucceeded = rawStopReason !== "cancelled";
+    if (buffered) {
+      assistantText = reply.finish(rawStopReason);
+      if (assistantText) emitter.pushText(assistantText);
+    }
     const resultUsage = isRecord(rawPromptResult)
       ? parseAcpUsage(rawPromptResult.usage)
       : undefined;
     const usage = toLanguageModelUsage(resultUsage ?? streamedUsage);
 
-    await closeRelays();
+    if (isCompactionCheckpoint && store !== undefined) {
+      const summary = assistantText.trim();
+      if (summary.length === 0) {
+        throw new AntigravityAcpError(
+          "Antigravity ACP compaction returned an empty checkpoint summary",
+          { retryable: true },
+        );
+      }
+      const compactionKey = pendingCompactionCheckpointKey(
+        store.filePath,
+        normalizedSessionId,
+      );
+      const preCompactionSnapshot =
+        durableConversationEntriesBySession.get(compactionKey);
+      pendingCompactionCheckpoints.set(compactionKey, {
+        summary,
+        preCompactionEntries: preCompactionSnapshot?.entries ?? [],
+        preCompactionEntriesAfterCheckpointCount:
+          preCompactionSnapshot?.entriesAfterCheckpointCount ?? 0,
+      });
+      // Persist checkpoint summary durably on disk so a server restart before the next
+      // turn STILL rotates the ACP session instead of resuming an unbounded context.
+      const existingRec = store.get(normalizedSessionId);
+      if (existingRec !== undefined) {
+        store.set(normalizedSessionId, {
+          ...existingRec,
+          pendingCheckpointSummary: summary,
+        });
+      }
+    }
+
+    const observedPeakTokens = Math.max(
+      peakUpdateInputTokens,
+      rotateForDurableCompaction ? 0 : (storedBefore?.lastPeakInputTokens ?? 0),
+      // If usage_update wasn't emitted, estimate conservatively from turn usage capped
+      // against total input so long single-request contexts still trigger rotation.
+      peakUpdateInputTokens === 0
+        ? Math.min(resultUsage?.inputTokens ?? streamedUsage?.inputTokens ?? 0, thresholdTokens)
+        : 0,
+    );
+
+    if (rotateForDurableCompaction) {
+      saveDurableRecord(acpSessionId, {
+        clearConsumedSummary: durablePendingSummary,
+        lastPeakInputTokens: 0,
+      });
+      if (pendingCompactionKey !== undefined && durablePendingSummary !== undefined) {
+        rememberAppliedCompactionCheckpoint(
+          pendingCompactionKey,
+          durablePendingSummary,
+        );
+        if (
+          pendingCompactionCheckpoints
+            .get(pendingCompactionKey)
+            ?.summary.trim() === durablePendingSummary
+        ) {
+          pendingCompactionCheckpoints.delete(pendingCompactionKey);
+        }
+      }
+    } else if (isDurable) {
+      saveDurableRecord(acpSessionId, {
+        clearConsumedSummary: rejectedPendingSummary,
+        lastPeakInputTokens: observedPeakTokens,
+      });
+    }
+
+    if (isDurable && pendingCompactionKey !== undefined) {
+      const entriesWithAssistant =
+        assistantText.length > 0
+          ? [
+              ...extracted.conversationEntries,
+              { role: "assistant" as const, text: assistantText },
+            ]
+          : extracted.conversationEntries;
+      rememberDurableConversationEntries(
+        pendingCompactionKey,
+        compactionSnapshotEntries(entriesWithAssistant),
+      );
+    }
+
     if (!isDurable && !proc.isExited) {
       await proc
         .request(
@@ -2408,7 +2765,7 @@ async function runAcpTurn(params: {
       type: "response-metadata",
       id: acpSessionId,
       timestamp: new Date(),
-      modelId: actualModelUsed || "default",
+      modelId: trimmedModel || "default",
     });
     controller.enqueue({
       type: "finish",
@@ -2420,36 +2777,13 @@ async function runAcpTurn(params: {
           stopReason: rawStopReason,
           resumed: didResume,
           permissionDenials,
-          routedModel: actualModelUsed || "default",
-          requestedModel: requestedModel || "default",
-          primaryModel: primaryModel || "default",
-          effort: resolvedThoughtLevel ?? thinkingEffort,
-          fallbackUsed,
+          ...(recoveryAttempted ? { recoveryAttempted, deniedTools: proc.deniedTools } : {}),
         },
       },
     });
-    try {
-      modelOptions.onTurnModelResolved?.({
-        routedModel: actualModelUsed || "default",
-        requestedModel: requestedModel || "default",
-        primaryModel: primaryModel || "default",
-        effort: resolvedThoughtLevel ?? thinkingEffort,
-        fallbackUsed,
-      });
-    } catch {
-      // Routing telemetry is best-effort and must never break delivery.
-    }
     controller.close();
-  } catch (error) {
-    // RPC errors and stderr from the child can quote the entire MCP spec.
-    if ((relay || mediaRelay || ivaRelay) && error instanceof AntigravityAcpError) {
-      throw new AntigravityAcpError(
-        relay ? "Antigravity ACP owner turn failed" : "Antigravity ACP relayed turn failed",
-        { code: error.code, authRequired: error.authRequired, retryable: error.isRetryable },
-      );
-    }
-    throw error;
   } finally {
+    unsubscribe?.();
     if (cancelGraceTimer !== undefined) {
       clearTimeout(cancelGraceTimer);
     }
@@ -2457,7 +2791,6 @@ async function runAcpTurn(params: {
       signal.removeEventListener("abort", onAbort);
     }
     try {
-      await closeRelays();
       await proc?.close();
     } finally {
       releaseLock?.();
@@ -2554,4 +2887,7 @@ export function resetAcpRuntimeForTests(): void {
   activeProcesses.clear();
   sessionQueues.clear();
   storeCache.clear();
+  pendingCompactionCheckpoints.clear();
+  appliedCompactionCheckpointSummaries.clear();
+  durableConversationEntriesBySession.clear();
 }

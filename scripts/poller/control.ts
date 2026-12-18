@@ -1,4 +1,6 @@
 import { TELEGRAM_COMPACT_ROUTE } from "#lib/telegram-compact-route.ts";
+import { isOwnerUserId } from "#lib/hilbert-scope.ts";
+import { approveHqDraftServerSide, executeHqLiaison } from "#tools/hq_liaison.ts";
 import { localChannelUrl } from "#lib/telegram-cancel-route.ts";
 import { botCommands, helpText, startText, tr } from "#lib/i18n.ts";
 import {
@@ -35,6 +37,11 @@ import {
 } from "#lib/error-humanizer.ts";
 import { claimInterruptedTap, turnQuestion } from "#lib/turn-question.ts";
 import { readEnvFresh } from "../lib/env-file.ts";
+import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
+import {
+  configuredTelegramBots,
+  liveTelegramEnv,
+} from "../../packages/telegram-bots/index.ts";
 import {
   formatUsageReport,
   parseWindow,
@@ -49,8 +56,10 @@ import {
   ENV_PATH,
   ROOT,
   SECRET,
-  currentGuests,
+  isPollerOwner,
+  pollerOwnerSet,
   log,
+  resolveCoreServiceUnit,
 } from "./config.ts";
 import { downloadTelegramFile, edit, reply, sc, tg } from "./transport.ts";
 import { chatKey } from "./offset.ts";
@@ -64,7 +73,6 @@ import {
   resetIntentRetryPending,
   type ResetIntentPhase,
 } from "../lib/telegram-reset-intent.ts";
-import { accessIngress, handleOwnerAccessCommand } from "./access-control.ts";
 import { deliverDirectUpdate } from "./routing.ts";
 import { parseUpdateCallbackData } from "./update-callback.ts";
 import {
@@ -96,14 +104,9 @@ import {
   type PluginTapOutcome,
 } from "./plugin-proposal-tap.ts";
 import {
-  cronsRoleFor,
-  defaultBrainSearch,
-  defaultRadarDigestItems,
-  handleCronsCommand,
-} from "./cron-runner.ts";
-import { resolveScopeVaultDir } from "#lib/access-registry.ts";
-import { resolveVaultDir } from "@iva/vault-dir";
-import { extractTelegramCommand } from "#lib/telegram-allowlist.ts";
+  handleManagedBotUpdate,
+  type ManagedBotOutcome,
+} from "./managed-bot.ts";
 
 type ControlCallbackQuery = TelegramCallbackQuery & { data: string };
 type PendingFlow = {
@@ -166,6 +169,23 @@ export type ControlDeps = {
     messageId: number,
     edit: TapEdit,
   ) => Promise<boolean>;
+  // Событие Bot API 9.6 `managed_bot` (найм коллеги по ссылке с подтверждением владельца).
+  managedBotImpl?: (update: TelegramUpdate) => Promise<ManagedBotOutcome>;
+  // Серверное подтверждение/отмена черновика для Штаба (hq:send:<token> / hq:cancel:<token>).
+  hqTapImpl?: (tap: HqTap) => Promise<HqTapOutcome>;
+};
+
+export type HqTap = {
+  readonly action: "send" | "cancel";
+  readonly draftToken: string;
+  readonly ownerUserId: string;
+  readonly chatId: number | undefined;
+};
+
+export type HqTapOutcome = {
+  readonly ok: boolean;
+  readonly settled: boolean;
+  readonly message: string;
 };
 
 const controlTg = tg as unknown as ControlTransport;
@@ -450,7 +470,7 @@ const menu = createMenu({
         (result) => result === "owned",
       ),
     log,
-    allowed: ALLOWED,
+    allowed: pollerOwnerSet(),
     handleModelCmd,
     handleThinkCmd,
     handleUpdateCheck,
@@ -648,6 +668,8 @@ const DEFAULT_CONTROL_IO: Omit<ControlIo, "cancelImpl"> = {
   pluginTapImpl: (tap) => handlePluginProposalTap(tap),
   deleteImpl: deleteGotItMessage,
   editTapImpl: editTappedMessage,
+  managedBotImpl: (update) => handleManagedBotUpdate(update),
+  hqTapImpl: (tap) => executeHqCallbackTap(tap),
 };
 
 // Переданный undefined значит «по умолчанию» — как у деструктуризации с дефолтами.
@@ -659,6 +681,14 @@ function controlIo(deps: ControlDeps): ControlIo {
   };
 }
 
+function redactControlLogValue(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const secrets = configuredTelegramBots(
+    liveTelegramEnv(process.env, ENV_PATH),
+  ).map((bot) => bot.token);
+  return redactSecretValues(value, secrets);
+}
+
 // Ошибка обработчика не должна уронить мост: пишем её в журнал и отдаём исход по умолчанию.
 function settleLogged<T>(
   work: Promise<T>,
@@ -666,7 +696,7 @@ function settleLogged<T>(
   fallback: T,
 ): Promise<T> {
   return work.catch((e: unknown) => {
-    log(label, errorDetails(e).message);
+    log(label, redactControlLogValue(errorDetails(e).message));
     return fallback;
   });
 }
@@ -676,7 +706,9 @@ function senderId(from: TelegramCallbackQuery["from"]): string {
 }
 
 function isAllowlisted(id: string): boolean {
-  return ALLOWED.size > 0 && ALLOWED.has(id);
+  // Poller control commands (/restart, /model, /think, /update, /menu, HQ callbacks)
+  // are strictly owner-only — never available to guests in TELEGRAM_ALLOWED_USER_IDS.
+  return isPollerOwner(id);
 }
 
 function isTrustedSender(from: TelegramCallbackQuery["from"]): boolean {
@@ -703,17 +735,30 @@ async function handleControl(
   update: TelegramUpdate,
   deps: ControlDeps = {},
 ): Promise<ControlResult> {
-  const policy = await accessIngress(update);
-  if (policy !== "control") return policy === "consumed";
-
   const io = controlIo(deps);
   if (update.stopped_message_generation) {
     await handleTelegramDraftStop(update.stopped_message_generation, {
+      allowedImpl: () => ALLOWED,
       urlImpl: () => CANCEL_ROUTE,
       secret: SECRET,
       cancelImpl: io.cancelImpl,
       logImpl: log,
     });
+    return true;
+  }
+  if (update.managed_bot) {
+    const outcome = await settleLogged(
+      io.managedBotImpl(update),
+      "managed_bot error:",
+      {
+        status: "failed",
+        reason: "unhandled managed_bot error",
+        retry: true,
+      },
+    );
+    // Обработчик держит событие для повтора, пока не подтвердит окончательный
+    // отказ или передачу найма фоновой сверке через запись на диске.
+    if (outcome.status === "failed" && outcome.retry) return "retry";
     return true;
   }
   const claimed = await handleCallback(update, io);
@@ -727,7 +772,7 @@ type CallbackContext = {
   io: ControlIo;
 };
 type CallbackKind =
-  "update" | "wizard" | "menu" | "plugin" | "gotIt" | "passthrough" | "tap";
+  "update" | "wizard" | "menu" | "plugin" | "hq" | "gotIt" | "passthrough" | "tap";
 
 // Порядок важен: первое совпадение решает. Всё, что не совпало, — кнопка модели.
 const CALLBACK_KINDS: ReadonlyArray<
@@ -737,6 +782,7 @@ const CALLBACK_KINDS: ReadonlyArray<
   ["wizard", isWizardCallbackData],
   ["menu", (data) => data.startsWith("iva_menu:")],
   ["plugin", (data) => parseProposalCallback(data) !== null],
+  ["hq", (data) => parseHqCallbackData(data) !== null],
   ["gotIt", (data) => isGotItData(data, tr)],
   ["passthrough", isUnclaimedCallbackData],
 ];
@@ -761,13 +807,18 @@ const CALLBACK_HANDLERS: Record<
       false,
     ),
   // /menu: тот же принцип consume-on-error — тап меню всегда проглатывается (в eve не уходит).
-  menu: ({ update, callback }) =>
-    settleLogged(
+  menu: async ({ update, callback }) => {
+    if (!isPollerOwner(senderId(callback.from))) {
+      return true;
+    }
+    return settleLogged(
       menu.onCallback(callback, update.update_id),
       "menu callback error:",
       true,
-    ),
+    );
+  },
   plugin: handlePluginTap,
+  hq: handleHqTap,
   gotIt: handleGotItTap,
   // Колбэк eve или незнакомый iva_*: не наш, решает путь сообщения.
   passthrough: () => Promise.resolve(UNCLAIMED),
@@ -855,6 +906,146 @@ async function handleOwnerPluginTap({ update, callback, io }: CallbackContext) {
   );
   if (outcome === "started")
     settleTap(io, update, callback, tapEdit(snapshot, callback).edit);
+  return true;
+}
+
+const HQ_CALLBACK_RE = /^hq:(send|cancel):(hf_[a-f0-9]{16,64})$/u;
+
+export function parseHqCallbackData(
+  data: string,
+): { readonly action: "send" | "cancel"; readonly draftToken: string } | null {
+  const m = HQ_CALLBACK_RE.exec(data.trim());
+  if (!m) return null;
+  return {
+    action: m[1] as "send" | "cancel",
+    draftToken: m[2],
+  };
+}
+
+function stringOrFallback(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim() ? value : fallback;
+}
+
+async function executeHqCallbackTap(tap: HqTap): Promise<HqTapOutcome> {
+  const hqEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ASSISTANT_DATA_DIR: process.env.ASSISTANT_DATA_DIR ?? DATA_DIR,
+  };
+  if (tap.action === "cancel") {
+    const res = await executeHqLiaison(
+      { action: "cancel_brief", draft_token: tap.draftToken },
+      { isOwner: true, env: hqEnv },
+    );
+    return res.ok
+      ? { ok: true, settled: true, message: "Черновик для Штаба отменён." }
+      : {
+          ok: false,
+          settled: false,
+          message: `Не удалось отменить черновик: ${stringOrFallback(res.error, "не найден")}`,
+        };
+  }
+  const approved = approveHqDraftServerSide(
+    tap.draftToken,
+    tap.ownerUserId,
+    hqEnv,
+  );
+  if (!approved.ok) {
+    return {
+      ok: false,
+      settled: false,
+      message: `Не удалось подтвердить черновик: ${approved.error}`,
+    };
+  }
+  const res = await executeHqLiaison(
+    { action: "send_brief", draft_token: tap.draftToken },
+    { isOwner: true, env: hqEnv },
+  );
+  if (res.ok) {
+    const receipt = (res.receipt ?? {}) as Record<string, unknown>;
+    const handoff =
+      typeof receipt.handoff === "object" && receipt.handoff !== null
+        ? (receipt.handoff as Record<string, unknown>)
+        : receipt;
+    const target = approved.draft.target;
+    const route = approved.draft.route;
+    const df3 = ((handoff.df3_receipt ?? receipt.df3) ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const bb = ((handoff.bb_receipt ?? receipt.bb) ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const parts: string[] = [];
+    if (df3.ok === true || (res.mode === "df3-direct" && receipt.ok === true)) {
+      parts.push("df3 ✓");
+    }
+    if (bb.ok === true) {
+      parts.push(`BB (${stringOrFallback(bb.thread_id, "ok")}) ✓`);
+    }
+    const detail = parts.length > 0 ? ` [${parts.join(", ")}]` : "";
+    return {
+      ok: true,
+      settled: true,
+      message: `Отправлено в Штаб → ${target} (${route})${detail}: «${approved.draft.title}»`,
+    };
+  }
+  if (res.partial === true) {
+    return {
+      ok: false,
+      settled: true,
+      message: `Частичная доставка в Штаб (${stringOrFallback(res.error, "один из каналов не ответил")}). Черновик закрыт в статусе partial — проверь статус и при необходимости отправь отдельный бриф для недоставленного канала.`,
+    };
+  }
+  return {
+    ok: false,
+    settled: false,
+    message: `Ошибка отправки в Штаб: ${stringOrFallback(res.error, "unknown error")}`,
+  };
+}
+
+// Серверное подтверждение отправки брифа в Штаб / CTO (только владелец в личке).
+// Модель не может сама подтвердить отправку — это делает только мост по тапу кнопки.
+async function handleHqTap({ update, callback, io }: CallbackContext) {
+  const uid = senderId(callback.from);
+  const ownerOk = uid !== "" && isOwnerUserId(uid, process.env);
+  if (!ownerOk || !isPrivateTelegramChat(callbackChat(callback))) {
+    await io.ackImpl(callback.id).catch(() => {});
+    log("hq handoff tap ignored: not the owner in a private chat", uid);
+    return true;
+  }
+  const parsed = parseHqCallbackData(callback.data);
+  if (!parsed) {
+    await io.ackImpl(callback.id).catch(() => {});
+    return true;
+  }
+  if (isRepeatTap(tapKey(callback), update.update_id)) {
+    await io.ackImpl(callback.id, alreadyChosenText()).catch(() => {});
+    return true;
+  }
+  const snapshot = tapTree(callback.message);
+  await io.ackImpl(callback.id).catch(() => {});
+  const chatId = callbackChat(callback)?.id;
+  const outcome = await settleLogged(
+    io.hqTapImpl({
+      action: parsed.action,
+      draftToken: parsed.draftToken,
+      ownerUserId: uid,
+      chatId,
+    }),
+    "hq handoff tap error:",
+    {
+      ok: false,
+      settled: false,
+      message: "Не удалось выполнить отправку в Штаб (внутренняя ошибка).",
+    },
+  );
+  if (outcome.settled) {
+    settleTap(io, update, callback, tapEdit(snapshot, callback).edit);
+  }
+  if (chatId !== undefined) {
+    await io.replyImpl(chatId, outcome.message).catch(() => {});
+  }
   return true;
 }
 
@@ -1120,63 +1311,9 @@ async function handleMessage(
   if (!msg) return false;
   const text = messageText(msg);
   const captured = await capturePendingInput(msg, text);
-  if (captured !== UNCLAIMED) return captured;
-  if (await handleOwnerAccessCommand(update.update_id, senderId(msg.from), text))
-    return true;
-  if (extractTelegramCommand(text) === "/crons") {
-    const handled = await handleCronsInControl(msg, text, io);
-    if (handled) return true;
-  }
-  return handleCommand(update, msg, text, io);
-}
-
-// /crons — opt-in custom information crons (HILBERT-07). Role is recomputed here from
-// authenticated update attributes, never from message content: owner runs full
-// management, approved guests manage their own capped subscriptions in their own DM,
-// groups get the explicit hard denial. A stranger (neither owner nor approved guest)
-// falls through to normal ingress handling untouched.
-async function handleCronsInControl(
-  msg: TelegramMessage,
-  text: string,
-  io: ControlIo,
-): Promise<boolean> {
-  const userId = senderId(msg.from);
-  const chatId = chatIdOf(msg);
-  if (!/^[1-9]\d*$/u.test(userId) || chatId === undefined) return false;
-  const role = cronsRoleFor({
-    chatType: msg.chat?.type,
-    userId,
-    chatId: String(chatId),
-    ownerIds: ALLOWED,
-    guestIds: currentGuests(),
-  });
-  if (role === null) return false;
-  const ownerVault = resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR);
-  const scopeVaultDir =
-    role === "owner"
-      ? ownerVault
-      : role === "guest_dm"
-        ? resolveScopeVaultDir(ownerVault, `dm-${userId}`)
-        : null;
-  await handleCronsCommand({
-    role,
-    scopeVaultDir,
-    chatId: String(chatId),
-    timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
-    text,
-    reply: async (replyText) => {
-      await io.replyImpl(chatId, replyText);
-    },
-    execDeps: {
-      deliver: async (target, replyText) => {
-        const sent = await io.replyImpl(Number(target), replyText).catch(() => null);
-        return sent !== null;
-      },
-      brainSearch: (query, limit, brainRole) => defaultBrainSearch(query, limit, process.env, brainRole),
-      radarDigestItems: (query) => Promise.resolve(defaultRadarDigestItems(query)),
-    },
-  });
-  return true;
+  return captured === UNCLAIMED
+    ? handleCommand(update, msg, text, io)
+    : captured;
 }
 
 function messageText(msg: TelegramMessage): string {
@@ -1436,7 +1573,7 @@ async function compactConversation(command: ControlCommand) {
         "x-telegram-bot-api-secret-token": SECRET ?? "",
       },
       body: JSON.stringify({ chatKey: key, target }),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(65_000),
     });
     const result: unknown = await response.json();
     if (
@@ -1454,8 +1591,8 @@ async function compactConversation(command: ControlCommand) {
       command.io,
       command.chatId,
       tr(
-        "Compression couldn't be confirmed. Try /compact after the chat is free.",
-        "Подтверждение сжатия пока отсутствует. Повтори /compact, когда чат освободится.",
+        "Couldn't compress our conversation right now, kept everything as is — try again in a moment.",
+        "Не получилось сжать разговор сейчас, оставила всё как есть — попробуй ещё раз чуть позже.",
       ),
     );
   }
@@ -1532,8 +1669,13 @@ async function answerPendingRetry(
   return true;
 }
 
+// Same live source as /model. Exposed for a read-only post-deploy check.
+export async function currentResetCopy(cmd: string) {
+  return resetMessageCopy(cmd, await readEnvFresh(ENV_PATH));
+}
+
 async function startReset(run: ResetRun) {
-  const copy = resetMessageCopy(run.cmd, await readEnvFresh(ENV_PATH));
+  const copy = await currentResetCopy(run.cmd);
   const status = await run.io.replyImpl(run.chatId, copy.pending);
   if (!run.target || !run.key) return reportUnidentified(run, status);
   return performReset({
@@ -1686,10 +1828,9 @@ const SERVICE_RESTART_TIMEOUT_MS = 120_000;
 
 async function restartService(): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const serviceName = process.env.IVA_SERVICE_NAME?.trim() || "iva.service";
   try {
     return await Promise.race([
-      sc("restart", serviceName),
+      sc("restart", resolveCoreServiceUnit()),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), SERVICE_RESTART_TIMEOUT_MS);
       }),

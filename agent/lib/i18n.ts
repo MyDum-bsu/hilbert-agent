@@ -86,6 +86,11 @@ export const COMMANDS: ReadonlyArray<Command> = [
     ru: "начать диалог заново",
   },
   {
+    command: "compact",
+    en: "compress the conversation history",
+    ru: "сжать историю разговора",
+  },
+  {
     command: "restart",
     en: "restart the agent if it's stuck",
     ru: "перезапустить зависшего агента",
@@ -106,11 +111,6 @@ export const COMMANDS: ReadonlyArray<Command> = [
     ru: "настроить уровень размышлений",
   },
   {
-    command: "crons",
-    en: "custom information crons (quiet by default)",
-    ru: "личные информационные кроны (по умолчанию тишина)",
-  },
-  {
     command: "usage",
     en: "token usage",
     ru: "расход токенов",
@@ -129,35 +129,29 @@ export const COMMANDS: ReadonlyArray<Command> = [
   { command: "digest", en: "daily brief", ru: "обзор дня" },
 ];
 
-function botDisplayName(): string {
-  return (process.env.IVA_BOT_NAME ?? "").trim() || "Iva";
-}
-
 // Текст /help на текущем языке. Генерится на каждый вызов (язык мог смениться).
 export function helpText(): string {
   const isRu = getLang() === "ru";
-  const name = botDisplayName();
   const pick = (en: string, ru: string): string => (isRu ? ru : en);
   const lines = COMMANDS.map((c) => {
     const hint = c.args ? ` ${pick(c.args.en, c.args.ru)}` : "";
     return `/${c.command}${hint} — ${pick(c.en, c.ru)}`;
   });
-  return [pick(`${name} commands:`, `Команды ${name}:`), ...lines].join("\n");
+  return [pick("Iva commands:", "Команды Iva:"), ...lines].join("\n");
 }
 
 // Ответ на /start: кнопку Start жмут ровно один раз, и до модели она доходить не должна.
 // Генерится на каждый вызов — по тому же правилу, что helpText().
 export function startText(): string {
   const isRu = getLang() === "ru";
-  const name = botDisplayName();
   return isRu
     ? [
-        `Привет, я ${name} — твой личный ассистент.`,
+        "Привет, я Iva — твой личный ассистент.",
         "Просто напиши, что нужно: текстом, голосом или файлом.",
         "Список команд — /help, настройки — /menu.",
       ].join("\n")
     : [
-        `Hi, I'm ${name} — your personal assistant.`,
+        "Hi, I'm Iva — your personal assistant.",
         "Just tell me what you need: text, voice, or a file.",
         "Commands are in /help, settings in /menu.",
       ].join("\n");

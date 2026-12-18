@@ -2,16 +2,10 @@
 // (`## HH:MM [type]` + контент — формат дневного файла) и блоб вложения рядом с ней.
 // Дата и время — в проверенном часовом поясе пользователя, поэтому один и тот же день
 // не разъезжается между записями.
-import { appendFileSync, constants, writeFileSync } from "node:fs";
-import { childPath, withRegularFile, withVaultDirectory } from "./scoped-vault-files.ts";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
-import { transcriptVault } from "./transcript-vault.ts";
-import {
-  REDACTED_SECRET_TOKEN,
-  scanAndRedactInboundSecrets,
-} from "./inbound-secret-filter.ts";
 
 export type VaultStamp = { date: string; hhmm: string; hhmmss: string };
 
@@ -49,39 +43,19 @@ export function localStamp(): VaultStamp {
 const COMMENT_LINE = /^<!--/gmu;
 const ENTRY_HEADER_LINE = /^## ((?:[01]\d|2[0-3]):[0-5]\d)\s+(.+)$/gmu;
 
-function dailyType(type: string): string {
-  const line = type.replace(/[\r\n\u2028\u2029]+/gu, " ");
-  // Keep the attribution and delimiters even when a pasted PEM consumes the
-  // rest of a mutable display name. Brackets inside a group label break parsing.
-  const group = /^\[group:(.*)(#\d{1,20})\]$/u.exec(line);
-  if (!group) return scanAndRedactInboundSecrets(line).redactedText;
-  const label = scanAndRedactInboundSecrets(group[1]).redactedText
-    .replaceAll(REDACTED_SECRET_TOKEN, "REDACTED_SECRET");
-  return `[group:${label}${group[2]}]`;
-}
-
 // Возвращает путь дневного файла: он же ссылка на полную запись, когда гейт
 // усёк вход для модели.
-export function appendDaily(
-  type: string,
-  content: string,
-  vaultDirOverride?: string,
-): string {
-  // All new authored callers supply a root. Only the legacy reply hook needs
-  // the session grant; explicit roots and other daily tags are unaffected.
-  if (type === "[iva]" && vaultDirOverride === undefined)
-    vaultDirOverride = transcriptVault();
+export function appendDaily(type: string, content: string): string {
   const { date, hhmm } = localStamp();
-  const vault = resolveVaultDir(process.cwd(), vaultDirOverride ?? process.env.ASSISTANT_VAULT_DIR);
-  const name = `${date}.md`;
-  const text = scanAndRedactInboundSecrets(content).redactedText
+  const dir = join(resolveVaultDir(process.cwd()), "daily");
+  mkdirSync(dir, { recursive: true });
+  // Append-only: существующие записи никогда не переписываются.
+  const path = join(dir, `${date}.md`);
+  const text = content
     .replace(COMMENT_LINE, "&lt;!--")
     .replace(ENTRY_HEADER_LINE, "<!-- ## $1 $2 -->");
-  withVaultDirectory(vault, ["daily"], true, (dir) =>
-    withRegularFile(childPath(dir, name), constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND,
-      (fd) => appendFileSync(fd, `\n## ${hhmm} ${dailyType(type)}\n${text}\n`, "utf8")),
-  );
-  return join(vault, "daily", name);
+  appendFileSync(path, `\n## ${hhmm} ${type}\n${text}\n`, "utf8");
+  return path;
 }
 
 // Расширение из имени → mediaType → дефолт по виду.
@@ -106,7 +80,6 @@ export function saveBlob(
   kind: string,
   mediaType: string | undefined,
   stamp: Pick<VaultStamp, "date" | "hhmmss">,
-  vaultDirOverride?: string,
 ): string {
   const ext = attExt(name, mediaType, kind);
   const safe = (name ?? "")
@@ -116,20 +89,13 @@ export function saveBlob(
     .replace(/-+$/, "");
   let fname =
     safe && /\.[a-z0-9]+$/.test(safe) ? safe : `${kind}-${stamp.hhmmss}.${ext}`;
-  const vault = resolveVaultDir(process.cwd(), vaultDirOverride ?? process.env.ASSISTANT_VAULT_DIR);
+  const dir = join(resolveVaultDir(process.cwd()), "attachments", stamp.date);
+  mkdirSync(dir, { recursive: true });
   const dot = fname.lastIndexOf(".");
   const base = dot > 0 ? fname.slice(0, dot) : fname;
   const tail = dot > 0 ? fname.slice(dot) : "";
-  return withVaultDirectory(vault, ["attachments", stamp.date], true, (dir) => {
-    for (let i = 1; ; i++) {
-      try {
-        withRegularFile(childPath(dir, fname), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-          (fd) => writeFileSync(fd, Buffer.from(bytes)));
-        return `attachments/${stamp.date}/${fname}`;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        fname = `${base}-${i}${tail}`;
-      }
-    }
-  });
+  let i = 1;
+  while (existsSync(join(dir, fname))) fname = `${base}-${i++}${tail}`;
+  writeFileSync(join(dir, fname), Buffer.from(bytes));
+  return `attachments/${stamp.date}/${fname}`;
 }

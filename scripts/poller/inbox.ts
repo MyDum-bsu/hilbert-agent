@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { resolveVaultDir } from "@iva/vault-dir";
-import { resolveScopeVaultDir } from "#lib/access-registry.ts";
 import {
   acknowledgeQueueItems,
   enqueueQueueFile,
@@ -10,7 +8,6 @@ import {
   quarantineQueueRecords,
   queueCount,
   queueKeys,
-  replayableCallback,
   shouldQueueBusyUpdate,
   type DamagedQueueRecord,
   type TelegramQueueItem,
@@ -22,24 +19,20 @@ import {
   collectorTakeExpired,
   createCollector,
 } from "../lib/telegram-collect.ts";
-import {
-  allowedTelegramUsers,
-  isOwnerFactoryGroupCandidate,
-  isOwnerOnlyTelegramCommand,
-  isTelegramAccessAllowed,
-  ownerFactoryGroupId,
-} from "#lib/telegram-allowlist.ts";
-import {
-  isGroupPassiveLogEnabled,
-  logPassiveGroupMessage,
-} from "#lib/telegram-group-passive.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
-import { DATA_DIR, ROOT, currentGroups, currentGuests, log } from "./config.ts";
-import { groupMentionUsername } from "./transport.ts";
+import { resolveTelegramAccess } from "#lib/hilbert-scope.ts";
+import { isColleaguesEnabled } from "#lib/colleagues.ts";
+import { ALLOWED, BOT_USERNAME, DATA_DIR, log } from "./config.ts";
+import {
+  botIdFromUpdate,
+  configuredTelegramBotIds,
+  resolveTelegramBot,
+  tagUpdateWithBot,
+  type TelegramBotConfig,
+} from "../../packages/telegram-bots/index.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
 import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
-import { ownerFactoryGroupAddressed } from "./access-control.ts";
 
 export const TELEGRAM_INBOX_FILE = join(DATA_DIR, "telegram-inbox.json");
 
@@ -121,21 +114,45 @@ export function terminalDropLine(update: TelegramQueueUpdate): string {
 function senderPolicy(
   sender: InboxSender | undefined,
   allowedUserIds: ReadonlySet<string>,
+  {
+    colleaguesEnabled = false,
+    peerBotIds,
+    receiverBotId,
+  }: {
+    readonly colleaguesEnabled?: boolean;
+    readonly peerBotIds?: ReadonlySet<string>;
+    readonly receiverBotId?: string | null;
+  } = {},
 ): "allowed" | "terminal-drop" | "unownable" {
   if (sender?.id === undefined) return "unownable";
-  if (allowedUserIds.size === 0 || sender.is_bot === true) {
+  const senderId = String(sender.id);
+  if (sender.is_bot === true) {
+    if (
+      colleaguesEnabled &&
+      senderId !== receiverBotId &&
+      peerBotIds?.has(senderId) === true
+    ) {
+      return "allowed";
+    }
     return "terminal-drop";
   }
-  return allowedUserIds.has(String(sender.id)) ? "allowed" : "terminal-drop";
+  if (allowedUserIds.size === 0) return "terminal-drop";
+  return allowedUserIds.has(senderId) ? "allowed" : "terminal-drop";
 }
 
 function admissionPolicy(
   update: TelegramQueueUpdate,
   allowedUserIds: ReadonlySet<string>,
-  allowedGroupIds: ReadonlySet<string>,
-  allowedGuestIds: ReadonlySet<string>,
   botUsername: unknown,
-  logImpl: (...parts: unknown[]) => void,
+  {
+    colleaguesEnabled = false,
+    peerBotIds,
+    receiverBotId,
+  }: {
+    readonly colleaguesEnabled?: boolean;
+    readonly peerBotIds?: ReadonlySet<string>;
+    readonly receiverBotId?: string | null;
+  } = {},
 ): { action: "own"; key: string } | { action: "terminal-drop" | "unownable" } {
   const hasMessage = update.message !== undefined;
   const hasCallback = update.callback_query !== undefined;
@@ -148,82 +165,53 @@ function admissionPolicy(
     return { action: "unownable" };
   }
 
-  if (hasCallback) {
-    // Callbacks (HITL, menus, auth) remain strictly owner-only.
-    const senderDecision = senderPolicy(
-      update.callback_query?.from,
-      allowedUserIds,
-    );
-    if (senderDecision !== "allowed") return { action: senderDecision };
-    const key = inboxKeyFor(update);
-    if (key === null) return { action: "unownable" };
-    return replayableCallback(update.callback_query!, allowedUserIds)
-      ? { action: "own", key } : { action: "terminal-drop" };
-  }
+  const sender = hasMessage
+    ? update.message?.from
+    : update.callback_query?.from;
+  const msgChat = hasMessage
+    ? update.message?.chat
+    : update.callback_query?.message?.chat;
+  const hilbertScope =
+    msgChat?.id !== undefined &&
+    typeof msgChat.type === "string" &&
+    sender?.id !== undefined &&
+    sender.is_bot !== true
+      ? resolveTelegramAccess({
+          chatId: String(msgChat.id),
+          chatType: msgChat.type,
+          userId: String(sender.id),
+          isBot: false,
+        })
+      : null;
+  // Only expand admission via Hilbert multi-user/group registry when using the live global ALLOWED set
+  // (preserves strict explicit-set isolation in unit tests passing custom allowedUserIds).
+  const hilbertAdmitted = allowedUserIds === ALLOWED && hilbertScope !== null;
+  const effectiveAllowed =
+    hilbertAdmitted && sender?.id !== undefined
+      ? new Set([...allowedUserIds, String(sender.id)])
+      : allowedUserIds;
 
-  const message = update.message;
-  const sender = message?.from;
-  if (sender?.id === undefined) return { action: "unownable" };
-
-  const factoryCandidate = isOwnerFactoryGroupCandidate({
-    chatType: message?.chat?.type,
-    chatId: message?.chat?.id,
-    userId: sender.id,
-    isBot: sender.is_bot,
-    allowedUsers: allowedUserIds,
-  }) && String(message?.chat?.id) === ownerFactoryGroupId();
-  if (factoryCandidate && ownerFactoryGroupAddressed(message!, botUsername)) {
-    // Ingress has already checked the live member count for this update. Durable
-    // ownership is not authority: the inbound pipeline verifies the same gate again
-    // before stamping owner context, so a queued candidate still fails closed there.
-    const key = inboxKeyFor(update);
-    return key === null ? { action: "unownable" } : { action: "own", key };
-  }
-
-  const access = isTelegramAccessAllowed({
-    userId: sender.id,
-    isBot: sender.is_bot,
-    chatType: message?.chat?.type,
-    chatId: message?.chat?.id,
-    allowedUsers: allowedUserIds,
-    allowedGuests: allowedGuestIds,
-    allowedGroups: allowedGroupIds,
-  });
-  if (!access.allowed) return { action: "terminal-drop" };
+  const senderDecision = hilbertAdmitted
+    ? "allowed"
+    : senderPolicy(sender, effectiveAllowed, {
+        colleaguesEnabled: hasMessage && colleaguesEnabled,
+        peerBotIds,
+        receiverBotId,
+      });
+  if (senderDecision !== "allowed") return { action: senderDecision };
 
   const key = inboxKeyFor(update);
   if (key === null) return { action: "unownable" };
-
-  const rawText = (message?.text || message?.caption || "").trim();
-  if ((!access.isOwner || message?.chat?.type !== "private") && isOwnerOnlyTelegramCommand(rawText, message?.chat?.type)) {
-    return { action: "terminal-drop" };
-  }
-
   if (
+    hasMessage &&
     !shouldQueueBusyUpdate(update, {
-      allowedUserIds,
-      allowedGroupIds,
-      allowedGuestIds,
+      allowedUserIds: effectiveAllowed,
       botUsername,
+      colleaguesEnabled,
+      peerBotIds,
+      receiverBotId,
     })
   ) {
-    if (access.isAllowedGroup && rawText && isGroupPassiveLogEnabled()) {
-      try {
-        logPassiveGroupMessage({
-          chatType: message?.chat?.type,
-          chatId: message?.chat?.id,
-          from: sender,
-          text: rawText,
-          allowedGroups: allowedGroupIds,
-          vaultDir: resolveScopeVaultDir(resolveVaultDir(ROOT), `group-${message?.chat?.id}`),
-        });
-      } catch (error) {
-        logImpl(
-          `passive group log failed for update ${update.update_id}:`,
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
     return { action: "terminal-drop" };
   }
   return { action: "own", key };
@@ -262,8 +250,7 @@ export function selectReadyInboxBatch(
     const update = item.update;
     if (updateIds.length === 0) {
       arrivedAt = item.enqueuedAt;
-      resetFence =
-        typeof item.resetFence === "number" ? item.resetFence : null;
+      resetFence = typeof item.resetFence === "number" ? item.resetFence : null;
     }
     updateIds.push(item.updateId);
     const offered = collectorOffer(collector, update, item.enqueuedAt);
@@ -291,11 +278,13 @@ const admitFenceFields = (candidate: TelegramQueueUpdate) => {
 export async function admitTelegramUpdate(
   update: TelegramQueueUpdate,
   {
-    allowedUserIds = allowedTelegramUsers(),
-    allowedGuestIds = currentGuests(),
-    allowedGroupIds = currentGroups(),
-    botUsername,
+    allowedUserIds = ALLOWED,
+    botUsername = BOT_USERNAME,
+    bot,
     trustedLocal = false,
+    colleaguesEnabledImpl = () =>
+      isColleaguesEnabled(join(DATA_DIR, "settings.json")),
+    peerBotIdsImpl = () => configuredTelegramBotIds(),
     enqueueImpl = (key: string, candidate: TelegramQueueUpdate) =>
       enqueueQueueFile(TELEGRAM_INBOX_FILE, key, candidate, {
         strict: true,
@@ -304,11 +293,15 @@ export async function admitTelegramUpdate(
     logImpl = log,
   }: {
     allowedUserIds?: ReadonlySet<string>;
-    allowedGuestIds?: ReadonlySet<string>;
-    allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
+    /** Бот, получивший апдейт; для коллеги вешает метку iva_bot_id и задаёт его username. */
+    bot?: Pick<TelegramBotConfig, "botId" | "username" | "isPrimary">;
     /** Already-authorized local payload; bypasses external sender/group policy, never key validation. */
     trustedLocal?: boolean;
+    /** Проверка, включена ли опция коллег в настройках Ивы (по умолчанию выключена). */
+    colleaguesEnabledImpl?: () => boolean;
+    /** Известные боты этой установки для допуска межоботовых сообщений (can_communicate_with_bots). */
+    peerBotIdsImpl?: () => ReadonlySet<string>;
     enqueueImpl?: (
       key: string,
       candidate: TelegramQueueUpdate,
@@ -316,33 +309,45 @@ export async function admitTelegramUpdate(
     logImpl?: (...parts: unknown[]) => void;
   } = {},
 ): Promise<InboxAdmissionResult> {
-  const trustedKey = trustedLocal ? inboxKeyFor(update) : null;
+  const tagged = bot ? tagUpdateWithBot(update, bot) : update;
+  const colleaguesEnabled = colleaguesEnabledImpl();
+  const isColleagueUpdate =
+    (bot !== undefined && !bot.isPrimary) || botIdFromUpdate(tagged) !== null;
+  if (!trustedLocal && isColleagueUpdate && !colleaguesEnabled) {
+    traceBridgeAdmission(tagged, "terminal-drop");
+    return "terminal-drop";
+  }
+  const effectiveBotUsername = bot?.username ?? botUsername;
+  const receiverBotId =
+    bot?.botId ??
+    botIdFromUpdate(tagged) ??
+    resolveTelegramBot(null)?.botId ??
+    null;
+  const peerBotIds = colleaguesEnabled ? peerBotIdsImpl() : undefined;
+  const trustedKey = trustedLocal ? inboxKeyFor(tagged) : null;
   const decision = trustedLocal
     ? trustedKey === null
       ? { action: "unownable" as const }
       : { action: "own" as const, key: trustedKey }
-    : admissionPolicy(
-        update,
-        allowedUserIds,
-        allowedGroupIds,
-        allowedGuestIds,
-        botUsername ?? await groupMentionUsername(update.message, allowedGroupIds),
-        logImpl,
-      );
+    : admissionPolicy(tagged, allowedUserIds, effectiveBotUsername, {
+        colleaguesEnabled,
+        peerBotIds,
+        receiverBotId,
+      });
   // Trace: мост принял апдейт или отбросил его своей политикой — первое звено цепочки
   // хода, и пишется оно из ПРОЦЕССА МОСТА в тот же дневной файл (ADR-0010).
   if (decision.action !== "own") {
-    traceBridgeAdmission(update, decision.action);
+    traceBridgeAdmission(tagged, decision.action);
     return decision.action;
   }
   try {
-    await enqueueImpl(decision.key, update);
-    traceBridgeAdmission(update, "owned");
+    await enqueueImpl(decision.key, tagged);
+    traceBridgeAdmission(tagged, "owned");
     return "owned";
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    logImpl(`inbox write failed for update ${update.update_id}:`, message);
-    traceBridgeAdmission(update, "write-failed");
+    logImpl(`inbox write failed for update ${tagged.update_id}:`, message);
+    traceBridgeAdmission(tagged, "write-failed");
     return "write-failed";
   }
 }

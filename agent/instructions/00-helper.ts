@@ -1,11 +1,10 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { ownerInstructionTurn } from "../lib/telegram-scope.ts";
 import { isHelperTurn } from "../lib/eve-auth.ts";
 
 export default defineDynamic({
   events: {
     "turn.started": (_event, ctx) =>
-      isHelperTurn(ctx) && ownerInstructionTurn(ctx)
+      isHelperTurn(ctx)
         ? defineInstructions({
             markdown: `You are a background helper of Iva; you report to Iva, never to the owner's chat.
 Act on the owner's behalf with the same tools and rules as Iva. Load the relevant skill before working with mail, Telegram, documents or the web, including its userbot pauses.

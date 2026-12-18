@@ -16,6 +16,9 @@ import { z } from "zod";
 import {
   MAIL_QUERY,
   MAIL_UPDATES_QUERY,
+  failuresSource,
+  unfixedFailures,
+  type Systemctl,
   mailSource,
   parseChats,
   proxyCallTool,
@@ -27,6 +30,280 @@ import {
 const SEED = Number(process.env.FC_SEED ?? Date.now() % 2 ** 31);
 const DATA = mkdtempSync(join(tmpdir(), "iva-precheck-"));
 after(() => rmSync(DATA, { recursive: true, force: true }));
+
+const unavailable =
+  "proactive: timers precheck unavailable (no user systemd bus)";
+
+test("missing binary is unavailable, not a failed check or a successful systemd probe", async (t) => {
+  const original = process.env;
+  process.env = { ...original, HILBERT_ENABLED: "1" };
+  t.after(() => {
+    process.env = original;
+  });
+  const log: string[] = [];
+  const run: Systemctl = () => Promise.resolve({ code: "missing", stdout: "" });
+  assert.deepEqual(
+    await failuresSource(DATA, run, (line) => log.push(line)).check(),
+    { items: [], error: null },
+  );
+  assert.deepEqual(log, [unavailable]);
+});
+
+test(
+  "missing-bus stderr needs both missing Linux bus indicators; denials and timeouts still fail",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const original = process.env;
+    process.env = { ...original };
+    t.after(() => {
+      process.env = original;
+    });
+    delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    delete process.env.XDG_RUNTIME_DIR;
+    const probe = async (stderr?: string, code: number | "timeout" = 1) => {
+      const log: string[] = [];
+      const run: Systemctl = () =>
+        Promise.resolve({ code, stdout: "No medium found", stderr });
+      const result = await failuresSource(DATA, run, (line) =>
+        log.push(line),
+      ).check();
+      return { log, result };
+    };
+    const failed = {
+      log: [],
+      result: {
+        items: [],
+        error: "systemctl list-timers exited 1",
+        silent: true,
+      },
+    };
+    const missing = { log: [unavailable], result: { items: [], error: null } };
+    assert.deepEqual(
+      await probe(),
+      failed,
+      "stdout is never a missing-bus signal",
+    );
+    assert.deepEqual(
+      await probe("Failed to connect to bus: No medium found"),
+      missing,
+    );
+    process.env.XDG_RUNTIME_DIR = DATA;
+    for (const reason of [
+      "No medium found",
+      "System has not been booted with systemd",
+      "No such file or directory",
+    ]) {
+      assert.deepEqual(await probe(reason), missing);
+      process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/custom/bus";
+      assert.deepEqual(await probe(reason), failed);
+      delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    }
+    for (const reason of [
+      "Permission denied",
+      "Access denied",
+      "EACCES",
+      "Connection timed out",
+      "timeout",
+    ]) {
+      assert.deepEqual(await probe(reason), failed);
+      assert.deepEqual(await probe(`${reason}: No medium found`), failed);
+    }
+    assert.deepEqual(await probe("No medium found", "timeout"), {
+      log: [],
+      result: {
+        items: [],
+        error: "systemctl list-timers timed out after 10 s",
+        silent: true,
+      },
+    });
+    writeFileSync(join(DATA, "bus"), "");
+    assert.deepEqual(await probe("No such file or directory"), failed);
+    assert.deepEqual(await probe("Permission denied"), failed);
+  },
+);
+
+test(
+  "real execFile captures missing-bus stderr from systemctl --user",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const original = process.env;
+    const bin = mkdtempSync(join(DATA, "bin-"));
+    process.env = { ...original, PATH: bin, XDG_RUNTIME_DIR: bin };
+    delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    t.after(() => {
+      process.env = original;
+    });
+    writeFileSync(
+      join(bin, "systemctl"),
+      `#!/bin/sh
+[ "$1 $2" = "--user list-timers" ] || exit 2
+echo 'Failed to connect to bus: No medium found' >&2
+exit 1
+`,
+      { mode: 0o700 },
+    );
+    const log: string[] = [];
+    const result = await failuresSource(DATA, undefined, (line) =>
+      log.push(line),
+    ).check();
+    assert.deepEqual(result, { items: [], error: null });
+    assert.deepEqual(log, [unavailable]);
+  },
+);
+
+test("systemd proof counts watched units, with the same timer filter for Watch and Brief", async (t) => {
+  const original = process.env;
+  process.env = { ...original };
+  t.after(() => {
+    process.env = original;
+  });
+  const listing = [
+    "n/a n/a hilbert-job.timer job.service",
+    "n/a n/a df-job.timer df-job.service",
+    "n/a n/a df3-job.timer df3-job.service",
+    "n/a n/a unrelated.timer other.service",
+  ].join("\n");
+  for (const [enabled, prefixes, expected] of [
+    [
+      "0",
+      undefined,
+      ["job.service", "df-job.service", "df3-job.service", "other.service"],
+    ],
+    ["1", undefined, ["job.service"]],
+    ["0", " ,  ", ["job.service"]],
+    ["1", " hilbert-, df3- ", ["job.service", "df3-job.service"]],
+    ["0", "df- df3-", ["df-job.service", "df3-job.service"]],
+    ["1", "none-", []],
+  ] as const) {
+    process.env.HILBERT_ENABLED = enabled;
+    if (prefixes === undefined) delete process.env.HILBERT_WATCH_TIMER_PREFIXES;
+    else process.env.HILBERT_WATCH_TIMER_PREFIXES = prefixes;
+    const log: string[] = [];
+    const calls: string[] = [];
+    const run: Systemctl = (args) => {
+      calls.push(args[0]);
+      if (args[0] === "list-timers")
+        return Promise.resolve({ code: 0, stdout: listing });
+      if (args[0] === "list-units")
+        return Promise.resolve({ code: 0, stdout: "" });
+      const services = args.slice(args.indexOf("--") + 1);
+      assert.deepEqual(services, expected);
+      const stdout = services
+        .map(
+          (name) =>
+            `Id=${name}\nExecMainStatus=${prefixes === undefined && enabled === "0" ? 1 : 0}\nResult=signal\nExecMainExitTimestamp=@123`,
+        )
+        .join("\n\n");
+      return Promise.resolve({ code: 0, stdout });
+    };
+    const result = await failuresSource(DATA, run, (line) =>
+      log.push(line),
+    ).check();
+    assert.equal(result.error, null);
+    assert.deepEqual(
+      result.items.map((item) => item.key),
+      expected.map((name) => `failure:${name}`),
+    );
+    assert.deepEqual(calls, [
+      "list-timers",
+      "list-units",
+      ...(expected.length ? ["show"] : []),
+    ]);
+    assert.deepEqual(log, [
+      `proactive: timers precheck ok (source=systemd, units=${expected.length})`,
+    ]);
+    assert.deepEqual(
+      await unfixedFailures(DATA, Date.now(), run),
+      result.items.map((item) => item.note),
+    );
+  }
+});
+
+test("a later systemctl failure never earns a success log", async () => {
+  const lines: string[] = [];
+  const run: Systemctl = ([cmd]) =>
+    Promise.resolve(
+      cmd === "list-timers"
+        ? { code: 0, stdout: "" }
+        : { code: 1, stdout: "", stderr: "Access denied" },
+    );
+  const result = await failuresSource(DATA, run, (line) =>
+    lines.push(line),
+  ).check();
+  assert.equal(result.error, "systemctl list-units exited 1");
+  assert.deepEqual(lines, []);
+});
+
+test("tick passes its own loopback environment to both Watch close and Brief delivery", async (t) => {
+  const original = process.env;
+  const dir = mkdtempSync(join(DATA, "tick-"));
+  process.env = {
+    ...original,
+    ASSISTANT_DATA_DIR: dir,
+    TELEGRAM_API_BASE_URL: "http://127.0.0.1:1",
+  };
+  t.after(() => {
+    process.env = original;
+  });
+  const { main } = await import("./tick.ts");
+  const { initialState, readProactiveState, writeProactiveState } =
+    await import("./state.ts");
+  const { PROACTIVE_DEFAULTS } = await import("#lib/proactive-config.ts");
+  const now = Date.UTC(2026, 9, 5, 12);
+  const statePath = join(dir, "proactive.json");
+  await writeProactiveState(statePath, {
+    ...initialState(now),
+    signals: {
+      "tg:7": {
+        status: "closing",
+        closeText: "closed",
+        deliveredAtMs: now - 1000,
+        messageIds: [10, 11],
+      },
+    },
+  });
+  const urls: string[] = [];
+  t.mock.method(globalThis, "fetch", (url: string) => {
+    urls.push(url);
+    return Promise.resolve(
+      Response.json({ ok: true, result: { message_id: 12 } }),
+    );
+  });
+  const base = "http://127.0.0.1:8013";
+  const result = await main(
+    {
+      TELEGRAM_BOT_TOKEN: "local",
+      TELEGRAM_ALLOWED_USER_IDS: "42",
+      TELEGRAM_API_BASE_URL: `${base}///`,
+      ASSISTANT_TIMEZONE: "UTC",
+    },
+    {
+      config: () => ({ ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] }),
+      birthdays: () => Promise.resolve({ status: "not-connected", items: [] }),
+      sources: [],
+      unfixed: () => Promise.resolve([]),
+      translate: () => Promise.resolve((english) => english),
+      runTurn: () =>
+        Promise.resolve({
+          status: "completed",
+          outcome: { kind: "text", text: "Brief" },
+          feedback: () => Promise.resolve(),
+        }),
+    },
+    () => now,
+  );
+  assert.equal(result, 0);
+  assert.equal(
+    readProactiveState(statePath)?.signals?.["tg:7"].status,
+    "closed",
+  );
+  assert.deepEqual(
+    urls,
+    ["editMessageText", "deleteMessage", "sendMessage"].map(
+      (method) => `${base}/botlocal/${method}`,
+    ),
+  );
+});
 
 type Proxy = {
   readonly url: string;

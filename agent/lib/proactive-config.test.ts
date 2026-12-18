@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 // Настройки Watch, Brief и Insight: разбор ключа `proactive` из settings.json и вход
 // `iva proactive set`. Мусор не валит разбор и не просачивается в значения; нет ключа —
-// установка не пишет сама. Сид печатается в имени теста, повтор — FC_SEED.
+// установка работает как включённая. Сид печатается в имени теста, повтор — FC_SEED.
 import assert from "node:assert/strict";
 import test from "node:test";
 import fc from "fast-check";
@@ -18,7 +18,7 @@ import {
 
 const SEED = Number(process.env.FC_SEED ?? Date.now() % 2 ** 31);
 
-test("no proactive key, no field or not an object: Watch, Brief and Insight are opt-in", () => {
+test("no proactive key, no field or not an object: the defaults, Watch on", () => {
   for (const settings of [
     {},
     null,
@@ -35,148 +35,10 @@ test("no proactive key, no field or not an object: Watch, Brief and Insight are 
     );
     assert.deepEqual(logs, []);
   }
-  assert.equal(PROACTIVE_DEFAULTS.enabled, false);
-  assert.deepEqual(PROACTIVE_DEFAULTS.briefTimes, []);
+  assert.equal(PROACTIVE_DEFAULTS.enabled, true);
+  assert.deepEqual(PROACTIVE_DEFAULTS.briefTimes, ["08:30", "14:00"]);
   // Insight выключен по умолчанию (ADR-0022: согласие, а не терпение).
   assert.deepEqual(PROACTIVE_DEFAULTS.insightTimes, []);
-});
-
-type IsOwnerDigestDue = (
-  nowMs: number,
-  config: unknown,
-  lastDeliveredDate?: string | null,
-) => boolean;
-
-async function loadIsOwnerDigestDue(): Promise<IsOwnerDigestDue> {
-  const namespace = (await import("./proactive-config" + ".ts")) as unknown as Record<
-    string,
-    unknown
-  >;
-  assert.equal(
-    typeof namespace.isOwnerDigestDue,
-    "function",
-    "proactive-config.ts must export isOwnerDigestDue",
-  );
-  return namespace.isOwnerDigestDue as IsOwnerDigestDue;
-}
-
-test("owner digest settings have contract defaults and are part of the proactive key set", () => {
-  const defaults = PROACTIVE_DEFAULTS as unknown as Record<string, unknown>;
-  assert.equal(defaults.ownerDigestEnabled, true);
-  assert.equal(defaults.ownerDigestTime, "09:00");
-  assert.equal(defaults.ownerDigestTimeZone, "Europe/Moscow");
-  for (const key of ["ownerDigestEnabled", "ownerDigestTime", "ownerDigestTimeZone"])
-    assert.ok(
-      (PROACTIVE_KEYS as readonly string[]).includes(key),
-      `${key} must be in PROACTIVE_KEYS`,
-    );
-});
-
-test("owner digest settings parse field-wise and invalid values fall back alone", () => {
-  const valid = parseProactive({
-    proactive: {
-      ownerDigestEnabled: false,
-      ownerDigestTime: "09:30",
-      ownerDigestTimeZone: "Europe/Minsk",
-    },
-  }) as unknown as Record<string, unknown>;
-  assert.equal(valid.ownerDigestEnabled, false);
-  assert.equal(valid.ownerDigestTime, "09:30");
-  assert.equal(valid.ownerDigestTimeZone, "Europe/Minsk");
-
-  const logs: string[] = [];
-  const parsed = parseProactive(
-    {
-      proactive: {
-        ownerDigestEnabled: "yes",
-        ownerDigestTime: "09:75",
-        ownerDigestTimeZone: "Mars/Olympus",
-        staleMinutes: 30,
-      },
-    },
-    (line) => logs.push(line),
-  ) as unknown as Record<string, unknown>;
-  assert.equal(parsed.ownerDigestEnabled, true, "invalid boolean falls back to the field default");
-  assert.equal(parsed.ownerDigestTime, "09:00");
-  assert.equal(parsed.ownerDigestTimeZone, "Europe/Moscow");
-  assert.equal(parsed.staleMinutes, 30, "neighbouring valid fields are kept");
-  assert.deepEqual(logs, [
-    "proactive: settings field ownerDigestEnabled is not valid, using default",
-    "proactive: settings field ownerDigestTime is not valid, using default",
-    "proactive: settings field ownerDigestTimeZone is not valid, using default",
-  ]);
-});
-
-test("OWNER_DIGEST_ENABLED=0 changes only the unset owner-digest default; an explicit valid setting wins", (t) => {
-  const before = process.env.OWNER_DIGEST_ENABLED;
-  t.after(() => {
-    if (before === undefined) delete process.env.OWNER_DIGEST_ENABLED;
-    else process.env.OWNER_DIGEST_ENABLED = before;
-  });
-  process.env.OWNER_DIGEST_ENABLED = "0";
-  assert.equal(
-    (parseProactive({}) as unknown as Record<string, unknown>).ownerDigestEnabled,
-    false,
-  );
-  assert.equal(
-    (parseProactive({ proactive: { ownerDigestEnabled: "junk" } }) as unknown as Record<string, unknown>)
-      .ownerDigestEnabled,
-    false,
-    "an invalid explicit setting is not a valid explicit setting",
-  );
-  assert.equal(
-    (parseProactive({ proactive: { ownerDigestEnabled: true } }) as unknown as Record<string, unknown>)
-      .ownerDigestEnabled,
-    true,
-  );
-});
-
-test("owner digest proactiveValue values round-trip through settings parsing", () => {
-  assert.deepEqual(proactiveValue("ownerDigestEnabled", "off"), { value: false });
-  assert.deepEqual(proactiveValue("ownerDigestTime", "09:30"), { value: "09:30" });
-  assert.deepEqual(proactiveValue("ownerDigestTimeZone", "Europe/Minsk"), {
-    value: "Europe/Minsk",
-  });
-  for (const [key, text] of [
-    ["ownerDigestEnabled", "maybe"],
-    ["ownerDigestTime", "9:00"],
-    ["ownerDigestTime", "24:00"],
-    ["ownerDigestTimeZone", "Mars/Olympus"],
-    ["ownerDigestTimeZone", " Europe/Moscow "],
-  ] as const) assert.ok("error" in proactiveValue(key, text), `${key} ${text}`);
-
-  const settings = withProactive(
-    { language: "ru" },
-    "ownerDigestTime",
-    "09:30",
-  );
-  assert.equal(
-    (parseProactive(settings) as unknown as Record<string, unknown>).ownerDigestTime,
-    "09:30",
-  );
-});
-
-test("isOwnerDigestDue fires once in local time through the three-hour catch-up window", async () => {
-  const isOwnerDigestDue = await loadIsOwnerDigestDue();
-  const config = {
-    ...PROACTIVE_DEFAULTS,
-    ownerDigestEnabled: true,
-    ownerDigestTime: "09:00",
-    ownerDigestTimeZone: "Europe/Moscow",
-  };
-  const atUtc = (day: number, hour: number, minute = 0) =>
-    Date.UTC(2026, 9, day, hour, minute);
-  // Europe/Moscow is UTC+3 year-round: local 08:59/09:00/11:59/12:00 are 05:59/06:00/08:59/09:00 UTC.
-  assert.equal(isOwnerDigestDue(atUtc(5, 5, 59), config, undefined), false);
-  assert.equal(isOwnerDigestDue(atUtc(5, 6), config, undefined), true);
-  assert.equal(isOwnerDigestDue(atUtc(5, 8, 59), config, undefined), true);
-  assert.equal(isOwnerDigestDue(atUtc(5, 9), config, undefined), false);
-  assert.equal(isOwnerDigestDue(atUtc(5, 6), config, "2026-10-05"), false);
-  assert.equal(isOwnerDigestDue(atUtc(6, 6), config, "2026-10-05"), true);
-  assert.equal(
-    isOwnerDigestDue(atUtc(5, 6), { ...config, ownerDigestEnabled: false }, undefined),
-    false,
-  );
 });
 
 test("the first beta's key sparkTimes is ignored: no journal line, insightTimes stays default", () => {
@@ -235,29 +97,16 @@ test(`any garbage in proactive gives a config of the right shape, valid fields k
           [...PROACTIVE_KEYS].sort(),
         );
         for (const key of PROACTIVE_KEYS) {
-          const name = key as string;
-          const value = (parsed as unknown as Record<string, unknown>)[name];
-          if (name === "enabled" || name === "ownerDigestEnabled")
-            assert.equal(typeof value, "boolean");
-          else if (name === "briefTimes" || name === "insightTimes")
+          const value = parsed[key];
+          if (key === "enabled") assert.equal(typeof value, "boolean");
+          else if (key === "briefTimes" || key === "insightTimes")
             assert.ok(
-              (name === "briefTimes" || (value as string[]).length <= 1) &&
+              (key === "briefTimes" || (value as string[]).length <= 1) &&
                 (value as string[]).every((t) =>
                   /^(?:[01]\d|2[0-3]):(?:00|30)$/u.test(t),
                 ),
             );
-          else if (name === "ownerDigestTime")
-            assert.ok(
-              typeof value === "string" &&
-                /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(value),
-            );
-          else if (name === "ownerDigestTimeZone") {
-            assert.equal(typeof value, "string");
-            assert.doesNotThrow(
-              () => new Intl.DateTimeFormat("en", { timeZone: value as string }),
-              "ownerDigestTimeZone must be an IANA time zone",
-            );
-          } else if (name === "urgentSenders")
+          else if (key === "urgentSenders")
             assert.ok(
               (value as string[]).every(
                 (s) => typeof s === "string" && s !== "",
@@ -360,18 +209,17 @@ test("quiet hours: 23→8 across midnight, an ordinary window, equal bounds — 
 });
 
 test("a failed Iva job waits for the morning Brief only with the toggle on and in a quiet hour; toggle off — reported at once", () => {
-  const scheduled = { ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: ["08:30"] };
   for (let hour = 0; hour < 24; hour += 1) {
-    const quiet = isQuietHour(scheduled, hour);
-    assert.equal(failureWaitsForBrief(scheduled, hour), quiet);
+    const quiet = isQuietHour(PROACTIVE_DEFAULTS, hour);
+    assert.equal(failureWaitsForBrief(PROACTIVE_DEFAULTS, hour), quiet);
     // Brief при выключенном тумблере не идёт: отложенный провал не дошёл бы никогда (ADR-0020).
     assert.equal(
-      failureWaitsForBrief({ ...scheduled, enabled: false }, hour),
+      failureWaitsForBrief({ ...PROACTIVE_DEFAULTS, enabled: false }, hour),
       false,
     );
     // Слотов Brief нет — Brief не придёт никогда: провал сообщается сразу.
     assert.equal(
-      failureWaitsForBrief({ ...scheduled, briefTimes: [] }, hour),
+      failureWaitsForBrief({ ...PROACTIVE_DEFAULTS, briefTimes: [] }, hour),
       false,
     );
   }

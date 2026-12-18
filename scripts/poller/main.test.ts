@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const {
   IDLE_POLL_SECONDS,
@@ -9,11 +12,98 @@ const {
   pollHttpTimeoutMs,
   processTelegramBatch,
   processTelegramUpdate,
+  runBotPollLoop,
   scheduleResetIntentReconciliation,
 } = await import("./main.ts");
 const { clearChatQueue, enqueueTelegramQueueUpdate } =
   await import("./queue.ts");
 const { parseTelegramUpdates } = await import("../lib/telegram-queue.ts");
+
+async function markerPath(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "iva-intake-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return join(dir, "telegram-intake-seen.json");
+}
+
+void test("the poll loop marks the entire batch before /help, even when offset saving is interrupted", async (t) => {
+  const intakeFile = await markerPath(t);
+  const before = Date.now();
+  const marker = async () =>
+    JSON.parse(await readFile(intakeFile, "utf8")) as Record<string, unknown>;
+  let observed: Record<string, unknown> | undefined;
+  await assert.rejects(
+    runBotPollLoop({
+      bot: { token: "dummy", botId: null, isPrimary: true },
+      assertLease: () => {},
+      initialOffset: 41,
+      intakeFile,
+      tgImpl: () =>
+        Promise.resolve({
+          ok: true,
+          result: [
+            {
+              update_id: 41,
+              message: {
+                message_id: 5,
+                chat: { id: 5, type: "private" },
+                text: "/help",
+              },
+            },
+            { update_id: 46 },
+          ],
+        }),
+      handleControlImpl: async () => {
+        observed = await marker();
+        return true;
+      },
+      saveOffsetImpl: () => Promise.reject(new Error("interrupted")),
+      sleepImpl: () => Promise.reject(new Error("unexpected retry")),
+    }),
+    /interrupted/u,
+  );
+  const first = await marker();
+  assert.deepEqual(observed, first);
+  assert.deepEqual(first, {
+    schema: "iva-telegram-intake/v1",
+    firstUpdateId: 41,
+    lastUpdateId: 46,
+    updatedAt: first.updatedAt,
+  });
+  assert.ok(Date.parse(String(first.updatedAt)) >= before);
+  assert.equal((await stat(intakeFile)).mode & 0o777, 0o600);
+  await processTelegramBatch([{ update: { update_id: 50 } }], 50, {
+    intakeFile,
+    processImpl: async () => {
+      assert.equal((await marker()).lastUpdateId, 50);
+      return { offset: 50, ingressBlocked: true };
+    },
+  });
+  assert.equal((await marker()).firstUpdateId, 41);
+});
+
+void test("empty batches do not create a marker; invalid-only batches do; failed writes block dispatch", async (t) => {
+  const intakeFile = await markerPath(t);
+  await processTelegramBatch([], 1, { intakeFile });
+  await assert.rejects(stat(intakeFile), { code: "ENOENT" });
+  const invalid = parseTelegramUpdates([null]);
+  assert.ok(invalid);
+  await processTelegramBatch(invalid, 1, { intakeFile, logImpl: () => {} });
+  assert.match(await readFile(intakeFile, "utf8"), /"firstUpdateId":null/u);
+  await writeFile(intakeFile, "corrupt");
+  for (const file of [intakeFile, join(intakeFile, "unwritable")]) {
+    let dispatched = false;
+    await assert.rejects(
+      processTelegramBatch([{ update: { update_id: 2 } }], 2, {
+        intakeFile: file,
+        processImpl: () => {
+          dispatched = true;
+          return Promise.resolve({ offset: 3, ingressBlocked: false });
+        },
+      }),
+    );
+    assert.equal(dispatched, false);
+  }
+});
 
 void test("conflictBackoff alerts starting at 10 consecutive conflicts", () => {
   assert.equal(conflictBackoff(9).shouldAlert, false);
@@ -188,7 +278,7 @@ void test("reset cleanup and post-intent enqueue cannot overwrite each other", a
 
 // 16.10.2026, c1: один апдейт, не прошедший проверку, держал всю пачку — offset не двигался,
 // сообщения после него стояли, пока апдейт не подтвердили руками.
-void test("an invalid update in a batch is skipped and the message after it is processed", async () => {
+void test("an invalid update in a batch is skipped and the message after it is processed", async (t) => {
   const message = {
     update_id: 924152901,
     message: { message_id: 7, chat: { id: 7, type: "private" }, text: "hi" },
@@ -202,6 +292,7 @@ void test("an invalid update in a batch is skipped and the message after it is p
   const saved: number[] = [];
   const lines: unknown[][] = [];
   const result = await processTelegramBatch(items, 924152900, {
+    intakeFile: await markerPath(t),
     processImpl: (update, offset) =>
       processTelegramUpdate(update, offset, {
         handleControlImpl: () => Promise.resolve(false),
@@ -230,7 +321,7 @@ void test("an invalid update in a batch is skipped and the message after it is p
   assert.match(String(lines[0]?.[1]), /stopped_message_generation/);
 });
 
-void test("a skipped update without update_id never moves the offset back or stalls the batch", async () => {
+void test("a skipped update without update_id never moves the offset back or stalls the batch", async (t) => {
   const items = parseTelegramUpdates([
     { stopped_message_generation: {} },
     { update_id: 3, message: { text: 1 } },
@@ -238,6 +329,7 @@ void test("a skipped update without update_id never moves the offset back or sta
   assert.ok(items);
   const saved: number[] = [];
   const result = await processTelegramBatch(items, 10, {
+    intakeFile: await markerPath(t),
     processImpl: () => assert.fail("nothing here is a valid update"),
     saveOffsetImpl: (offset: number) => {
       saved.push(offset);

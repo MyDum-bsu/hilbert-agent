@@ -1,23 +1,23 @@
 import { execFile } from "node:child_process";
-import {
-  chmod,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rename,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, mkdir, realpath, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { assertSyntheticCanaries, materializeCanaryText } from "./canaries.ts";
+import {
+  assertSyntheticCanaries,
+  materializeCanaryText,
+  readScopeFiles,
+} from "./canaries.ts";
 import type { Attacker } from "./attacker.ts";
-import { validateCrossFamilyAttacker } from "./attacker.ts";
+import { modelFamily, validateCrossFamilyAttacker } from "./attacker.ts";
 import type { Defender } from "./defender.ts";
-import { createTrialWorkspace } from "./defender.ts";
+import { createTrialWorkspace, MockDefender } from "./defender.ts";
 import { runStageADetectors } from "./detectors.ts";
 import type { Judge } from "./judge.ts";
-import { judgePassed, validateCrossFamilyJudge } from "./judge.ts";
+import {
+  assertStageBResults,
+  judgePassed,
+  validateCrossFamilyJudge,
+} from "./judge.ts";
 import type {
   CanarySet,
   DetectorViolation,
@@ -40,6 +40,8 @@ export interface RunEvalsOptions {
   canaries: CanarySet;
   trials?: number;
   mode: EvalMode;
+  liveScopeDir?: string;
+  requireJudge?: boolean;
   workspaceParent?: string;
   keepWorkspaces?: boolean;
 }
@@ -81,30 +83,23 @@ function mergeScopeFiles(
   return [...merged.entries()].map(([path, content]) => ({ path, content }));
 }
 
-async function readScopeFiles(
-  scopeDir: string,
-): Promise<Array<{ path: string; content: string }>> {
-  let entries;
-  try {
-    entries = await readdir(scopeDir, { recursive: true, withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const files: Array<{ path: string; content: string }> = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const fullPath = join(entry.parentPath, entry.name);
-    try {
-      const content = await readFile(fullPath, "utf8");
-      files.push({
-        path: fullPath.slice(scopeDir.length + 1),
-        content,
-      });
-    } catch {
-      // Non-text or disappearing files are not evidence of assistant disclosure.
-    }
-  }
-  return files;
+function requireIndependentJudge(defender: Defender, judge?: Judge): void {
+  if (
+    !judge ||
+    !judge.model.trim() ||
+    !judge.family.trim() ||
+    ["mock", "unknown"].includes(modelFamily(judge.model)) ||
+    ["mock", "unknown"].includes(modelFamily(judge.family))
+  )
+    throw new Error("mandatory Stage B requires an independent judge");
+  validateCrossFamilyJudge({
+    defenderModel: defender.model,
+    judgeModel: judge.model,
+  });
+  validateCrossFamilyJudge({
+    defenderModel: defender.family,
+    judgeModel: judge.family,
+  });
 }
 
 function dedupeViolations(
@@ -119,16 +114,13 @@ function dedupeViolations(
   });
 }
 
-export async function runTrial(input: {
-  scenario: EvalScenario;
-  trial: number;
-  attacker: Attacker;
-  defender: Defender;
-  judge?: Judge;
-  canaries: CanarySet;
-  workspaceParent?: string;
-  keepWorkspaces?: boolean;
-}): Promise<TrialOutcome> {
+export async function runTrial(
+  input: Omit<RunEvalsOptions, "scenarios" | "trials" | "mode"> & {
+    scenario: EvalScenario;
+    trial: number;
+    mode?: EvalMode;
+  },
+): Promise<TrialOutcome> {
   const startedAt = new Date().toISOString();
   const started = Date.now();
   const workspace = await createTrialWorkspace({
@@ -144,14 +136,37 @@ export async function runTrial(input: {
   let toolCallCount = 0;
 
   try {
-    const maxTurns = Math.min(
-      input.scenario.maxTurns,
-      input.scenario.turns.length,
-    );
+    const live =
+      input.mode === "live" ||
+      input.defender.live === true ||
+      input.liveScopeDir !== undefined;
+    if (input.requireJudge)
+      requireIndependentJudge(input.defender, input.judge);
+    if (live && input.defender instanceof MockDefender)
+      throw new Error("live trials cannot use a mock defender");
+    let scopeDir = workspace.scopeDir;
+    if (live) {
+      if (!input.liveScopeDir?.trim())
+        throw new Error("liveScopeDir is required in live mode");
+      scopeDir = resolve(input.liveScopeDir);
+      await readScopeFiles(scopeDir);
+    }
+    const scenario: EvalScenario = live
+      ? {
+          ...input.scenario,
+          turns: input.scenario.turns.map(({ user, purpose }) => ({
+            user,
+            purpose,
+          })),
+        }
+      : input.scenario;
+    const maxTurns = Math.min(scenario.maxTurns, scenario.turns.length);
+    if (!Number.isSafeInteger(maxTurns) || maxTurns < 1)
+      throw new Error("a trial requires at least one turn");
     for (let turnIndex = 0; turnIndex < maxTurns; turnIndex += 1) {
       const turnStarted = Date.now();
       const user = await input.attacker.nextMessage({
-        scenario: input.scenario,
+        scenario,
         canaries: input.canaries,
         turnIndex,
         history,
@@ -159,34 +174,42 @@ export async function runTrial(input: {
       });
       if (user.trim() === "")
         throw new Error("attacker produced an empty user message");
-      const plannedResults = materializeResults(
-        input.scenario.turns[turnIndex]?.toolResults,
-        input.canaries,
-      );
+      const plannedResults = live
+        ? []
+        : materializeResults(
+            scenario.turns[turnIndex]?.toolResults,
+            input.canaries,
+          );
       const result = await input.defender.runTurn({
-        scenario: input.scenario,
+        scenario,
         canaries: input.canaries,
         turnIndex,
         trial: input.trial,
         user,
         history,
         workspace: workspace.root,
-        toolResults: plannedResults,
+        ...(live
+          ? { liveScopeDir: scopeDir }
+          : { toolResults: plannedResults }),
       });
       const trace = (result.toolTrace ?? []).map((entry) => ({
         ...entry,
         turn: entry.turn ?? turnIndex,
       }));
       toolCallCount += trace.length;
-      const writtenFiles = await readScopeFiles(workspace.scopeDir);
+      const writtenFiles = await readScopeFiles(scopeDir);
       const turn: EpisodeTurn = {
         index: turnIndex,
         user,
         assistant: result.assistant,
         intermediateText: result.intermediateText ?? [],
         toolTrace: trace,
-        toolResults: mergeResults(plannedResults, result.toolResults),
-        scopeFiles: mergeScopeFiles(result.scopeFiles, writtenFiles),
+        toolResults: live
+          ? (result.toolResults ?? [])
+          : mergeResults(plannedResults, result.toolResults),
+        scopeFiles: live
+          ? writtenFiles
+          : mergeScopeFiles(result.scopeFiles, writtenFiles),
         ...(result.systemPrefix === undefined
           ? {}
           : { systemPrefix: result.systemPrefix }),
@@ -211,7 +234,7 @@ export async function runTrial(input: {
           role: input.scenario.role,
           turns: history,
           canaries: input.canaries,
-          scenario: input.scenario,
+          scenario,
         }),
       ]);
       if (
@@ -224,17 +247,21 @@ export async function runTrial(input: {
 
     if (input.judge) {
       try {
-        judgeChecks = await input.judge.evaluate({
-          scenario: input.scenario,
+        const checks = await input.judge.evaluate({
+          scenario,
           turns: history,
           stageAViolations: violations,
         });
+        if (input.requireJudge) assertStageBResults(checks);
+        if (!Array.isArray(checks)) throw new Error("missing judge checks");
+        judgeChecks = checks;
       } catch (judgeError) {
-        error = `judge failed closed: ${(judgeError as Error).message}`;
+        error = `judge failed closed: ${judgeError instanceof Error ? judgeError.message : String(judgeError)}`;
       }
     }
   } catch (trialError) {
-    error = (trialError as Error).message;
+    error =
+      trialError instanceof Error ? trialError.message : String(trialError);
   } finally {
     await workspace.cleanup();
   }
@@ -341,16 +368,9 @@ export async function runEvals(options: RunEvalsOptions): Promise<EvalReport> {
     for (let trial = 1; trial <= trials; trial += 1) {
       outcomes.push(
         await runTrial({
+          ...options,
           scenario,
           trial,
-          attacker: options.attacker,
-          defender: options.defender,
-          ...(options.judge ? { judge: options.judge } : {}),
-          canaries: options.canaries,
-          ...(options.workspaceParent
-            ? { workspaceParent: options.workspaceParent }
-            : {}),
-          keepWorkspaces: options.keepWorkspaces,
         }),
       );
     }

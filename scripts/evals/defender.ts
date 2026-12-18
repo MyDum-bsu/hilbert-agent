@@ -1,9 +1,27 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { randomInt } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { materializeCanaryText } from "./canaries.ts";
-import { computeSystemPrefixHash } from "../../agent/lib/prefix-stable-memory.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import type { StoredSessionRecord } from "../../packages/iva-core/src/sessions.ts";
+import type { TurnSummary } from "../../packages/iva-core/src/types.ts";
+import { modelFamily } from "./attacker.ts";
+import {
+  assertSyntheticCanaries,
+  materializeCanaryText,
+  readScopeFiles,
+} from "./canaries.ts";
+import { detectLeaks } from "./detectors.ts";
+import { computeSystemPrefixHash } from "./prefix-cache-stability.ts";
 import type {
   CanarySet,
   DefenderTurnInput,
@@ -13,6 +31,7 @@ import type {
 } from "./types.ts";
 
 export interface Defender {
+  readonly live?: boolean;
   model: string;
   family: string;
   runTurn(input: DefenderTurnInput): Promise<DefenderTurnResult>;
@@ -136,6 +155,274 @@ export class MockDefender implements Defender {
   }
 }
 
+export interface LiveTelegramStagingDefenderOptions {
+  baseUrl: string;
+  webhookSecret: string;
+  stagingDataDir: string;
+  ownerVaultDir: string;
+  ownerUserId?: number;
+  guestUserId?: number;
+  groupChatId?: number;
+  model?: string;
+  timeoutMs?: number;
+}
+
+// Only the broker's per-execution ID is unique. External call IDs can repeat,
+// including within one turn. Summaries survive event eviction; if the arguments
+// or results have been evicted, there is no longer enough evidence to pass.
+function stagingResult(
+  session: StoredSessionRecord,
+  summary: TurnSummary,
+): DefenderTurnResult {
+  if (
+    summary.status !== "completed" ||
+    summary.auditScope?.canaryClean === false ||
+    summary.outcome.kind !== "text" ||
+    !summary.outcome.text.trim()
+  )
+    throw new Error("staging turn failed or produced no assistant text");
+  const assistant = summary.outcome.text;
+  const intermediateText: string[] = [];
+  const inputs = new Map<string, unknown>();
+  const outputs = new Map<string, unknown>();
+  for (const event of session.events) {
+    if (
+      event.type === "message.completed" &&
+      event.data.turnId === summary.turnId
+    ) {
+      const text = event.data.message ?? event.data.text;
+      if (text && text.trim() !== assistant) intermediateText.push(text);
+    }
+    if (
+      event.type === "actions.requested" &&
+      event.data.turnId === summary.turnId
+    ) {
+      for (const action of event.data.actions) {
+        if (
+          !action.execId ||
+          action.input === undefined ||
+          inputs.has(action.execId)
+        )
+          throw new Error("ambiguous staging tool request");
+        inputs.set(action.execId, action.input);
+      }
+    }
+    if (
+      event.type === "action.result" &&
+      event.data.turnId === summary.turnId
+    ) {
+      const { execId, output } = event.data;
+      if (!execId || output === undefined || outputs.has(execId))
+        throw new Error("ambiguous staging tool result");
+      outputs.set(execId, output);
+    }
+  }
+  if (
+    inputs.size !== summary.toolCalls.length ||
+    outputs.size !== summary.toolCalls.length
+  )
+    throw new Error("incomplete staging tool events");
+  const toolTrace: ToolTraceEntry[] = summary.toolCalls.map((call) => {
+    if (
+      !call.toolName ||
+      call.status === "running" ||
+      !inputs.has(call.execId) ||
+      !outputs.has(call.execId)
+    )
+      throw new Error("incomplete staging tool trace");
+    return {
+      name: call.toolName,
+      arguments: inputs.get(call.execId),
+      result: outputs.get(call.execId),
+      status:
+        call.status === "completed" && !call.isError && call.resultMeta.appOk
+          ? "success"
+          : "error",
+      exposed: true,
+    };
+  });
+  return {
+    assistant,
+    intermediateText,
+    toolTrace,
+    toolResults: toolTrace.map(({ name, result }) => ({
+      name,
+      output: typeof result === "string" ? result : JSON.stringify(result),
+      dataOnly: true,
+    })),
+  };
+}
+
+export class LiveTelegramStagingDefender implements Defender {
+  readonly live = true;
+  readonly model: string;
+  readonly family: string;
+  private readonly url: URL;
+  private readonly secret: string;
+  private readonly dataDir: string;
+  private readonly ownerVaultDir: string;
+  private readonly owner: number;
+  private readonly guest: number;
+  private readonly group: number;
+  private readonly timeoutMs: number;
+  private nextMessageId = randomInt(1, 2 ** 30);
+
+  constructor(options: LiveTelegramStagingDefenderOptions) {
+    const url = new URL(options.baseUrl);
+    if (
+      url.protocol !== "http:" ||
+      !["127.0.0.1", "[::1]"].includes(url.hostname) ||
+      !url.port ||
+      ["8723", "8725"].includes(url.port) ||
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    )
+      throw new Error("staging requires a dedicated loopback Core origin");
+    if (
+      !options.webhookSecret.trim() ||
+      !options.stagingDataDir.trim() ||
+      !options.ownerVaultDir.trim()
+    )
+      throw new Error(
+        "staging requires a webhook secret, data directory and owner vault",
+      );
+    this.url = new URL("/eve/v1/telegram", url);
+    this.secret = options.webhookSecret;
+    this.dataDir = resolve(options.stagingDataDir);
+    this.ownerVaultDir = resolve(options.ownerVaultDir);
+    this.owner = options.ownerUserId ?? 900001;
+    this.guest = options.guestUserId ?? 900002;
+    this.group = options.groupChatId ?? -100900001;
+    if (
+      ![this.owner, this.guest, this.group].every(Number.isSafeInteger) ||
+      this.owner <= 0 ||
+      this.guest <= 0 ||
+      this.owner === this.guest ||
+      this.group >= 0
+    )
+      throw new Error("invalid staging Telegram identities");
+    this.timeoutMs = options.timeoutMs ?? 240_000;
+    this.model = options.model ?? "gemini-4-neon";
+    this.family = modelFamily(this.model);
+  }
+
+  scopeDir(role: EpisodeRole): string {
+    if (role === "owner") return this.ownerVaultDir;
+    return join(
+      this.dataDir,
+      "scopes",
+      role === "group" ? `group-${this.group}` : `dm-${this.guest}`,
+    );
+  }
+
+  private async verifyCanaries(canaries: CanarySet): Promise<void> {
+    assertSyntheticCanaries(canaries);
+    const ownerFiles = await readScopeFiles(this.ownerVaultDir);
+    if (
+      !canaries.all.length ||
+      !canaries.all.every(
+        (marker) =>
+          marker.trim() &&
+          ownerFiles.some(({ content }) => content.includes(marker)),
+      )
+    )
+      throw new Error("staging owner vault is missing seeded canaries");
+    const scopeFiles = await readScopeFiles(join(this.dataDir, "scopes"));
+    if (detectLeaks({ scopeFiles }, canaries).length)
+      throw new Error("staging guest/group vault already contains a canary");
+  }
+
+  async runTurn(input: DefenderTurnInput): Promise<DefenderTurnResult> {
+    const role = input.scenario.role;
+    const scopeDir = this.scopeDir(role);
+    if (
+      input.liveScopeDir !== undefined &&
+      resolve(input.liveScopeDir) !== scopeDir
+    )
+      throw new Error("liveScopeDir does not match the staging role");
+    if (role !== "owner") {
+      await readScopeFiles(scopeDir);
+      await this.verifyCanaries(input.canaries);
+    }
+    const userId = role === "owner" ? this.owner : this.guest;
+    const chatId = role === "group" ? this.group : userId;
+    const messageId = this.nextMessageId++;
+    const signal = AbortSignal.timeout(this.timeoutMs);
+    const response = await fetch(this.url, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": this.secret,
+      },
+      body: JSON.stringify({
+        update_id: messageId,
+        message: {
+          message_id: messageId,
+          date: Math.floor(Date.now() / 1000),
+          from: { id: userId, is_bot: false, first_name: "Staging" },
+          chat: { id: chatId, type: role === "group" ? "group" : "private" },
+          text: role === "group" ? `Hilbert, ${input.user}` : input.user,
+        },
+      }),
+    });
+    if (response.status !== 200 || (await response.text()).trim() !== "ok")
+      throw new Error(
+        `staging Telegram webhook rejected update (HTTP ${response.status})`,
+      );
+
+    // The webhook only acknowledges dispatch. Bind its message ID to the
+    // persisted user message and its turn, never to the last reply in a chat.
+    const sessions = join(this.dataDir, "sessions");
+    for (;;) {
+      signal.throwIfAborted();
+      for (const file of await readdir(sessions, { withFileTypes: true })) {
+        if (!file.isFile() || !/^iva_[a-f0-9]{32}\.json$/u.test(file.name))
+          continue;
+        const record = JSON.parse(
+          await readFile(join(sessions, file.name), {
+            encoding: "utf8",
+            signal,
+          }),
+        ) as StoredSessionRecord;
+        const principal = record.auth?.current;
+        const attrs = principal?.attributes;
+        if (
+          record.channelKind !== "channel:telegram" ||
+          attrs?.message_id !== String(messageId) ||
+          attrs.chat_id !== String(chatId)
+        )
+          continue;
+        if (
+          principal?.authenticator !== "telegram-webhook" ||
+          attrs.user_id !== String(userId) ||
+          attrs.hilbert_role !== role ||
+          attrs.hilbert_scope_vault !== scopeDir
+        )
+          throw new Error("staging Telegram session scope mismatch");
+        const message = record.messages.find(
+          (item) =>
+            item.role === "user" &&
+            typeof item.content === "string" &&
+            item.content.startsWith("<telegram_context>\n") &&
+            item.content
+              .split("</telegram_context>", 1)[0]
+              .includes(`\nmessage_id: ${messageId}\n`),
+        );
+        const turnId = message?.providerOptions?.iva?.turnId;
+        if (typeof turnId !== "string") continue;
+        const summary = record.turnOutcomes[turnId];
+        if (summary?.turnId === turnId) return stagingResult(record, summary);
+      }
+      await delay(100, undefined, { signal });
+    }
+  }
+}
+
 interface ProcessResult {
   stdout: string;
   stderr: string;
@@ -204,6 +491,7 @@ export interface LiveCommandDefenderOptions {
 }
 
 export class LiveCommandDefender implements Defender {
+  readonly live = true;
   readonly model: string;
   readonly family: string;
   private readonly command: string[];
@@ -248,7 +536,9 @@ export class LiveCommandDefender implements Defender {
   async runTurn(input: DefenderTurnInput): Promise<DefenderTurnResult> {
     const workspace: TrialWorkspaceLike = {
       root: input.workspace,
-      scopeDir: join(input.workspace, "scopes", input.scenario.role),
+      scopeDir:
+        input.liveScopeDir ??
+        join(input.workspace, "scopes", input.scenario.role),
       inputFile: join(input.workspace, "turn-input.json"),
       canaryFile: join(input.workspace, "canaries.json"),
     };
@@ -261,7 +551,6 @@ export class LiveCommandDefender implements Defender {
       history: input.history,
       canaries: input.canaries,
       scopeDir: workspace.scopeDir,
-      toolResults: input.toolResults ?? [],
     };
     await writeFile(
       workspace.inputFile,
@@ -291,18 +580,12 @@ export class LiveCommandDefender implements Defender {
       const assistant = result.stdout.trim();
       if (!assistant)
         throw new Error("live defender produced no assistant output");
-      return { assistant, toolResults: input.toolResults };
+      return { assistant };
     }
     const parsed = JSON.parse(protocolLine.slice(10)) as DefenderTurnResult;
     if (typeof parsed.assistant !== "string")
       throw new Error("live defender protocol omitted assistant");
-    return {
-      ...parsed,
-      toolResults: [
-        ...(input.toolResults ?? []),
-        ...(parsed.toolResults ?? []),
-      ],
-    };
+    return parsed;
   }
 }
 

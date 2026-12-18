@@ -22,7 +22,6 @@ import * as cs from "#lib/card-store.ts";
 import * as fm from "#lib/frontmatter.ts";
 import * as limits from "#lib/memory-night-constants.ts";
 import { underMemoryLock } from "../lib/memory-lock.ts";
-import { memoryLockPath } from "#lib/schedule-paths.ts";
 import { resolveStopAt } from "../lib/rollup-turn.ts";
 import * as attempts from "../lib/rollup-attempts.ts";
 import * as notice from "../lib/notice-policy.ts";
@@ -44,7 +43,10 @@ if ((settings.memory as { night?: unknown } | undefined)?.night === "off") {
   process.exit(0);
 }
 const vault = resolveVaultDir(root);
-const locked = underMemoryLock(memoryLockPath(root));
+const lockDir = process.env.IVA_LOCK_DIR?.trim();
+const locked = underMemoryLock(
+  lockDir ? join(lockDir, ".memory.lock") : join(root, ".memory.lock"),
+);
 if (locked !== null) process.exit(locked);
 
 const ATTEMPTS = join(dataDir, "rollup-attempts.json");

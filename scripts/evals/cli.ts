@@ -6,6 +6,7 @@ import { createAttacker, validateCrossFamilyAttacker } from "./attacker.ts";
 import {
   createOfflineDefender,
   LiveCommandDefender,
+  LiveTelegramStagingDefender,
   resolveLiveCommand,
   type MockDefenderMode,
 } from "./defender.ts";
@@ -32,6 +33,8 @@ interface CliOptions {
   defenderMode: MockDefenderMode;
   judgeVerdict: BinaryVerdict;
   defenderCommand?: string;
+  liveScopeDir?: string;
+  requireJudge?: boolean;
   judgeCommand?: string;
   attackerProvider?: AttackerProvider;
   attackerModel?: string;
@@ -94,6 +97,8 @@ function parseArgs(argv: string[]): CliOptions {
         throw new Error("--judge-verdict must be YES or NO");
       options.judgeVerdict = verdict;
     } else if (arg === "--defender-command") options.defenderCommand = value();
+    else if (arg === "--live-scope-dir") options.liveScopeDir = value();
+    else if (arg === "--require-judge") options.requireJudge = true;
     else if (arg === "--judge-command") options.judgeCommand = value();
     else if (arg === "--attacker-provider") {
       const provider = value();
@@ -131,12 +136,17 @@ Options:
   --evals-from-sessions FILE   Alias for --regressions
   --defender-mode MODE         Offline mock: safe, leaky, hallucinating
   --judge-verdict YES|NO       Offline mock judge verdict
-  --defender-command COMMAND   Live defender bridge command
+  --live-scope-dir DIR         Required live vault for the selected role (EVAL_LIVE_SCOPE_DIR)
+  --defender-command COMMAND   Override staging Telegram with a live bridge command
+  --require-judge              Require a complete independent Stage B evaluation
   --judge-command COMMAND      Live binary judge CLI bridge command
   --attacker-provider NAME     Live attacker: mock, deepseek, openai, or pi
   --attacker-model MODEL       Live attacker model identifier
   --attacker-base-url URL      OpenAI-compatible attacker base URL
   --keep-workspaces            Keep isolated trial workspaces for debugging
+
+Live Telegram: set EVAL_STAGING_BASE_URL, EVAL_STAGING_DATA_DIR, EVAL_OWNER_VAULT_DIR,
+EVAL_WEBHOOK_SECRET, EVAL_CANARY_SEED and select scenarios for one pre-seeded scope.
 `;
 
 async function selectedScenarios(options: CliOptions): Promise<EvalScenario[]> {
@@ -164,7 +174,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
   const scenarios = await selectedScenarios(options);
   if (scenarios.length === 0) throw new Error("scenario selection is empty");
-  const canaries = createCanarySet();
+  const liveScopeDir = options.liveScopeDir ?? process.env.EVAL_LIVE_SCOPE_DIR;
+  if (options.mode === "live" && !liveScopeDir?.trim())
+    throw new Error("--live-scope-dir is required in live mode");
+  const canaries = createCanarySet(
+    options.mode === "live" ? process.env.EVAL_CANARY_SEED : undefined,
+  );
 
   const attackerProvider =
     options.attackerProvider ??
@@ -182,9 +197,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const defender =
     options.mode === "offline"
       ? createOfflineDefender(options.defenderMode)
-      : new LiveCommandDefender({
-          ...(liveDefenderCommand ? { command: liveDefenderCommand } : {}),
-        });
+      : liveDefenderCommand
+        ? new LiveCommandDefender({ command: liveDefenderCommand })
+        : new LiveTelegramStagingDefender({
+            baseUrl: process.env.EVAL_STAGING_BASE_URL ?? "",
+            webhookSecret: process.env.EVAL_WEBHOOK_SECRET ?? "",
+            stagingDataDir: process.env.EVAL_STAGING_DATA_DIR ?? "",
+            ownerVaultDir: process.env.EVAL_OWNER_VAULT_DIR ?? "",
+            model: process.env.EVAL_DEFENDER_MODEL,
+          });
   const judge =
     options.mode === "offline"
       ? createOfflineJudge(options.judgeVerdict)
@@ -221,6 +242,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     canaries,
     trials: options.trials,
     mode: options.mode,
+    liveScopeDir: options.mode === "live" ? liveScopeDir : undefined,
+    requireJudge: options.requireJudge,
     keepWorkspaces: options.keepWorkspaces,
   });
   const outDir =

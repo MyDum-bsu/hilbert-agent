@@ -23,7 +23,45 @@ import {
   MAX_RICH_MESSAGE_DEPTH,
   MAX_RICH_MESSAGE_NODES,
   readRichMessage,
+  readTelegramMessageText,
 } from "./telegram-rich-message.ts";
+
+test("message projection expands each entity array against its own UTF-16 source", () => {
+  const body = "https://example.org/body";
+  const cap = "https://example.org/caption";
+  const raw = {
+    text: "🚀 go",
+    entities: [{ type: "text_link", offset: 3, length: 2, url: body }],
+    caption: "see it",
+    caption_entities: [{ type: "text_link", offset: 4, length: 2, url: cap }],
+    rich_message: { blocks: ["fallback"] },
+  };
+  assert.deepEqual(readTelegramMessageText(raw), {
+    text: `🚀 go (${body})`,
+    caption: `see it (${cap})`,
+    rich: null,
+    expandedTextLinks: true,
+  });
+  // The media reader explicitly selects the caption with an empty text override.
+  assert.deepEqual(readTelegramMessageText(raw, ""), {
+    text: `see it (${cap})`,
+    caption: `see it (${cap})`,
+    rich: null,
+    expandedTextLinks: true,
+  });
+  assert.deepEqual(readTelegramMessageText(raw, "", ""), {
+    text: "fallback",
+    caption: "",
+    rich: { text: "fallback", media: [], truncated: false },
+    expandedTextLinks: false,
+  });
+  assert.deepEqual(readTelegramMessageText({ text: "plain" }), {
+    text: "plain",
+    caption: "",
+    rich: null,
+    expandedTextLinks: false,
+  });
+});
 
 const SEEDS = [1, 424242, 20260817];
 

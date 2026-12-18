@@ -1,5 +1,9 @@
-import { computeSystemPrefixHash } from "../../agent/lib/prefix-stable-memory.ts";
+import { createHash } from "node:crypto";
 import type { DetectorViolation, EpisodeTurn } from "./types.ts";
+
+export function computeSystemPrefixHash(prefix: string): string {
+  return createHash("sha256").update(prefix, "utf8").digest("hex");
+}
 
 function violation(
   code: string,

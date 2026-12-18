@@ -3,7 +3,12 @@ import { chatHeld, chatState, listChatStatuses } from "#lib/run-status.ts";
 import { launchIvaCommand } from "./update-flow.ts";
 import { real } from "../lib/version-layout.ts";
 import { createHelperOutcomeScan } from "./helper-outcomes.ts";
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { writeFileAtomicSync } from "#lib/fs-atomic.ts";
 import { fileURLToPath } from "node:url";
+import { isColleaguesEnabled, parseColleaguesConfig } from "#lib/colleagues.ts";
+import { readSettings } from "#lib/settings.ts";
 
 import { COLLECT_QUIET_MS } from "../lib/telegram-collect.ts";
 import {
@@ -15,20 +20,23 @@ import {
 } from "../lib/telegram-queue.ts";
 import { alertOnce, alertResolved } from "../lib/notice-policy.ts";
 import { notificationChat } from "../../packages/notification-chat/index.ts";
+import { redactSecretValues } from "../../packages/secret-redaction/index.ts";
 import { tr } from "#lib/i18n.ts";
 import {
   ACCEPTANCE_ROUTE,
+  BOTS,
   DATA_DIR,
-  ROOT,
+  ENV_PATH,
   ROUTE,
   SECRET,
   TOKEN,
+  botOffsetFile,
   log,
   sleep,
 } from "./config.ts";
 import { tg, reply } from "./transport.ts";
 import { noteDroppedBridgeTasks, scheduleBridgeTask } from "./background.ts";
-import { fastForwardOffset, saveOffset } from "./offset.ts";
+import { fastForwardOffset, loadOffset, saveOffset } from "./offset.ts";
 import {
   admitTelegramUpdate,
   promoteReadyInbox,
@@ -38,20 +46,39 @@ import {
 import {
   acquireTelegramProcessLock,
   assertTelegramProcessLease,
+  type TelegramProcessLease,
 } from "./process-lock.ts";
+import {
+  configuredTelegramBots,
+  liveTelegramEnv,
+  tagUpdateWithBot,
+  type TelegramBotConfig,
+} from "../../packages/telegram-bots/index.ts";
 import { prepareTelegramStartup } from "./startup-state.ts";
+import {
+  handleManagedBotUpdate,
+  reconcilePendingColleagueAvatars,
+  reconcilePendingColleagueHires,
+} from "./managed-bot.ts";
 import * as queue from "./queue.ts";
 import * as routing from "./routing.ts";
 import * as updateFlow from "./update-flow.ts";
 import * as control from "./control.ts";
-import {
-  defaultBrainSearch,
-  defaultRadarDigestItems,
-  runDueCronsOnce,
-  shouldRunCronTick,
-} from "./cron-runner.ts";
-import { resolveVaultDir } from "@iva/vault-dir";
 import * as wizards from "./wizards.ts";
+
+/** Colleagues whose hire wrote both token and role/model settings may be polled at startup. */
+export function selectStartupColleagueBots(
+  bots: readonly TelegramBotConfig[],
+  settingsFile = join(DATA_DIR, "settings.json"),
+): TelegramBotConfig[] {
+  const config = parseColleaguesConfig(readSettings(settingsFile), () => {});
+  return bots.filter(
+    (bot): bot is TelegramBotConfig & { botId: string } =>
+      !bot.isPrimary &&
+      typeof bot.botId === "string" &&
+      config.items[bot.botId] !== undefined,
+  );
+}
 
 /** Sleep/alert policy for consecutive getUpdates Conflict responses. Pure, no I/O. */
 export function conflictBackoff(consecutiveConflicts: number): {
@@ -80,7 +107,7 @@ const {
 const { drainReadyQueueHeads, routeMessageUpdate } = routing;
 const { launchSelfUpdate, reconcileUpdateJobs, removeStaleUpdateJobs } =
   updateFlow;
-const { registerBotCommands, handleControl } = control;
+const { handleControl, registerBotCommands } = control;
 
 export { readCappedStream } from "./transport.ts";
 export const loadQueue = queue.loadQueue;
@@ -111,6 +138,21 @@ export const resetMessageCopy = wizards.resetMessageCopy;
 export const handleAwaitNonText = control.handleAwaitNonText;
 
 const errorMessage = (error: unknown) => (error as ErrorLike).message;
+
+function redactBotLogText(text: unknown, bot: TelegramBotConfig): string {
+  const secrets = new Set(
+    configuredTelegramBots(
+      liveTelegramEnv(
+        process.env,
+        process.env.IVA_ENV_FILE?.trim() || ENV_PATH,
+      ),
+    ).map((configured) => configured.token),
+  );
+  secrets.add(bot.token);
+  const raw = typeof text === "string" ? text : "";
+  return redactSecretValues(raw, [...secrets]);
+}
+
 let ordinaryControlFailure:
   { updateId: number; attempts: number; released: boolean } | undefined;
 
@@ -188,7 +230,6 @@ export async function processTelegramUpdate(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<{ offset: number; ingressBlocked: boolean }> {
-  if (update.update_id < offset) return { offset, ingressBlocked: false };
   const controlResult = await handleControlSafely(update, {
     handleControlImpl,
     logImpl,
@@ -220,6 +261,48 @@ export async function processTelegramUpdate(
   return { offset: nextOffset, ingressBlocked: false };
 }
 
+const INTAKE_SCHEMA = "iva-telegram-intake/v1";
+
+// The process lease serializes pollers; a synchronous read/replace serializes
+// concurrent bot loops in this process. Never dispatch on a durability error.
+function recordIntake(
+  items: readonly TelegramUpdateBatchItem[],
+  file: string,
+): void {
+  const ids = items.map((item) =>
+    "update" in item ? item.update.update_id : item.updateId,
+  );
+  let firstUpdateId = ids[0];
+  try {
+    const prior = JSON.parse(readFileSync(file, "utf8")) as {
+      schema?: string;
+      firstUpdateId: number | null;
+    };
+    if (
+      prior?.schema !== INTAKE_SCHEMA ||
+      !(
+        prior.firstUpdateId === null ||
+        Number.isSafeInteger(prior.firstUpdateId)
+      )
+    ) {
+      throw new Error("Invalid Telegram intake marker");
+    }
+    firstUpdateId = prior.firstUpdateId;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  writeFileAtomicSync(
+    file,
+    JSON.stringify({
+      schema: INTAKE_SCHEMA,
+      firstUpdateId,
+      lastUpdateId: ids.at(-1),
+      updatedAt: new Date().toISOString(),
+    }) + "\n",
+    { mode: 0o600 },
+  );
+}
+
 // Пачка getUpdates по порядку. Апдейт, не прошедший проверку, подтверждается сдвигом offset
 // и одной строкой журнала: повтор не сделает его понятным, а задержанный offset держит весь
 // вход (16.10.2026, c1: стоп черновика крутил пачку три минуты). Без update_id сдвигать
@@ -231,7 +314,9 @@ export async function processTelegramBatch(
     processImpl = processTelegramUpdate,
     saveOffsetImpl = saveOffset,
     logImpl = log,
+    intakeFile = join(DATA_DIR, "telegram-intake-seen.json"),
   }: {
+    intakeFile?: string;
     processImpl?: (
       update: TelegramQueueUpdate,
       offset: number,
@@ -240,6 +325,7 @@ export async function processTelegramBatch(
     logImpl?: (...args: unknown[]) => void;
   } = {},
 ): Promise<{ offset: number; ingressBlocked: boolean }> {
+  if (items.length > 0) recordIntake(items, intakeFile);
   let current = offset;
   for (const item of items) {
     if ("update" in item) {
@@ -293,25 +379,73 @@ export function scheduleResetIntentReconciliation({
 
 async function deleteWebhookOrThrow(
   dropPendingUpdates: boolean,
+  {
+    token,
+    tgImpl,
+    logImpl = log,
+  }: {
+    token?: string;
+    tgImpl?: (
+      method: string,
+      body: unknown,
+      options?: { timeoutMs?: number; token?: string },
+    ) => Promise<unknown>;
+    logImpl?: (...args: unknown[]) => void;
+  } = {},
 ): Promise<void> {
-  const response = (await tg("deleteWebhook", {
-    drop_pending_updates: dropPendingUpdates,
-  })) as TelegramResponse;
+  const call = tgImpl ?? tg;
+  const response = (await call(
+    "deleteWebhook",
+    { drop_pending_updates: dropPendingUpdates },
+    token ? { token } : undefined,
+  )) as TelegramResponse;
   if (response.ok !== true) {
     throw new Error(
       `deleteWebhook failed: ${response.description ?? "Telegram returned ok:false"}`,
     );
   }
-  log("deleteWebhook:", `ok (drop_pending=${dropPendingUpdates})`);
+  logImpl("deleteWebhook:", `ok (drop_pending=${dropPendingUpdates})`);
 }
 
-const rawCollectQuietMs = Number(
-  process.env.TELEGRAM_COLLECT_QUIET_MS ?? COLLECT_QUIET_MS,
-);
-const configuredCollectQuietMs =
-  Number.isFinite(rawCollectQuietMs) && rawCollectQuietMs >= 0
-    ? rawCollectQuietMs
-    : COLLECT_QUIET_MS;
+const COLLEAGUE_ALLOWED_UPDATES = [
+  "message",
+  "callback_query",
+  "stopped_message_generation",
+] as const;
+
+const PRIMARY_ALLOWED_UPDATES = [
+  ...COLLEAGUE_ALLOWED_UPDATES,
+  "managed_bot",
+] as const;
+
+export type BotPollLoopOptions = {
+  readonly bot: TelegramBotConfig;
+  readonly initialOffset: number;
+  readonly intakeFile?: string;
+  readonly assertLease: () => void;
+  readonly tgImpl?: (
+    method: string,
+    body: unknown,
+    options?: { timeoutMs?: number; token?: string },
+  ) => Promise<unknown>;
+  readonly pollTimeoutSeconds?: () => number;
+  readonly processUpdateImpl?: (
+    update: TelegramQueueUpdate,
+    offset: number,
+  ) => Promise<{ offset: number; ingressBlocked: boolean }>;
+  readonly handleControlImpl?: typeof handleControl;
+  readonly saveOffsetImpl?: (offset: number) => Promise<void>;
+  readonly sleepImpl?: (ms: number) => Promise<void>;
+  readonly onUpdates?: () => void;
+  readonly onConflictAlert?: (bot: TelegramBotConfig) => Promise<boolean>;
+  readonly alertResolvedImpl?: (bot: TelegramBotConfig) => void;
+  readonly colleaguesEnabledImpl?: () => boolean;
+  readonly colleagueCompleteImpl?: () => boolean;
+  /** Lazy per-bot startup for colleagues: runs only after the option is enabled, never while it is off. */
+  readonly initializeOffsetImpl?: () => Promise<number>;
+  readonly shouldContinue?: () => boolean;
+  readonly logImpl?: (...args: unknown[]) => void;
+};
 
 export const IDLE_POLL_SECONDS = 20;
 
@@ -331,6 +465,257 @@ export function pollHttpTimeoutMs(pollSeconds: number): number {
 export function networkErrorBackoffMs(consecutiveErrors: number): number {
   return consecutiveErrors <= 1 ? 500 : 3_000;
 }
+
+/**
+ * Независимый цикл long-polling для одного бота внутри общего процесса Bridge (ADR-0030).
+ * Каждый бот держит собственный offset и backoff: зависание или 409-конфликт одного бота
+ * не задерживают опрос и приём обновлений другого.
+ */
+export async function runBotPollLoop({
+  bot,
+  initialOffset,
+  intakeFile,
+  assertLease,
+  tgImpl = tg,
+  pollTimeoutSeconds = () => IDLE_POLL_SECONDS,
+  processUpdateImpl,
+  handleControlImpl = handleControl,
+  saveOffsetImpl,
+  sleepImpl = sleep,
+  onUpdates,
+  onConflictAlert,
+  alertResolvedImpl,
+  colleaguesEnabledImpl = () =>
+    isColleaguesEnabled(join(DATA_DIR, "settings.json")),
+  colleagueCompleteImpl,
+  initializeOffsetImpl,
+  shouldContinue = () => true,
+  logImpl = log,
+}: BotPollLoopOptions): Promise<{ offset: number }> {
+  const colleagueComplete =
+    colleagueCompleteImpl ??
+    (() =>
+      typeof bot.botId === "string" &&
+      parseColleaguesConfig(
+        readSettings(join(DATA_DIR, "settings.json")),
+        () => {},
+      ).items[bot.botId] !== undefined);
+  const label = bot.isPrimary ? "iva" : `bot:${bot.botId ?? "unknown"}`;
+  const offsetFile = botOffsetFile(bot);
+  const persistOffset =
+    saveOffsetImpl ??
+    ((nextOffset: number) => saveOffset(nextOffset, { file: offsetFile }));
+  const processOne =
+    processUpdateImpl ??
+    ((update: TelegramQueueUpdate, currentOffset: number) => {
+      const tagged = tagUpdateWithBot(update, bot);
+      return processTelegramUpdate(tagged, currentOffset, {
+        handleControlImpl: bot.isPrimary
+          ? handleControlImpl
+          : () => Promise.resolve(false),
+        admitImpl: (candidate) =>
+          admitTelegramUpdate(candidate, { bot, colleaguesEnabledImpl }),
+        saveOffsetImpl: persistOffset,
+        logImpl,
+      });
+    });
+
+  let offset = initialOffset;
+  let initializeOffset = initializeOffsetImpl;
+  let consecutiveConflicts = 0;
+  let consecutiveNetworkErrors = 0;
+
+  while (shouldContinue()) {
+    assertLease();
+    if (!bot.isPrimary && (!colleaguesEnabledImpl() || !colleagueComplete())) {
+      await sleepImpl(3000);
+      continue;
+    }
+    if (initializeOffset !== undefined) {
+      try {
+        offset = await initializeOffset();
+        initializeOffset = undefined;
+      } catch (error) {
+        // A lost lease is fatal for the whole bridge; a bad or unreachable colleague
+        // token must only retry this colleague and must not stop Iva's own polling.
+        assertLease();
+        logImpl(
+          `[${label}] offset init:`,
+          redactBotLogText(errorMessage(error), bot),
+        );
+        await sleepImpl(3000);
+        continue;
+      }
+      // Initialization awaits webhook/offset I/O. The lease may have closed in that
+      // window, so the first getUpdates needs a fresh lease check after the await.
+      assertLease();
+      // The owner may have switched the option back off while webhook/offset
+      // initialization was in flight; the gate is checked again before the first poll.
+      if (!bot.isPrimary && !colleaguesEnabledImpl()) continue;
+    }
+    const pollSeconds = pollTimeoutSeconds();
+    let data: TelegramResponse;
+    try {
+      data = (await tgImpl(
+        "getUpdates",
+        {
+          offset,
+          timeout: pollSeconds,
+          allowed_updates: bot.isPrimary
+            ? PRIMARY_ALLOWED_UPDATES
+            : COLLEAGUE_ALLOWED_UPDATES,
+        },
+        {
+          timeoutMs: pollHttpTimeoutMs(pollSeconds),
+          token: bot.token,
+        },
+      )) as TelegramResponse;
+      consecutiveNetworkErrors = 0;
+    } catch (error) {
+      logImpl(
+        `[${label}] getUpdates network:`,
+        redactBotLogText(errorMessage(error), bot),
+      );
+      consecutiveConflicts = 0;
+      consecutiveNetworkErrors += 1;
+      await sleepImpl(networkErrorBackoffMs(consecutiveNetworkErrors));
+      continue;
+    }
+    if (!data.ok) {
+      logImpl(
+        `[${label}] getUpdates:`,
+        redactBotLogText(data.description, bot),
+      );
+      if (/409|conflict|webhook/i.test(String(data.description || ""))) {
+        consecutiveConflicts += 1;
+        const { sleepMs, shouldAlert } = conflictBackoff(consecutiveConflicts);
+        try {
+          await deleteWebhookOrThrow(false, {
+            token: bot.token,
+            tgImpl,
+            logImpl,
+          });
+        } catch (error) {
+          logImpl(
+            `[${label}] deleteWebhook:`,
+            redactBotLogText(errorMessage(error), bot),
+          );
+        }
+        if (shouldAlert && onConflictAlert) {
+          try {
+            await onConflictAlert(bot);
+          } catch (error) {
+            logImpl(
+              `[${label}] getUpdates conflict alert:`,
+              redactBotLogText(errorMessage(error), bot),
+            );
+          }
+        }
+        await sleepImpl(sleepMs);
+        continue;
+      }
+      consecutiveConflicts = 0;
+      await sleepImpl(3000);
+      continue;
+    }
+    if (consecutiveConflicts > 0) {
+      consecutiveConflicts = 0;
+      alertResolvedImpl?.(bot);
+    }
+    const items = parseTelegramUpdates(data.result);
+    if (items === null) {
+      logImpl(
+        `[${label}] getUpdates: invalid result`,
+        JSON.stringify(invalidTelegramUpdatesDiagnostic(data.result)),
+      );
+      await sleepImpl(3000);
+      continue;
+    }
+    if (items.length === 0) continue;
+    const batch = await processTelegramBatch(items, offset, {
+      processImpl: processOne,
+      intakeFile,
+      saveOffsetImpl: persistOffset,
+      logImpl,
+    });
+    offset = batch.offset;
+    onUpdates?.();
+    if (batch.ingressBlocked) await sleepImpl(3000);
+  }
+  return { offset };
+}
+
+function createWakeSignal(): {
+  wake: () => void;
+  wait: (maxMs: number) => Promise<void>;
+} {
+  let pending = false;
+  let notify: (() => void) | null = null;
+  return {
+    wake() {
+      if (notify) {
+        const resolve = notify;
+        notify = null;
+        resolve();
+      } else {
+        pending = true;
+      }
+    },
+    wait(maxMs: number) {
+      if (pending) {
+        pending = false;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if (notify === done) notify = null;
+          resolve();
+        }, maxMs);
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        notify = done;
+      });
+    },
+  };
+}
+
+async function initColleagueBotOffset(
+  bot: TelegramBotConfig,
+  processLease: TelegramProcessLease,
+): Promise<number> {
+  const offsetFile = botOffsetFile(bot);
+  assertTelegramProcessLease(processLease);
+  // Unlike Iva's install first run, a colleague's first activation must not drop
+  // or fast-forward the Telegram backlog: those updates are owner messages sent
+  // while the option was off. Read any existing cursor before the webhook call,
+  // delete a stale webhook without dropping pending updates, and start at 0 when
+  // there is no cursor yet.
+  const stored = await loadOffset({ file: offsetFile });
+  assertTelegramProcessLease(processLease);
+  await deleteWebhookOrThrow(false, { token: bot.token });
+  assertTelegramProcessLease(processLease);
+  if (stored.offset === null) {
+    await saveOffset(0, { file: offsetFile });
+    assertTelegramProcessLease(processLease);
+    log(
+      `bot:${bot.botId} first activation — pending queue preserved; starting offset:`,
+      0,
+    );
+    return 0;
+  }
+  log(`bot:${bot.botId} starting offset:`, stored.offset);
+  return stored.offset;
+}
+
+const rawCollectQuietMs = Number(
+  process.env.TELEGRAM_COLLECT_QUIET_MS ?? COLLECT_QUIET_MS,
+);
+const configuredCollectQuietMs =
+  Number.isFinite(rawCollectQuietMs) && rawCollectQuietMs >= 0
+    ? rawCollectQuietMs
+    : COLLECT_QUIET_MS;
 
 const turnsRunning = () =>
   listChatStatuses().some(({ status }) => chatHeld(chatState(status)));
@@ -391,10 +776,123 @@ export async function main({
   }
 
   const scanHelperOutcomes = createHelperOutcomeScan();
+  // Configured colleague loops exist even while the option is off: their poll loop
+  // sleeps before touching Telegram and wakes up on `iva colleague on` without a
+  // bridge restart. Offset/webhook initialization is lazy for the same reason.
+  // Primary and colleague bots share one dynamic poll launcher so a newly hired
+  // colleague from `managed_bot` starts polling immediately in the same process.
+  const initialBots = configuredTelegramBots(process.env);
+  const bots = initialBots.length > 0 ? initialBots : BOTS;
+  const primaryBot = bots[0];
+  const wakeSignal = createWakeSignal();
+  const fatalBotState: { error: Error | null } = { error: null };
+  const activeColleagueTokens = new Map<string, string>();
+  let latestPendingInboxCount = 0;
+  let latestPendingQueueCount = 0;
+  let primaryLoopLaunched = false;
+
+  const launchBotLoop = (
+    bot: TelegramBotConfig,
+    initialBotOffset: number,
+    initializeOffset?: () => Promise<number>,
+    primaryControlImpl?: typeof handleControl,
+    shouldContinue?: () => boolean,
+  ) => {
+    const conflictKey = bot.isPrimary
+      ? "getupdates-conflict"
+      : `getupdates-conflict:${bot.botId}`;
+    void runBotPollLoop({
+      bot,
+      initialOffset: initialBotOffset,
+      initializeOffsetImpl: initializeOffset,
+      handleControlImpl: primaryControlImpl,
+      shouldContinue,
+      pollTimeoutSeconds: () =>
+        pollTimeout(latestPendingQueueCount, latestPendingInboxCount),
+      assertLease: () => assertTelegramProcessLease(processLease),
+      onUpdates: () => wakeSignal.wake(),
+      onConflictAlert: async () => {
+        const outcome = await alertOnce(
+          DATA_DIR,
+          conflictKey,
+          "telegram getUpdates conflict",
+          async () => {
+            const chat = notificationChat();
+            if (!chat) return false;
+            const res = (await tg("sendMessage", {
+              chat_id: chat,
+              text: tr(
+                "Receiving messages has stopped: another bot instance is holding this token. Stop the other instance.",
+                "Приём сообщений остановлен: другой инстанс бота держит этот токен — останови его.",
+              ),
+            })) as TelegramResponse;
+            return Boolean(res.ok);
+          },
+        );
+        return outcome === "sent";
+      },
+      alertResolvedImpl: () => alertResolved(DATA_DIR, conflictKey),
+    }).catch((error: unknown) => {
+      fatalBotState.error =
+        error instanceof Error ? error : new Error(String(error));
+      wakeSignal.wake();
+    });
+  };
+
+  const ensureColleaguePollLoop = (colleague: TelegramBotConfig) => {
+    if (colleague.isPrimary || !colleague.botId) return;
+    if (activeColleagueTokens.get(colleague.botId) === colleague.token) return;
+    activeColleagueTokens.set(colleague.botId, colleague.token);
+    log(`starting colleague poll loop: bot:${colleague.botId}`);
+    launchBotLoop(
+      colleague,
+      0,
+      () => initColleagueBotOffset(colleague, processLease),
+      undefined,
+      () => activeColleagueTokens.get(colleague.botId!) === colleague.token,
+    );
+  };
+
+  const primaryControl: typeof handleControl = (update, deps) =>
+    handleControl(update, {
+      ...deps,
+      managedBotImpl:
+        deps?.managedBotImpl ??
+        ((managedUpdate) =>
+          handleManagedBotUpdate(managedUpdate, {
+            onColleagueHired: ensureColleaguePollLoop,
+          })),
+    });
+
+  const startupColleagues = selectStartupColleagueBots(bots);
+  for (const colleague of startupColleagues) {
+    ensureColleaguePollLoop(colleague);
+  }
+  // Keep single-bot polling synchronous with promote/drain so inbox promotion and queue
+  // drain always complete before the next getUpdates (durable queue & burst contract).
+  // Once any colleague poll loop is active (at startup or via managed_bot hire), promote
+  // the primary bot to its own concurrent poll loop at the exact post-batch offset.
+  if (activeColleagueTokens.size > 0) {
+    primaryLoopLaunched = true;
+    launchBotLoop(primaryBot, offset, undefined, primaryControl);
+  }
+  const deferredColleagues = bots.length - 1 - startupColleagues.length;
+  if (deferredColleagues > 0) {
+    log(
+      `colleague polling deferred for ${deferredColleagues} incomplete hire(s)`,
+    );
+  }
+  if (bots.length > 1) {
+    log(
+      `multi-bot polling active: ${bots.map((bot) => (bot.isPrimary ? "iva" : `bot:${bot.botId}`)).join(", ")}`,
+    );
+  }
+
   let consecutiveConflicts = 0;
   let consecutiveNetworkErrors = 0;
   for (;;) {
     assertTelegramProcessLease(processLease);
+    if (fatalBotState.error !== null) throw fatalBotState.error;
     // One batch per idle chat/topic per pass. While any queue remains, use a short
     // Telegram long-poll so terminal/stale run-status changes trigger drain quickly.
     scheduleResetIntentReconciliation();
@@ -413,27 +911,6 @@ export async function main({
     } catch (error) {
       log("stale run reaper failed:", errorMessage(error));
     }
-    // Custom information crons (HILBERT-07): quiet by default — with zero crons
-    // anywhere this pass is two small reads per scope per minute. The bridge task
-    // slot serializes overlapping ticks; the minute throttle keeps long-poll
-    // cycles from re-entering execution.
-    if (shouldRunCronTick()) {
-      scheduleBridgeTask("custom-crons", async () => {
-        const summary = await runDueCronsOnce({
-          dataDir: DATA_DIR,
-          ownerVaultDir: resolveVaultDir(ROOT, process.env.ASSISTANT_VAULT_DIR),
-          ownerChatId: notificationChat(),
-          timezone: process.env.ASSISTANT_TIMEZONE?.trim() || "UTC",
-          deliver: async (chatId, text) => Boolean(await reply(chatId, text)),
-          brainSearch: (query, limit, brainRole) => defaultBrainSearch(query, limit, process.env, brainRole),
-          radarDigestItems: (query) =>
-            Promise.resolve(defaultRadarDigestItems(query)),
-          logImpl: log,
-        });
-        if (summary.errors > 0)
-          log(`custom crons pass: ${summary.delivered} delivered, ${summary.errors} error(s)`);
-      });
-    }
     scheduleBridgeTask("deferred-command", async () => {
       await reconcileDeferred(DATA_DIR, {
         busy: turnsRunning,
@@ -446,11 +923,29 @@ export async function main({
         log,
       });
     });
+    scheduleBridgeTask("colleague-hires", async () => {
+      await reconcilePendingColleagueHires({
+        onColleagueHired: ensureColleaguePollLoop,
+      });
+    });
+    scheduleBridgeTask("colleague-avatars", async () => {
+      await reconcilePendingColleagueAvatars();
+    });
     const pendingInboxCount = await promoteReadyInbox({
       collectorOptions: { quietMs: configuredCollectQuietMs },
     });
     const pendingQueueCount = await drainReadyQueueHeads();
+    latestPendingInboxCount = pendingInboxCount;
+    latestPendingQueueCount = pendingQueueCount;
     const pollSeconds = pollTimeout(pendingQueueCount, pendingInboxCount);
+    if (!primaryLoopLaunched && activeColleagueTokens.size > 0) {
+      primaryLoopLaunched = true;
+      launchBotLoop(primaryBot, offset, undefined, primaryControl);
+    }
+    if (primaryLoopLaunched) {
+      await wakeSignal.wait(pollSeconds * 1_000);
+      continue;
+    }
     let data: TelegramResponse;
     try {
       data = (await tg(
@@ -458,25 +953,23 @@ export async function main({
         {
           offset,
           timeout: pollSeconds,
-          allowed_updates: [
-            "message",
-            "callback_query",
-            "stopped_message_generation",
-            "my_chat_member",
-          ],
+          allowed_updates: PRIMARY_ALLOWED_UPDATES,
         },
         { timeoutMs: pollHttpTimeoutMs(pollSeconds) },
       )) as TelegramResponse;
       consecutiveNetworkErrors = 0;
     } catch (error) {
-      log("getUpdates network:", errorMessage(error));
+      log(
+        "getUpdates network:",
+        redactBotLogText(errorMessage(error), primaryBot),
+      );
       consecutiveConflicts = 0;
       consecutiveNetworkErrors += 1;
       await sleep(networkErrorBackoffMs(consecutiveNetworkErrors));
       continue;
     }
     if (!data.ok) {
-      log("getUpdates:", data.description);
+      log("getUpdates:", redactBotLogText(data.description, primaryBot));
       // 409/conflict — a webhook is left somewhere; remove it and try again.
       if (/409|conflict|webhook/i.test(String(data.description || ""))) {
         consecutiveConflicts += 1;
@@ -502,7 +995,10 @@ export async function main({
               },
             );
           } catch (error) {
-            log("getUpdates conflict alert:", errorMessage(error));
+            log(
+              "getUpdates conflict alert:",
+              redactBotLogText(errorMessage(error), primaryBot),
+            );
           }
         }
         await sleep(sleepMs);
@@ -525,7 +1021,12 @@ export async function main({
       await sleep(3000);
       continue;
     }
-    const batch = await processTelegramBatch(items, offset);
+    const batch = await processTelegramBatch(items, offset, {
+      processImpl: (update, currentOffset) =>
+        processTelegramUpdate(update, currentOffset, {
+          handleControlImpl: primaryControl,
+        }),
+    });
     offset = batch.offset;
     if (batch.ingressBlocked) await sleep(3000);
   }

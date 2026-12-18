@@ -1,6 +1,6 @@
-import { constants } from "node:fs";
-import { join, resolve, sep } from "node:path";
-import { childPath, withRegularFile, withVaultDirectory } from "./scoped-vault-files.ts";
+import { existsSync, statSync } from "node:fs";
+import { safePath } from "./safe-fs.ts";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   acquireLock,
   loadJsonStrict,
@@ -14,7 +14,6 @@ export const TELEGRAM_MEDIA_CACHE_LIMIT = 500;
 
 export type TelegramMediaCacheEntry = {
   path: string;
-  vaultDir?: string;
   vision?: string;
   transcript?: string;
   at: number;
@@ -37,7 +36,6 @@ function isEntry(value: unknown): value is TelegramMediaCacheEntry {
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.path === "string" &&
-    (entry.vaultDir === undefined || typeof entry.vaultDir === "string") &&
     Number.isFinite(entry.at) &&
     (entry.vision === undefined || typeof entry.vision === "string") &&
     (entry.transcript === undefined || typeof entry.transcript === "string")
@@ -68,29 +66,26 @@ async function loadCache(
   }
 }
 
-// Revalidate at the point of use; a cache hit is metadata, not permission to
-// reopen the pathname. Consumers of bytes should read this descriptor instead.
-export function withAttachmentFile<T>(rel: string, vault: string, use: (fd: number) => T): T {
-  const parts = rel.split(sep);
-  const leaf = parts.pop();
-  if (parts[0] !== "attachments" || !leaf) throw new Error("Invalid attachment path");
-  return withVaultDirectory(vault, parts, false, (dir) =>
-    withRegularFile(childPath(dir, leaf), constants.O_RDONLY, use),
-  );
-}
-
 /**
  * Абсолютный путь вложения по rel-пути из кэша. null — если путь уводит за пределы
- * `<vault>/attachments` или файла там нет. Это проверка имени в данный момент,
- * не дескриптор для последующего чтения: для чтения используйте withAttachmentFile.
+ * `<vault>/attachments` или файла там нет. Единственное место, где rel-путь вложения
+ * превращается в путь на диске: тем же резолвером ходит middleware провайдера.
  */
 export function resolveAttachmentPath(
   rel: string,
   vaultDir = resolveVaultDir(process.cwd()),
 ): string | null {
+  const attachments = resolve(vaultDir, "attachments");
+  const target = resolve(vaultDir, rel);
+  const inside = relative(attachments, target);
+  if (!inside || inside.startsWith("..") || isAbsolute(inside)) return null;
   try {
-    return withAttachmentFile(rel, vaultDir, () => resolve(vaultDir, rel));
-  } catch {
+    const path = safePath(vaultDir, target);
+    return existsSync(path) && statSync(path).isFile() ? path : null;
+  } catch (error) {
+    console.error(
+      `[telegram] не смог проверить вложение из кэша (${rel}): ${String(error)}`,
+    );
     return null;
   }
 }

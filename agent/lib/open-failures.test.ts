@@ -3,8 +3,7 @@
 // напоминания рядом с расписаниями, пустой блок.
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 
 import {
   OPEN_FAILURES_WINDOW_MS,
@@ -20,7 +19,15 @@ import {
   recordFact,
   type JobFact,
 } from "./job-facts.ts";
-import { REMINDER_ABANDONED, type Reminder } from "./reminder-store.ts";
+import {
+  REMINDER_ABANDONED,
+  add as addReminder,
+  closeAbandoned,
+  commandFile,
+  fireDue,
+  recordDelivery,
+  type Reminder,
+} from "./reminder-store.ts";
 import { tempDir } from "../../scripts/fixtures/temp-dir.ts";
 
 const NOW = Date.UTC(2026, 8, 13, 12, 0, 0);
@@ -160,12 +167,19 @@ function day(): number {
   return 24 * HOUR;
 }
 
-test("доставленное напоминание с записью ошибки не считается провалом", () => {
-  // Проверка T20 (раунд 3): ход пробуждения мог упасть уже ПОСЛЕ доставки текста, и строка
-  // несёт причину при delivered=true. Спека считает провалом именно недоставку.
+test("доставленный запасной текст не прячет провал хода от Ивы", () => {
+  // Провал хода открыт и при delivered=true: Ива видит его в 40-open-failures следующим ходом.
+  assert.equal(
+    openReminderFailures(
+      [reminder({ delivered: true, error: "agent turn failed: turn stuck" })],
+      NOW,
+    ).length,
+    1,
+  );
+  // Ошибка без провала хода по-прежнему не открывает строку при доставленном тексте.
   assert.deepEqual(
     openReminderFailures(
-      [reminder({ delivered: true, error: "agent wake failed: turn stuck" })],
+      [reminder({ delivered: true, error: "delivery fact not recorded" })],
       NOW,
     ),
     [],
@@ -224,35 +238,26 @@ test("openFailures читает факты с диска и напоминани
   ]);
 });
 
-async function ownerInstruction(t: TestContext, dir: string) {
-  const vault = join(dir, "vault");
-  t.mock.property(process, "env", {
-    ...process.env, ASSISTANT_DATA_DIR: dir, ASSISTANT_VAULT_DIR: vault, TELEGRAM_ALLOWED_USER_IDS: "42",
-  });
-  const owner = {
-    authenticator: "telegram-webhook", principalType: "user", principalId: "telegram:42",
-    attributes: {
-      chat_type: "private", chat_id: "42", user_id: "42",
-      iva_role: "owner", iva_scope_id: "owner", iva_scope_vault: vault,
-    },
-  };
-  const instruction = await import("../instructions/40-open-failures.ts");
-  const resolve = instruction.default.events["turn.started"];
-  assert.ok(resolve, "инструкция слушает turn.started");
-  assert.equal(await resolve(null, {} as never), null, "no failure details without a role");
-  const result = await resolve(null, { session: { auth: { current: owner, initiator: owner } } } as never);
-  return (result as { markdown?: string } | null)?.markdown ?? "";
-}
-
-test("битая таблица фактов приходит в ход текстом, а не исключением", async (t) => {
+test("битая таблица фактов приходит в ход текстом, а не исключением", async () => {
   const dir = tempDir("t20-broken-");
   writeFileSync(jobFactsFile(dir), "{");
-  const markdown = await ownerInstruction(t, dir);
-  assert.match(markdown, /Источник провалов не читается/u);
-  assert.match(markdown, /jobs\.json/u);
+  const previous = process.env.ASSISTANT_DATA_DIR;
+  process.env.ASSISTANT_DATA_DIR = dir;
+  try {
+    const instruction = await import("../instructions/40-open-failures.ts");
+    const resolve = instruction.default.events["turn.started"];
+    assert.ok(resolve, "инструкция слушает turn.started");
+    const resolved = await resolve(null, {} as never);
+    const markdown = (resolved as { markdown?: string } | null)?.markdown ?? "";
+    assert.match(markdown, /Источник провалов не читается/u);
+    assert.match(markdown, /jobs\.json/u);
+  } finally {
+    if (previous === undefined) delete process.env.ASSISTANT_DATA_DIR;
+    else process.env.ASSISTANT_DATA_DIR = previous;
+  }
 });
 
-test("динамическая инструкция 40-open-failures несёт блок в ход", async (t) => {
+test("динамическая инструкция 40-open-failures несёт блок в ход", async () => {
   // Проводка до хода: инструкция читает таблицу из ASSISTANT_DATA_DIR и отдаёт блок
   // сама, без аргументов. Напоминаний в каталоге нет — провал расписания приходит один.
   const dir = tempDir("t20-instruction-");
@@ -267,9 +272,20 @@ test("динамическая инструкция 40-open-failures несёт 
     }),
     now,
   );
-  const markdown = await ownerInstruction(t, dir);
-  assert.match(markdown, /^## Незакрытые провалы\n/u);
-  assert.match(markdown, /memory-night.*exited 2/u);
+  const previous = process.env.ASSISTANT_DATA_DIR;
+  process.env.ASSISTANT_DATA_DIR = dir;
+  try {
+    const instruction = await import("../instructions/40-open-failures.ts");
+    const resolve = instruction.default.events["turn.started"];
+    assert.ok(resolve, "инструкция слушает turn.started");
+    const resolved = await resolve(null, {} as never);
+    const markdown = (resolved as { markdown?: string } | null)?.markdown ?? "";
+    assert.match(markdown, /^## Незакрытые провалы\n/u);
+    assert.match(markdown, /memory-night.*exited 2/u);
+  } finally {
+    if (previous === undefined) delete process.env.ASSISTANT_DATA_DIR;
+    else process.env.ASSISTANT_DATA_DIR = previous;
+  }
 });
 
 // T30 №7: блок инструкции не растёт без предела — число и длина причин ограничены.
@@ -331,12 +347,20 @@ test("снятое расписание не попадает в открыты�
   assert.equal(openFailuresMarkdown(failures), "");
 });
 
-test("брошенное срабатывание, закрытое тиком, — открытый провал; опоздавший факт его снимает", () => {
+test("брошенное срабатывание не открывает 40-open-failures до 3 неудач повтора; после 3 неудач появляется 1 строка", () => {
   const abandoned = reminder({ delivered: null, error: REMINDER_ABANDONED });
+  // До исчерпания 3 попыток тихого повтора строка в 40-open-failures не попадает.
+  assert.deepEqual(openReminderFailures([abandoned], NOW), []);
+  // После 3 неудач повтора (delivered=false, error) — одна строка в 40-open-failures.
+  const exhausted = reminder({
+    delivered: false,
+    error: "abandoned: failed after 3 retries (HTTP 503)",
+  });
   assert.deepEqual(
-    openReminderFailures([abandoned], NOW).map((failure) => failure.reason),
-    [REMINDER_ABANDONED],
+    openReminderFailures([exhausted], NOW).map((failure) => failure.reason),
+    ["abandoned: failed after 3 retries (HTTP 503)"],
   );
+  // Успешный повтор или опоздавший факт доставки снимают провал.
   assert.deepEqual(
     openReminderFailures([{ ...abandoned, delivered: true }], NOW),
     [],
@@ -349,4 +373,66 @@ test("брошенное срабатывание, закрытое тиком, 
     ),
     [],
   );
+});
+
+test("T2307 P1: провал команды в commandFile виден в openFailures и 40-open-failures только после 3 неудач повтора", async () => {
+  const dir = tempDir("t2307-command-open-failures-");
+  const previous = process.env.ASSISTANT_DATA_DIR;
+  process.env.ASSISTANT_DATA_DIR = dir;
+  try {
+    const file = commandFile();
+    const start = Date.now() - 10 * 60_000;
+    await addReminder(
+      {
+        id: "c-abandoned",
+        text: "exit 7",
+        schedule: { kind: "at", atMs: start },
+      },
+      { file },
+    );
+    await fireDue(start, 5, file);
+    const abandonedAt = start + 5 * 60_000;
+    await closeAbandoned(abandonedAt, file);
+
+    // До 3 неудач повтора (delivered=null, error=REMINDER_ABANDONED) -> ноль строк.
+    assert.deepEqual(await openFailures({ dir, now: abandonedAt }), []);
+
+    // После 3 неудач повтора command.ts записывает delivered=false и error про 3 повтора.
+    await recordDelivery(
+      "c-abandoned",
+      {
+        firedAt: start,
+        delivered: false,
+        error: "abandoned: failed after 3 retries (exit 7)",
+      },
+      { file },
+    );
+    const failures = await openFailures({ dir, now: abandonedAt + 60_000 });
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0]?.source, "reminder");
+    assert.equal(failures[0]?.name, "reminder-c-abandoned");
+    assert.equal(
+      failures[0]?.reason,
+      "abandoned: failed after 3 retries (exit 7)",
+    );
+
+    const instruction = await import("../instructions/40-open-failures.ts");
+    const resolve = instruction.default.events["turn.started"];
+    assert.ok(resolve, "инструкция слушает turn.started");
+    const resolved = await resolve(null, {} as never);
+    const markdown = (resolved as { markdown?: string } | null)?.markdown ?? "";
+    const bullets = markdown
+      .split("\n")
+      .filter((entry) => entry.startsWith("- "));
+    assert.equal(
+      bullets.length,
+      1,
+      `ожидалась 1 строка, получили:\n${markdown}`,
+    );
+    assert.match(bullets[0] ?? "", /reminder-c-abandoned/u);
+    assert.match(bullets[0] ?? "", /abandoned: failed after 3 retries/u);
+  } finally {
+    if (previous === undefined) delete process.env.ASSISTANT_DATA_DIR;
+    else process.env.ASSISTANT_DATA_DIR = previous;
+  }
 });

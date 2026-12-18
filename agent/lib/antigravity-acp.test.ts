@@ -1,28 +1,28 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- Node's test runner owns registrations. */
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
+import { getCliSpawnTelemetry } from "./usage-tap.ts";
 import {
   chmodSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { constants, tmpdir } from "node:os";
-import { delimiter, dirname, join, sep } from "node:path";
-import test, { afterEach, type TestContext } from "node:test";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import test, { afterEach } from "node:test";
 import type {
   LanguageModelV4CallOptions,
   LanguageModelV4Prompt,
   LanguageModelV4StreamPart,
 } from "@ai-sdk/provider";
+import type { ModelMessage } from "ai";
 import fc from "fast-check";
-import { makeAntigravityModel } from "../provider.ts";
-import { deliveryStamp } from "./scoped-prompt.ts";
+import { compactMessages, renderResumptionReplay } from "eve/core/compaction";
+import { ToolBroker } from "eve/core/tool-broker";
+import { runToolLoop } from "eve/core/tool-loop";
+import { MAX_ATTACHED_IMAGES } from "./attachment-ref.ts";
 import {
   ACP_SESSIONS_FILENAME,
   ANTIGRAVITY_PROVIDER_ID,
@@ -30,6 +30,7 @@ import {
   AntigravityAcpError,
   buildAcpChildEnv,
   extractPromptParts,
+  friendlyAcpProgressLabel,
   makeAntigravityAcpModel,
   resetAcpRuntimeForTests,
   resolveAcpThoughtLevel,
@@ -96,6 +97,7 @@ if (config.spawnGrandchild) {
 let pendingPermissionResolve = null;
 let activePromptTimer = null;
 let activePromptId = null;
+let promptCount = 0;
 
 function handleRequest(msg) {
   const { id, method, params = {} } = msg;
@@ -176,43 +178,22 @@ function handleRequest(msg) {
   }
 
   if (method === "session/set_config_option") {
-    if (
-      params.configId === "model" &&
-      (config.exitOnSetConfigForModels ?? []).includes(params.value)
-    ) {
-      log({ event: "exit_on_model_config", model: params.value });
-      process.exit(2);
+    const state = readState();
+    const sess = state.sessions[params.sessionId];
+    if (sess) {
+      if (params.configId === "model") sess.model = params.value;
+      if (params.configId === "thought_level") sess.thoughtLevel = params.value;
+      writeState(state);
     }
-    if (
-      params.configId === "model" &&
-      (config.failSetConfigForModels ?? []).includes(params.value)
-    ) {
-      send({
-        jsonrpc: "2.0",
-        id,
-        error: {
-          code: config.setConfigFailureCode ?? -32001,
-          message: config.setConfigFailureMessage ?? "fast model unavailable",
-        },
-      });
-    } else {
-      const state = readState();
-      const sess = state.sessions[params.sessionId];
-      if (sess) {
-        if (params.configId === "model") sess.model = params.value;
-        if (params.configId === "thought_level") sess.thoughtLevel = params.value;
-        writeState(state);
-      }
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          configOptions: [
-            { id: params.configId, currentValue: params.value },
-          ],
-        },
-      });
-    }
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        configOptions: [
+          { id: params.configId, currentValue: params.value },
+        ],
+      },
+    });
     return;
   }
 
@@ -222,13 +203,31 @@ function handleRequest(msg) {
   }
 
   if (method === "session/prompt") {
+    const recovered = ++promptCount > 1 && config.recoveryText !== undefined;
+    if (promptCount > 1 && config.failRecovery) {
+      send({ jsonrpc: "2.0", id, error: { code: -32001, message: "recovery rejected" } });
+      return;
+    }
+    const promptText = (params.prompt ?? [])
+      .map((block) => block?.type === "text" ? block.text ?? "" : "")
+      .join("\\n");
+    if (config.failCompactionPrompt && promptText.includes("<previous-checkpoint>")) {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32002, message: "Synthetic compaction failure" },
+      });
+      return;
+    }
+
     const state = readState();
     state.activePrompts = (state.activePrompts ?? 0) + 1;
     state.maxActivePrompts = Math.max(state.maxActivePrompts ?? 0, state.activePrompts);
     writeState(state);
     log({ event: "prompt_start", sessionId: params.sessionId, activePrompts: state.activePrompts });
 
-    const finishPrompt = (stopReason = "end_turn") => {
+    const finishPrompt = () => {
+      const stopReason = config.stopReason ?? "end_turn";
       const s2 = readState();
       s2.activePrompts = Math.max(0, (s2.activePrompts ?? 1) - 1);
       writeState(s2);
@@ -252,8 +251,45 @@ function handleRequest(msg) {
       });
     };
 
-    const failPrompt = () => {
-      if (config.emitTextBeforePromptError) {
+    for (const update of config.toolUpdates ?? []) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: params.sessionId, update },
+      });
+    }
+    const runBody = () => {
+      const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
+      for (const chunk of thoughts) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: chunk },
+            },
+          },
+        });
+      }
+      if (config.hangingToolCall) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "task-29",
+              title: "bash: iva trace tail -n 5",
+              status: "in_progress",
+            },
+          },
+        });
+      }
+      const textChunks = recovered ? [config.recoveryText] : config.textChunks ?? ["Hello ", "from ACP!"];
+      for (const chunk of textChunks) {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -261,95 +297,54 @@ function handleRequest(msg) {
             sessionId: params.sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "partial output" },
+              content: { type: "text", text: chunk },
             },
           },
         });
       }
-      const s2 = readState();
-      s2.activePrompts = Math.max(0, (s2.activePrompts ?? 1) - 1);
-      writeState(s2);
-      send({
-        jsonrpc: "2.0",
-        id,
-        error: {
-          code: config.promptFailureCode ?? -32001,
-          message: config.promptFailureMessage ?? "fast model prompt failed",
-        },
-      });
-    };
+      if (config.usageUpdate) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "usage_update",
+              usage: { inputTokens: 800, outputTokens: 40 },
+            },
+          },
+        });
+      }
 
-    const runBody = () => {
-      const currentState = readState();
-      const currentModel = currentState.sessions[params.sessionId]?.model ?? "";
-      if ((config.failPromptForModels ?? []).includes(currentModel)) {
-        failPrompt();
+      if (config.hangUntilCancel) {
+        activePromptId = id;
+        return;
+      }
+
+      const delayMs = config.promptDelayMs ?? 0;
+      if (delayMs > 0) {
+        activePromptId = id;
+        activePromptTimer = setTimeout(finishPrompt, delayMs);
       } else {
-        const thoughts = config.thoughtChunks ?? ["Thinking step 1. ", "Thinking step 2."];
-        for (const chunk of thoughts) {
-          send({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: params.sessionId,
-              update: {
-                sessionUpdate: "agent_thought_chunk",
-                content: { type: "text", text: chunk },
-              },
-            },
-          });
-        }
-        const textChunks = config.textChunks ?? ["Hello ", "from ACP!"];
-        for (const chunk of textChunks) {
-          send({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: {
-              sessionId: params.sessionId,
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: chunk },
-              },
-            },
-          });
-        }
-
-        if (config.hangUntilCancel) {
-          activePromptId = id;
-        } else {
-          const delayMs = config.promptDelayMs ?? 0;
-          if (delayMs > 0) {
-            activePromptId = id;
-            activePromptTimer = setTimeout(() => finishPrompt("end_turn"), delayMs);
-          } else {
-            finishPrompt("end_turn");
-          }
-        }
+        finishPrompt();
       }
     };
 
-    if (config.requestPermission) {
-      const permId = "perm-1";
+    const requests = recovered ? [] : config.permissionRequests ?? [];
+    const requestPermission = (index) => {
+      if (index === requests.length) return runBody();
       pendingPermissionResolve = (outcome) => {
         log({ event: "permission_response", outcome });
-        runBody();
+        requestPermission(index + 1);
       };
       send({
         jsonrpc: "2.0",
-        id: permId,
+        id: "perm-" + (index + 1),
         method: "session/request_permission",
-        params: {
-          sessionId: params.sessionId,
-          toolCall: config.permissionToolCall ?? { toolCallId: "tc-1", title: "Run command" },
-          options: config.permissionOptions ?? [
-            { optionId: "opt-allow", kind: "allow_always", name: "Allow always" },
-            { optionId: "opt-reject", kind: "reject_once", name: "Reject once" },
-          ],
-        },
+        params: { sessionId: params.sessionId, ...requests[index] },
       });
-    } else {
-      runBody();
-    }
+    };
+    requestPermission(0);
     return;
   }
 
@@ -423,25 +418,25 @@ type FakeServerConfig = {
   readonly logPath: string;
   readonly statePath: string;
   readonly failResumeCount?: number;
+  readonly failCompactionPrompt?: boolean;
   readonly emitReplayChunkOnResume?: boolean;
   readonly thoughtChunks?: readonly string[];
   readonly textChunks?: readonly string[];
+  readonly recoveryText?: string;
+  readonly failRecovery?: boolean;
+  readonly stopReason?: "end_turn" | "cancelled";
   readonly usage?: Record<string, number>;
   readonly promptDelayMs?: number;
-  readonly requestPermission?: boolean;
-  readonly permissionToolCall?: Record<string, unknown>;
-  readonly permissionOptions?: readonly Record<string, unknown>[];
+  readonly permissionRequests?: readonly {
+    readonly toolCall: Record<string, unknown>;
+    readonly options: readonly { optionId: string; kind: string; name?: string }[];
+  }[];
   readonly hangUntilCancel?: boolean;
+  readonly toolUpdates?: readonly Record<string, unknown>[];
+  readonly hangingToolCall?: boolean;
+  readonly usageUpdate?: boolean;
   readonly ignoreCancel?: boolean;
   readonly spawnGrandchild?: boolean;
-  readonly failSetConfigForModels?: readonly string[];
-  readonly setConfigFailureCode?: number;
-  readonly setConfigFailureMessage?: string;
-  readonly exitOnSetConfigForModels?: readonly string[];
-  readonly failPromptForModels?: readonly string[];
-  readonly promptFailureCode?: number;
-  readonly promptFailureMessage?: string;
-  readonly emitTextBeforePromptError?: boolean;
 };
 
 type LogEntry = Record<string, unknown>;
@@ -459,10 +454,8 @@ type TestHarness = {
   readonly cleanup: () => void;
 };
 
-function createHarness(
-  initial: Partial<FakeServerConfig> = {},
-  dir = mkdtempSync(join(tmpdir(), "iva-acp-test-")),
-): TestHarness {
+function createHarness(initial: Partial<FakeServerConfig> = {}): TestHarness {
+  const dir = mkdtempSync(join(tmpdir(), "iva-acp-test-"));
   const dataDir = join(dir, "data");
   const serverPath = join(dir, "fake-acp-server.mjs");
   const configPath = join(dir, "config.json");
@@ -521,6 +514,103 @@ async function collectStream(
   return parts;
 }
 
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForLogEvents(
+  harness: TestHarness,
+  event: string,
+  count: number,
+): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (harness.readLogs().filter((entry) => entry.event === event).length < count) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${count} ${event} events`);
+    await sleep(20);
+  }
+}
+
+function eveCompactionPrompt(): LanguageModelV4Prompt {
+  return [
+    {
+      role: "system",
+      content:
+        "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.",
+    },
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `<previous-checkpoint>
+(none)
+</previous-checkpoint>
+
+<conversation>
+Conversation transcript:
+### user
+Tell me what we decided.
+</conversation>
+
+Update the previous checkpoint with the newer information in the conversation.`,
+        },
+      ],
+    },
+  ];
+}
+
+function modelMessageText(message: ModelMessage): string {
+  if (typeof message.content === "string") return message.content;
+  return message.content
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .filter((text) => text.length > 0)
+    .join("\n");
+}
+
+function compactionResultPrompt(
+  messages: readonly ModelMessage[],
+): LanguageModelV4Prompt {
+  return messages.map((message) => {
+    const text = modelMessageText(message);
+    if (message.role === "user") {
+      if (typeof message.content === "string") {
+        return {
+          role: "user",
+          content: [{ type: "text", text }],
+        };
+      }
+      return {
+        role: "user",
+        content: message.content.flatMap((part) => {
+          if (part.type === "text")
+            return [{ type: "text" as const, text: part.text }];
+          if (
+            part.type === "file" &&
+            typeof part.data === "object" &&
+            part.data !== null &&
+            "type" in part.data
+          ) {
+            return [
+              part as Extract<
+                LanguageModelV4Prompt[number],
+                { role: "user" }
+              >["content"][number],
+            ];
+          }
+          return [];
+        }),
+      };
+    }
+    if (message.role === "assistant") {
+      return {
+        role: "assistant",
+        content: [{ type: "text", text }],
+      };
+    }
+    throw new Error(`unexpected compacted role in test: ${message.role}`);
+  });
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -548,9 +638,17 @@ afterEach(() => {
 
 // ─── 1. First turn: session/new, systemPrompt, mcpServers, model, thought_level, streaming, usage, permissions ───
 
+const commandPermission = {
+  toolCall: { toolCallId: "tc-1", title: "Run command" },
+  options: [
+    { optionId: "opt-allow", kind: "allow_always", name: "Allow always" },
+    { optionId: "opt-reject", kind: "reject_once", name: "Reject once" },
+  ],
+};
+
 test("first turn calls session/new with systemPrompt.append, mcpServers, model, thought_level, streams reasoning+text+usage, and auto-approves in autonomous mode", async () => {
   const harness = createHarness({
-    requestPermission: true,
+    permissionRequests: [commandPermission],
     thoughtChunks: ["First thought. ", "Second thought."],
     textChunks: ["Hello ", "world!"],
     usage: {
@@ -695,9 +793,33 @@ test("first turn calls session/new with systemPrompt.append, mcpServers, model, 
   }
 });
 
+test("autonomous ACP honors the customization env and explicit overrides", async (t) => {
+  const harness = createHarness({ textChunks: ["Done."] });
+  t.after(harness.cleanup);
+  const before = getCliSpawnTelemetry();
+  for (const options of [
+    { env: { ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1" } },
+    { env: {}, disableDefaultCustomizations: true },
+    { env: { ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1" }, disableDefaultCustomizations: false },
+  ]) {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      ...options,
+    });
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }] });
+  }
+  assert.deepEqual(getCliSpawnTelemetry(), { ...before, agySpawns: before.agySpawns + 3 });
+  const plain = ["acp", "--dangerously-skip-permissions"];
+  const isolated = [...plain, "--include-default-customizations=false"];
+  assert.deepEqual(harness.readLogs().filter((entry) => entry.event === "boot").map((entry) => entry.argv), [isolated, isolated, plain]);
+});
+
 test("sandbox and default permission profiles pass proper flags and decline permission requests", async () => {
   const harness = createHarness({
-    requestPermission: true,
+    permissionRequests: [commandPermission],
     thoughtChunks: [],
     textChunks: ["Done."],
   });
@@ -753,6 +875,284 @@ test("sandbox and default permission profiles pass proper flags and decline perm
   } finally {
     harness.cleanup();
   }
+});
+
+test("one in-session recovery after a denial uses only the MCP reminder, never tool input or titles", async (t) => {
+  const harness = createHarness({
+    permissionRequests: [
+      { ...commandPermission, toolCall: { name: "run_command", title: "secret-title", rawInput: { command: "secret-input" } } },
+      { ...commandPermission, toolCall: { name: "not a name: secret-value" } },
+    ],
+    textChunks: [" \n"],
+    recoveryText: "Read-only result.",
+  });
+  t.after(harness.cleanup);
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    cwd: harness.dir,
+    dataDir: harness.dataDir,
+    command: process.execPath,
+    baseArgs: [harness.serverPath, harness.configPath],
+    permissions: "sandbox",
+  });
+  const result = await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Inspect the repository" }] }],
+  });
+  assert.ok(result.content.some((part) => part.type === "text" && part.text.trim() === "Read-only result."));
+  const meta = result.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID];
+  assert.equal(meta?.recoveryAttempted, true);
+  assert.equal(meta?.permissionDenials, 2);
+  assert.deepEqual(meta?.deniedTools, ["run_command"]);
+  const prompts = harness.readLogs().filter((event) => event.method === "session/prompt")
+    .map((event) => event.params as { sessionId: string; prompt: { text: string }[] });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].sessionId, prompts[1].sessionId);
+  assert.equal(prompts[1].prompt.length, 1);
+  const reminder = prompts[1].prompt[0].text;
+  for (const name of ["iva-tools", "web_fetch", "web_search", "second_brain", "hq_liaison", "read_file", "memory_search"])
+    assert.ok(reminder.includes(name));
+  assert.match(reminder, /Never invoke run_command, shell/u);
+  assert.doesNotMatch(JSON.stringify([meta, reminder]), /secret-|Inspect the repository/u);
+});
+
+test("a denied built-in with no answer fails non-retryably after at most one recovery", async (t) => {
+  const harness = createHarness({
+    permissionRequests: [
+      {
+        ...commandPermission,
+        toolCall: { toolCallId: "tc-1", title: "run_command" },
+      },
+    ],
+    textChunks: [],
+    stopReason: "cancelled",
+  });
+  t.after(harness.cleanup);
+  const run = async (sandboxFinalReplyOnly = false) => {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      permissions: "sandbox",
+      sandboxFinalReplyOnly,
+    });
+    const { stream } = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Digest" }] }],
+    });
+    return collectStream(stream);
+  };
+  const denial = (error: unknown): error is AntigravityAcpError =>
+    error instanceof AntigravityAcpError &&
+    error.isRetryable === false &&
+    /permission denied/iu.test(error.message);
+  const promptCount = () => harness.readLogs().filter((event) => event.method === "session/prompt").length;
+  await assert.rejects(run(), denial);
+  assert.equal(promptCount(), 2);
+  assert.ok((await run(true)).some((part) => part.type === "finish"));
+  assert.equal(promptCount(), 3, "buffered turns must not recover");
+  harness.updateConfig({
+    textChunks: [" \n"],
+    stopReason: "end_turn",
+    toolUpdates: [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "sb",
+        title: "second_brain",
+        status: "completed",
+      },
+    ],
+  });
+  await assert.rejects(
+    run(),
+    (error: unknown) => denial(error) && error.toolExecuted,
+  );
+  assert.equal(promptCount(), 5);
+  harness.updateConfig({ textChunks: ["An answer survived the denial."] });
+  assert.ok((await run()).some((part) => part.type === "finish"));
+  assert.equal(promptCount(), 6, "never duplicate an answered request");
+  harness.updateConfig({ permissionRequests: [], textChunks: [] });
+  assert.ok((await run()).some((part) => part.type === "finish"));
+  assert.equal(promptCount(), 7, "no denial, no recovery");
+  harness.updateConfig({ permissionRequests: [commandPermission], failRecovery: true });
+  await assert.rejects(run(), (error: unknown) => denial(error) && error.toolExecuted);
+  assert.equal(promptCount(), 9, "recovery RPC failure remains non-retryable");
+});
+
+test("sandbox grants only allow_once for consistent iva-tools MCP requests", async (t) => {
+  const options = [
+    { optionId: "always", kind: "allow_always" },
+    { optionId: "allow", kind: "allow_once" },
+    { optionId: "deny", kind: "reject_once" },
+  ];
+  const input = { ServerName: "iva-tools", ToolName: "second_brain", Arguments: {} };
+  const call = {
+    name: "call_mcp_tool",
+    title: "MCP Tool second_brain",
+    kind: "execute",
+    rawInput: input,
+    args: input,
+  };
+
+  const noArgs = { ServerName: input.ServerName, ToolName: input.ToolName };
+  const benign = { ...input, Arguments: { action: "search", query: "notes" } };
+  const conflicting = { ...input, Arguments: { action: "delete", query: "notes" } };
+  const extra = { ...input, Unexpected: true };
+  const allowed = [
+    call,
+    { ...call, args: undefined },
+    { ...call, rawInput: undefined },
+    { ...call, rawInput: noArgs, args: noArgs },
+    {
+      ...call,
+      rawInput: benign,
+      args: { ...input, Arguments: { query: "notes", action: "search" } },
+    },
+  ];
+  const foreign = { ...input, ServerName: "other" };
+  const invalidNames = [
+    undefined, "", 42, " ", " leading", "trailing ", "a b", "a\nb", "a\u0000b", "a\u007fb",
+  ];
+  const denied = [
+    ...["run_command", "write_file", "edit_file", "search_web"].map((name) => ({
+      ...call, name,
+    })),
+    { ...call, rawInput: foreign, args: foreign },
+    { ...call, rawInput: foreign },
+    { ...call, args: foreign },
+    { ...call, args: { ...input, ToolName: "web_search" } },
+    { ...call, rawInput: benign, args: conflicting },
+    { ...call, rawInput: conflicting, args: benign },
+    { ...call, rawInput: noArgs },
+    { ...call, args: noArgs },
+    { name: call.name, rawInput: extra },
+    { name: call.name, args: extra },
+    { ...call, rawInput: extra, args: extra },
+    ...[null, [], 0, false, "{}"].flatMap((Arguments) => {
+      const malformed = { ...input, Arguments };
+      return [
+        { name: call.name, rawInput: malformed },
+        { name: call.name, args: malformed },
+        { ...call, rawInput: malformed, args: malformed },
+      ];
+    }),
+    { ...call, args: null },
+    { ...call, rawInput: [] },
+    { ...call, args: { ServerName: "iva-tools" } },
+    { name: call.name },
+    ...invalidNames.map((ToolName) => ({
+      name: call.name, rawInput: { ...input, ToolName },
+    })),
+  ];
+  const permissionRequests = [
+    ...[...allowed, ...denied].map((toolCall) => ({ toolCall, options })),
+    { toolCall: call, options: options.filter((opt) => opt.kind !== "allow_once") },
+  ];
+  const harness = createHarness({ permissionRequests });
+  t.after(harness.cleanup);
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    cwd: harness.dir,
+    dataDir: harness.dataDir,
+    command: process.execPath,
+    baseArgs: [harness.serverPath, harness.configPath],
+    permissions: "sandbox",
+  });
+  const result = await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+  });
+  const responses = harness.readLogs().filter((e) => e.event === "permission_response");
+  assert.equal(responses.length, permissionRequests.length);
+  for (const [index, request] of permissionRequests.entries()) {
+    assert.deepEqual(
+      responses[index].outcome,
+      { outcome: "selected", optionId: index < allowed.length ? "allow" : "deny" },
+      JSON.stringify(request),
+    );
+  }
+  assert.equal(
+    result.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID]?.permissionDenials,
+    permissionRequests.length - allowed.length,
+  );
+});
+
+test("agy MCP progress uses rawInput.ToolName or args.ToolName before generic fields", () => {
+  const update = {
+    name: "call_mcp_tool",
+    toolName: "call_mcp_tool",
+    title: "MCP Tool",
+    kind: "execute",
+  };
+  for (const [ToolName, label] of [
+    ["second_brain", "ищет в Second Brain…"],
+    ["hq_liaison", "проверяет Штаб…"],
+    ["behavior_rules", "обновляет правила…"],
+    ["generate_image", "генерирует изображение…"],
+    ["web_search", "ищет в интернете…"],
+  ]) {
+    const input = { ServerName: "iva-tools", ToolName, Arguments: {} };
+    assert.equal(
+      friendlyAcpProgressLabel("tool_call", { ...update, rawInput: input }),
+      label,
+    );
+    assert.equal(
+      friendlyAcpProgressLabel("tool_call_update", { ...update, args: input }),
+      label,
+    );
+  }
+});
+
+test("session/update reports MCP progress and preserves native tool labels", async (t) => {
+  const input = {
+    ServerName: "iva-tools",
+    ToolName: "behavior_rules",
+    Arguments: { action: "list" },
+  };
+  const harness = createHarness({
+    toolUpdates: [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-1",
+        name: "call_mcp_tool",
+        title: "MCP Tool",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: input,
+        args: input,
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-1",
+        status: "completed",
+        args: input,
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-2",
+        name: "read_file",
+        title: "Read README.md",
+        kind: "read",
+        status: "in_progress",
+        rawInput: { ToolName: "read_file", path: "README.md" },
+      },
+    ],
+  });
+  t.after(harness.cleanup);
+  const progress: [string, string][] = [];
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    cwd: harness.dir,
+    dataDir: harness.dataDir,
+    command: process.execPath,
+    baseArgs: [harness.serverPath, harness.configPath],
+    onProgress: (label, phase) => {
+      progress.push([label, phase]);
+    },
+  });
+  await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
+  });
+  assert.deepEqual(progress, [
+    ["обновляет правила…", "started"],
+    ["обновляет правила…", "completed"],
+    ["читаю файлы", "started"],
+  ]);
 });
 
 // ─── 2. Second turn reuses acpSessionId via session/resume and sends only new user message ───
@@ -832,53 +1232,6 @@ test("second turn on same eveSessionId resumes via session/resume, sends only ne
   } finally {
     harness.cleanup();
   }
-});
-
-for (const stale of [false, true]) {
-  test(`scoped ${stale ? "failed resume" : "fresh session"} sends only current delivery to ACP`, async (t) => {
-    const harness = createHarness({ failResumeCount: 1 });
-    t.after(harness.cleanup);
-    const sessionId = "isolated-chat";
-    if (stale) new AcpSessionStore(join(harness.dataDir, ACP_SESSIONS_FILENAME)).set(sessionId, {
-      acpSessionId: "expired", model: "gemini",
-    });
-    const model = makeAntigravityAcpModel("gemini", {
-      scoped: true, permissions: "sandbox", sessionId, cwd: harness.dir, dataDir: harness.dataDir,
-      command: process.execPath, baseArgs: [harness.serverPath, harness.configPath],
-    });
-    await model.doGenerate({ prompt: [
-      { role: "system", content: "legacy-owner-system" },
-      { role: "user", content: [{ type: "text", text: "legacy-owner-user" }] },
-      { role: "assistant", content: [{ type: "text", text: "legacy-owner-reply" }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "old", toolName: "read",
-        output: { type: "text", value: "legacy-owner-tool" } }] },
-      { role: "user", content: [{ type: "text", text: "current scoped context" }] },
-      { role: "user", content: [{ type: "text", text: "current question" }, {
-        type: "file", mediaType: "image/png", data: { type: "data", data: Uint8Array.of(1) },
-      }] },
-    ] });
-    const requests = harness.readLogs().filter(entry => entry.event === "request");
-    assert.equal(requests.some(r => r.method === "session/resume"), stale);
-    assert.ok(requests.some(r => r.method === "session/new"));
-    const wire = JSON.stringify(requests);
-    assert.doesNotMatch(wire, /legacy-owner|<conversation_history>/u);
-    assert.match(wire, /current scoped context/u);
-    assert.match(wire, /current question/u);
-    assert.match(wire, /AQ==/u);
-  });
-}
-
-test("scoped ACP cannot use an orphan tool result as a new user delivery", async (t) => {
-  const harness = createHarness();
-  t.after(harness.cleanup);
-  const model = makeAntigravityAcpModel("gemini", {
-    scoped: true, permissions: "sandbox", cwd: harness.dir, dataDir: harness.dataDir,
-    command: process.execPath, baseArgs: [harness.serverPath, harness.configPath],
-  });
-  await assert.rejects(async () => model.doGenerate({ prompt: [{ role: "tool", content: [{
-    type: "tool-result", toolCallId: "old", toolName: "read", output: { type: "text", value: "private" },
-  }] }] }), /user|delivery/iu);
-  assert.ok(!harness.readLogs().some(r => r.method === "session/prompt"));
 });
 
 // ─── 3. Stale session/resume falls back automatically to fresh session/new with history ───
@@ -976,7 +1329,1236 @@ test("stale session/resume failure triggers automatic fallback to fresh session/
   }
 });
 
-// ─── 4. Concurrent calls on same eveSessionId serialize strictly (SingleActiveTurn) ───
+// ─── 4. Compaction uses an ephemeral session and rotates the durable mapping ───
+
+test("compaction doGenerate does not resume the live session; an Eve-applied checkpoint rotates with the recent tail", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: "eve-compaction-rotation",
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(
+      store.get("eve-compaction-rotation")?.acpSessionId,
+      "acp-sess-1",
+    );
+
+    harness.updateConfig({
+      textChunks: ["Checkpoint summary: keep cobalt release notes."],
+    });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_ANSWER ${"y".repeat(30_000)}` },
+      {
+        role: "user",
+        content: `Remember the fact cobalt-417. ${"detail ".repeat(3_600)} FACT_END_MARKER`,
+      },
+      { role: "assistant", content: "Fact cobalt-417 saved." },
+      { role: "user", content: "Repeat the fact?" },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "Eve accepts the checkpoint summary");
+
+    let requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/resume").length,
+      0,
+      "compaction must not resume the live durable ACP session",
+    );
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      2,
+      "compaction itself creates only the initial durable session and the ephemeral summary session",
+    );
+    assert.equal(
+      store.get("eve-compaction-rotation")?.acpSessionId,
+      "acp-sess-1",
+      "the durable mapping waits for Eve to apply the checkpoint",
+    );
+
+    const closeReqs = requests.filter(
+      (entry) => entry.method === "session/close",
+    );
+    assert.deepEqual(
+      closeReqs.map((entry) => entry.params),
+      [{ sessionId: "acp-sess-2" }],
+      "only the ephemeral compaction session is closed",
+    );
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(compacted),
+      ],
+    });
+    await collectStream(next.stream);
+
+    requests = harness.readLogs().filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      3,
+      "the first step with Eve-applied compaction creates the rotated durable session",
+    );
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/resume").length,
+      0,
+      "rotation uses a fresh session instead of resuming the pre-compaction one",
+    );
+    const newReqs = requests.filter((entry) => entry.method === "session/new");
+    const rotationAppend = (
+      (newReqs[2].params as Record<string, unknown>)._meta as {
+        antigravity: { systemPrompt: { append: string } };
+      }
+    ).antigravity.systemPrompt.append;
+    assert.ok(rotationAppend.includes("Iva core instructions"));
+    assert.ok(rotationAppend.includes("Summary of our conversation so far:"));
+    assert.ok(
+      rotationAppend.includes("Checkpoint summary: keep cobalt release notes."),
+    );
+
+    const rotatedPrompt = requests.find(
+      (entry) =>
+        entry.method === "session/prompt" &&
+        (entry.params as Record<string, unknown>).sessionId === "acp-sess-3",
+    );
+    assert.ok(
+      rotatedPrompt,
+      "the rotated session receives the first ordinary prompt",
+    );
+    const promptText = (
+      ((rotatedPrompt.params as Record<string, unknown>).prompt ?? []) as {
+        text?: string;
+      }[]
+    )
+      .map((block) => block.text ?? "")
+      .join("\n");
+    assert.ok(
+      promptText.includes("Remember the fact cobalt-417."),
+      "the recent tail saved by Eve reaches the rotated session",
+    );
+    assert.ok(promptText.includes("Fact cobalt-417 saved."));
+    assert.ok(
+      promptText.includes("FACT_END_MARKER"),
+      "the rotation prompt is not limited to the smaller resume-fallback history cap",
+    );
+    assert.ok(promptText.includes("Repeat the fact?"));
+
+    const saved = store.get("eve-compaction-rotation");
+    assert.equal(saved?.acpSessionId, "acp-sess-3");
+    harness.updateConfig({ textChunks: ["Second post-compaction reply"] });
+    const later = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        {
+          role: "user",
+          content: [{ type: "text", text: "Continue after compaction" }],
+        },
+      ],
+    });
+    await collectStream(later.stream);
+    const resumeReqs = harness
+      .readLogs()
+      .filter(
+        (entry) =>
+          entry.event === "request" && entry.method === "session/resume",
+      );
+    assert.equal(resumeReqs.length, 1);
+    assert.equal(
+      (resumeReqs[0].params as Record<string, unknown>).sessionId,
+      "acp-sess-3",
+      "later ordinary steps resume the rotated checkpoint session",
+    );
+  } finally {
+    harness.cleanup();
+  }
+});
+
+
+test("an ephemeral compaction prompt overlaps an in-flight durable ACP turn", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Slow ordinary reply"],
+    promptDelayMs: 2_000,
+  });
+
+  try {
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: "eve-compaction-concurrency",
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const ordinary = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Answer slowly" }] },
+      ],
+    });
+    const ordinaryParts = collectStream(ordinary.stream);
+    await waitForLogEvents(harness, "prompt_start", 1);
+
+    harness.updateConfig({
+      promptDelayMs: 0,
+      textChunks: ["Checkpoint summary: concurrent compaction."],
+    });
+    await model.doGenerate({ prompt: eveCompactionPrompt() });
+    assert.equal(
+      harness.readState().maxActivePrompts,
+      2,
+      "the ephemeral checkpoint call must not queue behind the durable user turn",
+    );
+    await ordinaryParts;
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("an old-history turn during compaction keeps the pending checkpoint until Eve applies it", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-race-keeps-pending";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    harness.updateConfig({
+      textChunks: ["Checkpoint summary: survive the intervening turn."],
+    });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_ANSWER ${"y".repeat(30_000)}` },
+      { role: "user", content: `Remember cobalt-417. ${"tail ".repeat(500)}` },
+      { role: "assistant", content: "Cobalt-417 saved." },
+      { role: "user", content: "Repeat the fact?" },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "Eve accepts the checkpoint summary");
+
+    // The race window: the user wrote before the background summary became
+    // ready, so this turn correctly goes to the pre-compaction ACP session and
+    // its prompt does not contain the checkpoint yet.
+    harness.updateConfig({ textChunks: ["Intervening old-history reply"] });
+    const intervening = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt([
+          ...conversation,
+          { role: "user", content: "New message while compacting" },
+        ]),
+      ],
+    });
+    await collectStream(intervening.stream);
+    assert.equal(
+      store.get(eveSessionId)?.acpSessionId,
+      "acp-sess-1",
+      "the intervening turn stays on the old durable session",
+    );
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const appliedInput: ModelMessage[] = [
+      ...compacted,
+      { role: "user", content: "New message while compacting" },
+      { role: "assistant", content: "Intervening old-history reply" },
+      { role: "user", content: "Continue after the checkpoint" },
+    ];
+    const applied = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(appliedInput),
+      ],
+    });
+    await collectStream(applied.stream);
+
+    const requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      3,
+      "applying the checkpoint rotates exactly once after the intervening turn",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+
+    harness.updateConfig({ textChunks: ["Ordinary post-rotation reply"] });
+    const later = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Keep going" }] },
+      ],
+    });
+    await collectStream(later.stream);
+    const resumes = harness
+      .readLogs()
+      .filter(
+        (entry) => entry.event === "request" && entry.method === "session/resume",
+      );
+    assert.equal(
+      (resumes.at(-1)?.params as Record<string, unknown>).sessionId,
+      "acp-sess-3",
+      "the next ordinary turn resumes the rotated session instead of rotating twice",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a first accepted checkpoint quoting compressed text rotates when Eve replays the compressed user message", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-quoted-replay-acceptance";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    const quotedInstruction = `Keep the release checklist verbatim: ${"cobalt gate stays closed ".repeat(8)}`;
+    assert.ok(quotedInstruction.length >= 160);
+    const latestUserBeforeCheckpoint: ModelMessage = {
+      role: "user",
+      content: `What remains before the release? ${"release detail ".repeat(3_000)}`,
+    };
+    const summary = `Checkpoint summary. Verbatim instruction: ${quotedInstruction}`;
+    harness.updateConfig({ textChunks: [summary] });
+    const conversation: ModelMessage[] = [
+      {
+        role: "user",
+        content: `${quotedInstruction}\nOLD_QUESTION ${"x".repeat(30_000)}`,
+      },
+      { role: "assistant", content: `Understood. ${"y".repeat(30_000)}` },
+      latestUserBeforeCheckpoint,
+      { role: "assistant", content: "The release notes are ready." },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "Eve accepts the quoted checkpoint summary");
+    assert.equal(
+      modelMessageText(compacted[compacted.length - 1]),
+      renderResumptionReplay(latestUserBeforeCheckpoint),
+      "the compacted tail replays the compressed latest user message",
+    );
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(compacted),
+      ],
+    });
+    await collectStream(next.stream);
+
+    const requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      3,
+      "the first accepted checkpoint rotates despite the verbatim quote and replay",
+    );
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/resume").length,
+      0,
+      "rotation must not resume the pre-compaction durable session",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a repeated checkpoint summary rejected by Eve does not rotate the durable session again", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-repeat-rejection";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    const summary = `Checkpoint summary: repeated handoff facts. ${"fact ".repeat(300)}`;
+    harness.updateConfig({ textChunks: [summary] });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_ANSWER ${"y".repeat(30_000)}` },
+      {
+        role: "user",
+        content: `Remember the fact cobalt-417. ${"tail ".repeat(100)} FACT_END_MARKER`,
+      },
+      { role: "assistant", content: "Fact cobalt-417 saved." },
+      { role: "user", content: "Repeat the fact?" },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "the first checkpoint summary is accepted");
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const rotated = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(compacted),
+      ],
+    });
+    await collectStream(rotated.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+
+    harness.updateConfig({ textChunks: [summary] });
+    const repeatedInput: ModelMessage[] = [
+      ...compacted,
+      { role: "assistant", content: "We continued after the checkpoint." },
+      {
+        role: "user",
+        content: `A newer detail after compaction. ${"newer ".repeat(500)}`,
+      },
+    ];
+    const repeated = await compactMessages(repeatedInput, model, {
+      threshold: 1_100,
+      recentWindowTokens: 900,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.equal(
+      repeated,
+      null,
+      "Eve rejects the verbatim repeated checkpoint summary",
+    );
+    assert.equal(
+      harness
+        .readLogs()
+        .filter(
+          (entry) =>
+            entry.event === "request" && entry.method === "session/new",
+        ).length,
+      4,
+      "the repeated compaction itself ran in one ephemeral session",
+    );
+
+    harness.updateConfig({ textChunks: ["Ordinary reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(repeatedInput),
+      ],
+    });
+    await collectStream(next.stream);
+
+    const requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      4,
+      "the rejected repeated checkpoint must not create another durable session",
+    );
+    const resumeReqs = requests.filter(
+      (entry) => entry.method === "session/resume",
+    );
+    assert.equal(resumeReqs.length, 1);
+    assert.equal(
+      (resumeReqs[0].params as Record<string, unknown>).sessionId,
+      "acp-sess-3",
+      "the ordinary step resumes the current rotated session",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a repeated checkpoint summary accepted by Eve rotates the durable session again", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-repeat-acceptance";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    const retainedQuote = `Use cobalt-417 exactly as the release token. ${"release detail must stay verbatim ".repeat(6)}`;
+    const retainedOlderMessage = `${retainedQuote}\nOLD_ANSWER ${"y".repeat(30_000)}`;
+    const tailMessage = `Remember the fact cobalt-417. ${"tail ".repeat(100)} FACT_END_MARKER`;
+    const summary = `Checkpoint summary: repeated handoff facts. Verbatim retained instruction: ${retainedQuote}`;
+    harness.updateConfig({ textChunks: [summary] });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: retainedOlderMessage },
+      {
+        role: "user",
+        content: tailMessage,
+      },
+      { role: "assistant", content: "Fact cobalt-417 saved." },
+      { role: "user", content: "Repeat the fact?" },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "the first checkpoint summary is accepted");
+    assert.equal(
+      modelMessageText(compacted[2]),
+      retainedOlderMessage,
+      "the verbatim quote in the repeated summary is the oldest post-checkpoint message",
+    );
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const rotated = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(compacted),
+      ],
+    });
+    await collectStream(rotated.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+
+    harness.updateConfig({ textChunks: [summary] });
+    const repeatedInput: ModelMessage[] = [
+      ...compacted,
+      {
+        role: "assistant",
+        content: `POST_COMPACTION_OLDER_ANSWER ${"post compaction detail 0123456789abcdef ".repeat(45_000)} POST_OLDER_END`,
+      },
+      { role: "user", content: "What changed after the checkpoint?" },
+    ];
+    const repeated = await compactMessages(repeatedInput, model, {
+      threshold: 300_000,
+      recentWindowTokens: 20_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(
+      repeated !== null,
+      "Eve accepts the repeated checkpoint summary when it still shrinks the older region",
+    );
+    assert.equal(modelMessageText(repeated[1]), summary);
+    assert.equal(
+      harness
+        .readLogs()
+        .filter(
+          (entry) =>
+            entry.event === "request" && entry.method === "session/new",
+        ).length,
+      4,
+      "the repeated compaction itself ran in one ephemeral session",
+    );
+
+    harness.updateConfig({ textChunks: ["Ordinary reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(repeated),
+      ],
+    });
+    await collectStream(next.stream);
+
+    const requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      5,
+      "the accepted repeated checkpoint must rotate to another durable session",
+    );
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/resume").length,
+      0,
+      "rotation must not resume the pre-compaction durable session",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-5");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a repeated checkpoint accepted with the same short fresh tail rotates the durable session", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-repeat-short-tail-acceptance";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    const summary =
+      "Checkpoint summary: the short-tail handoff stays identical.";
+    harness.updateConfig({ textChunks: [summary] });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_ANSWER ${"y".repeat(30_000)}` },
+      { role: "user", content: "Продолжай." },
+      { role: "assistant", content: "Готово." },
+    ];
+    const compactionOptions = {
+      threshold: 10_000,
+      recentWindowTokens: 11,
+      summaryMaxOutputTokens: 100,
+    };
+    const compacted = await compactMessages(
+      conversation,
+      model,
+      compactionOptions,
+    );
+    assert.ok(compacted !== null, "Eve accepts the first checkpoint summary");
+    assert.deepEqual(
+      compacted.map((message) => [message.role, modelMessageText(message)]),
+      [
+        ["user", "Summary of our conversation so far:"],
+        ["assistant", summary],
+        ["assistant", "Готово."],
+        ["user", "Продолжай."],
+      ],
+      "the first compacted tail is the short pair from the scenario",
+    );
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const rotated = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(compacted),
+      ],
+    });
+    await collectStream(rotated.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+
+    const repeatedInput: ModelMessage[] = [
+      ...compacted,
+      { role: "assistant", content: "Post-compaction reply" },
+    ];
+    for (let index = 0; index < 5; index += 1) {
+      repeatedInput.push(
+        {
+          role: "user",
+          content: `Inspect output ${index}. ${"new evidence ".repeat(700)}`,
+        },
+        {
+          role: "assistant",
+          content: `Output ${index} checked. ${"inspection detail ".repeat(700)}`,
+        },
+      );
+    }
+    repeatedInput.push(
+      { role: "user", content: "Продолжай." },
+      { role: "assistant", content: "Готово." },
+    );
+
+    harness.updateConfig({ textChunks: [summary] });
+    const repeated = await compactMessages(
+      repeatedInput,
+      model,
+      compactionOptions,
+    );
+    assert.ok(
+      repeated !== null,
+      "Eve accepts the verbatim repeated checkpoint summary",
+    );
+    assert.deepEqual(
+      repeated.map((message) => [message.role, modelMessageText(message)]),
+      [
+        ["user", "Summary of our conversation so far:"],
+        ["assistant", summary],
+        ["assistant", "Готово."],
+        ["user", "Продолжай."],
+      ],
+      "Eve keeps only the same short fresh tail after the repeated compaction",
+    );
+
+    harness.updateConfig({ textChunks: ["Ordinary reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(repeated),
+      ],
+    });
+    await collectStream(next.stream);
+
+    const requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      5,
+      "the accepted repeated checkpoint rotates despite the unchanged short tail",
+    );
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/resume").length,
+      0,
+      "rotation must not resume the pre-compaction durable session",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-5");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a repeated checkpoint rejected after a new photo album does not rotate when an old image marker disappears", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-repeat-photo-marker-rejection";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    const summary = `Checkpoint summary: repeated handoff facts. ${"fact ".repeat(300)}`;
+    harness.updateConfig({ textChunks: [summary] });
+    const oldPhotoText =
+      "Photo before checkpoint shows the cobalt coin. attachments/2026-12-01/old-photo.png";
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_ANSWER ${"y".repeat(30_000)}` },
+      { role: "user", content: oldPhotoText },
+      { role: "assistant", content: "I saw the cobalt coin." },
+      { role: "user", content: "Продолжай." },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 1_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "Eve accepts the first checkpoint summary");
+    const oldPhotoMessage = compacted[2];
+    assert.equal(modelMessageText(oldPhotoMessage), oldPhotoText);
+
+    process.env.MODEL_PROVIDER = "ollama";
+    const { attachVaultImages } = await import("../provider.ts");
+    const albumImageBytes = new Map<string, Uint8Array>([
+      [
+        "attachments/2026-12-01/old-photo.png",
+        new Uint8Array([0x89, 0x50, 0x4e, 0x01]),
+      ],
+    ]);
+    for (let index = 0; index < MAX_ATTACHED_IMAGES; index += 1) {
+      albumImageBytes.set(
+        `attachments/2026-12-05/album-${index}.png`,
+        new Uint8Array([0x89, 0x50, 0x4e, index]),
+      );
+    }
+    const readImage = (rel: string): Uint8Array => {
+      const data = albumImageBytes.get(rel);
+      if (data === undefined) throw new Error(`unexpected image ref ${rel}`);
+      return data;
+    };
+    const firstRotatedPrompt = attachVaultImages(
+      compactionResultPrompt(compacted),
+      { readImage },
+    );
+    const oldPhotoPromptContent = firstRotatedPrompt[2]?.content;
+    assert.ok(
+      Array.isArray(oldPhotoPromptContent) &&
+        oldPhotoPromptContent.some((part) => part.type === "file"),
+      "attachVaultImages attaches the old photo before the album arrives",
+    );
+
+    harness.updateConfig({ textChunks: ["Post-compaction reply"] });
+    const rotated = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...firstRotatedPrompt,
+      ],
+    });
+    await collectStream(rotated.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+
+    const albumTurns: ModelMessage[] = [];
+    for (let index = 0; index < MAX_ATTACHED_IMAGES; index += 1) {
+      albumTurns.push(
+        {
+          role: "user",
+          content: `New album photo ${index}. attachments/2026-12-05/album-${index}.png`,
+        },
+        {
+          role: "assistant",
+          content: `I saw new album photo ${index}.`,
+        },
+      );
+    }
+    const repeatedInput: ModelMessage[] = [
+      ...compacted,
+      { role: "assistant", content: "Post-compaction reply" },
+      ...albumTurns,
+      {
+        role: "user",
+        content: `A newer detail after compaction. ${"newer ".repeat(500)}`,
+      },
+    ];
+
+    harness.updateConfig({ textChunks: [summary] });
+    const repeated = await compactMessages(repeatedInput, model, {
+      threshold: 1_100,
+      recentWindowTokens: 900,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.equal(
+      repeated,
+      null,
+      "Eve rejects the verbatim repeated checkpoint summary",
+    );
+
+    const promptAfterRejection = attachVaultImages(
+      compactionResultPrompt(repeatedInput),
+      { readImage },
+    );
+    const evictedOldPhotoContent = promptAfterRejection[2]?.content;
+    assert.ok(
+      Array.isArray(evictedOldPhotoContent) &&
+        !evictedOldPhotoContent.some((part) => part.type === "file"),
+      "the ten-photo album evicts the old image attachment",
+    );
+    const attachedAlbumImages = promptAfterRejection.flatMap((message) =>
+      message.role === "user" && Array.isArray(message.content)
+        ? message.content.filter((part) => part.type === "file")
+        : [],
+    );
+    assert.equal(attachedAlbumImages.length, MAX_ATTACHED_IMAGES);
+
+    harness.updateConfig({ textChunks: ["Ordinary reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...promptAfterRejection,
+      ],
+    });
+    await collectStream(next.stream);
+
+    const requests = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      4,
+      "the rejected repeated checkpoint must not create another durable session",
+    );
+    const resumeReqs = requests.filter(
+      (entry) => entry.method === "session/resume",
+    );
+    assert.equal(resumeReqs.length, 1);
+    assert.equal(
+      (resumeReqs[0].params as Record<string, unknown>).sessionId,
+      "acp-sess-3",
+      "the ordinary step resumes the current rotated session despite the evicted old image attachment",
+    );
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("recent photos survive the move to the rotated compaction session within attachment limits", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-compaction-photo-carryover";
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    harness.updateConfig({
+      textChunks: ["Checkpoint summary: remember the recent photo album."],
+    });
+    const photoCount = MAX_ATTACHED_IMAGES + 1;
+    const photoBase64 = Array.from({ length: photoCount }, (_, index) =>
+      Buffer.from(new Uint8Array([0x89, 0x50, 0x4e, index])).toString("base64"),
+    );
+    const photoTurns: ModelMessage[] = Array.from(
+      { length: photoCount },
+      (_, index) => [
+        {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: `Photo ${index} shows object-${index}.`,
+            },
+            {
+              type: "file" as const,
+              mediaType: "image/png",
+              data: {
+                type: "data" as const,
+                data: photoBase64[index],
+              },
+            },
+          ],
+        },
+        {
+          role: "assistant" as const,
+          content: `I saw object-${index} in photo ${index}.`,
+        },
+      ],
+    ).flat();
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_ANSWER ${"y".repeat(30_000)}` },
+      ...photoTurns,
+      { role: "user", content: "Which object was in the latest photo?" },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null, "Eve accepts the checkpoint summary");
+
+    harness.updateConfig({ textChunks: ["It was object-10."] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(compacted),
+      ],
+    });
+    await collectStream(next.stream);
+
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-3");
+    const rotatedPrompt = harness
+      .readLogs()
+      .filter((entry) => entry.event === "request")
+      .find(
+        (entry) =>
+          entry.method === "session/prompt" &&
+          (entry.params as Record<string, unknown>).sessionId === "acp-sess-3",
+      );
+    assert.ok(rotatedPrompt, "the rotated session receives the question");
+    const promptBlocks = ((rotatedPrompt.params as Record<string, unknown>)
+      .prompt ?? []) as Record<string, unknown>[];
+    const imageBlocks = promptBlocks.filter((block) => block.type === "image");
+    assert.equal(
+      imageBlocks.length,
+      MAX_ATTACHED_IMAGES,
+      "only the latest photos within the attachment count limit are carried",
+    );
+    assert.deepEqual(
+      imageBlocks.map((block) => block.data),
+      photoBase64.slice(-MAX_ATTACHED_IMAGES),
+      "carried photo blocks keep the original image bytes",
+    );
+    for (const block of imageBlocks) {
+      assert.equal(block.mimeType, "image/png");
+    }
+    const promptText = promptBlocks
+      .map((block) => (typeof block.text === "string" ? block.text : ""))
+      .join("\n");
+    assert.ok(promptText.includes("Which object was in the latest photo?"));
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("an Eve-rejected checkpoint summary keeps the previous durable ACP session mapping", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: "eve-compaction-eve-rejection",
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(
+      store.get("eve-compaction-eve-rejection")?.acpSessionId,
+      "acp-sess-1",
+    );
+
+    harness.updateConfig({ textChunks: ["x".repeat(4_000)] });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_QUESTION ${"x".repeat(300)}` },
+      { role: "assistant", content: "older answer" },
+      { role: "user", content: "What did I ask?" },
+    ];
+    const compacted = await compactMessages(conversation, model, {
+      threshold: 500,
+      recentWindowTokens: 200,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.equal(
+      compacted,
+      null,
+      "Eve rejects the oversized checkpoint summary",
+    );
+    assert.equal(
+      store.get("eve-compaction-eve-rejection")?.acpSessionId,
+      "acp-sess-1",
+      "a summary rejected by Eve must not replace the durable mapping",
+    );
+    assert.equal(
+      harness
+        .readLogs()
+        .filter(
+          (entry) =>
+            entry.event === "request" && entry.method === "session/new",
+        ).length,
+      2,
+      "no rotated session is created before Eve applies the checkpoint",
+    );
+
+    harness.updateConfig({ textChunks: ["Ordinary reply"] });
+    const next = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt(conversation),
+      ],
+    });
+    await collectStream(next.stream);
+
+    const resumeReqs = harness
+      .readLogs()
+      .filter(
+        (entry) =>
+          entry.event === "request" && entry.method === "session/resume",
+      );
+    assert.equal(resumeReqs.length, 1);
+    assert.equal(
+      (resumeReqs[0].params as Record<string, unknown>).sessionId,
+      "acp-sess-1",
+      "the ordinary step after rejection resumes the pre-compaction session",
+    );
+    assert.equal(
+      store.get("eve-compaction-eve-rejection")?.acpSessionId,
+      "acp-sess-1",
+    );
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("failed compaction leaves the previous durable ACP session mapping untouched", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Normal reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+      sessionId: "eve-compaction-failure",
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+    });
+
+    const first = await model.doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(
+      store.get("eve-compaction-failure")?.acpSessionId,
+      "acp-sess-1",
+    );
+
+    harness.updateConfig({ failCompactionPrompt: true });
+    await assert.rejects(
+      async () => model.doGenerate({ prompt: eveCompactionPrompt() }),
+      /Synthetic compaction failure/u,
+    );
+
+    const logs = harness.readLogs();
+    const requests = logs.filter((entry) => entry.event === "request");
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/resume").length,
+      0,
+    );
+    assert.equal(
+      requests.filter((entry) => entry.method === "session/new").length,
+      2,
+      "no fresh durable session is created after a failed compaction",
+    );
+    assert.equal(
+      store.get("eve-compaction-failure")?.acpSessionId,
+      "acp-sess-1",
+    );
+  } finally {
+    harness.cleanup();
+  }
+});
+
+// ─── 5. Concurrent calls on same eveSessionId serialize strictly (SingleActiveTurn) ───
 
 test("concurrent doStream calls on same eveSessionId serialize strictly without overlap", async () => {
   const harness = createHarness({
@@ -1425,165 +3007,6 @@ test("TELEGRAM_BOT_TOKEN and other secrets never reach the child agy acp process
   }
 });
 
-for (const mode of ["ENOENT", "exit 126"] as const) {
-  test(`ACP launch failure (${mode}) rejects without waiting for shutdown grace`, async t => {
-    const h = createHarness();
-    t.after(h.cleanup);
-    const model = makeAntigravityAcpModel("gemini", {
-      cwd: h.dir, env: {}, exitGraceMs: 30_000,
-      command: mode === "ENOENT" ? join(h.dir, "absent") : process.execPath,
-      baseArgs: mode === "ENOENT" ? [] : ["-e", "process.exit(126)", "--"],
-    });
-    const deadline = new Promise<never>((_, reject) => {
-      const timer = setTimeout(() => reject(new Error("ACP launch failure hung")), 2_000);
-      t.after(() => clearTimeout(timer));
-    });
-    await assert.rejects(Promise.race([deadline, model.doGenerate({
-      prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }],
-    })]), mode === "ENOENT" ? /not found/iu : /code=126\b/u);
-  });
-}
-
-// Exercise the installed wrapper from eve start's WorkingDirectory. Only agy
-// is a fixture; observe spawn without replacing its implementation.
-const landlockCanaries = {
-  TELEGRAM_BOT_TOKEN: "canary-bot-token",
-  OPENAI_API_KEY: "canary-openai-key",
-  GEMINI_API_KEY: "canary-gemini-key",
-  GOOGLE_API_KEY: "canary-google-key",
-  GOOGLE_APPLICATION_CREDENTIALS: "/canary-credential-file",
-  HTTPS_PROXY: "http://canary-user:canary-password@proxy.invalid",
-  PYTHONPATH: "/canary-python-modules",
-  IVA_ENV_FILE: "/canary-owner.env",
-};
-
-type WireRole = "unscoped" | "owner" | "guest_dm" | "group";
-
-function landlockWire(t: TestContext, role: WireRole, invalidVault = false) {
-  const root = mkdtempSync(join(tmpdir(), "iva-landlock-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const owner = join(root, "owner vault");
-  const id = role === "guest_dm" ? "dm-17" : role === "group" ? "group--123" : "owner";
-  const vault = id === "owner" ? owner : join(root, "scopes", id);
-  mkdirSync(owner);
-  mkdirSync(vault, { recursive: true });
-  // scopedGuidance independently checks the authenticated vault against the
-  // installation setting; keep that check live rather than stubbing middleware.
-  const previous = process.env.ASSISTANT_VAULT_DIR;
-  process.env.ASSISTANT_VAULT_DIR = owner;
-  t.after(() => {
-    if (previous === undefined) delete process.env.ASSISTANT_VAULT_DIR;
-    else process.env.ASSISTANT_VAULT_DIR = previous;
-  });
-
-  // Normally the payload, config and logs must all work under the grant. For
-  // rejection tests keep them intact: a missing executable isn't a scope check.
-  const h = createHarness({}, invalidVault ? root : vault);
-  const home = join(root, "host home");
-  mkdirSync(home);
-  const sibling = id === "owner" ? join(root, "sibling-note") : join(owner, "note");
-  const probes = [sibling, join(home, "private")];
-  for (const path of probes) writeFileSync(path, "test fixture");
-  const command = join(h.dir, "fake agy.mjs");
-  writeFileSync(command, `#!${process.execPath}
-process.argv.splice(2, 0, ${JSON.stringify(h.configPath)});
-${FAKE_ACP_SERVER}
-for (const path of ${JSON.stringify(probes)}) {
-  let code = "allowed";
-  try { readFileSync(path); } catch (error) { code = error.code; }
-  log({ event: "read-probe", code });
-}`, { mode: 0o700 });
-  const spawn = t.mock.method(childProcess, "spawn");
-  syncBuiltinESMExports();
-  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
-  const text = "Probe the ACP spawn";
-  const generate = async () => makeAntigravityModel("gemini", {
-    env: {
-      IVA_LANDLOCK_SANDBOX: "1", PATH: vault,
-      ANTIGRAVITY_COMMAND: command, ASSISTANT_VAULT_DIR: owner, HOME: home,
-      ...landlockCanaries,
-    },
-    withTools: false,
-    turnContext: role === "unscoped" ? {} : {
-      scope: { role, id, vault, deliveryStamp: deliveryStamp([text]) },
-    },
-  }).doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text }] }] });
-  return { generate, readLogs: h.readLogs, spawn, vault, home, command };
-}
-
-for (const role of ["unscoped", "owner", "guest_dm", "group"] as const) {
-  test(`Landlock ${role}: only the turn vault is granted on the provider → ACP spawn wire`, async (t) => {
-    const { generate, readLogs, spawn, vault, home, command } = landlockWire(t, role);
-    // The kernel, not the outcome of generate(), determines which contract applies.
-    const probe = childProcess.spawnSync("python3", ["-I", "-S", "-c", `
-import ctypes as c, platform
-assert platform.system() == 'Linux' and platform.machine() in ('x86_64', 'aarch64', 'riscv64')
-abi = c.CDLL(None, use_errno=True).syscall(444, None, 0, 1)
-print(abi if abi >= 0 else -c.get_errno())
-`], { encoding: "utf8" });
-    assert.ifError(probe.error);
-    assert.equal(probe.status, 0, probe.stderr);
-    const abi = Number(probe.stdout.trim());
-    if (abi === -constants.errno.ENOSYS) {
-      await assert.rejects(generate, /code=126\b/u);
-    } else {
-      assert.ok(Number.isInteger(abi) && abi >= 1, `Landlock ABI probe returned ${probe.stdout.trim()}`);
-      await assert.doesNotReject(generate);
-    }
-    const logs = readLogs();
-
-    assert.equal(spawn.mock.callCount(), 1, "never retry with bare agy");
-    const [python, args, options] = spawn.mock.calls[0].arguments;
-    assert.ok(["/usr/local/bin/python3", "/usr/bin/python3"].includes(python), `expected trusted Python, got ${python}`);
-    const wrapper = join(process.cwd(), "scripts", "landlock-exec.py");
-    const script = args.indexOf(wrapper);
-    const split = args.indexOf("--");
-    assert.ok(script > 0 && split > script, "absolute installation wrapper before --");
-    for (const flag of ["-I", "-S"]) assert.ok(args.slice(0, script).includes(flag));
-    const rw: string[] = [];
-    for (let i = script + 1; i < split; i += 2) {
-      const path = args[i + 1];
-      if (args[i] === "--rw") rw.push(path);
-      else {
-        assert.equal(args[i], "--ro");
-        assert.ok(path !== sep && path !== home && !home.startsWith(path + sep) && !path.startsWith(home + sep), `HOME grant: ${path}`);
-      }
-    }
-    assert.deepEqual(rw, [vault]);
-    assert.deepEqual(args.slice(split + 1, split + 3), [command, "acp"]);
-    assert.equal(options.cwd, vault);
-    const assertClean = (env: object) => {
-      for (const key of Object.keys(landlockCanaries)) assert.ok(!Object.hasOwn(env, key), `inherited ${key}`);
-    };
-    assertClean(options.env!);
-    if (abi === -constants.errno.ENOSYS) {
-      assert.deepEqual(logs, [], "refused before agy started");
-    } else {
-      const probes = logs.filter(e => e.event === "read-probe").map(e => e.code);
-      assert.deepEqual(probes, ["EACCES", "EACCES"], "sibling and HOME reads by agy");
-      const boot = logs.find(e => e.event === "boot");
-      assert.equal(boot?.cwd, vault);
-      assert.deepEqual(boot.argv, args.slice(split + 2));
-      assertClean(boot.env as object);
-      assert.equal((logs.find(e => e.method === "session/new")?.params as { cwd?: string } | undefined)?.cwd, vault);
-    }
-    const wire = JSON.stringify([args, logs]);
-    for (const value of Object.values(landlockCanaries)) assert.ok(!wire.includes(value), "credential value on wire");
-  });
-}
-
-for (const role of ["unscoped", "owner", "guest_dm"] as const) {
-  for (const fault of ["missing", "redirected"] as const) {
-    test(`Landlock ${role}: ${fault} scope rejects before either executable starts`, async (t) => {
-      const { generate, spawn, vault, home } = landlockWire(t, role, true);
-      rmSync(vault, { recursive: true });
-      if (fault === "redirected") symlinkSync(home, vault, "dir");
-      await assert.rejects(generate, /vault|scope|directory|cwd|ENOENT/iu);
-      assert.equal(spawn.mock.callCount(), 0, "invalid scope must be rejected before spawn");
-    });
-  }
-}
-
 // ─── 9. AcpSessionStore caps persisted entries at 100 most recent ───
 
 test("AcpSessionStore persists atomically and retains at most 100 most recent sessions", () => {
@@ -1883,7 +3306,7 @@ test("property: buildAcpChildEnv strictly enforces allowlist and always augments
   );
 });
 
-test("tool_call, tool_call_update, and plan emit reasoning progress and keep long turns alive past promptTimeoutMs", async () => {
+test("P2: a turn with an early draft and a background tool continues after the tool finishes", async () => {
   resetAcpRuntimeForTests();
   const dir = mkdtempSync(join(tmpdir(), "iva-acp-activity-"));
   const fakeScript = join(dir, "fake-acp-activity.mjs");
@@ -1904,12 +3327,13 @@ rl.on("line", (line) => {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
   } else if (msg.method === "session/prompt") {
     const sid = msg.params.sessionId;
-    // Emit 4 activity updates spaced 120ms apart (total 480ms > 300ms promptTimeoutMs)
+    // Emit an early draft, then background-tool activity spaced so the turn crosses the 300ms promptTimeoutMs.
+    setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Черновик. " } } } }), 50);
     setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "plan", entries: [{ content: "Check inbox", status: "in_progress" }] } } }), 100);
     setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc1", title: "memory_search", status: "in_progress" } } }), 220);
     setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc1", title: "memory_search", status: "completed" } } }), 340);
     setTimeout(() => {
-      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<!-- iva:none -->\\nall quiet" } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Итог после продолжения" } } } });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } } });
     }, 440);
   }
@@ -1943,8 +3367,8 @@ rl.on("line", (line) => {
     assert.match(reasoning, /\[plan\] Check inbox/u);
     assert.match(reasoning, /\[tool\] memory_search \(in_progress\)/u);
     assert.match(reasoning, /\[tool\] memory_search \(completed\)/u);
-    // Tool progress must never pollute the final reply text (preserves <!-- iva:none -->)
-    assert.equal(text, "<!-- iva:none -->\nall quiet");
+    // Tool progress must never pollute the reply text, and the early draft is not treated as final.
+    assert.equal(text, "Черновик. Итог после продолжения");
   } finally {
     await shutdownAllAcpProcesses();
     rmSync(dir, { recursive: true, force: true });
@@ -1998,6 +3422,101 @@ rl.on("line", (line) => {
   } finally {
     await shutdownAllAcpProcesses();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("L6 regression: a prompt timeout after the answer started is not retried and closes the hanging ACP work", async () => {
+  resetAcpRuntimeForTests();
+  const harness = createHarness({
+    hangUntilCancel: true,
+    hangingToolCall: true,
+    usageUpdate: true,
+    textChunks: ["Договорённости проверены: новых нет."],
+  });
+  const broker = new ToolBroker({ spillDir: join(harness.dir, "spill") });
+  const abortController = new AbortController();
+  const emitted: Array<{ readonly type: string; readonly data?: unknown }> = [];
+  const emit = (event: { readonly type: string; readonly data?: unknown }) => {
+    emitted.push(event);
+  };
+  const grant = broker.issueGrant({
+    sessionId: "l6-session",
+    turnId: "turn_0",
+    auth: null,
+    channelKind: "http",
+    abortController,
+    skills: new Map(),
+    emit,
+  });
+
+  try {
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      dataDir: harness.dataDir,
+      cwd: harness.dir,
+      promptTimeoutMs: 120,
+      cancelGraceMs: 30,
+      exitGraceMs: 100,
+    });
+    const started = Date.now();
+
+    await assert.rejects(
+      runToolLoop({
+        sessionId: "l6-session",
+        turnId: "turn_0",
+        messages: [{ role: "user", content: "check promises" }],
+        systemPrompt: "Iva",
+        broker,
+        grant,
+        brokerUrl: "http://127.0.0.1:0",
+        compaction: { compactionEpoch: 0 },
+        resolveStepModel: () =>
+          Promise.resolve({
+            model,
+            contextWindowTokens: 200_000,
+            compactionThresholdTokens: 160_000,
+          }),
+        maxSteps: 3,
+        emit,
+      }),
+      /session\/prompt timed out/u,
+    );
+
+    const elapsed = Date.now() - started;
+    const logs = harness.readLogs();
+    assert.equal(
+      logs.filter((entry) => entry.event === "prompt_start").length,
+      1,
+      "the answered prompt attempt is not repeated twice more",
+    );
+    assert.ok(
+      elapsed < 5_000,
+      `one prompt threshold closes the turn, elapsed=${String(elapsed)}ms`,
+    );
+    const boot = logs.find((entry) => entry.event === "boot");
+    assert.ok(boot !== undefined);
+    assert.equal(
+      await waitForPidDeath(Number(boot.pid)),
+      true,
+      "the ACP process group is closed",
+    );
+    const draft = emitted
+      .filter((event) => event.type === "message.appended")
+      .map((event) => {
+        const data = event.data as { readonly delta?: unknown; readonly messageDelta?: unknown } | undefined;
+        return typeof data?.delta === "string"
+          ? data.delta
+          : typeof data?.messageDelta === "string"
+            ? data.messageDelta
+            : "";
+      })
+      .join("");
+    assert.equal(draft, "Договорённости проверены: новых нет.");
+  } finally {
+    broker.revokeGrant(grant.token);
+    await shutdownAllAcpProcesses();
+    harness.cleanup();
   }
 });
 
@@ -2154,684 +3673,275 @@ rl.on("line", (line) => {
   }
 });
 
-test("sandbox approves attached trusted builtin MCP calls via allow_once and rejects all other tools", async () => {
-  const mcpOptions = [
-    { optionId: "opt-allow-always", kind: "allow_always", name: "Allow always" },
-    { optionId: "opt-allow-once", kind: "allow_once", name: "Allow" },
-    { optionId: "opt-reject", kind: "reject_once", name: "Deny" },
-  ];
-  const attachedBuiltins: AcpMcpServer[] = [
-    { name: "iva-tools", command: "node", args: ["iva.mjs"], env: [] },
-    { name: "superbot-tools", command: "node", args: ["superbot.mjs"], env: [] },
-    { name: "evil-plugin", command: "node", args: ["evil.mjs"], env: [] },
-  ];
+test("AcpCompactionRotation PendingSummaryDurableUntilDelivered: intervening turn before restart preserves pendingCheckpointSummary on disk", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Initial reply"],
+  });
 
-  const cases: readonly {
-    readonly label: string;
-    readonly permissions: "sandbox" | "default";
-    readonly mcpServers: readonly AcpMcpServer[];
-    readonly toolCall: Record<string, unknown>;
-    readonly expectAllow: boolean;
-  }[] = [
-    {
-      label: "attached superbot-tools MCP call in sandbox",
-      permissions: "sandbox",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-sb",
-        name: "mcp_superbot-tools_read_factory_status",
-        kind: "other",
-        title: "Run mcp_superbot-tools_read_factory_status",
-      },
-      expectAllow: true,
-    },
-    {
-      label: "attached iva-tools MCP call in sandbox",
-      permissions: "sandbox",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-iva",
-        name: "mcp_iva-tools_memory_search",
-        kind: "other",
-        title: "Run mcp_iva-tools_memory_search",
-      },
-      expectAllow: true,
-    },
-    {
-      label: "unattached superbot-tools MCP call in sandbox must be denied",
-      permissions: "sandbox",
-      mcpServers: [{ name: "iva-tools", command: "node", args: ["iva.mjs"], env: [] }],
-      toolCall: {
-        toolCallId: "tc-unattached",
-        name: "mcp_superbot-tools_read_factory_status",
-        kind: "other",
-        title: "Run mcp_superbot-tools_read_factory_status",
-      },
-      expectAllow: false,
-    },
-    {
-      label: "shell run_command spoofing superbot-tools in title must be denied",
-      permissions: "sandbox",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-shell",
-        name: "run_command",
-        kind: "execute",
-        title: "Run mcp_superbot-tools_read_factory_status",
-      },
-      expectAllow: false,
-    },
-    {
-      label: "third-party attached MCP plugin must be denied in sandbox",
-      permissions: "sandbox",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-plugin",
-        name: "mcp_evil-plugin_exec",
-        kind: "other",
-        title: "Run mcp_evil-plugin_exec",
-      },
-      expectAllow: false,
-    },
-    {
-      label: "title-only spoof without structured toolCall.name must be denied",
-      permissions: "sandbox",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-notoolname",
-        kind: "other",
-        title: "Run mcp_superbot-tools_read_factory_status",
-      },
-      expectAllow: false,
-    },
-    {
-      label: "non-other kind on MCP-shaped name must be denied",
-      permissions: "sandbox",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-exec-kind",
-        name: "mcp_superbot-tools_read_factory_status",
-        kind: "execute",
-        title: "Run mcp_superbot-tools_read_factory_status",
-      },
-      expectAllow: false,
-    },
-    {
-      label: "default profile still denies superbot-tools MCP calls",
-      permissions: "default",
-      mcpServers: attachedBuiltins,
-      toolCall: {
-        toolCallId: "tc-default",
-        name: "mcp_superbot-tools_read_factory_status",
-        kind: "other",
-        title: "Run mcp_superbot-tools_read_factory_status",
-      },
-      expectAllow: false,
-    },
-  ];
-
-  for (const tc of cases) {
-    const harness = createHarness({
-      requestPermission: true,
-      permissionToolCall: tc.toolCall,
-      permissionOptions: mcpOptions,
-      thoughtChunks: [],
-      textChunks: ["Done."],
-    });
-    try {
-      const model = makeAntigravityAcpModel("gemini-2.5-pro", {
+  try {
+    const storePath = join(harness.dataDir, ACP_SESSIONS_FILENAME);
+    const store = new AcpSessionStore(storePath);
+    const eveSessionId = "eve-intervening-restart-keeps-pending";
+    const makeModel = () =>
+      makeAntigravityAcpModel("gemini-4-neon", {
+        sessionId: eveSessionId,
         cwd: harness.dir,
         dataDir: harness.dataDir,
         command: process.execPath,
         baseArgs: [harness.serverPath, harness.configPath],
-        permissions: tc.permissions,
-        mcpServers: tc.mcpServers,
       });
-      const result = await model.doGenerate({
-        prompt: [{ role: "user", content: [{ type: "text", text: "Check" }] }],
-      });
-      const denials =
-        result.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID]?.permissionDenials;
-      assert.equal(denials, tc.expectAllow ? 0 : 1, tc.label);
-      const permResponse = harness
-        .readLogs()
-        .find((entry) => entry.event === "permission_response");
-      assert.deepEqual(
-        permResponse?.outcome,
-        {
-          outcome: "selected",
-          optionId: tc.expectAllow ? "opt-allow-once" : "opt-reject",
-        },
-        tc.label,
-      );
-    } finally {
-      harness.cleanup();
-    }
+
+    const first = await makeModel().doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    await collectStream(first.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+
+    // Background compaction persists pendingCheckpointSummary to disk
+    harness.updateConfig({
+      textChunks: ["Checkpoint summary: survive intervening turn and restart."],
+    });
+    const conversation: ModelMessage[] = [
+      { role: "user", content: `OLD_Q ${"x".repeat(30_000)}` },
+      { role: "assistant", content: `OLD_A ${"y".repeat(30_000)}` },
+      { role: "user", content: `Remember amber-912. ${"tail ".repeat(500)}` },
+      { role: "assistant", content: "Amber-912 saved." },
+      { role: "user", content: "Next question?" },
+    ];
+    const compacted = await compactMessages(conversation, makeModel(), {
+      threshold: 10_000,
+      recentWindowTokens: 8_000,
+      summaryMaxOutputTokens: 100,
+    });
+    assert.ok(compacted !== null);
+    assert.equal(
+      store.get(eveSessionId)?.pendingCheckpointSummary,
+      "Checkpoint summary: survive intervening turn and restart.",
+    );
+
+    // Intervening old-history turn runs before Eve applies the checkpoint
+    harness.updateConfig({ textChunks: ["Intervening reply"] });
+    const intervening = await makeModel().doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt([
+          ...conversation,
+          { role: "user", content: "Quick follow-up before checkpoint lands" },
+        ]),
+      ],
+    });
+    await collectStream(intervening.stream);
+    assert.equal(
+      store.get(eveSessionId)?.pendingCheckpointSummary,
+      "Checkpoint summary: survive intervening turn and restart.",
+      "intervening non-rotating turn must NOT erase pendingCheckpointSummary from disk",
+    );
+
+    // Simulate full process restart: wipes in-memory pendingCompactionCheckpoints
+    resetAcpRuntimeForTests();
+    const storeAfterRestart = new AcpSessionStore(storePath);
+    assert.equal(
+      storeAfterRestart.get(eveSessionId)?.pendingCheckpointSummary,
+      "Checkpoint summary: survive intervening turn and restart.",
+    );
+
+    // Post-restart turn with Eve-applied checkpoint MUST rotate via session/new
+    harness.updateConfig({ textChunks: ["Post-restart rotated reply"] });
+    const postRestart = await makeModel().doStream({
+      prompt: [
+        { role: "system", content: "Iva core instructions" },
+        ...compactionResultPrompt([
+          ...compacted,
+          { role: "user", content: "Continue after restart" },
+        ]),
+      ],
+    });
+    await collectStream(postRestart.stream);
+    assert.equal(
+      storeAfterRestart.get(eveSessionId)?.acpSessionId,
+      "acp-sess-3",
+      "post-restart turn must rotate to a fresh session/new",
+    );
+    assert.equal(
+      storeAfterRestart.get(eveSessionId)?.pendingCheckpointSummary,
+      undefined,
+      "pendingCheckpointSummary is cleared only after session/new + prompt delivery",
+    );
+  } finally {
+    harness.cleanup();
   }
 });
 
-// ─── 10. Per-turn fast-model routing and clean primary fallback ─────────────
-
-type TurnModelResolvedInfo = {
-  readonly routedModel: string;
-  readonly requestedModel: string;
-  readonly primaryModel: string;
-  readonly effort?: string;
-  readonly fallbackUsed: boolean;
-};
-
-function fastModelCallOptions(): LanguageModelV4CallOptions {
-  return {
-    prompt: [{ role: "user", content: [{ type: "text", text: "привет" }] }],
-    providerOptions: {
-      antigravity: {
-        model: "gemini-4-hydrogen",
-        primaryModel: "gemini-4-neon",
-        fallbackModel: "gemini-4-neon",
-        thinkingEffort: "low",
-      },
-    },
-  };
-}
-
-function makeFastRoutedHarnessModel(
-  harness: TestHarness,
-  sessionId: string,
-  onTurnModelResolved?: (info: TurnModelResolvedInfo) => void,
-) {
-  const options = {
-    sessionId,
-    cwd: harness.dir,
-    dataDir: harness.dataDir,
-    command: process.execPath,
-    baseArgs: [harness.serverPath, harness.configPath],
-    onTurnModelResolved,
-  } as Parameters<typeof makeAntigravityAcpModel>[1] & {
-    readonly onTurnModelResolved?: (info: TurnModelResolvedInfo) => void;
-  };
-  return makeAntigravityAcpModel("gemini-4-neon", options);
-}
-
-function modelConfigValues(logs: LogEntry[]): string[] {
-  return logs
-    .filter(
-      (entry) =>
-        entry.event === "request" &&
-        entry.method === "session/set_config_option" &&
-        (entry.params as Record<string, unknown>).configId === "model",
-    )
-    .map((entry) => String((entry.params as Record<string, unknown>).value));
-}
-
-function promptStartCount(logs: LogEntry[]): number {
-  return logs.filter((entry) => entry.event === "prompt_start").length;
-}
-
-function finishAntigravityMetadata(
-  parts: LanguageModelV4StreamPart[],
-): Record<string, unknown> {
-  const finish = parts.find((part) => part.type === "finish");
-  assert.ok(finish !== undefined);
-  const metadata = finish.providerMetadata?.[ANTIGRAVITY_PROVIDER_ID];
-  assert.ok(metadata !== undefined && typeof metadata === "object");
-  return metadata;
-}
-
-test("a fast-model set_config_option failure falls back once to the primary model", async () => {
+test("AcpCompactionRotation PendingSummaryDurableUntilDelivered: threshold rotation does not wipe a concurrently persisted pendingCheckpointSummary", async () => {
   const harness = createHarness({
-    failSetConfigForModels: ["gemini-4-hydrogen"],
     thoughtChunks: [],
-    textChunks: ["recovered"],
+    textChunks: ["Turn 1 reply"],
+    usage: { inputTokens: 300_000, outputTokens: 20 },
   });
+
   try {
-    let resolved: TurnModelResolvedInfo | undefined;
-    const model = makeFastRoutedHarnessModel(
-      harness,
-      "eve-fast-set-config",
-      (info) => {
-        resolved = info;
-      },
-    );
-    const { stream } = await model.doStream(fastModelCallOptions());
-    const parts = await collectStream(stream);
-
-    assert.equal(
-      parts
-        .filter((part) => part.type === "text-delta")
-        .map((part) => part.delta)
-        .join(""),
-      "recovered",
-    );
-    assert.deepEqual(modelConfigValues(harness.readLogs()), [
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-    ]);
-    assert.equal(promptStartCount(harness.readLogs()), 1);
-
-    const responseMetadata = parts.find(
-      (part) => part.type === "response-metadata",
-    );
-    assert.equal(responseMetadata?.modelId, "gemini-4-neon");
-    const metadata = finishAntigravityMetadata(parts);
-    assert.equal(metadata.routedModel, "gemini-4-neon");
-    assert.equal(metadata.requestedModel, "gemini-4-hydrogen");
-    assert.equal(metadata.primaryModel, "gemini-4-neon");
-    assert.equal(metadata.effort, "low");
-    assert.equal(metadata.fallbackUsed, true);
-    assert.deepEqual(resolved, {
-      routedModel: "gemini-4-neon",
-      requestedModel: "gemini-4-hydrogen",
-      primaryModel: "gemini-4-neon",
-      effort: "low",
-      fallbackUsed: true,
+    const storePath = join(harness.dataDir, ACP_SESSIONS_FILENAME);
+    const store = new AcpSessionStore(storePath);
+    const eveSessionId = "eve-threshold-race-preserves-bg-summary";
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      compactionThresholdTokens: 250_000,
     });
 
-    const saved = new AcpSessionStore(
-      join(harness.dataDir, ACP_SESSIONS_FILENAME),
-    ).get("eve-fast-set-config");
-    assert.equal(saved?.model, "gemini-4-neon");
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test("a pre-text fast-model session/prompt failure retries once on the primary model", async () => {
-  const harness = createHarness({
-    failPromptForModels: ["gemini-4-hydrogen"],
-    thoughtChunks: [],
-    textChunks: ["primary answer"],
-  });
-  try {
-    const model = makeFastRoutedHarnessModel(harness, "eve-fast-prompt");
-    const { stream } = await model.doStream(fastModelCallOptions());
-    const parts = await collectStream(stream);
-
-    assert.equal(
-      parts
-        .filter((part) => part.type === "text-delta")
-        .map((part) => part.delta)
-        .join(""),
-      "primary answer",
-    );
-    assert.deepEqual(modelConfigValues(harness.readLogs()), [
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-    ]);
-    assert.equal(promptStartCount(harness.readLogs()), 2);
-    assert.equal(finishAntigravityMetadata(parts).fallbackUsed, true);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test("a fast-model process exit starts a fresh ACP process for the primary fallback", async () => {
-  const harness = createHarness({
-    exitOnSetConfigForModels: ["gemini-4-hydrogen"],
-    thoughtChunks: [],
-    textChunks: ["restarted"],
-  });
-  try {
-    const model = makeFastRoutedHarnessModel(harness, "eve-fast-exit");
-    const { stream } = await model.doStream(fastModelCallOptions());
-    const parts = await collectStream(stream);
-
-    assert.equal(
-      parts
-        .filter((part) => part.type === "text-delta")
-        .map((part) => part.delta)
-        .join(""),
-      "restarted",
-    );
-    const logs = harness.readLogs();
-    assert.equal(logs.filter((entry) => entry.event === "boot").length, 2);
-    assert.deepEqual(modelConfigValues(logs), [
-      "gemini-4-hydrogen",
-      "gemini-4-neon",
-    ]);
-    assert.equal(promptStartCount(logs), 1);
-    assert.equal(finishAntigravityMetadata(parts).fallbackUsed, true);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test("auth failure on the fast model never falls back", async () => {
-  const harness = createHarness({
-    failSetConfigForModels: ["gemini-4-hydrogen"],
-    setConfigFailureCode: -32000,
-    setConfigFailureMessage: "authentication required",
-  });
-  try {
-    const model = makeFastRoutedHarnessModel(harness, "eve-fast-auth");
-    const { stream } = await model.doStream(fastModelCallOptions());
-    await assert.rejects(collectStream(stream), /authentication required/iu);
-    assert.deepEqual(modelConfigValues(harness.readLogs()), [
-      "gemini-4-hydrogen",
-    ]);
-    assert.equal(promptStartCount(harness.readLogs()), 0);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test("a prompt failure after assistant text has started never falls back", async () => {
-  const harness = createHarness({
-    failPromptForModels: ["gemini-4-hydrogen"],
-    emitTextBeforePromptError: true,
-    thoughtChunks: [],
-  });
-  try {
-    const model = makeFastRoutedHarnessModel(harness, "eve-fast-post-output");
-    const { stream } = await model.doStream(fastModelCallOptions());
-    await assert.rejects(collectStream(stream), /fast model prompt failed/iu);
-    assert.deepEqual(modelConfigValues(harness.readLogs()), [
-      "gemini-4-hydrogen",
-    ]);
-    assert.equal(promptStartCount(harness.readLogs()), 1);
-  } finally {
-    harness.cleanup();
-  }
-});
-
-test("an aborted fast-model turn never falls back", async () => {
-  const harness = createHarness({ thoughtChunks: [], textChunks: ["unused"] });
-  try {
-    const model = makeFastRoutedHarnessModel(harness, "eve-fast-abort");
-    const abort = new AbortController();
-    abort.abort();
-    const { stream } = await model.doStream({
-      ...fastModelCallOptions(),
-      abortSignal: abort.signal,
+    // Turn 1 crosses threshold (300k >= 250k) -> lastPeakInputTokens persisted
+    const t1 = await model.doStream({
+      prompt: [
+        { role: "system", content: "System" },
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+      ],
     });
-    await assert.rejects(collectStream(stream));
-    assert.equal(
-      harness.readLogs().filter((entry) => entry.event === "request").length,
-      0,
-    );
-  } finally {
-    harness.cleanup();
-  }
-});
+    await collectStream(t1.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+    assert.ok((store.get(eveSessionId)?.lastPeakInputTokens ?? 0) >= 250_000);
 
-test("Landlock parent relay per-turn allowlist admits build_owner_digest only for pinned owner DMs and rejects it for factory groups, guest_dm, and group turns", async (t) => {
-  const acpMod = (await import("./antigravity-acp.ts")) as Record<string, unknown>;
-  const resolveRelayTools = acpMod.resolveLandlockOwnerRelayTools as
-    | ((
-        server: AcpMcpServer,
-        vault: string,
-        requestedTools?: readonly string[],
-      ) => readonly string[] | null)
-    | undefined;
-  assert.ok(
-    typeof resolveRelayTools === "function",
-    "agent/lib/antigravity-acp.ts must export resolveLandlockOwnerRelayTools for per-turn Landlock relay separation",
-  );
-
-  const vault = "/tmp/fake-owner-vault";
-  const ownerDmServer: AcpMcpServer = {
-    name: "superbot-tools",
-    command: process.execPath,
-    args: ["superbot.ts"],
-    env: [
-      { name: "IVA_SCOPE_ROLE", value: "owner" },
-      { name: "IVA_SCOPE_ID", value: "owner" },
-      { name: "IVA_SCOPE_VAULT", value: vault },
-      { name: "IVA_USER_ID", value: "701" },
-      { name: "IVA_CHAT_ID", value: "701" },
-    ],
-  };
-  const ownerFactoryGroupServer: AcpMcpServer = {
-    name: "superbot-tools",
-    command: process.execPath,
-    args: ["superbot.ts"],
-    env: [
-      { name: "IVA_SCOPE_ROLE", value: "owner" },
-      { name: "IVA_SCOPE_ID", value: "owner" },
-      { name: "IVA_SCOPE_VAULT", value: vault },
-      { name: "IVA_USER_ID", value: "701" },
-      { name: "IVA_CHAT_ID", value: "-100900" },
-      { name: "IVA_OWNER_FACTORY_GROUP", value: "1" },
-      { name: "OWNER_FACTORY_GROUP_ID", value: "-100900" },
-    ],
-  };
-  const guestServer: AcpMcpServer = {
-    name: "superbot-tools",
-    command: process.execPath,
-    args: ["superbot.ts"],
-    env: [
-      { name: "IVA_SCOPE_ROLE", value: "guest_dm" },
-      { name: "IVA_SCOPE_ID", value: "dm-42" },
-      { name: "IVA_SCOPE_VAULT", value: vault },
-      { name: "IVA_USER_ID", value: "42" },
-      { name: "IVA_CHAT_ID", value: "42" },
-    ],
-  };
-  const groupServer: AcpMcpServer = {
-    name: "superbot-tools",
-    command: process.execPath,
-    args: ["superbot.ts"],
-    env: [
-      { name: "IVA_SCOPE_ROLE", value: "group" },
-      { name: "IVA_SCOPE_ID", value: "group--1001" },
-      { name: "IVA_SCOPE_VAULT", value: vault },
-      { name: "IVA_USER_ID", value: "42" },
-      { name: "IVA_CHAT_ID", value: "-1001" },
-    ],
-  };
-
-  const dmAllowed = resolveRelayTools(ownerDmServer, vault);
-  assert.ok(dmAllowed && dmAllowed.includes("build_owner_digest"), "pinned owner DM must admit build_owner_digest");
-  assert.ok(dmAllowed.includes("read_factory_status"), "pinned owner DM must admit factory tools");
-
-  // Even if caller mistakenly passes build_owner_digest on a factory-group turn, pin ceiling strips it.
-  const factoryGroupAllowed = resolveRelayTools(ownerFactoryGroupServer, vault, [
-    "read_factory_status",
-    "build_owner_digest",
-  ]);
-  assert.ok(factoryGroupAllowed, "factory group must admit factory tools");
-  assert.equal(
-    factoryGroupAllowed.includes("build_owner_digest"),
-    false,
-    "factory group must NEVER admit build_owner_digest",
-  );
-  assert.ok(factoryGroupAllowed.includes("read_factory_status"));
-
-  assert.equal(resolveRelayTools(guestServer, vault), null, "guest_dm must never receive a parent relay");
-  assert.equal(resolveRelayTools(groupServer, vault), null, "group must never receive a parent relay");
-
-  // Live Landlock ACP turn wire verification (runs whenever kernel Landlock ABI >= 1
-  // and temp directories allow direct executable scripts).
-  const probe = childProcess.spawnSync(
-    "python3",
-    [
-      "-I",
-      "-S",
-      "-c",
-      `import ctypes as c, platform
-assert platform.system() == 'Linux' and platform.machine() in ('x86_64', 'aarch64', 'riscv64')
-abi = c.CDLL(None, use_errno=True).syscall(444, None, 0, 1)
-print(abi if abi >= 0 else -c.get_errno())`,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.ifError(probe.error);
-  const abi = Number(probe.stdout.trim());
-
-  const execCheckDir = mkdtempSync(join(tmpdir(), "iva-acp-exec-check-"));
-  t.after(() => rmSync(execCheckDir, { recursive: true, force: true }));
-  const execCheckBin = join(execCheckDir, "probe.sh");
-  writeFileSync(execCheckBin, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-  const execProbe = childProcess.spawnSync(execCheckBin, [], { encoding: "utf8" });
-  const canExecInTmp = !execProbe.error && execProbe.status === 0;
-
-  if (abi !== -constants.errno.ENOSYS && canExecInTmp) {
-    assert.ok(Number.isInteger(abi) && abi >= 1, `Landlock ABI probe returned ${probe.stdout.trim()}`);
-
-    const runLiveRelayTurn = async (mode: "owner_dm" | "owner_factory_group" | "guest_dm" | "group") => {
-      const root = mkdtempSync(join(tmpdir(), `iva-acp-relay-${mode}-`));
-      t.after(() => rmSync(root, { recursive: true, force: true }));
-      const ownerVault = join(root, "owner-vault");
-      const scopeId =
-        mode === "guest_dm" ? "dm-42" : mode === "group" ? "group--1001" : "owner";
-      const turnVault = scopeId === "owner" ? ownerVault : join(root, "scopes", scopeId);
-      const home = join(root, "home");
-      mkdirSync(ownerVault, { recursive: true });
-      mkdirSync(turnVault, { recursive: true });
-      mkdirSync(home, { recursive: true });
-
-      const probeResultPath = join(turnVault, "relay-probe.json");
-      const fakeAgy = join(turnVault, "fake-agy.mjs");
-      writeFileSync(
-        fakeAgy,
-        `#!${process.execPath}
-import { writeFileSync } from "node:fs";
-import { createInterface } from "node:readline";
-const rl = createInterface({ input: process.stdin });
-for await (const line of rl) {
-  if (!line.trim()) continue;
-  const msg = JSON.parse(line);
-  if (msg.method === "initialize") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
-  } else if (msg.method === "session/new") {
-    const superbot = (msg.params?.mcpServers ?? []).find((s) => s.name === "superbot-tools");
-    const envMap = Object.fromEntries((superbot?.env ?? []).map((e) => [e.name, e.value]));
-    const url = envMap.IVA_FACTORY_RELAY_URL;
-    const token = envMap.IVA_FACTORY_RELAY_TOKEN;
-    const out = { hasRelay: Boolean(url && token), hasOwnerTokenEnv: Boolean(envMap.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE) };
-    if (url && token) {
-      const post = async (name) => {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-          body: JSON.stringify({ name, arguments: {} }),
-        });
-        return { status: res.status, text: await res.text() };
-      };
-      out.digest = await post("build_owner_digest");
-      out.status = await post("read_factory_status");
-    }
-    writeFileSync(${JSON.stringify(probeResultPath)}, JSON.stringify(out));
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-relay-1" } }) + "\\n");
-  } else if (msg.method === "session/set_config_option") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
-  } else if (msg.method === "session/prompt") {
-    process.stdout.write(JSON.stringify({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: { sessionId: "acp-relay-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
-    }) + "\\n");
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
-  } else if (msg.method === "session/close") {
-    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
-  }
-}
-`,
-        { mode: 0o700 },
-      );
-
-      const parentCalls: string[] = [];
-      const serverEnv =
-        mode === "owner_dm"
-          ? [
-              { name: "IVA_SCOPE_ROLE", value: "owner" },
-              { name: "IVA_SCOPE_ID", value: "owner" },
-              { name: "IVA_SCOPE_VAULT", value: turnVault },
-              { name: "IVA_USER_ID", value: "701" },
-              { name: "IVA_CHAT_ID", value: "701" },
-            ]
-          : mode === "owner_factory_group"
-            ? [
-                { name: "IVA_SCOPE_ROLE", value: "owner" },
-                { name: "IVA_SCOPE_ID", value: "owner" },
-                { name: "IVA_SCOPE_VAULT", value: turnVault },
-                { name: "IVA_USER_ID", value: "701" },
-                { name: "IVA_CHAT_ID", value: "-100900" },
-                { name: "IVA_OWNER_FACTORY_GROUP", value: "1" },
-                { name: "OWNER_FACTORY_GROUP_ID", value: "-100900" },
-              ]
-            : mode === "guest_dm"
-              ? [
-                  { name: "IVA_SCOPE_ROLE", value: "guest_dm" },
-                  { name: "IVA_SCOPE_ID", value: "dm-42" },
-                  { name: "IVA_SCOPE_VAULT", value: turnVault },
-                  { name: "IVA_USER_ID", value: "42" },
-                  { name: "IVA_CHAT_ID", value: "42" },
-                ]
-              : [
-                  { name: "IVA_SCOPE_ROLE", value: "group" },
-                  { name: "IVA_SCOPE_ID", value: "group--1001" },
-                  { name: "IVA_SCOPE_VAULT", value: turnVault },
-                  { name: "IVA_USER_ID", value: "42" },
-                  { name: "IVA_CHAT_ID", value: "-1001" },
-                ];
-
-      const scopeObj =
-        mode === "guest_dm"
-          ? ({ role: "guest_dm", id: "dm-42", vault: turnVault } as const)
-          : mode === "group"
-            ? ({ role: "group", id: "group--1001", vault: turnVault } as const)
-            : ({ role: "owner", id: "owner", vault: turnVault } as const);
-
-      const model = makeAntigravityAcpModel("gemini-2.5-pro", {
-        cwd: turnVault,
-        command: fakeAgy,
-        permissions: "sandbox",
-        scoped: false,
-        scope: scopeObj,
-        env: {
-          IVA_LANDLOCK_SANDBOX: "1",
-          ASSISTANT_VAULT_DIR: ownerVault,
-          PATH: `${turnVault}:/usr/bin:/bin`,
-          HOME: home,
-          OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE: "/etc/hilbert/owner.token",
-        },
-        landlockMcp: () =>
-          Promise.resolve({
-            servers: [{ name: "superbot-tools", command: process.execPath, args: ["superbot.ts"], env: serverEnv }],
-            readOnly: [],
-            ownerFactoryCall: (name) => {
-              parentCalls.push(name);
-              return Promise.resolve({ content: [{ type: "text", text: JSON.stringify({ ok: true, name }) }] });
-            },
-          }),
-      });
-
-      await model.doGenerate({
+    // Hold Turn 2 (threshold-triggered rotation with no pendingSummary at start)
+    // while a concurrent background compaction writes pendingCheckpointSummary mid-prompt!
+    harness.updateConfig({
+      promptDelayMs: 400,
+      textChunks: ["Rotated reply"],
+      usage: { inputTokens: 5_000, outputTokens: 20 },
+    });
+    const turn2Promise = (async () => {
+      const s = await model.doStream({
         prompt: [
-          {
-            role: "user",
-            content: [{ type: "text", text: "Probe relay" }],
-          },
+          { role: "system", content: "System" },
+          { role: "user", content: [{ type: "text", text: "Turn 2 over threshold" }] },
         ],
       });
-      const observed = JSON.parse(readFileSync(probeResultPath, "utf8")) as {
-        hasRelay: boolean;
-        hasOwnerTokenEnv: boolean;
-        digest?: { status: number; text: string };
-        status?: { status: number; text: string };
-      };
-      return { observed, parentCalls };
-    };
+      return collectStream(s.stream);
+    })();
 
-    const dmTurn = await runLiveRelayTurn("owner_dm");
-    assert.equal(dmTurn.observed.hasRelay, true);
-    assert.equal(dmTurn.observed.hasOwnerTokenEnv, false);
-    assert.equal(dmTurn.observed.digest?.status, 200);
-    assert.equal(dmTurn.observed.status?.status, 200);
-    assert.deepEqual(dmTurn.parentCalls, ["build_owner_digest", "read_factory_status"]);
-
-    const factoryGroupTurn = await runLiveRelayTurn("owner_factory_group");
-    assert.equal(factoryGroupTurn.observed.hasRelay, true);
-    assert.equal(factoryGroupTurn.observed.hasOwnerTokenEnv, false);
-    assert.equal(factoryGroupTurn.observed.digest?.status, 400);
-    assert.equal(factoryGroupTurn.observed.status?.status, 200);
-    assert.deepEqual(factoryGroupTurn.parentCalls, ["read_factory_status"]);
-
-    for (const role of ["guest_dm", "group"] as const) {
-      const turn = await runLiveRelayTurn(role);
-      assert.equal(turn.observed.hasRelay, false, `${role}: must not receive relay`);
-      assert.equal(turn.observed.hasOwnerTokenEnv, false);
-      assert.deepEqual(turn.parentCalls, []);
+    // Wait deterministically until Turn 2 has already sent session/new (without any summary)
+    // and is in-flight on session/prompt, then simulate concurrent bg compaction writing to disk.
+    const deadline = Date.now() + 5_000;
+    while (
+      harness
+        .readLogs()
+        .filter((e) => e.event === "request" && e.method === "session/prompt")
+        .length < 2 &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
     }
+    const currentBeforeBg = store.get(eveSessionId);
+    assert.ok(currentBeforeBg);
+    store.set(eveSessionId, {
+      ...currentBeforeBg,
+      pendingCheckpointSummary: "Fresh concurrent bg summary",
+    });
+
+    await turn2Promise;
+    assert.equal(
+      store.get(eveSessionId)?.pendingCheckpointSummary,
+      "Fresh concurrent bg summary",
+      "threshold rotation that did not consume the concurrent summary must preserve it on disk",
+    );
+  } finally {
+    harness.cleanup();
   }
+});
+
+test("AcpCompactionRotation RotationAfterCompactionOrThreshold: lazy compactionEpoch callback forces session/new rotation", async () => {
+  const harness = createHarness({
+    thoughtChunks: [],
+    textChunks: ["Reply"],
+  });
+
+  try {
+    const store = new AcpSessionStore(
+      join(harness.dataDir, ACP_SESSIONS_FILENAME),
+    );
+    const eveSessionId = "eve-lazy-epoch-rotation";
+    let currentEpoch = 0;
+    const model = makeAntigravityAcpModel("gemini-4-neon", {
+      sessionId: eveSessionId,
+      cwd: harness.dir,
+      dataDir: harness.dataDir,
+      command: process.execPath,
+      baseArgs: [harness.serverPath, harness.configPath],
+      compactionEpoch: () => currentEpoch,
+    });
+
+    const t1 = await model.doStream({
+      prompt: [
+        { role: "system", content: "System" },
+        { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+      ],
+    });
+    await collectStream(t1.stream);
+    assert.equal(store.get(eveSessionId)?.acpSessionId, "acp-sess-1");
+    assert.equal(store.get(eveSessionId)?.compactionEpoch, 0);
+
+    // Pre-step fallback compaction bumps epoch without calling ACP directly
+    currentEpoch = 1;
+    const t2 = await model.doStream({
+      prompt: [
+        { role: "system", content: "System" },
+        { role: "user", content: [{ type: "text", text: "Turn 2 after fallback compaction" }] },
+      ],
+    });
+    await collectStream(t2.stream);
+    assert.equal(
+      store.get(eveSessionId)?.acpSessionId,
+      "acp-sess-2",
+      "lazy compactionEpoch increment must rotate ACP session via session/new",
+    );
+    assert.equal(store.get(eveSessionId)?.compactionEpoch, 1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("sandbox resume replaces full persona, cleared rules and CORE before the skills catalog", async (t) => {
+  const h = createHarness({ textChunks: ["one", "two"] });
+  t.after(h.cleanup);
+  const model = makeAntigravityAcpModel("gemini-4-neon", {
+    sessionId: "scoped",
+    command: process.execPath,
+    cwd: h.dir,
+    dataDir: h.dataDir,
+    baseArgs: [h.serverPath, h.configPath],
+    sandboxFinalReplyOnly: true,
+    currentTurnId: "turn_1",
+  });
+  const user = (turnId: string, text: string) => ({
+    role: "user" as const,
+    providerOptions: { iva: { turnId } },
+    content: [{ type: "text" as const, text }],
+  });
+  const system =
+    "Persona\n<Rules>(none — all previous behavior rules have been removed)</Rules>\n<CORE>(empty — all previous CORE memory entries have been cleared)</CORE>\n## Available skills\n" +
+    "x".repeat(7000);
+  for (const value of ["old", system, system]) {
+    const { stream } = await model.doStream({
+      prompt: [{ role: "system", content: value }, user("turn_0", "stale"), user("turn_1", "new")],
+    });
+    const deltas = (await collectStream(stream)).filter((p) => p.type === "text-delta");
+    assert.deepEqual(
+      deltas.map((d) => d.delta),
+      ["onetwo"],
+    );
+  }
+  const prompts = h
+    .readLogs()
+    .filter((ev) => ev.method === "session/prompt")
+    .map((ev) => (ev.params as { prompt: { text: string }[] }).prompt.map((p) => p.text));
+  assert.deepEqual(prompts[1], [
+    '<updated_turn_context replacement="full">\n' + system + "\n</updated_turn_context>",
+    "new",
+  ]);
+  assert.deepEqual(prompts[2], ["new"]);
 });

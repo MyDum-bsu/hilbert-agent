@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -25,6 +26,73 @@ const modulePath = fileURLToPath(new URL("./run-status.ts", import.meta.url));
 const status = (await import(
   `${pathToFileURL(modulePath).href}?test=${Date.now()}`
 )) as typeof import("./run-status.ts");
+
+test("idle proof accepts only a missing file or a clean free record, without quarantine or repair", () => {
+  const key = "idle-proof:";
+  const dir = join(dataDir, "run-status.d");
+  const file = join(dir, `${Buffer.from(key).toString("base64url")}.json`);
+  const free = () => status.isChatStatusConfirmedFree(key, 1000, 100);
+  assert.equal(free(), true);
+  mkdirSync(dir, { recursive: true });
+  for (const raw of [
+    "{",
+    "[]",
+    "null",
+    "true",
+    "{}",
+    '{"unknown":true}',
+    '{"status":"unknown"}',
+    '{"status":"idle","turnId":"stale"}',
+    '{"status":"idle","pendingInputRequestIds":null}',
+    '{"status":"idle","queuedIngressId":""}',
+    '{"status":"running"}',
+  ]) {
+    writeFileSync(file, raw);
+    assert.equal(free(), false, raw);
+    assert.equal(readFileSync(file, "utf8"), raw);
+  }
+  for (const [state, record] of [
+    ["accepted", { status: "running", ingressId: "i", updatedAt: 999 }],
+    [
+      "turn",
+      { status: "running", sessionId: "s", turnId: "t", updatedAt: 999 },
+    ],
+    ["stale", { status: "running", sessionId: "s", updatedAt: 900 }],
+    [
+      "awaiting-owner",
+      {
+        status: "idle",
+        pendingInputRequestIds: ["p"],
+        pendingInputSessionId: "s",
+      },
+    ],
+    ["retry-offered", { status: "idle", restartRetryData: "retry" }],
+    [
+      "retiring",
+      {
+        status: "idle",
+        retireAfterTurn: { sessionId: "s", turnId: "t", replayMs: 10 },
+      },
+    ],
+    ["free", { status: "idle", pendingInputRequestIds: ["orphan"] }],
+    ["free", { status: "idle", queuedIngressId: "queued" }],
+  ] as const) {
+    writeFileSync(file, JSON.stringify(record));
+    assert.equal(status.chatState(status.getChatStatus(key), 1000, 100), state);
+    assert.equal(free(), false, JSON.stringify(record));
+  }
+  status.setChatStatus(key, { status: "idle", queuedIngressId: null });
+  assert.equal(free(), true);
+  rmSync(file);
+  mkdirSync(file);
+  assert.equal(free(), false, "EISDIR is not ENOENT");
+  rmSync(file, { recursive: true });
+  symlinkSync(join(dir, "nonexistent"), file);
+  assert.equal(free(), false, "a dangling symlink isn't a brand-new chat");
+  rmSync(file);
+  status.setChatStatus(key, { turnQuestion: "a legitimate marks-only row" });
+  assert.equal(free(), true);
+});
 
 // specs/UpdateFloor.tla: NoSilentLoss. Releases before 0.3.10 kept every chat in one file.
 test("NoSilentLoss: the shared run-status.json is neither read nor touched", () => {
@@ -304,6 +372,224 @@ test("a stale per-chat lock is reclaimed after a crashed writer", () => {
     readdirSync(dir).some((name) => name.includes(".tmp-")),
     false,
   );
+});
+
+void test("a fresh per-chat lock of a killed writer is reclaimed by owner proof", async (t) => {
+  const isolated = tempDir("iva-run-status-killed-owner-");
+  const key = "killed-owner:";
+  const encoded = Buffer.from(key, "utf8").toString("base64url");
+  const file = join(isolated, "run-status.d", `${encoded}.json`);
+  const moduleUrl = pathToFileURL(modulePath).href;
+  const env = {
+    ...process.env,
+    ASSISTANT_DATA_DIR: isolated,
+    IVA_RUN_STATUS_LOCK_STALE_MS: "30000",
+    IVA_RUN_STATUS_LOCK_TIMEOUT_MS: "5000",
+  };
+  const holder = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      const m = await import(${JSON.stringify(moduleUrl)});
+      m.acquireChatLock(${JSON.stringify(file)});
+      process.stdout.write("HELD\\n");
+      setInterval(() => {}, 1000);
+    `,
+    ],
+    { env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const holderExited = new Promise<void>((resolve) =>
+    holder.once("exit", () => resolve()),
+  );
+  t.after(() => {
+    if (holder.exitCode === null) holder.kill("SIGKILL");
+  });
+  await new Promise<void>((resolve, reject) => {
+    holder.once("error", reject);
+    holder.stdout.once("data", () => resolve());
+  });
+  holder.kill("SIGKILL");
+  await holderExited;
+
+  const writer = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      const m = await import(${JSON.stringify(moduleUrl)});
+      const started = performance.now();
+      m.setChatStatus(${JSON.stringify(key)}, { status: "running", sessionId: "successor" });
+      console.log(JSON.stringify({ elapsed: performance.now() - started }));
+    `,
+    ],
+    { env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  writer.stdout.setEncoding("utf8");
+  writer.stderr.setEncoding("utf8");
+  writer.stdout.on("data", (chunk) => (stdout += chunk));
+  writer.stderr.on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise<number | null>((resolve) =>
+    writer.once("exit", resolve),
+  );
+  assert.equal(code, 0, stderr);
+  const result = JSON.parse(stdout) as { elapsed: number };
+  assert.ok(
+    result.elapsed < 1_500,
+    `dead owner's fresh lock held the writer for ${result.elapsed} ms`,
+  );
+});
+
+void test("a mismatched process start is treated as pid reuse", async (t) => {
+  const isolated = tempDir("iva-run-status-reused-pid-");
+  const key = "reused-pid:";
+  const encoded = Buffer.from(key, "utf8").toString("base64url");
+  const file = join(isolated, "run-status.d", `${encoded}.json`);
+  const lock = `${file}.lock`;
+  const moduleUrl = pathToFileURL(modulePath).href;
+  const env = {
+    ...process.env,
+    ASSISTANT_DATA_DIR: isolated,
+    IVA_RUN_STATUS_LOCK_STALE_MS: "30000",
+    IVA_RUN_STATUS_LOCK_TIMEOUT_MS: "5000",
+  };
+  const holder = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      const m = await import(${JSON.stringify(moduleUrl)});
+      m.acquireChatLock(${JSON.stringify(file)});
+      process.stdout.write("HELD\\n");
+      setInterval(() => {}, 1000);
+    `,
+    ],
+    { env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  t.after(() => {
+    if (holder.exitCode === null) holder.kill("SIGKILL");
+  });
+  await new Promise<void>((resolve, reject) => {
+    holder.once("error", reject);
+    holder.stdout.once("data", () => resolve());
+  });
+  const ownerName = readdirSync(lock).find((name) =>
+    name.startsWith(".owner-"),
+  );
+  assert.ok(ownerName);
+  const ownerFile = join(lock, ownerName);
+  const proof = JSON.parse(readFileSync(ownerFile, "utf8")) as {
+    started: string;
+  };
+  proof.started = "0";
+  writeFileSync(ownerFile, JSON.stringify(proof), { mode: 0o600 });
+
+  const writer = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      const m = await import(${JSON.stringify(moduleUrl)});
+      const started = performance.now();
+      m.setChatStatus(${JSON.stringify(key)}, { status: "running", sessionId: "successor" });
+      console.log(JSON.stringify({ elapsed: performance.now() - started }));
+    `,
+    ],
+    { env, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  writer.stdout.setEncoding("utf8");
+  writer.stderr.setEncoding("utf8");
+  writer.stdout.on("data", (chunk) => (stdout += chunk));
+  writer.stderr.on("data", (chunk) => (stderr += chunk));
+  const code = await new Promise<number | null>((resolve) =>
+    writer.once("exit", resolve),
+  );
+  assert.equal(code, 0, stderr);
+  const result = JSON.parse(stdout) as { elapsed: number };
+  assert.ok(
+    result.elapsed < 1_500,
+    `pid reuse check took ${result.elapsed} ms`,
+  );
+});
+
+void test("owner proof does not evict a live lock holder", async (t) => {
+  const isolated = tempDir("iva-run-status-live-owner-");
+  const key = "live-owner-proof:";
+  const encoded = Buffer.from(key, "utf8").toString("base64url");
+  const file = join(isolated, "run-status.d", `${encoded}.json`);
+  const moduleUrl = pathToFileURL(modulePath).href;
+  const holder = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      const m = await import(${JSON.stringify(moduleUrl)});
+      m.acquireChatLock(${JSON.stringify(file)});
+      process.stdout.write("HELD\\n");
+      setInterval(() => {}, 1000);
+    `,
+    ],
+    {
+      env: {
+        ...process.env,
+        ASSISTANT_DATA_DIR: isolated,
+        IVA_RUN_STATUS_LOCK_STALE_MS: "30000",
+        IVA_RUN_STATUS_LOCK_TIMEOUT_MS: "5000",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  t.after(() => {
+    if (holder.exitCode === null) holder.kill("SIGKILL");
+  });
+  await new Promise<void>((resolve, reject) => {
+    holder.once("error", reject);
+    holder.stdout.once("data", () => resolve());
+  });
+
+  const writer = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      const m = await import(${JSON.stringify(moduleUrl)});
+      try {
+        m.setChatStatus(${JSON.stringify(key)}, { status: "running", sessionId: "thief" });
+        console.log("written");
+      } catch (error) {
+        console.log(String(error).includes("run-status lock timeout") ? "timeout" : "error");
+      }
+    `,
+    ],
+    {
+      env: {
+        ...process.env,
+        ASSISTANT_DATA_DIR: isolated,
+        IVA_RUN_STATUS_LOCK_STALE_MS: "30000",
+        IVA_RUN_STATUS_LOCK_TIMEOUT_MS: "200",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let stdout = "";
+  writer.stdout.setEncoding("utf8");
+  writer.stdout.on("data", (chunk) => (stdout += chunk));
+  const code = await new Promise<number | null>((resolve) =>
+    writer.once("exit", resolve),
+  );
+  assert.equal(code, 0);
+  assert.equal(stdout.trim(), "timeout");
+  assert.equal(existsSync(`${file}.lock`), true);
 });
 
 test("a fresh orphan lock fails within a bounded timeout", () => {
@@ -586,34 +872,4 @@ test("legacy status UI fields survive a heartbeat and retire with the turn pair"
   status.setChatStatus(key, { turnId: "next-turn" });
   for (const field of fields)
     assert.equal(Object.hasOwn(status.getChatStatus(key) ?? {}, field), false);
-});
-
-test("routed model telemetry fields are valid turn fields and clear on idle", () => {
-  const key = "routed-telemetry:";
-  status.setChatStatus(key, {
-    status: "running",
-    sessionId: "session-routed",
-    turnId: "turn-routed",
-  });
-  const routingPatch = {
-    routedModel: "gemini-4-neon",
-    routedEffort: "low",
-    routedFallback: true,
-  } as unknown as Parameters<typeof status.setChatStatus>[1];
-  status.setChatStatus(key, routingPatch);
-
-  const running = status.getChatStatus(key) as Record<string, unknown> | null;
-  assert.equal(running?.routedModel, "gemini-4-neon");
-  assert.equal(running?.routedEffort, "low");
-  assert.equal(running?.routedFallback, true);
-
-  status.setChatStatus(key, {
-    status: "idle",
-    ...status.TURN_FIELDS_CLEARED,
-  });
-  const idle = status.getChatStatus(key) as Record<string, unknown> | null;
-  assert.equal(idle?.status, "idle");
-  assert.equal(idle?.routedModel, undefined);
-  assert.equal(idle?.routedEffort, undefined);
-  assert.equal(idle?.routedFallback, undefined);
 });

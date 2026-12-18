@@ -9,11 +9,13 @@ import {
   makeTextModel,
 } from "./provider.ts";
 import { makeClaudeCliModel } from "./lib/claude-cli.ts";
+import { scopeAuthAttributes, type HilbertScope } from "./lib/hilbert-scope.ts";
 import {
   chatCompletionsUsageTokens,
   recordVisionStreamUsage,
   recordVisionUsage,
   sdkUsageTokens,
+  traceModelInvocation,
 } from "./lib/usage-tap.ts";
 
 const VISION_TIMEOUT_MS = 120_000;
@@ -30,10 +32,33 @@ export async function describeImage(
   bytes: ArrayBuffer,
   mimeType?: string,
   question?: string,
+  scope?: HilbertScope,
 ): Promise<string> {
   const prompt = question?.trim()
     ? `${PROMPT}\n\nВопрос к изображению: ${question.trim()}`
     : PROMPT;
+  // Inbound vision runs before an Eve session exists. Rebuild only the verified
+  // scope attributes, never a CLI model or the owner's vision probe.
+  if (scope && scope.role !== "owner") {
+    const { resolveNonOwnerStepModel, stepModelChoice } = await import("./agent.ts");
+    const auth = { initiator: null, current: {
+      authenticator: "telegram-webhook", principalId: scope.scopeId, attributes: scopeAuthAttributes(scope),
+    } };
+    const { choice, env } = resolveNonOwnerStepModel(auth, stepModelChoice({ session: { id: "", auth } }));
+    if (!env) throw new Error("Invalid non-owner vision scope");
+    const model = makeTextModel({ ...choice, chatModelSeesImages: choice.seesImages, env });
+    traceModelInvocation("vision", choice.provider, choice.model);
+    const result = await generateText({
+      model,
+      messages: [{ role: "user", content: [
+        { type: "text", text: prompt },
+        { type: "file", data: new Uint8Array(bytes), mediaType: mimeType || "image/jpeg" },
+      ] }],
+      maxOutputTokens: 700, maxRetries: 0, abortSignal: AbortSignal.timeout(VISION_TIMEOUT_MS),
+    });
+    recordVisionUsage(choice.model, sdkUsageTokens(result.usage), choice.provider);
+    return result.text.trim();
+  }
   // Подписки (codex, claude, antigravity) мультимодальны — гоним картинку через ту же модель,
   // что ведёт ход: codex — Responses API, claude — Claude Code CLI, antigravity — agy acp.
   if (
@@ -45,6 +70,7 @@ export async function describeImage(
 
   const { baseURL, apiKey, visionModel } = providerConfig;
   if (!apiKey || !visionModel) return "";
+  traceModelInvocation("vision", providerName, visionModel);
   if (
     providerName === "opencode" &&
     providerConfig.opencodeVisionProtocol === "responses"
@@ -67,7 +93,7 @@ export async function describeImage(
       maxOutputTokens: 700,
       maxRetries: 0,
     });
-    recordVisionUsage(visionModel, sdkUsageTokens(result.usage));
+    recordVisionUsage(visionModel, sdkUsageTokens(result.usage), providerName);
     return result.text.trim();
   }
   return await describeWithCompatible(bytes, mimeType, prompt, {
@@ -122,7 +148,7 @@ async function describeWithCompatible(
       choices?: Array<{ message?: { content?: string } }>;
     };
     // Зрение тратит токены того же провайдера мимо шага хода — пишем их в usage.jsonl.
-    recordVisionUsage(target.visionModel, chatCompletionsUsageTokens(json));
+    recordVisionUsage(target.visionModel, chatCompletionsUsageTokens(json), providerName);
     return (json.choices?.[0]?.message?.content ?? "").trim();
   } catch (error) {
     if (signal.aborted)
@@ -150,6 +176,7 @@ async function describeWithSubscription(
       : providerName === "antigravity"
         ? makeAntigravityModel(providerConfig.visionModel, { withTools: false })
         : makeClaudeCliModel(providerConfig.visionModel);
+  traceModelInvocation("vision", providerName, providerConfig.visionModel);
   const result = streamText({
     model,
     messages: [
@@ -170,7 +197,7 @@ async function describeWithSubscription(
   let out = "";
   for await (const chunk of result.textStream) out += chunk;
   // Текст уже дочитан, значит и расход стрима готов; сбой учёта описание не отнимает.
-  await recordVisionStreamUsage(providerConfig.visionModel, result.usage);
+  await recordVisionStreamUsage(providerConfig.visionModel, result.usage, providerName);
   return out.trim();
 }
 
@@ -281,6 +308,7 @@ function modelProbe(model: string) {
   if (cached) return cached;
   const probe = makeVisionProbe(
     async () => {
+      traceModelInvocation("vision", providerName, model);
       const result = await generateText({
         model: makeTextModel({
           model,
@@ -304,7 +332,7 @@ function modelProbe(model: string) {
         ],
       });
       // Пробник — тоже вызов модели чата: его токены идут в учёт как зрение.
-      recordVisionUsage(model, sdkUsageTokens(result.usage));
+      recordVisionUsage(model, sdkUsageTokens(result.usage), providerName);
       return { text: result.text, finishReason: result.finishReason };
     },
     () => model,

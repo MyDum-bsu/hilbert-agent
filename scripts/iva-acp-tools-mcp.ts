@@ -1,7 +1,7 @@
 // Local stdio MCP server exposing Iva's tools to official `agy acp` via `mcpServers`,
 // plus a helper to assemble ACP `mcpServers` entries for `iva-tools` and trusted plugins.
 import "./lib/ts-esm-hooks.ts";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,19 +17,15 @@ import {
   readPluginsStateSafe,
   SAFE_PLUGIN_PART,
 } from "#lib/plugin-store.ts";
-import { resolveScopeVaultDir } from "../agent/lib/access-registry.ts";
-import {
-  extractOwnerPathsFromRecord,
-  FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
-  isSafePublicProxyTokenFile,
-  scrubChildCredentialEnv,
-} from "../agent/lib/owner-token-guard.ts";
-import { allowedTelegramUsers } from "../agent/lib/telegram-allowlist.ts";
-import { toolRole, type ToolActor, type ToolAttributes } from "../agent/lib/tool-scope.ts";
 import { isRecord } from "../packages/guards/index.ts";
 
 export const IVA_TOOLS_SERVER_NAME = "iva-tools";
 export const IVA_TOOLS_SERVER_VERSION = "1.0.0";
+export const ACP_MAX_TOOL_NAME_LENGTH = 64;
+export const IVA_TOOLS_MCP_PREFIX = `mcp_${IVA_TOOLS_SERVER_NAME}_`;
+export const ACP_MAX_IVA_TOOL_NAME_LENGTH =
+  ACP_MAX_TOOL_NAME_LENGTH - IVA_TOOLS_MCP_PREFIX.length;
+const ACP_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/u;
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 const ALWAYS_SKIPPED_PLUGINS = new Set<string>(["antigravity"]);
 
@@ -58,7 +54,6 @@ export type BuildAcpMcpServerSpecsOptions = {
   readonly scriptPath?: string;
   readonly nodePath?: string;
   readonly skipPlugins?: readonly string[];
-  readonly attributes?: ToolAttributes;
 };
 
 export type McpToolDefinition = {
@@ -105,42 +100,11 @@ export type IvaToolsDispatcher = {
   ): Promise<McpToolResult>;
 };
 
-const turnEnvironment = {
-  iva_role: "IVA_SCOPE_ROLE", iva_scope_id: "IVA_SCOPE_ID", iva_scope_vault: "IVA_SCOPE_VAULT",
-  user_id: "IVA_USER_ID", chat_id: "IVA_CHAT_ID", message_thread_id: "IVA_THREAD_ID", bot_id: "IVA_BOT_ID",
-} as const;
-
-// Older stdio launchers passed only the authenticated destination chat. A
-// positive private chat ID is its user's ID; only installation owners qualify.
-function legacyOwnerAttributes(
-  env: NodeJS.ProcessEnv, root: string, vault: string, chatId?: string,
-  threadId?: string, botId?: string,
-): ToolAttributes | undefined {
-  if (!chatId || !/^[1-9]\d*$/u.test(chatId)) return undefined;
-  if (env.IVA_CHAT_ID !== undefined && env.IVA_CHAT_ID !== chatId) return undefined;
-  // Never retry a partial modern launch as a legacy owner launch.
-  if ([env.IVA_SCOPE_ROLE, env.IVA_SCOPE_ID, env.IVA_SCOPE_VAULT, env.IVA_USER_ID,
-    env.IVA_REMINDER_REQUESTED].some(value => value !== undefined)) return undefined;
-  const config = { ...env };
-  if (config.TELEGRAM_ALLOWED_USER_IDS === undefined) loadIvaDotEnv(root, config);
-  if (!allowedTelegramUsers(config).has(chatId)) return undefined;
-  return { iva_role: "owner", iva_scope_id: "owner", iva_scope_vault: vault,
-    chat_type: "private", user_id: chatId, chat_id: chatId, message_thread_id: threadId, bot_id: botId };
-}
-
-function bridgeActor(env: NodeJS.ProcessEnv): ToolActor {
-  const attributes: Record<string, unknown> = Object.fromEntries(
-    Object.entries(turnEnvironment).map(([attr, key]) => [attr, env[key]]),
-  );
-  if (attributes.iva_role === undefined && env.IVA_CHAT_ID) {
-    const root = resolve(env.IVA_ROOT || DEFAULT_IVA_ROOT);
-    Object.assign(attributes, legacyOwnerAttributes(env, root, resolveVaultDir(root, env.ASSISTANT_VAULT_DIR),
-      env.IVA_CHAT_ID, env.IVA_THREAD_ID, env.IVA_BOT_ID));
-  }
-  attributes.chat_type = attributes.iva_role === "group" ? "group" : "private";
-  if (env.IVA_REMINDER_REQUESTED === "1") attributes.iva_reminder_requested = "true";
-  return { authenticator: "telegram-webhook", attributes };
-}
+export type IvaToolsDispatcherOptions = {
+  readonly chatId?: string;
+  readonly threadId?: string;
+  readonly botId?: string;
+};
 
 type StandardIssue = {
   readonly message: string;
@@ -169,7 +133,10 @@ type ToolTurnContext = {
   readonly session: {
     readonly auth: {
       readonly initiator: null;
-      readonly current: ToolActor;
+      readonly current: {
+        readonly authenticator: string;
+        readonly attributes: Readonly<Record<string, unknown>>;
+      } | null;
     };
   };
 };
@@ -184,29 +151,52 @@ type LoadedTool = {
   readonly run: (input: unknown, ctx: ToolTurnContext) => Promise<unknown>;
 };
 
-// agy acp 1.5.x marks MCP tools whose serialized JSON definition exceeds ~1000 bytes
-// as lazy (requiring an extra file read before invocation). Keep every Iva tool compact
-// with exact parameter names/types/enums intact so all 6 load eagerly on turn 1.
+// agy acp 1.5.x packs MCP tools across all servers smallest-first into a ~62KB eager
+// schema budget. Keep every Iva tool compact (with exact parameter names/types/enums
+// intact) so core tools never get evicted alongside large plugin catalogs.
 const COMPACT_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = {
   memory_search:
     "Search Iva Vault cards and summaries (put spelling variants in one query; set history=true for past facts).",
-  write_card:
-    "Write or update a Vault Card: fact (add fact), truth (replace Compiled Truth with reason), merge (only with confirmed_by_owner=true).",
+  write_card: "Update Vault Card (fact, truth, merge).",
   remind:
     "Manage reminders: add (content text|task, text, at or cron), list, remove (id).",
   schedule:
-    "Manage scheduled jobs: add, move, remove, list, run_now (content text|task or command, at or cron).",
+    "Manage scheduled jobs: add, move, remove, list, run_now (text|task or command, at or cron).",
   send_file:
     "Send a file or image from Vault or tmp to the current Telegram chat (optional caption, as='document').",
   web_search: "Search the web (query, optional count 1..10).",
 };
 
+const COMPACT_STRIP_SCHEMA_KEYS = new Set([
+  "$schema",
+  "description",
+  "pattern",
+  "format",
+  "minLength",
+  "maxLength",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "additionalProperties",
+]);
+
 function compactSchemaNode(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(compactSchemaNode);
   if (!isRecord(node)) return node;
+  if (Array.isArray(node.anyOf) && node.anyOf.length === 2) {
+    const a = compactSchemaNode(node.anyOf[0]);
+    const b = compactSchemaNode(node.anyOf[1]);
+    const isPureNull = (v: unknown): boolean =>
+      isRecord(v) && v.type === "null" && Object.keys(v).length === 1;
+    const nonNull = isPureNull(a) ? b : isPureNull(b) ? a : null;
+    if (isRecord(nonNull) && typeof nonNull.type === "string") {
+      return { ...nonNull, type: [nonNull.type, "null"] };
+    }
+  }
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(node)) {
-    if (key === "$schema" || key === "description") continue;
+    if (COMPACT_STRIP_SCHEMA_KEYS.has(key)) continue;
     out[key] = compactSchemaNode(value);
   }
   return out;
@@ -325,14 +315,33 @@ function formatValidationIssues(
   return `Invalid arguments for ${toolName}: ${lines.join("; ")}`;
 }
 
-function guestReminder(tool: LoadedTool): McpToolDefinition {
-  const properties = tool.inputSchema.properties;
+function buildTurnContext(
+  options: IvaToolsDispatcherOptions,
+  signal?: AbortSignal,
+): ToolTurnContext {
+  const chatId = (options.chatId ?? process.env.IVA_CHAT_ID ?? "").trim();
+  const threadId = (options.threadId ?? process.env.IVA_THREAD_ID ?? "").trim();
+  const botId = (options.botId ?? process.env.IVA_BOT_ID ?? "").trim();
+  const abortSignal = signal ?? new AbortController().signal;
+
+  if (!chatId) {
+    return {
+      abortSignal,
+      session: { auth: { initiator: null, current: null } },
+    };
+  }
+
+  const attributes: Record<string, unknown> = { chat_id: chatId };
+  if (threadId) attributes.message_thread_id = threadId;
+  if (botId) attributes.bot_id = botId;
   return {
-    name: tool.name,
-    description: "Manage your personal text reminders: add, list, remove.",
-    inputSchema: { ...tool.inputSchema, properties: {
-      ...(isRecord(properties) ? properties : {}), content: { type: "string", enum: ["text"] },
-    } },
+    abortSignal,
+    session: {
+      auth: {
+        initiator: null,
+        current: { authenticator: "telegram-webhook", attributes },
+      },
+    },
   };
 }
 
@@ -349,77 +358,6 @@ function isToolErrorResult(value: unknown): boolean {
   return false;
 }
 
-function usesToolRelay(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (
-    env.IVA_TOOL_RELAY_URL !== undefined ||
-    env.IVA_TOOL_RELAY_TOKEN !== undefined
-  );
-}
-
-function isMcpToolResult(value: unknown): value is McpToolResult {
-  return (
-    isRecord(value) &&
-    Object.keys(value).every((k) => k === "content" || k === "isError") &&
-    Array.isArray(value.content) &&
-    value.content.length > 0 &&
-    value.content.every(
-      (item) =>
-        isRecord(item) &&
-        Object.keys(item).length === 2 &&
-        item.type === "text" &&
-        typeof item.text === "string",
-    ) &&
-    (value.isError === undefined || typeof value.isError === "boolean")
-  );
-}
-
-async function relayIvaToolCall(
-  name: string,
-  args: unknown,
-  env: NodeJS.ProcessEnv = process.env,
-  signal?: AbortSignal,
-): Promise<McpToolResult> {
-  const url = env.IVA_TOOL_RELAY_URL ?? "";
-  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/call$/u.exec(url)?.[1];
-  const token = env.IVA_TOOL_RELAY_TOKEN ?? "";
-  const unavailable = (): McpToolResult => ({
-    content: [{ type: "text", text: JSON.stringify({ ok: false, error: "Tool relay unavailable" }) }],
-    isError: true,
-  });
-  if (!port || Number(port) > 65535 || !/^[0-9a-f]{64}$/u.test(token)) {
-    return unavailable();
-  }
-  try {
-    const timeout = AbortSignal.timeout(120_000);
-    const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ name, arguments: args }),
-      redirect: "error",
-      signal: combinedSignal,
-    });
-    if (!response.ok || response.redirected || !response.body) {
-      await response.body?.cancel();
-      return unavailable();
-    }
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
-    for await (const chunk of response.body) {
-      bytes += chunk.byteLength;
-      if (bytes > 64 * 1024) return unavailable();
-      chunks.push(chunk);
-    }
-    const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    return isMcpToolResult(result) ? result : unavailable();
-  } catch {
-    return unavailable();
-  }
-}
-
 function serializeToolOutput(value: unknown): string {
   if (typeof value === "string") return value;
   return JSON.stringify(value ?? null);
@@ -430,55 +368,13 @@ function serializeToolOutput(value: unknown): string {
  * Tools are loaded lazily on first use so `server/discover` and `initialize`
  * respond immediately with zero startup lag.
  */
-export function createIvaToolsDispatcher(): IvaToolsDispatcher {
-  return dispatcherFor(bridgeActor(process.env));
-}
-
-
-function scopedMemoryVault(actor: ToolActor, role: ReturnType<typeof toolRole>): string | null {
-  if (role !== "guest_dm" && role !== "group") return null;
-  const scopeVault = actor.attributes?.iva_scope_vault;
-  if (typeof scopeVault !== "string" || !scopeVault || !isAbsolute(scopeVault)) return null;
-  let configuredVault: string;
-  try {
-    configuredVault = resolveVaultDir(process.cwd());
-  } catch {
-    return null;
-  }
-  if (resolve(configuredVault) !== resolve(scopeVault)) return null;
-  try {
-    if (!statSync(scopeVault).isDirectory()) return null;
-  } catch {
-    return null;
-  }
-  return scopeVault;
-}
-
-function scopedMemoryAccess(actor: ToolActor, role: ReturnType<typeof toolRole>): string | null {
-  const scopeVault = scopedMemoryVault(actor, role);
-  // memory_search honors ASSISTANT_GRAPH_PATH as a process-wide override. A
-  // scoped turn must never inherit that owner/global locator; once the vault
-  // itself is pinned and verified, drop the override so only the default graph
-  // inside scopeVault can be read.
-  if (scopeVault !== null) delete process.env.ASSISTANT_GRAPH_PATH;
-  return scopeVault;
-}
-
-function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
-  const role = toolRole(actor);
-  const scoped = role === "guest_dm" || role === "group";
-  const memoryAllowed = () => scoped && scopedMemoryAccess(actor, role) !== null;
-  const allowed = (name: string) =>
-    role === "owner" ||
-    (memoryAllowed() && name === "memory_search") ||
-    (role === "guest_dm" && name === "remind");
-  const advertised = (name: string) =>
-    allowed(name) &&
-    (name !== "remind" || role !== "guest_dm" || process.env.IVA_REMINDER_REQUESTED === "1");
+export function createIvaToolsDispatcher(
+  options: IvaToolsDispatcherOptions = {},
+): IvaToolsDispatcher {
   return {
     async listTools(): Promise<readonly McpToolDefinition[]> {
       const tools = await getRealIvaTools();
-      return [...tools.values()].filter((tool) => advertised(tool.name)).map((tool) => role === "guest_dm" && tool.name === "remind" ? guestReminder(tool) : ({
+      return [...tools.values()].map((tool) => ({
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,
@@ -492,13 +388,7 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
     ): Promise<McpToolResult> {
       const tools = await getRealIvaTools();
       const tool = tools.get(name);
-      if (name === "memory_search" && scoped && !memoryAllowed()) {
-        return {
-          content: [{ type: "text", text: JSON.stringify({ ok: false, error: "scope_vault_mismatch" }) }],
-          isError: true,
-        };
-      }
-      if (!tool || !allowed(name)) {
+      if (!tool) {
         return {
           content: [
             {
@@ -527,12 +417,8 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
         };
       }
 
-      if (name === "send_file" && usesToolRelay(process.env)) {
-        return await relayIvaToolCall(name, validated.value, process.env, signal);
-      }
-
       try {
-        const ctx: ToolTurnContext = { abortSignal: signal ?? new AbortController().signal, session: { auth: { initiator: null, current: actor } } };
+        const ctx = buildTurnContext(options, signal);
         const result = await tool.run(validated.value, ctx);
         const text = serializeToolOutput(result);
         return isToolErrorResult(result)
@@ -558,16 +444,12 @@ function dispatcherFor(actor: ToolActor): IvaToolsDispatcher {
  * Load `rootDir/.env` into `targetEnv` using Node's built-in `parseEnv`.
  * Only populates keys not already present in `targetEnv` so explicit overrides
  * passed via ACP `mcpServers.env` always win, while keeping secrets out of ACP JSON-RPC.
- * Owner radar token locators and `CREDENTIALS_DIRECTORY` are strictly parent-only and are
- * never loaded or retained here; any `SECOND_BRAIN_PROXY_TOKEN_FILE` aliasing `owner.token`
- * is rejected fail-closed.
  */
 export function loadIvaDotEnv(
   rootDir: string,
   targetEnv: NodeJS.ProcessEnv = process.env,
 ): number {
-  const discovered = scrubChildCredentialEnv(targetEnv);
-  const envFile = targetEnv.IVA_ENV_FILE?.trim() || join(rootDir, ".env");
+  const envFile = join(rootDir, ".env");
   let raw: string;
   try {
     raw = readFileSync(envFile, "utf8");
@@ -575,26 +457,13 @@ export function loadIvaDotEnv(
     return 0;
   }
   const parsed = parseEnv(raw);
-  const ownerPaths = [...discovered, ...extractOwnerPathsFromRecord(parsed)];
   let loaded = 0;
   for (const [key, value] of Object.entries(parsed)) {
-    if (FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS.has(key)) continue;
-    if (/^IVA_(?:FACTORY|MEDIA|TOOL)_RELAY_.*$/u.test(key)) continue;
     if (typeof value !== "string") continue;
     if (targetEnv[key] !== undefined) continue;
-    if (
-      key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
-      !isSafePublicProxyTokenFile(value, targetEnv, {
-        requireResolvable: false,
-        extraOwnerPaths: ownerPaths,
-      })
-    ) {
-      continue;
-    }
     targetEnv[key] = value;
     loaded += 1;
   }
-  scrubChildCredentialEnv(targetEnv, ownerPaths);
   return loaded;
 }
 
@@ -619,9 +488,102 @@ function extractId(msg: Record<string, unknown>): {
  * Handle one newline-delimited JSON-RPC 2.0 message from `agy acp` / MCP client.
  * Returns a JSON-RPC response object for requests, or `null` for notifications and blank lines.
  */
+/**
+ * Thin MCP dispatcher forwarding `tools/list` and `tools/call` to Iva's in-server
+ * Tool Broker (Goal 2): exposes ALL 16+ Iva tools, `load_skill`, `todo`,
+ * `connection_search`, `telegram-userbot`, and plugins under server-side auth,
+ * unified trace events, spill-to-file capping, and `/stop` cancellation.
+ */
+export type BrokerToolsDispatcherOptions = {
+  readonly excludeConnections?: readonly string[];
+  readonly maxToolNameLength?: number;
+};
+
+export function createBrokerToolsDispatcher(
+  brokerUrl: string,
+  brokerToken: string,
+  fetchImpl: typeof fetch = fetch,
+  options: BrokerToolsDispatcherOptions = {},
+): IvaToolsDispatcher {
+  const base = brokerUrl.replace(/\/$/u, "");
+  const headers = {
+    "content-type": "application/json",
+    authorization: `Bearer ${brokerToken}`,
+  };
+  const excludeConnections = (options.excludeConnections ?? [])
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const maxToolNameLength =
+    options.maxToolNameLength ?? ACP_MAX_IVA_TOOL_NAME_LENGTH;
+  return {
+    async listTools(): Promise<readonly McpToolDefinition[]> {
+      const payload: Record<string, unknown> = {
+        compact: true,
+        excludeNativeHostTools: true,
+        maxToolNameLength,
+      };
+      if (excludeConnections.length > 0) {
+        payload.excludeConnections = excludeConnections;
+      }
+      const res = await fetchImpl(`${base}/iva/v1/broker/tools/list`, {
+        method: "POST",
+        signal: AbortSignal.timeout(10000),
+        redirect: "error",
+        headers,
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        throw new Error(`Tool broker listTools failed HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { tools?: readonly McpToolDefinition[] };
+      return (data.tools ?? []).filter((tool) =>
+        ACP_TOOL_NAME_PATTERN.test(`${IVA_TOOLS_MCP_PREFIX}${tool.name}`),
+      );
+    },
+    async callTool(
+      name: string,
+      args: unknown,
+      signal?: AbortSignal,
+    ): Promise<McpToolResult> {
+      const res = await fetchImpl(`${base}/iva/v1/broker/tools/call`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name, arguments: args ?? {} }),
+        signal,
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                error: `Tool broker callTool failed HTTP ${res.status}`,
+              }),
+            },
+          ],
+        };
+      }
+      const data = (await res.json()) as {
+        readonly output?: unknown;
+        readonly isError?: boolean;
+      };
+      const text =
+        typeof data.output === "string"
+          ? data.output
+          : JSON.stringify(data.output ?? null);
+      return {
+        ...(data.isError ? { isError: true } : {}),
+        content: [{ type: "text", text }],
+      };
+    },
+  };
+}
+
 export async function handleMcpLine(
   line: string,
   dispatcher: IvaToolsDispatcher,
+  signal?: AbortSignal,
 ): Promise<JsonRpcResponse | null> {
   const trimmed = line.trim();
   if (!trimmed) return null;
@@ -703,7 +665,11 @@ export async function handleMcpLine(
           },
         };
       }
-      const result = await dispatcher.callTool(params.name, params.arguments);
+      const result = await dispatcher.callTool(
+        params.name,
+        params.arguments,
+        signal,
+      );
       return { jsonrpc: "2.0", id, result };
     }
 
@@ -757,40 +723,26 @@ export async function buildAcpMcpServerSpecs(
       ? options.scriptPath
       : resolveDefaultScriptPath(options.ivaRoot);
 
-  const attrs = options.attributes ?? legacyOwnerAttributes(process.env, ivaRoot, vaultDir,
-    options.chatId, options.threadId, options.botId);
-  if (options.chatId !== undefined && attrs?.chat_id !== options.chatId) return [];
-  const role = toolRole({ authenticator: "telegram-webhook", attributes: attrs });
-  if (!role || !attrs || typeof attrs.iva_scope_id !== "string") return [];
-  const scopedVault = resolveScopeVaultDir(vaultDir, attrs.iva_scope_id);
-  if (scopedVault !== attrs.iva_scope_vault) return [];
-
   const specs: AcpMcpServerSpec[] = [];
   const usedNames = new Set<string>();
+  const restricted =
+    process.env.HILBERT_SANDBOX_SCOPED_AUTH === "1" ||
+    process.env.IVA_DISABLE_CONNECTIONS === "1" ||
+    process.env.IVA_ACP_REQUIRE_BROKER_GRANT === "1";
 
   if (existsSync(scriptPath)) {
     const ivaEnv: AcpMcpEnvVar[] = [
       { name: "IVA_ROOT", value: ivaRoot },
       { name: "ASSISTANT_DATA_DIR", value: dataDir },
-      { name: "ASSISTANT_VAULT_DIR", value: scopedVault },
+      { name: "ASSISTANT_VAULT_DIR", value: vaultDir },
     ];
-    for (const [attr, name] of Object.entries(turnEnvironment)) {
-      const value = attrs[attr];
-      if (typeof value === "string" && value) ivaEnv.push({ name, value });
-    }
-    // Explicitly mask inherited grants, including when this launch lacks consent.
-    ivaEnv.push({ name: "IVA_REMINDER_REQUESTED", value: role === "guest_dm" && attrs.iva_reminder_requested === "true" ? "1" : "0" });
-    for (const name of ["SECOND_BRAIN_PROXY_URL", "SECOND_BRAIN_PROXY_TOKEN_FILE", "GUEST_IMAGE_DAILY_CAP"]) {
-      const value = process.env[name];
-      if (!value) continue;
-      if (
-        name === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
-        !isSafePublicProxyTokenFile(value, process.env, { requireResolvable: false })
-      ) {
-        continue;
-      }
-      ivaEnv.push({ name, value });
-    }
+    if (restricted) ivaEnv.push({ name: "IVA_ACP_REQUIRE_BROKER_GRANT", value: "1" });
+    const chatId = options.chatId?.trim();
+    if (chatId) ivaEnv.push({ name: "IVA_CHAT_ID", value: chatId });
+    const threadId = options.threadId?.trim();
+    if (threadId) ivaEnv.push({ name: "IVA_THREAD_ID", value: threadId });
+    const botId = options.botId?.trim();
+    if (botId) ivaEnv.push({ name: "IVA_BOT_ID", value: botId });
 
     specs.push({
       name: IVA_TOOLS_SERVER_NAME,
@@ -801,7 +753,7 @@ export async function buildAcpMcpServerSpecs(
     usedNames.add(IVA_TOOLS_SERVER_NAME);
   }
 
-  if (role !== "owner") return specs;
+  if (restricted) return specs;
   const { state, damaged } = await readPluginsStateSafe(dataDir);
   if (damaged || state.plugins.length === 0) return specs;
 
@@ -847,7 +799,6 @@ export async function buildAcpMcpServerSpecs(
       }
       mergedEnv.PLUGIN_ROOT = root;
       mergedEnv.PLUGIN_DATA = data;
-      scrubChildCredentialEnv(mergedEnv);
 
       specs.push({
         name: acpName,
@@ -883,11 +834,12 @@ export async function runStdioServer(): Promise<void> {
   console.debug = (...args: unknown[]) => console.error(...args);
 
   const ivaRoot = resolve(process.env.IVA_ROOT?.trim() || DEFAULT_IVA_ROOT);
-  scrubChildCredentialEnv(process.env);
-  // Snapshot launch authority before reading configuration; .env is not a turn credential.
-  const actor = bridgeActor(process.env);
-  const dispatcher = dispatcherFor(actor);
-  if (toolRole(actor) === "owner") loadIvaDotEnv(ivaRoot, process.env);
+  if (process.env.IVA_ACP_REQUIRE_BROKER_GRANT === "1") {
+    if (!process.env.IVA_BROKER_URL?.trim() || !process.env.IVA_BROKER_TOKEN?.trim()) {
+      process.exitCode = 1;
+      return;
+    }
+  } else loadIvaDotEnv(ivaRoot, process.env);
   // agy acp launches MCP servers with cwd set to the session workspace (usually the Vault),
   // so relative ASSISTANT_VAULT_DIR / ASSISTANT_DATA_DIR values from .env must resolve
   // against IVA_ROOT rather than process.cwd() (otherwise "vault" becomes "vault/vault").
@@ -898,17 +850,82 @@ export async function runStdioServer(): Promise<void> {
     }
   }
 
+  const brokerUrl = process.env.IVA_BROKER_URL?.trim();
+  const brokerToken = process.env.IVA_BROKER_TOKEN?.trim();
+  const excludeConnections = (process.env.IVA_BROKER_EXCLUDE_CONNECTIONS ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const dispatcher =
+    brokerUrl && brokerToken
+      ? createBrokerToolsDispatcher(brokerUrl, brokerToken, fetch, {
+          excludeConnections,
+        })
+      : createIvaToolsDispatcher();
+  if (process.env.IVA_ACP_REQUIRE_BROKER_GRANT === "1") {
+    try {
+      await dispatcher.listTools();
+    } catch {
+      process.exitCode = 1;
+      return;
+    }
+  }
   const rl = createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
   });
 
+  const inFlight = new Map<string, AbortController>();
+  const pending: Promise<void>[] = [];
+
   for await (const line of rl) {
-    const response = await handleMcpLine(line, dispatcher);
-    if (response !== null) {
-      process.stdout.write(`${JSON.stringify(response)}\n`);
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
+      );
+      continue;
     }
+    if (
+      isRecord(parsed) &&
+      parsed.method === "notifications/cancelled" &&
+      isRecord(parsed.params) &&
+      parsed.params.requestId !== undefined
+    ) {
+      const rid = parsed.params.requestId;
+      const targetKey =
+        typeof rid === "string" || typeof rid === "number"
+          ? String(rid)
+          : JSON.stringify(rid);
+      inFlight.get(targetKey)?.abort(new Error("Cancelled by ACP client"));
+      inFlight.delete(targetKey);
+      continue;
+    }
+    const rawId = isRecord(parsed) ? parsed.id : undefined;
+    const idKey =
+      rawId === undefined
+        ? null
+        : typeof rawId === "string" || typeof rawId === "number"
+          ? String(rawId)
+          : JSON.stringify(rawId);
+    const ac = new AbortController();
+    if (idKey !== null) inFlight.set(idKey, ac);
+    const task = handleMcpLine(trimmed, dispatcher, ac.signal)
+      .then((response) => {
+        if (response !== null) {
+          process.stdout.write(`${JSON.stringify(response)}\n`);
+        }
+      })
+      .finally(() => {
+        if (idKey !== null) inFlight.delete(idKey);
+      });
+    pending.push(task);
   }
+  await Promise.allSettled(pending);
 }
 
 if (isExecutedAsMain(import.meta.url)) {

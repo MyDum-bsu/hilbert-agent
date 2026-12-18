@@ -18,37 +18,40 @@ import { join } from "node:path";
 import { joinUpdates, queueBatchLength } from "../lib/telegram-collect.ts";
 import {
   chatBusy,
+  chatHeld,
   chatState,
   getChatStatus,
   isRunning,
+  listChatStatuses,
   RUN_STALE_MS,
   setChatStatusIf,
   type ChatRecord,
   type ChatRecordExpected,
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
+import { isColleaguesEnabled } from "#lib/colleagues.ts";
 import {
-  allowedTelegramUsers,
-  isOwnerFactoryGroupCandidate,
-} from "#lib/telegram-allowlist.ts";
-import { ownerFactoryGroupAddressed } from "./access-control.ts";
+  botIdFromUpdate,
+  configuredTelegramBotIds,
+  groupCoordKeyOf,
+  resolveTelegramBot,
+} from "../../packages/telegram-bots/index.ts";
 import { tr } from "#lib/i18n.ts";
 import { traceBridgeQueued } from "#lib/trace.ts";
 import {
   TELEGRAM_CLOSED_SESSION_KIND,
   telegramTurnPolicy,
-} from "#lib/telegram-acceptance.ts";
+} from "#lib/telegram-acceptance-wire.ts";
 import {
   ACCEPTANCE_ROUTE,
+  ALLOWED,
+  BOT_USERNAME,
   DATA_DIR,
   DIRECT_ACCEPTANCE_TIMEOUT_MS,
-  currentGuests,
-  currentGroups,
   SETTLE_MS,
   log,
 } from "./config.ts";
 import { chatKey } from "./offset.ts";
-import { groupMentionUsername } from "./transport.ts";
 import { pacedDeliver, type DeliverOptions } from "./deliver.ts";
 import {
   acknowledgeTelegramQueueItems,
@@ -79,6 +82,39 @@ type DeliverImpl = (
   options?: DeliverOptions,
 ) => MaybePromise<DeliveryResult>;
 type StatusImpl = (key: string) => Status | null;
+type ListStatusesImpl = () => ReadonlyArray<{
+  readonly chatKey: string;
+  readonly status: Status;
+}>;
+
+/**
+ * Проверяет, держит ли сейчас другой бот активный ход или доставку в той же группе
+ * (`specs/GroupAndAssignments.tla`: SingleActiveGroupBot).
+ * Личные чаты (`groupCoordKeyOf(key) === null`) между ботами никогда не пересекаются.
+ */
+export function isOtherBotGroupBusy(
+  key: string,
+  inFlight: ReadonlyMap<string, QueuePhase>,
+  listStatusesImpl: ListStatusesImpl = listChatStatuses,
+): boolean {
+  const groupKey = groupCoordKeyOf(key);
+  if (groupKey === null) return false;
+  for (const activeKey of inFlight.keys()) {
+    if (activeKey !== key && groupCoordKeyOf(activeKey) === groupKey) {
+      return true;
+    }
+  }
+  for (const record of listStatusesImpl()) {
+    if (
+      record.chatKey !== key &&
+      groupCoordKeyOf(record.chatKey) === groupKey &&
+      chatHeld(chatState(record.status))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 type SetStatusIfImpl = (
   key: string,
   expected: ChatRecordExpected,
@@ -88,34 +124,6 @@ const errorMessage = (error: unknown) => (error as ErrorLike).message;
 const errorCode = (error: unknown) =>
   (error as ErrorLike | null | undefined)?.code;
 const pacedDelivery: DeliverImpl = pacedDeliver;
-
-// The busy-chat gate is ingress ownership only; eve repeats the member-count
-// verification before it grants the owner factory-group scope.
-function shouldQueueTelegramUpdate(
-  update: TelegramQueueUpdate,
-  options: {
-    allowedUserIds: ReadonlySet<string>;
-    allowedGuestIds?: ReadonlySet<string>;
-    allowedGroupIds?: ReadonlySet<string>;
-    botUsername: unknown;
-  },
-): boolean {
-  if (shouldQueueBusyUpdate(update, options)) return true;
-  const message = update.message;
-  return (
-    message !== undefined &&
-    ownerFactoryGroupAddressed(message, options.botUsername) &&
-    isOwnerFactoryGroupCandidate({
-      chatType: message.chat?.type,
-      chatId: message.chat?.id,
-      userId: message.from?.id,
-      isBot: message.from?.is_bot,
-      env: process.env,
-      allowedUsers: options.allowedUserIds,
-    })
-  );
-}
-
 // Приёмка падает часто при живой поломке — ждать неделю бессмысленно.
 const TELEGRAM_ACCEPTANCE_ALERT_REPEAT_MS = 10 * 60 * 1000;
 
@@ -278,20 +286,20 @@ export async function routeMessageUpdate(
     inFlight = queueInFlight,
     queueCountImpl = queueCount,
     replyToBotImpl = isReplyToBot,
-    shouldQueueImpl = shouldQueueTelegramUpdate,
+    shouldQueueImpl = shouldQueueBusyUpdate,
     enqueueImpl = (
       key: string,
       candidate: TelegramQueueUpdate,
       enqueuedAt?: number,
       resetFence?: number | null,
-    ) =>
-      enqueueTelegramQueueUpdate(key, candidate, enqueuedAt, { resetFence }),
+    ) => enqueueTelegramQueueUpdate(key, candidate, enqueuedAt, { resetFence }),
     arrivedAt,
     resetFence,
     acknowledgeImpl = acknowledgeQueued,
     traceQueuedImpl,
     deliverImpl = pacedDelivery,
     statusImpl = getChatStatus,
+    listStatusesImpl = listChatStatuses,
     setStatusIfImpl = setChatStatusIf,
     sendFailureImpl = sendStaleRunNotice,
     alertImpl = alertOnce,
@@ -299,9 +307,11 @@ export async function routeMessageUpdate(
     alertDataDir = DATA_DIR,
     now = Date.now,
     trImpl = tr,
-    allowedUserIds = allowedTelegramUsers(),
-    allowedGroupIds = currentGroups(),
-    botUsername,
+    allowedUserIds = ALLOWED,
+    botUsername = BOT_USERNAME,
+    colleaguesEnabledImpl = () =>
+      isColleaguesEnabled(join(DATA_DIR, "settings.json")),
+    peerBotIdsImpl = () => configuredTelegramBotIds(),
     logImpl = log,
     resetPendingImpl = hasPrivateResetIntent,
   }: {
@@ -316,9 +326,10 @@ export async function routeMessageUpdate(
       update: TelegramQueueUpdate,
       options: {
         allowedUserIds: ReadonlySet<string>;
-        allowedGuestIds?: ReadonlySet<string>;
-        allowedGroupIds?: ReadonlySet<string>;
         botUsername: unknown;
+        colleaguesEnabled?: boolean;
+        peerBotIds?: ReadonlySet<string>;
+        receiverBotId?: string | null;
       },
     ) => boolean;
     enqueueImpl?: (
@@ -344,6 +355,7 @@ export async function routeMessageUpdate(
     ) => void;
     deliverImpl?: DeliverImpl;
     statusImpl?: StatusImpl;
+    listStatusesImpl?: ListStatusesImpl;
     setStatusIfImpl?: SetStatusIfImpl;
     sendFailureImpl?: (key: string, text: string) => MaybePromise<unknown>;
     alertImpl?: typeof alertOnce;
@@ -352,31 +364,50 @@ export async function routeMessageUpdate(
     now?: () => number;
     trImpl?: (en: string, ru: string) => string;
     allowedUserIds?: ReadonlySet<string>;
-    allowedGroupIds?: ReadonlySet<string>;
     botUsername?: unknown;
+    colleaguesEnabledImpl?: () => boolean;
+    peerBotIdsImpl?: () => ReadonlySet<string>;
     logImpl?: (...parts: unknown[]) => void;
     resetPendingImpl?: (chatKey: string) => boolean;
   } = {},
 ): Promise<RouteMessageResult> {
   const key = chatKeyImpl(update);
   const turnPolicy = turnPolicyImpl();
+  const colleaguesEnabled = colleaguesEnabledImpl();
   // Remove this fence when vercel/eve#2876 is fixed in the installed eve.
   const resetPending = key !== null && resetPendingImpl(key);
-  // Ответ на сообщение бота идёт мимо очереди.
+  const otherBotGroupBusy =
+    key !== null && isOtherBotGroupBusy(key, inFlight, listStatusesImpl);
+  // Ответ на сообщение бота идёт мимо очереди, кроме ожидания сброса или занятой группы.
   if (
     update.message &&
     key !== null &&
-    (resetPending || !replyToBotImpl(update.message))
+    (resetPending || otherBotGroupBusy || !replyToBotImpl(update.message))
   ) {
     const queue = await loadQueueImpl();
-    // Прямая доставка не обгоняет очередь чата (specs/QueueDrain.tla, свидетель -switch).
+    // Прямая доставка не обгоняет очередь чата (specs/QueueDrain.tla, свидетель -switch)
+    // и не стартует второй бот в той же группе одновременно (specs/GroupAndAssignments.tla).
     const mustQueue =
       resetPending ||
+      otherBotGroupBusy ||
       inFlight.has(key) ||
       queueCountImpl(queue, key) > 0 ||
       (turnPolicy === "queue" && runningImpl(key));
     if (mustQueue) {
-      if (!shouldQueueImpl(update, { allowedUserIds, allowedGroupIds, allowedGuestIds: currentGuests(), botUsername: botUsername ?? await groupMentionUsername(update.message, allowedGroupIds) })) return "dropped";
+      const receiverBotId =
+        botIdFromUpdate(update) ?? resolveTelegramBot(null)?.botId ?? null;
+      const shouldQueueOptions = colleaguesEnabled
+        ? {
+            allowedUserIds,
+            botUsername,
+            colleaguesEnabled: true,
+            peerBotIds: peerBotIdsImpl(),
+            receiverBotId,
+          }
+        : { allowedUserIds, botUsername };
+      if (!shouldQueueImpl(update, shouldQueueOptions)) {
+        return "dropped";
+      }
       let queued;
       try {
         queued = await enqueueImpl(key, update, arrivedAt, resetFence);
@@ -393,13 +424,22 @@ export async function routeMessageUpdate(
         queued,
         resetPending
           ? "reset pending"
-          : chatBusy(state)
-            ? `chat busy: ${state}`
-            : "earlier messages wait",
+          : otherBotGroupBusy
+            ? "group busy: another bot"
+            : chatBusy(state)
+              ? `chat busy: ${state}`
+              : "earlier messages wait",
         logImpl,
         traceQueuedImpl,
       );
-      await acknowledgeImpl(update, queued.count);
+      // В группе при ожидании хода другого бота (или при включённых коллегах, где бот
+      // может решить промолчать) не шлём шумное «В очереди: N» в общий чат.
+      const silentGroupQueue =
+        otherBotGroupBusy ||
+        (colleaguesEnabled && groupCoordKeyOf(key) !== null);
+      if (!silentGroupQueue) {
+        await acknowledgeImpl(update, queued.count);
+      }
       return "queued";
     }
   }
@@ -459,6 +499,7 @@ export async function drainReadyQueueHeads({
   loadImpl = loadQueue,
   runningImpl = isRunning,
   statusImpl = getChatStatus,
+  listStatusesImpl = listChatStatuses,
   deliverImpl = (
     update: TelegramQueueUpdate,
     { timeoutMs }: DeliverOptions = {},
@@ -471,7 +512,7 @@ export async function drainReadyQueueHeads({
       timeoutMs,
     }),
   acknowledgeImpl = acknowledgeTelegramQueueItems,
-  legacyAllowedUserIds = allowedTelegramUsers(),
+  legacyAllowedUserIds = ALLOWED,
   now = Date.now,
   settleUntil = queueSettleUntil,
   inFlight = queueInFlight,
@@ -490,6 +531,7 @@ export async function drainReadyQueueHeads({
   loadImpl?: () => MaybePromise<TelegramQueueDocument>;
   runningImpl?: (key: string) => boolean;
   statusImpl?: StatusImpl;
+  listStatusesImpl?: ListStatusesImpl;
   deliverImpl?: DeliverImpl;
   acknowledgeImpl?: (
     key: string,
@@ -555,7 +597,13 @@ export async function drainReadyQueueHeads({
     }
     const item = queueHead(snapshot, key);
     if (!item) continue;
-    if (running || (settleUntil.get(key) ?? 0) > now()) continue;
+    if (
+      running ||
+      (settleUntil.get(key) ?? 0) > now() ||
+      isOtherBotGroupBusy(key, inFlight, listStatusesImpl)
+    ) {
+      continue;
+    }
     const head = materializeQueueItem(key, item, { legacyAllowedUserIds });
     if (!head) {
       try {

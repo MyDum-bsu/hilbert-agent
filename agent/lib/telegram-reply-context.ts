@@ -94,6 +94,7 @@ interface TelegramReplyItem {
   truncated: boolean;
   untrusted: boolean;
   source?: "assistant";
+  quote?: string;
   media?: ReplyMedia;
 }
 
@@ -315,27 +316,44 @@ function readMedia(
  * from this bot are assistant history; foreign and forwarded quotes remain
  * untrusted. File IDs and download URLs are deliberately excluded.
  */
-export function isOwnTelegramBotReply(reply: unknown, ownBotId?: string): boolean {
-  return ownBotId !== undefined && isRecord(reply) && isRecord(reply.from) &&
-    reply.from.is_bot === true && boundedTelegramUserId(reply.from.id) === ownBotId &&
-    reply.sender_chat === undefined && reply.forward_origin === undefined &&
-    reply.forward_from === undefined && reply.forward_from_chat === undefined;
-}
-
 export function buildTelegramReplyContext(
   rawMessage: unknown,
   sanitizeText: SanitizeText,
   hasAttackSignal: HasAttackSignal,
   ownBotId?: string,
 ): TelegramReplyContextResult | null {
-  if (!isRecord(rawMessage) || !isRecord(rawMessage.reply_to_message))
-    return null;
+  if (!isRecord(rawMessage)) return null;
+  const quote = isRecord(rawMessage.quote) ? rawMessage.quote : null;
+  const quoteText =
+    typeof quote?.text === "string" && quote.text.trim()
+      ? readTelegramMessageText({ text: quote.text, entities: quote.entities })
+          .text
+      : "";
+  if (!isRecord(rawMessage.reply_to_message) && !quoteText) return null;
   if (typeof sanitizeText !== "function")
     throw new TypeError("sanitizeText must be a function");
   if (typeof hasAttackSignal !== "function") {
     throw new TypeError("hasAttackSignal must be a function");
   }
+  const quoteSecurity = quoteText ? sanitizeText(quoteText) : null;
+  const selection = quoteSecurity
+    ? truncateCodePoints(quoteSecurity.text, TELEGRAM_REPLY_TEXT_MAX_CHARS)
+    : null;
+  const quoteWarned = quoteSecurity !== null && hasAttackSignal(quoteSecurity);
   const reply = rawMessage.reply_to_message;
+  // An external reply may carry a TextQuote without the original message.
+  if (!isRecord(reply)) {
+    if (!selection) return null;
+    return {
+      item: JSON.stringify({
+        type: "telegram_quote",
+        text: selection.text,
+        truncated: selection.truncated,
+        untrusted: true,
+      }),
+      flagged: quoteWarned,
+    };
+  }
   const messageId = boundedTelegramMessageId(reply.message_id);
   if (messageId === null) return null;
 
@@ -345,6 +363,7 @@ export function buildTelegramReplyContext(
   const mediaIdentity = findMedia(reply);
   if (
     rawText.trim().length === 0 &&
+    selection === null &&
     mediaIdentity === null &&
     !messageText.rich?.truncated
   )
@@ -376,14 +395,26 @@ export function buildTelegramReplyContext(
   const author = senderChat.validIdentity ? senderChat : fromAuthor;
   // Telegram supplies the author identity. A username or is_bot alone is not
   // proof: other bots and forwarded content retain the foreign-data boundary.
-  const own = isOwnTelegramBotReply(reply, ownBotId);
+  const own =
+    // A user-supplied selection cannot inherit the bot's attribution.
+    selection === null &&
+    ownBotId !== undefined &&
+    isRecord(reply.from) &&
+    reply.from.is_bot === true &&
+    boundedTelegramUserId(reply.from.id) === ownBotId &&
+    reply.sender_chat === undefined &&
+    reply.forward_origin === undefined &&
+    reply.forward_from === undefined &&
+    reply.forward_from_chat === undefined;
   const item: TelegramReplyItem = {
     type: "telegram_reply",
     messageId,
     author: author.value,
     text: text.text,
+    ...(selection ? { quote: selection.text } : {}),
     truncated:
       text.truncated ||
+      Boolean(selection?.truncated) ||
       Boolean(messageText.rich?.truncated) ||
       author.truncated ||
       Boolean(media?.truncated),
@@ -397,6 +428,7 @@ export function buildTelegramReplyContext(
       !own &&
       (hasAttackSignal(textSecurity) ||
         hasAttackSignal(captionSecurity) ||
+        quoteWarned ||
         author.warned ||
         Boolean(media?.warned)),
   };

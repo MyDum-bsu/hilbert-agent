@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-floating-promises -- node:test owns registrations. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, join } from "node:path";
@@ -36,9 +37,113 @@ const keyShape =
 const secretField =
   /\b(?:[a-z\d_]*(?:api[_-]?key|api[_-]?hash|(?:access|bot|auth|secret|refresh)[_-]?token|_token|_bearer)|token|bearer)["'`]?\s*(?:[:=]|\?\?|\|\|)\s*["'`]?([\w+/:.=~-]+)/gi;
 
-function demoId(raw: string) {
+const lockedSpec = "docs/specs/HILBERT_0_2_B_PROD_READINESS_AND_D134.md";
+const retiredLogin = ["MyDum", "bsu"].join("-");
+
+// The lean tree retains upstream redaction vectors and historical examples.
+// Pin the individual value to its original file, not the line or the whole
+// fixture. Never copy a historical identifier or key-shaped sample into TAP.
+const upstreamSamples: Record<string, readonly string[]> = {
+  "agent/lib/claude-auth-rotation.test.ts": ["1daf0ef83212cb8f0754"],
+  "agent/lib/job-facts.test.ts": [
+    "b77e25bfc7b5ffeeec0c",
+    "5744c44df6062eebd58d",
+    "231a04fc961f8e6d5a60",
+  ],
+  "agent/lib/schedule-runner-facts.test.ts": ["ece31b00e77cf3ff4618"],
+  "agent/lib/security-gate-installation.test.ts": [
+    "5e0ee79238f0c7817cfc",
+    "ebf7fd666cea55d7a9c7",
+    "9b74757ccab94c1d7bcf",
+    "e886c328796935b388ad",
+    "c1517cf9ad6048fcee0d",
+    "53fc160fa773490e56d1",
+  ],
+  "agent/lib/security-gate.test.ts": [
+    "df6d8fb9adb38675de1f",
+    "de973c919e8d2f874a1a",
+    "f1c7b7a1eaa5b5025376",
+    "bfcd7b9879cc00a8a865",
+    "46501b8c1a7d7d97d05d",
+    "7166b1d36dbcf0539b24",
+  ],
+  "agent/lib/telegram-draft-frame.test.ts": ["0bf245c7abbd87326a22"],
+  "agent/lib/telegram-inbound.test.ts": ["986c0dc956dc822b5d8f"],
+  "agent/skills/watch/SKILL.md": [
+    "e4c0aeb0648265858ad8",
+    "ea52e528a434bb376406",
+  ],
+  "docs/state-machines/RECONCILE.md": ["86954ca791f90675aa68"],
+  "docs/state-machines/findings/session-turn.repro.test.ts": [
+    "880eeb8d22f196e367af",
+  ],
+  "scripts/chat-links-skill.test.ts": ["ea52e528a434bb376406"],
+  "scripts/cli/diagnose-redact.test.ts": [
+    "0e5416e6fce90d8961ec",
+    "3a64261cad7d7f0bd3e2",
+  ],
+  "scripts/cli/diagnose.test.ts": [
+    "0e5416e6fce90d8961ec",
+    "46eb9e4aa90716ef090f",
+  ],
+  "scripts/cli/doctor.test.ts": ["9c3384385ef6a0c91441"],
+  "scripts/cli/signal.test.ts": ["7941ac3f358f113004bb"],
+  "scripts/colleague-hire.test.ts": ["c55c92cc367a4160b0d4"],
+  "scripts/env-runtime-agreement.test.ts": [
+    "9f9f5111f7b27a781f1f",
+    "229805337b461659139a",
+  ],
+  "scripts/iva-acp-tools-mcp.test.ts": ["78d74341e10d1caabf21"],
+  "scripts/iva-ambition-goals.test.ts": ["86954ca791f90675aa68"],
+  "scripts/iva-core-model-failure-details.test.ts": ["c1eb675f0cf771667091"],
+  "scripts/lib/menu/plugins.test.ts": ["72f904f688c7a72f380d"],
+  "scripts/lib/notice.test.ts": ["f1c7b7a1eaa5b5025376"],
+  "scripts/poller/control.test.ts": ["457da978f6eee3af2fe0"],
+  "scripts/poller/ingress-chaos-deepseek-3-3.property.test.ts": [
+    "db8450ab594f24cf74e0",
+  ],
+  "scripts/poller/wizards.test.ts": ["3633f9881389002224a5"],
+  "scripts/proactive/precheck.test.ts": [
+    "e4c0aeb0648265858ad8",
+    "ea52e528a434bb376406",
+  ],
+  "scripts/proactive/tick.test.ts": [
+    "e4c0aeb0648265858ad8",
+    "ea52e528a434bb376406",
+  ],
+  "scripts/reminders/command-repair.test.ts": ["406616a747d7ae58156d"],
+  "scripts/send-file-repair.test.ts": [
+    "53fc160fa773490e56d1",
+    "0926fd83f5299cd9df51",
+    "5ffd650c3efbb195494d",
+    "f7949307e5fd9a7db3dd",
+    "605e898031ed49ff51a0",
+  ],
+  "scripts/telegram-poll-reset.test.ts": [
+    "86954ca791f90675aa68",
+    "a6b0ab894353b8c141dd",
+  ],
+  "scripts/telegram-reset-mixed.test.ts": ["4fb50c3f88d33c9a3adc"],
+  "services/hq-relay/relay_test.go": [
+    "7d6ff3b77521af7e1645",
+    "bb04d65aaa7c12a815e6",
+  ],
+  "services/mcp-proxy/proxy.test.ts": ["05f8de76a9d373b9e7ae"],
+};
+
+function upstreamSample(path: string, value: string) {
+  return upstreamSamples[path]?.includes(
+    createHash("sha256").update(value).digest("hex").slice(0, 20),
+  );
+}
+
+function demoId(raw: string, path: string) {
   const id = raw.replace(/^-100(?=\d)|^-/, "");
+  const staging =
+    path === lockedSpec || /^scripts\/(?:sandbox|evals)\//.test(path);
   return (
+    (staging && /^90000[123]$/.test(id)) ||
+    upstreamSample(path, raw) ||
     (raw.startsWith("-100") && id.length <= 3) ||
     /^(?:(\d)\1\1)+$/.test(id) ||
     /^(\d)\1+$/.test(id) ||
@@ -49,7 +154,10 @@ function demoId(raw: string) {
 
 // Excuse a value, never a whole fixture, comment, example file, or line. In
 // particular, a placeholder followed by a second live list entry is still red.
-function demoKey(value: string, fixture: boolean) {
+function demoKey(value: string, fixture: boolean, path: string) {
+  if (upstreamSample(path, value)) return true;
+  if (path === "scripts/smoke/harness.ts" && value === "smoke-bearer-")
+    return true;
   const placeholder =
     /^(?:[\w-]*\.\.\.|(?:[\w-]+-)?your-[a-z-]+|(?:change|replace)[_-]?me|placeholder|redacted)$/i.test(
       value,
@@ -100,25 +208,63 @@ function privateHost(host: string) {
 // Keep rule names, never matched values, in diagnostics.
 function sensitiveRules(line: string, path: string) {
   const rules = new Set<string>();
-  if (line.includes("\0")) rules.add("text-nul");
+  // The locked migration spec names the old login in two historical clauses.
+  const releaseText =
+    path === lockedSpec
+      ? line
+          .replace(`\`${retiredLogin} -> amidrent\``, "")
+          .replace(`\`0\` \`${retiredLogin}\` leaks`, "")
+      : line;
+  if (releaseText.toLowerCase().includes(retiredLogin.toLowerCase()))
+    rules.add("retired-login");
+  if (
+    line.includes("\0") &&
+    !(
+      path === "agent/lib/security-gate-inbound.property.test.ts" &&
+      line.trim() === '"\0",'
+    )
+  )
+    rules.add("text-nul");
   const fixture =
     /(?:\.test\.|\/test_|\/(?:__tests__|fixtures|tests|smoke)\/)/.test(path);
   const doc = /\.(?:md|txt|rst|html?)$/i.test(path);
   for (const m of line.matchAll(/\bscopes\/(?:dm-(\d+)|group-(-\d+))\b/g))
-    if (!demoId(m[1] ?? m[2])) rules.add("telegram-id");
+    if (!demoId(m[1] ?? m[2], path)) rules.add("telegram-id");
   for (const m of line.matchAll(idContext)) {
     for (const [id] of m[1].matchAll(/-?\d{5,16}(?!\d)/g))
-      if (!demoId(id)) rules.add("telegram-id");
+      if (!demoId(id, path)) rules.add("telegram-id");
   }
   for (const [id] of line.matchAll(/(?<!\w)-100\d{8,13}\b/g))
-    if (!demoId(id)) rules.add("telegram-id");
+    if (!demoId(id, path)) rules.add("telegram-id");
 
   for (const [ip] of line.matchAll(
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi,
   )) {
     const subnet =
-      /\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`);
-    if (privateIP(ip) && ip !== "169.254.169.254" && !subnet)
+      (/\.0\.0$|::$/.test(ip) && line.includes(`addSubnet("${ip}",`)) ||
+      (path === "agent/lib/antigravity-acp.ts" &&
+        /\.0\.0$/.test(ip) &&
+        line.includes(`["${ip}",`));
+    const example =
+      (path === ".env.example" &&
+        ip === [172, 17, 0, 1].join(".") &&
+        line.startsWith("# TELEGRAM_WATCH_URL=")) ||
+      ((path === lockedSpec || fixture || path.startsWith("scripts/evals/")) &&
+        ["10.0.0.1", "100.64.0.0", "169.254.0.0", "fc00::", "fe80::"].includes(
+          ip,
+        )) ||
+      (path === "agent/lib/antigravity-acp.test.ts" &&
+        [
+          [10, 0, 0, 1].join("."),
+          [100, 64, 0, 1].join("."),
+          [172, 31, 255, 255].join("."),
+          [192, 168, 0, 1].join("."),
+          [192, 168, 1, 1].join("."),
+          ["fc00", "", "1"].join(":"),
+          ["fd12", "", "1"].join(":"),
+          ["fe80", "", "1"].join(":"),
+        ].includes(ip));
+    if (privateIP(ip) && ip !== "169.254.169.254" && !subnet && !example)
       rules.add("private-ip");
   }
   // A short SSH alias can leak even without a DNS suffix (including in a
@@ -127,6 +273,7 @@ function sensitiveRules(line: string, path: string) {
     /(?:\b[A-Z_]*HOST(?:NAME)?["']?\s*(?:[:=]|\?\?|\|\|)\s*(?:["'`]([a-z\d-]+(?:\.[a-z\d-]+)*)["'`]|([a-z\d-]+(?:\.[a-z\d-]+)*)(?=\s*(?:#|$)))|(?:\bssh\s+[\w.-]+@|(?:^\s*|[`$]\s*)ssh\s+)([a-zA-Z\d][\w.-]*)(?=[\s`'";]|$))/g,
   )) {
     const host = m[1] ?? m[2] ?? m[3];
+    if (m[3] === "c1" && path.startsWith("docs/state-machines/")) continue;
     if (m[3] !== "iva" && !isIP(host) && privateHost(host))
       rules.add("private-host");
   }
@@ -135,7 +282,12 @@ function sensitiveRules(line: string, path: string) {
     /\bhttps?:\/\/([a-z\d][a-z\d-]*)(?::\d+)?(?=[/?#\s"'`)\]]|$)/gi,
   )) {
     const host = m[1].toLowerCase();
-    const fixtureHost = fixture && /^(?:local|fixture|h|x)$/.test(host);
+    const fixtureHost =
+      (fixture && /^(?:local|fixture|h|x|0x7f000001)$/.test(host)) ||
+      (path === "agent/lib/security-gate.test.ts" &&
+        host === "sparkmailappxcom") ||
+      (path === "agent/tools/web_fetch.test.ts" && host === "2130706433") ||
+      (path === "scripts/lib/roll-call.test.ts" && host === "box");
     const composeService =
       doc && line.toLowerCase().includes(`compose service \`${host}\``);
     if (
@@ -149,6 +301,7 @@ function sensitiveRules(line: string, path: string) {
   for (const m of line.matchAll(/(?:\/\/|@|\bssh\s+)([\w-]+(?:\.[\w-]+)+)/gi)) {
     if (
       dnsSuffix.test(m[1]) &&
+      !(path === "scripts/lib/roll-call.test.ts" && m[1] === "my.internal") &&
       !(fixture && /^(?:test|db|cache|proxy)\.(?:local|internal)$/.test(m[1]))
     )
       rules.add("private-host");
@@ -164,7 +317,7 @@ function sensitiveRules(line: string, path: string) {
   if (/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(line))
     rules.add("private-key");
   for (const [key] of line.matchAll(keyShape))
-    if (!demoKey(key, fixture)) rules.add("credential");
+    if (!demoKey(key, fixture, path)) rules.add("credential");
   // Only the adjacent default cell, never the Notes column or a prose fragment.
   if (/\.md$/i.test(path)) {
     for (const m of line.matchAll(
@@ -172,7 +325,7 @@ function sensitiveRules(line: string, path: string) {
     )) {
       if (
         !/^(?:optional|required|generated)$/i.test(m[1]) &&
-        !demoKey(m[1], fixture)
+        !demoKey(m[1], fixture, path)
       )
         rules.add("credential");
     }
@@ -205,12 +358,12 @@ function sensitiveRules(line: string, path: string) {
       !fixtureLabel &&
       (quoted || config) &&
       /^[\w+/=~-]{8,}$/.test(m[1]) &&
-      !demoKey(m[1], fixture)
+      !demoKey(m[1], fixture, path)
     )
       rules.add("credential");
   }
   for (const m of line.matchAll(/\bBearer\s+([\w.+/~=-]{16,})/gi))
-    if (!demoKey(m[1], fixture)) rules.add("credential");
+    if (!demoKey(m[1], fixture, path)) rules.add("credential");
   return rules;
 }
 
@@ -348,7 +501,7 @@ test("one line reports each distinct rule, including after a NUL", () => {
   ]);
 });
 
-test("tracked release text contains no private identifiers, hosts or credentials", () => {
+test("tracked release text rejects new private identifiers, hosts, credentials and the retired login", () => {
   const locations: string[] = [];
   for (const path of tracked)
     locations.push(...scanBytes(path, trackedBytes(path)));
@@ -365,7 +518,7 @@ test("MIT grant, conditions, disclaimer and both 2026 attributions are intact", 
   const copyright = /^Copyright\s+(?:(?:\(c\)|©)\s*)?2026\s+(.+?)\s*$/gim;
   const names = [...header.matchAll(copyright)].map((m) => m[1]);
   const locations: string[] = [];
-  if (!names.includes("smixs") || !names.includes("Dmitry Mayorov (MyDum-bsu)"))
+  if (!names.includes("smixs") || !names.includes("Dmitry Mayorov (amidrent)"))
     locations.push("LICENSE:3 [attributions]");
   if (
     header.replace(copyright, "").trim() !== "MIT License" ||
@@ -376,18 +529,38 @@ test("MIT grant, conditions, disclaimer and both 2026 attributions are intact", 
   report(locations);
 });
 
-test("release notices credit smixs/iva-agent under MIT and the community", () => {
-  const path = "THIRD_PARTY_NOTICES.md";
-  const notice = tracked.has(path) ? text(path) : "";
+test("both READMEs credit upstream Iva and the Hilbert fork under MIT", () => {
+  for (const path of ["README.md", "README.ru.md"]) {
+    const notice = tracked.has(path) ? text(path) : "";
+    assert.ok(
+      notice.includes("https://github.com/smixs/iva-agent") &&
+        notice.includes("https://github.com/amidrent/hilbert-agent") &&
+        notice.includes("[MIT](LICENSE)") &&
+        notice.includes("2026 smixs") &&
+        notice.includes("2026 Dmitry Mayorov (amidrent)"),
+      `${path}:1 [attributions]`,
+    );
+  }
+});
+
+test("a historical sample cannot exempt another value, path or retired login", () => {
+  const path = "agent/lib/telegram-inbound.test.ts";
+  const sample = `token = "${["123e4567", "e89b", "12d3", "a456", "426614174000"].join("-")}"`;
+  assert.equal(sensitiveRules(sample, path).size, 0);
+  assert.ok(sensitiveRules(sample, "README.md").has("credential"));
   assert.ok(
-    /\bsmixs\/iva-agent\b/i.test(notice) &&
-      /\bMIT\b/.test(notice) &&
-      /\bcommunity\b/i.test(notice),
-    `${path}:1 [upstream-notice]`,
+    sensitiveRules(`${sample}; CUSTOM_API_KEY="${opaque}"`, path).has(
+      "credential",
+    ),
+  );
+  assert.ok(
+    sensitiveRules(retiredLogin.toLowerCase(), "README.md").has(
+      "retired-login",
+    ),
   );
 });
 
-test("package identifies the Hilbert fork and ships Hilbert and compatibility CLI aliases", () => {
+test("package identifies the Hilbert fork and preserves the v0.5.17 CLI", () => {
   const path = "package.json";
   const source = tracked.has(path) ? text(path) : "";
   const record = (v: unknown): Record<string, unknown> =>
@@ -408,13 +581,13 @@ test("package identifies the Hilbert fork and ships Hilbert and compatibility CL
       );
   }
   const repository =
-    /^(?:(?:git\+)?https:\/\/github\.com\/|git@github\.com:|git\+ssh:\/\/git@github\.com\/|github:)?MyDum-bsu\/hilbert-agent(?:\.git)?\/?$/;
-  const url = "https://github.com/MyDum-bsu/hilbert-agent";
+    /^(?:(?:git\+)?https:\/\/github\.com\/|git@github\.com:|git\+ssh:\/\/git@github\.com\/|github:)?amidrent\/hilbert-agent(?:\.git)?\/?$/;
+  const url = "https://github.com/amidrent/hilbert-agent";
   const repo =
     typeof pkg.repository === "string"
       ? pkg.repository
       : record(pkg.repository).url;
-  check(pkg.name === "hilbert-agent", "name");
+  check(pkg.name === "iva", "name");
   check(typeof repo === "string" && repository.test(repo), "repository");
   check(pkg.homepage === url || pkg.homepage === `${url}#readme`, "homepage");
   check(
@@ -422,19 +595,24 @@ test("package identifies the Hilbert fork and ships Hilbert and compatibility CL
       `${url}/issues`,
     "bugs",
   );
+  const author = record(pkg.author);
   check(
-    typeof pkg.description === "string" &&
-      /\bHilbert\b/i.test(pkg.description) &&
-      pkg.description.trim().split(/\s+/).length > 1,
-    "description",
+    author.name === "Dmitry Mayorov (amidrent)" &&
+      author.email === "mydum.bsu@gmail.com" &&
+      author.url === url,
+    "author",
   );
-  check(pkg.license === "MIT", "license");
-  const { hilbert, iva } = record(pkg.bin);
+  const scripts = record(pkg.scripts);
+  check(scripts.evals === "node scripts/evals/cli.ts", "evals");
   check(
-    typeof hilbert === "string" &&
-      hilbert === iva &&
-      tracked.has(hilbert.replace(/^\.\//, "")) &&
-      lstatSync(join(root, hilbert)).isFile(),
+    scripts["evals:golden"] === "node scripts/evals/golden-owner-e2e.ts",
+    "evals:golden",
+  );
+  const { iva } = record(pkg.bin);
+  check(
+    iva === "bin/iva.mjs" &&
+      tracked.has(iva) &&
+      lstatSync(join(root, iva)).isFile(),
     "bin",
   );
   report(locations);

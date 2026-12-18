@@ -3,14 +3,12 @@ import {
   addTelegramQueueReceipt,
   TELEGRAM_ACCEPTANCE_KIND_HEADER,
   TELEGRAM_CLOSED_SESSION_KIND,
-} from "#lib/telegram-acceptance.ts";
+} from "#lib/telegram-acceptance-wire.ts";
 import { classifyDeliverStatus } from "../lib/deliver-policy.ts";
 import { tr } from "#lib/i18n.ts";
 import {
   ROUTE,
   ACCEPTANCE_ROUTE,
-  currentGuests,
-  currentGroups,
   SECRET,
   ALLOWED,
   SETTLE_MS,
@@ -18,9 +16,13 @@ import {
   log,
 } from "./config.ts";
 import { traceBridgeDelivery } from "#lib/trace.ts";
-import { groupMentionUsername, tg } from "./transport.ts";
+import { tg } from "./transport.ts";
 import { chatKey } from "./offset.ts";
-import { replayableCallback, shouldQueueBusyUpdate, type TelegramQueueUpdate } from "../lib/telegram-queue.ts";
+import type { TelegramQueueUpdate } from "../lib/telegram-queue.ts";
+import {
+  botIdFromUpdate,
+  TELEGRAM_BOT_ID_HEADER,
+} from "../../packages/telegram-bots/index.ts";
 
 type TelegramUpdate = TelegramQueueUpdate;
 type ErrorLike = { message?: unknown; name?: unknown };
@@ -78,6 +80,7 @@ async function deliver(
   const queueReceipt =
     requestedQueueReceipt ?? (expectsAcceptance && Boolean(update?.message));
   const outgoing = queueReceipt ? addTelegramQueueReceipt(update) : update;
+  const botId = botIdFromUpdate(outgoing);
   const reportAcceptanceFailure = async (details: Record<string, unknown>) => {
     if (!onAcceptanceFailure) return;
     try {
@@ -90,21 +93,6 @@ async function deliver(
     }
   };
   for (let attempt = 1; ; attempt++) {
-    // A queue entry (or a retry) is not a grant. Check again at the last
-    // boundary before sending to Eve, and release revoked work silently.
-    const authorized = update.callback_query
-      ? !update.message && !update.callback_query.data?.startsWith("hf:") &&
-        !update.callback_query.data?.startsWith("fa:") &&
-        replayableCallback(update.callback_query)
-      : shouldQueueBusyUpdate(update, {
-          botUsername: await groupMentionUsername(update.message, currentGroups()),
-          allowedGuestIds: currentGuests(),
-          allowedGroupIds: currentGroups(),
-        });
-    if (!authorized || update.my_chat_member || update.stopped_message_generation) {
-      log(`dropping update ${update.update_id} before delivery: current ingress policy`);
-      return "handled" as const;
-    }
     let wait = Math.min(15000, 1000 * attempt);
     try {
       const res = await fetch(route, {
@@ -112,6 +100,7 @@ async function deliver(
         headers: {
           "Content-Type": "application/json",
           "X-Telegram-Bot-Api-Secret-Token": SECRET as string,
+          ...(botId !== null ? { [TELEGRAM_BOT_ID_HEADER]: botId } : {}),
         },
         body: JSON.stringify(outgoing),
         ...(timeoutMs === undefined

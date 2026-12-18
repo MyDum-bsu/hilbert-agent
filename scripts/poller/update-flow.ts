@@ -19,12 +19,12 @@ import { readUpdateRun, type UpdateRun } from "../lib/update-run-journal.ts";
 import { writeFileAtomic } from "#lib/fs-atomic.ts";
 import { getLang, tr } from "#lib/i18n.ts";
 import {
-  ALLOWED,
   DATA_DIR,
   ENV_PATH,
   NODE,
   ROOT,
   UPDATE_JOB_TTL_MS,
+  isPollerOwner,
   log,
   sleep,
 } from "./config.ts";
@@ -301,7 +301,7 @@ export async function handleUpdateCallback(
     return false;
   }
   if (from === null) return false;
-  if (ALLOWED.size === 0 || !ALLOWED.has(from)) return true; // explicit terminal drop for a known untrusted sender
+  if (!isPollerOwner(from)) return true; // explicit terminal drop for non-owner/untrusted sender
   if (parsed.action === "skip") {
     // Правка несёт новый markdown целиком: кнопки предложения жили в тексте, а снимать
     // прежнюю клавиатуру (пустым рядом) больше не нужно — её просто нет.

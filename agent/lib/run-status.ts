@@ -11,8 +11,20 @@
 //
 // chatKey = `${chatId}:${threadId ?? ""}` — тот же ключ, что chatKey() Bridge.
 
-import { readFileSync, readdirSync, renameSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  closeSync,
+  fstatSync,
+  futimesSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   acquireFileLockSync,
@@ -53,9 +65,6 @@ const turnFields = {
   firstOutputAt: num,
   latencyLogged: mark,
   progressClaimed: mark,
-  routedModel: text,
-  routedEffort: text,
-  routedFallback: bool,
 };
 /** Отметки: переживают конец хода и не говорят, занят ли чат. */
 const markFields = {
@@ -221,6 +230,195 @@ const LOCK_TIMEOUT_MS = positiveMs(
 );
 const LOCK_RETRY_MS = 10;
 
+type ProcessIdentity = {
+  started: string;
+  zombie: boolean;
+};
+
+type LockOwnerProof = {
+  version: 1;
+  token: string;
+  pid: number;
+  host: string;
+  boot: string;
+  started: string;
+};
+
+function linuxProcessIdentity(pid: number): ProcessIdentity | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = stat.lastIndexOf(")");
+    if (end < 0) return null;
+    const fields = stat
+      .slice(end + 2)
+      .trim()
+      .split(/\s+/u);
+    const state = fields[0];
+    const started = fields[19];
+    return typeof started === "string" && /^\d+$/u.test(started)
+      ? { started, zombie: /^[ZXx]/u.test(state ?? "") }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function psProcessIdentity(pid: number): ProcessIdentity | null {
+  try {
+    const out = execFileSync(
+      "/bin/ps",
+      ["-o", "stat=,lstart=", "-p", String(pid)],
+      {
+        encoding: "utf8",
+        env: { ...process.env, LC_ALL: "C", LANG: "C" },
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 1_000,
+      },
+    ).trim();
+    const match = /^(\S+)\s+(.+)$/u.exec(out);
+    if (!match) return null;
+    const startedMs = Date.parse(match[2]);
+    return Number.isFinite(startedMs)
+      ? { started: String(startedMs), zombie: /^[ZXx]/u.test(match[1]) }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function processIdentity(pid: number): ProcessIdentity | null {
+  if (process.platform === "linux") return linuxProcessIdentity(pid);
+  return psProcessIdentity(pid);
+}
+
+let machineIdentity: { host: string; boot: string } | null | undefined;
+function currentMachineIdentity(): { host: string; boot: string } | null {
+  if (machineIdentity !== undefined) return machineIdentity;
+  let boot: string;
+  try {
+    boot =
+      process.platform === "linux"
+        ? readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+        : process.platform === "darwin"
+          ? execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootuuid"], {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "ignore"],
+              timeout: 1_000,
+            }).trim()
+          : "";
+  } catch {
+    boot = "";
+  }
+  machineIdentity = boot ? { host: hostname(), boot } : null;
+  return machineIdentity;
+}
+
+let ownProcessIdentity: ProcessIdentity | null | undefined;
+function ownIdentity(): ProcessIdentity | null {
+  if (ownProcessIdentity === undefined)
+    ownProcessIdentity = processIdentity(process.pid);
+  return ownProcessIdentity;
+}
+
+const ownerProofPath = (lock: string, token: string): string =>
+  join(lock, `.owner-${token}`);
+
+function writeOwnerProof(lock: string, token: string): void {
+  const machine = currentMachineIdentity();
+  const identity = ownIdentity();
+  if (!machine || !identity) return;
+  const proof: LockOwnerProof = {
+    version: 1,
+    token,
+    pid: process.pid,
+    host: machine.host,
+    boot: machine.boot,
+    started: identity.started,
+  };
+  try {
+    writeFileSync(ownerProofPath(lock, token), JSON.stringify(proof), {
+      mode: 0o600,
+    });
+  } catch {
+    return;
+  }
+}
+
+function readOwnerProof(lock: string, token: string): LockOwnerProof | null {
+  try {
+    const parsed: unknown = JSON.parse(
+      readFileSync(ownerProofPath(lock, token), "utf8"),
+    );
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      return null;
+    const proof = parsed as Partial<LockOwnerProof>;
+    return proof.version === 1 &&
+      proof.token === token &&
+      Number.isSafeInteger(proof.pid) &&
+      typeof proof.host === "string" &&
+      typeof proof.boot === "string" &&
+      typeof proof.started === "string"
+      ? (proof as LockOwnerProof)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function ownerProcessIsDead(proof: LockOwnerProof): boolean {
+  try {
+    process.kill(proof.pid, 0);
+  } catch (error) {
+    if (errorCode(error) === "ESRCH") return true;
+  }
+  const current = processIdentity(proof.pid);
+  if (current?.zombie) return true;
+  return current !== null && current.started !== proof.started;
+}
+
+function markLockDirectoryStale(
+  path: string,
+  expected: { dev: bigint; ino: bigint },
+): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const current = fstatSync(fd, { bigint: true });
+    if (current.dev !== expected.dev || current.ino !== expected.ino) return;
+    futimesSync(fd, new Date(0), new Date(0));
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function reclaimDeadOwnerLock(lock: string): void {
+  try {
+    const stats = lstatSync(lock, { bigint: true });
+    if (!stats.isDirectory()) return;
+    const owners = readdirSync(lock).filter((name) =>
+      name.startsWith(".owner-"),
+    );
+    if (owners.length !== 1) return;
+    const token = owners[0].slice(".owner-".length);
+    const proof = readOwnerProof(lock, token);
+    const machine = currentMachineIdentity();
+    if (
+      !proof ||
+      !machine ||
+      proof.host !== machine.host ||
+      proof.boot !== machine.boot ||
+      proof.pid === process.pid ||
+      !ownerProcessIsDead(proof)
+    )
+      return;
+    markLockDirectoryStale(lock, stats);
+  } catch {
+    return;
+  }
+}
+
 // Вход очереди хранит время и сессию сообщения, ожидающего живой ход.
 // Следующий ход забирает свой вход; reset и захват очищают поля одним патчем.
 export const QUEUED_STATUS_CLEARED = {
@@ -241,9 +439,6 @@ export const TURN_FIELDS_CLEARED = {
   firstOutputAt: null,
   latencyLogged: null,
   progressClaimed: null,
-  routedModel: null,
-  routedEffort: null,
-  routedFallback: null,
 } as const satisfies Record<TurnField, null>;
 
 // Ход длиннее этого считаем зависшим/осиротевшим (упал без terminal-события):
@@ -255,8 +450,10 @@ export const RUN_STALE_MS = Number(
 export function chatKeyOf(
   chatId: string | number,
   threadId?: string | number | null,
+  botId?: string | null,
 ): string {
-  return `${chatId}:${threadId ?? ""}`;
+  const base = `${chatId}:${threadId ?? ""}`;
+  return botId ? `bot:${botId}:${base}` : base;
 }
 
 function statusFileOf(chatKey: string): string {
@@ -315,14 +512,26 @@ export function acquireChatLock(
   staleMs = LOCK_STALE_MS,
 ): FileLock {
   const lock = `${file}.lock`;
-  const held = acquireFileLockSync(lock, {
-    timeoutMs: LOCK_TIMEOUT_MS,
-    staleMs,
-    retryMs: LOCK_RETRY_MS,
-    mode: 0o600,
-  });
-  if (held === null) throw new Error(`run-status lock timeout: ${lock}`);
-  return held;
+  currentMachineIdentity();
+  ownIdentity();
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    reclaimDeadOwnerLock(lock);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(`run-status lock timeout: ${lock}`);
+    const held = acquireFileLockSync(lock, {
+      timeoutMs: Math.min(LOCK_RETRY_MS, remaining),
+      staleMs,
+      retryMs: LOCK_RETRY_MS,
+      mode: 0o600,
+    });
+    if (held !== null) {
+      writeOwnerProof(lock, held.token);
+      return held;
+    }
+    if (Date.now() >= deadline)
+      throw new Error(`run-status lock timeout: ${lock}`);
+  }
 }
 
 function writeCurrent(file: string, value: ChatRecord): void {
@@ -331,6 +540,38 @@ function writeCurrent(file: string, value: ChatRecord): void {
 
 export function getChatStatus(chatKey: string): ChatRecord | null {
   return readPerChat(chatKey);
+}
+
+/** Inspect the original bytes before getChatStatus can repair or quarantine them. */
+export function isChatStatusConfirmedFree(
+  chatKey: string,
+  now = Date.now(),
+  staleMs = RUN_STALE_MS,
+): boolean {
+  try {
+    const file = statusFileOf(chatKey);
+    // A dangling symlink can also make readFile report ENOENT. It isn't a new chat.
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return true;
+    if (!entry.isFile()) return false;
+    const raw = readObject(file);
+    // Marks-only rows written by updateChatStatus have a generation. An empty
+    // object or unknown metadata alone is not affirmative evidence of idleness.
+    if (
+      !raw ||
+      (raw.status === undefined && raw.generation === undefined) ||
+      chatRecordViolations(raw).length !== 0
+    )
+      return false;
+    const record: ChatRecord = raw;
+    return (
+      chatState(record, now, staleMs) === "free" &&
+      (record.pendingInputRequestIds?.length ?? 0) === 0 &&
+      record.queuedIngressId === undefined
+    );
+  } catch {
+    return false;
+  }
 }
 
 // Снимок всех per-chat записей для фонового обслуживания мостом.

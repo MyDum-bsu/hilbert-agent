@@ -1,0 +1,11 @@
+{
+  "identifier": "inspector",
+  "description": "Receive connection settings from the main window and signal readiness.",
+  "platforms": ["linux", "macOS", "windows"],
+  "windows": ["inspector"],
+  "permissions": [
+    "core:event:allow-emit-to",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

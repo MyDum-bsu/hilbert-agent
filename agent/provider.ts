@@ -1,35 +1,9 @@
-import {
-  resolveOpenCodeProtocol,
-  type OpenCodeProtocol,
-} from "@iva/opencode-protocol";
+import { safeReadFileBuffer } from "./lib/safe-fs.ts";
+import { resolveVaultDir } from "@iva/vault-dir";
+import { resolveOpenCodeProtocol, type OpenCodeProtocol } from "@iva/opencode-protocol";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { createRequire } from "node:module";
-import {
-  OWNER_DM_RELAY_TOOL_NAMES,
-  OWNER_FACTORY_TOOL_NAMES,
-  type OwnerFactoryCall,
-} from "./lib/factory-handoff-relay.ts";
-import {
-  assertSafeScopedProxyTokenFile,
-  isValidOwnerProxyTokenFile,
-  OWNER_PROXY_TOKEN,
-  PUBLIC_PROXY_TOKEN,
-} from "./lib/owner-token-guard.ts";
-import {
-  OWNER_DM_PRIVILEGED_TOOL_NAMES,
-  type PrivilegedToolCall,
-} from "./lib/privileged-tool-relay.ts";
-import { sendFile } from "./tools/send_file.ts";
-import { resolveVaultToolRoot } from "./lib/vault-file-search.ts";
-import type { TelegramRole } from "./lib/telegram-scope.ts";
-import {
-  isOwnerUserId,
-  ownerFactoryGroupId,
-} from "./lib/telegram-allowlist.ts";
-import { authorizedDelivery, scopedGuidance } from "./lib/scoped-prompt.ts";
-import { outputPrivacyGuardMiddleware } from "./lib/output-privacy-guard.ts";
 import {
   APICallError,
   wrapLanguageModel,
@@ -44,7 +18,7 @@ import {
   MAX_ATTACHED_IMAGE_BYTES,
   MAX_IMAGE_BYTES,
 } from "./lib/attachment-ref.ts";
-import { withAttachmentFile } from "./lib/telegram-media-cache.ts";
+import { resolveAttachmentPath } from "./lib/telegram-media-cache.ts";
 import { makeClaudeCliModel } from "./lib/claude-cli.ts";
 import {
   makeAntigravityAcpModel,
@@ -52,18 +26,7 @@ import {
   type AcpPermissionProfile,
   type AcpThinkingEffort,
 } from "./lib/antigravity-acp.ts";
-import { dataDir } from "./lib/data-dir.ts";
-import {
-  extractLatestTurnForEffortRouting,
-  isAutoEffortRouterEnabled,
-  normalizeEffortLevel,
-  readExplicitThinkPin,
-  routeEffort,
-  selectRoutedAntigravityModel,
-  type EffortLevel,
-  type EffortRouteDecision,
-  type RoutedAntigravityModel,
-} from "./lib/effort-router.ts";
+import { dataDir, resolveDataDir } from "./lib/data-dir.ts";
 import { readPluginEnv } from "./lib/plugin-config.ts";
 import { expandPluginPlaceholders, readPlugin } from "./lib/plugin-reader.ts";
 import {
@@ -89,12 +52,8 @@ import { repeatGuardMiddleware } from "./lib/repeat-guard.ts";
 import { generateViaStream } from "./lib/generate-via-stream.ts";
 import { compactionUsageMiddleware, type UsageLabel } from "./lib/usage-tap.ts";
 import { isRecord } from "../packages/guards/index.ts";
-import {
-  chatKeyOf,
-  getChatStatus,
-  setChatStatusIf,
-} from "./lib/run-status.ts";
-import { recordTelegramRoutedModel } from "./lib/telegram-turn-start.ts";
+import { getActiveBrokerEnv } from "eve/core/tool-loop";
+import { compactionThreshold } from "./lib/compaction.ts";
 
 type WrappableModel = Parameters<typeof wrapLanguageModel>[0]["model"];
 type ModelStreamPart =
@@ -236,15 +195,70 @@ function wireSessionId(sessionId?: string): string {
   return id.length > 0 ? id : PROCESS_SESSION_ID;
 }
 
-/** Заголовки клиента для активного провайдера. Требует их только Go; остальным — ничего. */
+/** Заголовки клиента для провайдера. Требует их только Go; остальным — ничего. */
 export function providerRequestHeaders(
   sessionId?: string,
+  provider: ModelProviderName = providerName,
 ): Record<string, string> | undefined {
-  if (providerName !== "opencode") return undefined;
+  if (provider !== "opencode") return undefined;
   return {
     "x-opencode-session": wireSessionId(sessionId),
     "user-agent": IVA_USER_AGENT,
   };
+}
+
+/** Возвращает ли провайдер рассуждение прошлых шагов обратно модели. */
+export function providerReplaysReasoning(
+  provider: ModelProviderName = providerName,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!MODEL_PROVIDERS[provider].replaysReasoning) return false;
+  if (provider !== "opencode") return true;
+  const protocol =
+    provider === providerName && env === process.env
+      ? providerConfig.opencodeProtocol
+      : resolveOpenCodeProtocol(env.OPENCODE_PROTOCOL);
+  return protocol === "chat-completions";
+}
+
+export function providerEndpoint(
+  provider: ModelProviderName,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly baseURL: string; readonly apiKey: string | undefined } {
+  if (provider === providerName && env === process.env) {
+    return {
+      baseURL: providerConfig.baseURL,
+      apiKey: providerConfig.apiKey,
+    };
+  }
+  switch (provider) {
+    case "ollama":
+      return {
+        baseURL: env.OLLAMA_BASE_URL ?? "https://ollama.com/v1",
+        apiKey: env.OLLAMA_API_KEY,
+      };
+    case "opencode":
+      return {
+        baseURL: "https://opencode.ai/zen/go/v1",
+        apiKey: env.OPENCODE_API_KEY,
+      };
+    case "openrouter":
+      return {
+        baseURL: "https://openrouter.ai/api/v1",
+        apiKey: env.OPENROUTER_API_KEY,
+      };
+    case "codex":
+      return { baseURL: CODEX_BASE_URL, apiKey: undefined };
+    case "claude":
+      return { baseURL: "process://claude", apiKey: undefined };
+    case "antigravity":
+      return { baseURL: "acp://antigravity", apiKey: undefined };
+    case "custom":
+      return {
+        baseURL: (env.CUSTOM_BASE_URL ?? "").trim().replace(/\/+$/, ""),
+        apiKey: env.CUSTOM_API_KEY,
+      };
+  }
 }
 
 // AI SDK ставит свой User-Agent (`ai/… ai-sdk/… runtime/node.js`) поверх заголовков
@@ -326,15 +340,18 @@ async function isCodexAuthFailure(response: Response): Promise<boolean> {
 
 async function codexRequestHeaders(
   init: RequestInit | undefined,
+  authDir?: string,
 ): Promise<Headers> {
   const headers = new Headers(init?.headers);
-  for (const [key, value] of Object.entries(await codexAuthHeaders()))
+  for (const [key, value] of Object.entries(await codexAuthHeaders(authDir)))
     headers.set(key, value);
   return headers;
 }
 
-export const codexFetch: typeof fetch = async (input, init) => {
-  let headers = await codexRequestHeaders(init);
+export const codexFetch: typeof fetch = (input, init) => fetchCodex(input, init);
+
+async function fetchCodex(input: Parameters<typeof fetch>[0], init?: RequestInit, authDir?: string) {
+  let headers = await codexRequestHeaders(init, authDir);
   let body = init?.body;
   if (
     typeof body === "string" &&
@@ -371,8 +388,8 @@ export const codexFetch: typeof fetch = async (input, init) => {
     return response;
 
   try {
-    await forceRefreshAccessToken();
-    headers = await codexRequestHeaders(init);
+    await forceRefreshAccessToken(authDir);
+    headers = await codexRequestHeaders(init, authDir);
   } catch (cause) {
     throw codexAuthExpiredError(cause);
   }
@@ -380,7 +397,7 @@ export const codexFetch: typeof fetch = async (input, init) => {
   const retry = await fetch(input, { ...init, headers, body });
   if (retry.status === 401) throw codexAuthExpiredError();
   return retry;
-};
+}
 
 // Провайдер-опции codex на этапе СБОРКИ тела (не пост-фактум в codexFetch): store:false
 // и reasoning-усилие из THINKING_EFFORT по умолчанию; явные опции вызова сильнее.
@@ -451,11 +468,14 @@ export function codexProviderOptions(
 export function makeCodexModel(
   model: string = providerConfig.textModel,
   sessionId?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   const openai = createOpenAI({
     baseURL: CODEX_BASE_URL,
     apiKey: "chatgpt-subscription",
-    fetch: codexFetch,
+    fetch: env.HILBERT_NON_OWNER_SANDBOX === "1"
+      ? (input, init) => fetchCodex(input, { ...init, redirect: "error" }, resolveDataDir(process.cwd(), env.ASSISTANT_DATA_DIR))
+      : codexFetch,
   });
   return wrapLanguageModel({
     model: openai.responses(model),
@@ -482,14 +502,8 @@ type ModelPrompt = Parameters<
 >[0]["params"]["prompt"];
 type ModelMessage = ModelPrompt[number];
 
-function isUserMessage(
-  message: ModelMessage,
-): message is Extract<ModelMessage, { role: "user" }> {
-  return (
-    isRecord(message) &&
-    message.role === "user" &&
-    Array.isArray(message.content)
-  );
+function isUserMessage(message: ModelMessage): message is Extract<ModelMessage, { role: "user" }> {
+  return isRecord(message) && message.role === "user" && Array.isArray(message.content);
 }
 
 function imageRefsInMessage(
@@ -504,15 +518,17 @@ function imageRefsInMessage(
   return refs;
 }
 
-function readVaultImage(rel: string, vault = resolveVaultToolRoot()): Uint8Array {
-  try {
-    return withAttachmentFile(rel, vault, (fd) => {
-      const file = readFileSync(fd);
-      return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
-    });
-  } catch (cause) {
-    throw new Error(`вложение недоступно: ${rel}`, { cause });
-  }
+function readVaultImage(rel: string, vaultDir?: string): Uint8Array {
+  // Путь на диске собирает и проверяет резолвер кэша медиа — единственное место, где
+  // rel-путь вложения превращается в абсолютный, с проверкой границ vault/attachments.
+  const path = resolveAttachmentPath(rel, vaultDir);
+  if (!path) throw new Error(`вложение недоступно: ${rel}`);
+  const file = safeReadFileBuffer(
+    vaultDir ?? resolveVaultDir(process.cwd()),
+    path,
+    MAX_IMAGE_BYTES,
+  );
+  return new Uint8Array(file.buffer, file.byteOffset, file.byteLength);
 }
 
 /**
@@ -608,10 +624,15 @@ export type ImageCapability = () => Promise<boolean>;
 
 export function attachImagesMiddleware(
   chatModelSeesImages: ImageCapability,
-  scopedVault?: string,
+  scopeOptions?: { readonly vaultDir?: string; readonly nonOwnerSandbox?: boolean },
 ): LanguageModelMiddleware {
   return {
     async transformParams({ params }) {
+      // Non-owner scopes MUST resolve attachments strictly inside their scoped vault;
+      // if no scoped vaultDir was provided, fail closed and never touch the owner vault.
+      if (scopeOptions?.nonOwnerSandbox && !scopeOptions.vaultDir) {
+        return params;
+      }
       // Ссылки ищем ДО пробника: ход без картинок не будит сеть, и сам пробник (он идёт
       // через makeTextModel, то есть через этот же middleware) не ждёт собственного вердикта.
       if (!Array.isArray(params.prompt)) return params;
@@ -623,7 +644,9 @@ export function attachImagesMiddleware(
       if (!(await chatModelSeesImages())) return params;
       return {
         ...params,
-        prompt: attachVaultImages(params.prompt, { readImage: rel => readVaultImage(rel, scopedVault) }),
+        prompt: attachVaultImages(params.prompt, {
+          readImage: (rel) => readVaultImage(rel, scopeOptions?.vaultDir),
+        }),
       };
     },
   };
@@ -838,21 +861,31 @@ function mergeUserMessages(first: UserMessage, next: UserMessage): UserMessage {
       };
     else content.push(part);
   }
-  return { role: "user", content };
+  return {
+    ...first,
+    content,
+    ...(next.providerOptions
+      ? { providerOptions: { ...first.providerOptions, ...next.providerOptions } }
+      : {}),
+  };
 }
 
 function withAdjacentUserMessagesMerged(prompt: ModelPrompt): ModelPrompt {
   const merged: ModelMessage[] = [];
   for (const message of prompt) {
     const last = merged.at(-1);
-    if (message.role === "user" && last?.role === "user")
+    if (
+      message.role === "user" &&
+      last?.role === "user" &&
+      message.providerOptions?.iva?.turnId === last.providerOptions?.iva?.turnId
+    )
       merged[merged.length - 1] = mergeUserMessages(last, message);
     else merged.push(message);
   }
   return merged;
 }
 
-const adjacentUserMessagesMiddleware: LanguageModelMiddleware = {
+export const adjacentUserMessagesMiddleware: LanguageModelMiddleware = {
   transformParams({ params }) {
     return Promise.resolve({
       ...params,
@@ -868,122 +901,46 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
     return Promise.resolve(params);
   },
 });
-export type EffortRouteDecisionInfo = {
-  readonly decision: EffortRouteDecision;
-  readonly routed: RoutedAntigravityModel;
-};
-
-export function effortRouterMiddleware(
-  options: {
-    readonly enabled?: boolean;
-    readonly settingsFile?: string;
-    readonly fallbackEffort?: EffortLevel;
-    readonly env?: NodeJS.ProcessEnv;
-    readonly primaryModel?: string;
-    readonly surface?: "group" | "dm";
-    readonly role?: "owner" | "guest_dm" | "group";
-    readonly onRouteDecision?: (info: EffortRouteDecisionInfo) => void;
-  } = {},
-): LanguageModelMiddleware {
-  return {
-    transformParams({ params }) {
-      const env = options.env ?? process.env;
-      const enabled = options.enabled ?? isAutoEffortRouterEnabled(env);
-      if (!enabled || params.responseFormat?.type === "json") {
-        return Promise.resolve(params);
-      }
-      const pin = readExplicitThinkPin(options.settingsFile);
-      const fallback =
-        options.fallbackEffort ??
-        normalizeEffortLevel(env.THINKING_EFFORT) ??
-        "medium";
-      const turn = extractLatestTurnForEffortRouting(params.prompt);
-      const decision = routeEffort(turn.text, {
-        hasMedia: turn.hasMedia,
-        hasExplicitPin: pin.hasExplicitPin,
-        explicitPinEffort: pin.hasExplicitPin ? pin.effort : undefined,
-        fallbackEffort: fallback,
-        surface: options.surface,
-        role: options.role,
-      });
-      const primaryModel =
-        options.primaryModel ??
-        MODEL_PROVIDERS.antigravity.defaultModel ??
-        "gemini-4-neon";
-      const routed = selectRoutedAntigravityModel({
-        primaryModel,
-        decision,
-        env,
-      });
-      options.onRouteDecision?.({ decision, routed });
-      const prevAntigravity = isRecord(params.providerOptions?.antigravity)
-        ? params.providerOptions.antigravity
-        : {};
-      return Promise.resolve({
-        ...params,
-        providerOptions: {
-          ...params.providerOptions,
-          antigravity: {
-            ...prevAntigravity,
-            thinkingEffort: decision.effort,
-            model: routed.model,
-            primaryModel: routed.primaryModel,
-            fallbackModel: routed.fallbackModel,
-            effortTier: decision.tier,
-            effortReason: decision.reason,
-            isFastModel: routed.isFastModel,
-          },
-        },
-      });
-    },
-  };
-}
-
 /**
- * Текстовая модель активного провайдера. Общая для КАЖДОГО узла графа: корень и субагенты
- * обязаны говорить с одним провайдером, свои createOpenAICompatible/env в субагентах не заводим.
+ * Текстовая модель выбранного провайдера (по умолчанию активный провайдер Ивы,
+ * для хода коллеги — любой провайдер из MODEL_PROVIDER_NAMES).
  */
-export function makeTextModel(options: AntigravityTurnContext & {
+export function makeTextModel(options: {
+  provider?: ModelProviderName;
   model?: string;
   sessionId?: string;
-  autoEffortRouter?: boolean;
   chatModelSeesImages: ImageCapability;
   // Чей шаг ведёт модель: расход компактации eve уходит в usage.jsonl под этим ходом.
   usage?: UsageLabel;
+  env?: NodeJS.ProcessEnv;
 }) {
-  const autoEffortEnabled =
-    options.autoEffortRouter ?? isAutoEffortRouterEnabled();
-  const model = options.model ?? providerConfig.textModel;
-  const middleware: LanguageModelMiddleware[] = [
+  const targetProvider = options.provider ?? providerName;
+  const targetModel = options.model ?? providerConfig.textModel;
+  return wrapLanguageModel({
+    model: makeBareTextModel(
+      targetModel,
+      options.sessionId,
+      options.usage,
+      targetProvider,
+      options.env,
+    ),
+    middleware: [
       repeatGuardMiddleware,
-      attachImagesMiddleware(options.chatModelSeesImages, options.scope?.vault),
+      attachImagesMiddleware(options.chatModelSeesImages, {
+        vaultDir: options.env?.ASSISTANT_VAULT_DIR,
+        nonOwnerSandbox: options.env?.HILBERT_NON_OWNER_SANDBOX === "1",
+      }),
       toolSchemaRetryMiddleware,
-      ...(providerName === "claude" || providerName === "antigravity"
+      ...(targetProvider === "claude" || targetProvider === "antigravity"
         ? []
         : [modelFirstChunkDeadlineMiddleware]),
-      ...(providerName === "antigravity" && autoEffortEnabled
-        ? [effortRouterMiddleware({
-            enabled: true,
-            primaryModel: model,
-            surface: options.scope?.role === "group" ? "group" : "dm",
-            role: options.scope?.role,
-          })]
-        : []),
       adjacentUserMessagesMiddleware,
       // Порядок свободен: кодирование идемпотентно, других читателей toolName в цепочке нет.
-      toolNameWireMiddleware(MODEL_PROVIDERS[providerName].toolNameMax),
-      compactionUsageMiddleware(
-        options.usage,
-        options.model ?? providerConfig.textModel,
-      ),
+      toolNameWireMiddleware(MODEL_PROVIDERS[targetProvider].toolNameMax),
+      compactionUsageMiddleware(options.usage, targetModel, targetProvider),
       // prettier-ignore
-      ...(process.env.IVA_LIVE_WIRE === "1" ? [liveWireObserver(options.model ?? providerConfig.textModel)] : []),
-  ];
-  if (providerName === "antigravity")
-    return makeAntigravityModel(model, { sessionId: options.sessionId, turnContext: options }, middleware);
-  return wrapLanguageModel({
-    model: makeBareTextModel(model, options.sessionId, options.usage, options),
-    middleware,
+      ...(process.env.IVA_LIVE_WIRE === "1" ? [liveWireObserver(targetModel)] : []),
+    ],
   });
 }
 
@@ -992,16 +949,23 @@ export function makeOpenCodeModel(
   model: string,
   protocol: OpenCodeProtocol,
   sessionId?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
-  if (!PROVIDERS.opencode.apiKey)
+  const apiKey =
+    env === process.env
+      ? (PROVIDERS.opencode.apiKey ?? env.OPENCODE_API_KEY)
+      : env.OPENCODE_API_KEY;
+  if (!apiKey)
     throw new Error(
       "MODEL_PROVIDER=opencode requires OPENCODE_API_KEY — run: iva config",
     );
   const config = {
     baseURL: PROVIDERS.opencode.baseURL,
-    apiKey: PROVIDERS.opencode.apiKey,
-    headers: providerRequestHeaders(sessionId),
-    fetch: opencodeFetch,
+    apiKey,
+    headers: providerRequestHeaders(sessionId, "opencode"),
+    fetch: env.HILBERT_NON_OWNER_SANDBOX === "1"
+      ? ((input, init) => opencodeFetch(input, { ...init, redirect: "error" })) as typeof fetch
+      : opencodeFetch,
   };
   return protocol === "responses"
     ? createOpenAI(config).responses(model)
@@ -1031,291 +995,89 @@ function antigravityThinkingEffort(
 }
 
 function antigravityPermissions(env: NodeJS.ProcessEnv): AcpPermissionProfile {
-  const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "").trim().toLowerCase();
-  if (
-    raw === "autonomous" &&
-    env.TELEGRAM_ALLOWED_GROUP_IDS?.trim() &&
-    env.IVA_ACK_GROUP_AUTONOMOUS !== "1"
-  ) {
-    throw Object.assign(
-      new Error("Autonomous permissions for Telegram groups require IVA_ACK_GROUP_AUTONOMOUS=1"),
-      { code: "IVA_GROUP_AUTONOMOUS_NOT_ACKNOWLEDGED" },
-    );
-  }
-  return raw === "default" || raw === "autonomous" ? raw : "sandbox";
-}
-
-function antigravityDisableDefaultCustomizations(
-  env: NodeJS.ProcessEnv,
-): boolean {
-  const raw = (env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS ?? "")
+  const raw = (env.ANTIGRAVITY_PERMISSIONS ?? "autonomous")
     .trim()
     .toLowerCase();
-  return raw !== "0" && raw !== "false" && raw !== "no";
+  if (raw === "sandbox" || raw === "default") return raw;
+  return "autonomous";
 }
 
-export type AntigravityTurnContext = {
-  readonly scope?: { readonly role: TelegramRole; readonly id: string; readonly vault: string; readonly deliveryStamp?: string };
-  readonly userId?: string;
-  readonly reminderRequested?: boolean;
-  readonly ownerFactoryGroup?: boolean;
-  readonly chatId?: string;
-  readonly threadId?: string;
-  readonly messageId?: string;
-};
-
-function isPinnedOwnerDm(turn?: AntigravityTurnContext): boolean {
-  return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
-    turn.ownerFactoryGroup !== true &&
-    !!turn.userId && /^[1-9]\d*$/u.test(turn.userId) && turn.chatId === turn.userId;
+function foldConnectionPart(part: string): string {
+  return part
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
 }
-
-function isAuthorizedFactoryOwnerTurn(
-  turn: AntigravityTurnContext | undefined,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-  if (isPinnedOwnerDm(turn)) return true;
-  const factoryGroup = ownerFactoryGroupId(env);
-  return turn?.scope?.role === "owner" && turn.scope.id === "owner" &&
-    turn.ownerFactoryGroup === true && factoryGroup !== null &&
-    turn.chatId === factoryGroup && isOwnerUserId(turn.userId, env);
-}
-
-const FACTORY_LOCATORS = ["FACTORY_HANDOFF_URL", "FACTORY_HANDOFF_TOKEN_FILE"] as const;
-
-const SUPERBOT_FORWARDED_NONSECRET_ENV = [
-  "IVA_ENV_FILE",
-  "SUPERBOT_TTS_VENV",
-  "SUPERBOT_TTS_BIN",
-  "SUPERBOT_TTS_VOICE",
-  "GEMINI_API_ENV_FILE",
-  "IMAGE_GEN_MODEL",
-  "TTS_GEMINI_MODEL",
-  "TTS_GEMINI_VOICE",
-  "WEB_SEARCH_GEMINI_MODEL",
-  "SECOND_BRAIN_HOST",
-  "SECOND_BRAIN_BIN",
-  "SECOND_BRAIN_REMOTE_BIN",
-  // Owner-only watchlist/digest wiring in the private owner config: non-secret config
-  // only. GITHUB_TOKEN itself is never forwarded, and OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE
-  // remains strictly inside trusted parent relays — never forwarded to child processes.
-  "GITHUB_API_BASE_URL",
-  "GITHUB_TOKEN_FILE",
-  "OWNER_DIGEST_ENABLED",
-  "SECOND_BRAIN_DIR",
-  "SECOND_BRAIN_PROXY_URL",
-  "SECOND_BRAIN_PROXY_TOKEN_FILE",
-] as const;
-
-const HILBERT_RELEASE = "/opt/hilbert-bot";
-
-export type ParentOwnerRelayEnvOptions = {
-  readonly superbotEnv: readonly { readonly name: string; readonly value: string }[];
-  readonly env: NodeJS.ProcessEnv;
-  readonly role?: TelegramRole;
-  readonly loadEnvFileInto?: (path: string, targetEnv: NodeJS.ProcessEnv) => number;
-  readonly envFilePath?: string;
-};
-
-/**
- * Builds the trusted parent-only environment for owner relays.
- * Keeps `OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE` strictly in-parent for pinned owner DMs (`role === "owner"`),
- * re-scrubs owner credentials AFTER `.env` loading for non-owner roles, always deletes
- * `SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE` and relay self-pins, and rejects invalid or non-64-hex token files.
- */
-export function buildParentOwnerRelayEnv(
-  options: ParentOwnerRelayEnvOptions,
-): NodeJS.ProcessEnv {
-  const { superbotEnv, env, role, loadEnvFileInto, envFilePath } = options;
-  const parentEnv: NodeJS.ProcessEnv = Object.fromEntries(
-    superbotEnv.map(({ name, value }) => [name, value]),
-  );
-  delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-  delete parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-  delete parentEnv.CREDENTIALS_DIRECTORY;
-  delete parentEnv.IVA_FACTORY_RELAY_URL;
-  delete parentEnv.IVA_FACTORY_RELAY_TOKEN;
-
-  const isOwner =
-    role === "owner" &&
-    (parentEnv.IVA_SCOPE_ROLE === undefined || parentEnv.IVA_SCOPE_ROLE === "owner");
-
-  if (isOwner) {
-    for (const key of [
-      ...FACTORY_LOCATORS,
-      "TELEGRAM_BOT_TOKEN",
-      "TELEGRAM_ALLOWED_USER_IDS",
-      "OWNER_USER_ID",
-      "AGENT_LANGUAGE",
-      "GITHUB_API_BASE_URL",
-      "GITHUB_TOKEN_FILE",
-      "ENABLE_SECOND_BRAIN",
-      "SECOND_BRAIN_DIR",
-      "SECOND_BRAIN_PROXY_URL",
-      "SECOND_BRAIN_PROXY_TOKEN_FILE",
-    ] as const) {
-      if (env[key]) parentEnv[key] = env[key];
-    }
-  }
-
-  loadEnvFileInto?.(envFilePath ?? join(HILBERT_RELEASE, ".env"), parentEnv);
-
-  delete parentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-  delete parentEnv.CREDENTIALS_DIRECTORY;
-  delete parentEnv.IVA_FACTORY_RELAY_URL;
-  delete parentEnv.IVA_FACTORY_RELAY_TOKEN;
-  const effectiveOwner =
-    isOwner &&
-    (parentEnv.IVA_SCOPE_ROLE === undefined || parentEnv.IVA_SCOPE_ROLE === "owner");
-  if (!effectiveOwner) {
-    delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-    delete parentEnv.FACTORY_HANDOFF_URL;
-    delete parentEnv.FACTORY_HANDOFF_TOKEN_FILE;
-    return parentEnv;
-  }
-
-  const chat = parentEnv.IVA_CHAT_ID?.trim();
-  const user = parentEnv.IVA_USER_ID?.trim();
-  const nonDmOwnerTurn =
-    parentEnv.IVA_OWNER_FACTORY_GROUP === "1" ||
-    (Boolean(chat) && (!/^[1-9]\d*$/u.test(chat!) || (Boolean(user) && chat !== user)));
-  if (nonDmOwnerTurn) {
-    delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-    return parentEnv;
-  }
-
-  const rawOwnerTokenFile: string | undefined =
-    env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE !== undefined
-      ? env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE
-      : (parentEnv as Record<string, string | undefined>).OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-  const explicitOwnerTokenFile = rawOwnerTokenFile?.trim();
-  const mountedOwnerTokenFile = (() => {
-    const credDir = env.CREDENTIALS_DIRECTORY?.trim();
-    if (credDir) return join(credDir, "owner.token");
-    if (parentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim() === PUBLIC_PROXY_TOKEN) {
-      return OWNER_PROXY_TOKEN;
-    }
-    return undefined;
-  })();
-  const ownerTokenFile =
-    rawOwnerTokenFile !== undefined ? explicitOwnerTokenFile : mountedOwnerTokenFile;
-  if (
-    !ownerTokenFile ||
-    !isValidOwnerProxyTokenFile(ownerTokenFile, parentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE)
-  ) {
-    delete parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-  } else {
-    parentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE = ownerTokenFile;
-  }
-  return parentEnv;
-}
-
-const SCOPED_PROXY_ENV = [
-  "SECOND_BRAIN_PROXY_URL",
-  "SECOND_BRAIN_PROXY_TOKEN_FILE",
-  "GUEST_IMAGE_DAILY_CAP",
-] as const;
-
-const DEEP_RESEARCH_FORWARDED_NONSECRET_ENV = [
-  "GEMINI_API_BASE_URL",
-  "DEEP_RESEARCH_DAILY_BUDGET_EUR",
-  "DEEP_RESEARCH_GUEST_BUDGET_EUR",
-  "DEEP_RESEARCH_OWNER_DAILY_CAP",
-  "DEEP_RESEARCH_GUEST_DAILY_CAP",
-  "DEEP_RESEARCH_JOB_TIMEOUT_MS",
-] as const;
 
 export async function resolveAntigravityMcpServers(
   env: NodeJS.ProcessEnv,
-  turnContext: AntigravityTurnContext = {},
 ): Promise<AcpMcpServer[]> {
   const specs: AcpMcpServer[] = [];
+  const pluginSpecs: AcpMcpServer[] = [];
+  const excludedBrokerConnections: string[] = [];
   const root = process.cwd();
-  const data = resolve(root, dataDir());
+  const data = resolve(root, resolveDataDir(root, env.ASSISTANT_DATA_DIR));
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const scope = turnContext.scope;
-  const restricted = scope !== undefined && scope.role !== "owner";
-  const vault = scope?.vault ?? resolve(root, rawVault || "vault");
-  const locked = env.IVA_LANDLOCK_SANDBOX === "1";
-  const privateConfig = !restricted && !locked;
-  const envFile = privateConfig ? env.IVA_ENV_FILE?.trim() : undefined;
-  // No code grants from arbitrary checkouts, especially ones under a host HOME.
-  if (locked && root !== HILBERT_RELEASE)
-    throw new Error(`Expected trusted Hilbert release directory at ${HILBERT_RELEASE}`);
-  const superbotFlag = (env.SUPERBOT_TOOLS_ENABLED ?? "1").trim().toLowerCase();
-  const superbotEnabled =
-    superbotFlag !== "0" && superbotFlag !== "false" && superbotFlag !== "off";
-  const secondBrain = env.ENABLE_SECOND_BRAIN?.trim() || "0";
-  // Locked turns may use the public proxy, never the owner's SSH backend.
-  const lockedProxyEnabled = locked && restricted && superbotEnabled && secondBrain === "1";
-  const lockedOwnerProxyEnabled =
-    locked &&
-    !restricted &&
-    superbotEnabled &&
-    secondBrain === "1" &&
-    env.SECOND_BRAIN_PROXY_URL === "http://127.0.0.1:8739" &&
-    env.SECOND_BRAIN_PROXY_TOKEN_FILE === PUBLIC_PROXY_TOKEN;
-  if (lockedProxyEnabled) {
-    if (env.SECOND_BRAIN_PROXY_TOKEN_FILE !== PUBLIC_PROXY_TOKEN)
-      throw new Error(`SECOND_BRAIN_PROXY_TOKEN_FILE must be ${PUBLIC_PROXY_TOKEN}`);
-    if (env.SECOND_BRAIN_PROXY_URL !== "http://127.0.0.1:8739")
-      throw new Error("SECOND_BRAIN_PROXY_URL must be http://127.0.0.1:8739");
-  }
-  const forwardedProxyTokenFile =
-    (restricted && (!locked || lockedProxyEnabled)) || privateConfig
-      ? env.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim()
-      : undefined;
-  if (forwardedProxyTokenFile) {
-    assertSafeScopedProxyTokenFile(forwardedProxyTokenFile, env, {
-      requireResolvable:
-        locked ||
-        secondBrain === "1" ||
-        Boolean(env.CREDENTIALS_DIRECTORY?.trim()) ||
-        Boolean(env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE?.trim()) ||
-        Boolean(env.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE?.trim()),
-    });
-  }
-  const { chatId, threadId, messageId, userId } = turnContext;
+  const vault = resolve(root, rawVault || "vault");
 
-  const sharedLocatorEnv = (): Array<{ name: string; value: string }> => {
-    const entries: Array<{ name: string; value: string }> = [
-      { name: "IVA_ROOT", value: root },
-      { name: "ASSISTANT_DATA_DIR", value: data },
-      { name: "ASSISTANT_VAULT_DIR", value: vault },
-    ];
-    if (scope) {
-      entries.push(
-        { name: "IVA_SCOPE_ROLE", value: scope.role },
-        { name: "IVA_SCOPE_ID", value: scope.id },
-        { name: "IVA_SCOPE_VAULT", value: vault },
-      );
-      if (userId) entries.push({ name: "IVA_USER_ID", value: userId });
-      if (scope.role === "guest_dm" && turnContext.reminderRequested === true)
-        entries.push({ name: "IVA_REMINDER_REQUESTED", value: "1" });
-      if (turnContext.ownerFactoryGroup === true && isAuthorizedFactoryOwnerTurn(turnContext, env)) {
-        entries.push({ name: "IVA_OWNER_FACTORY_GROUP", value: "1" });
-        const factoryGroup = ownerFactoryGroupId(env);
-        if (factoryGroup !== null)
-          entries.push({ name: "OWNER_FACTORY_GROUP_ID", value: factoryGroup });
-      }
-      if (restricted) {
-        for (const name of SCOPED_PROXY_ENV) {
-          const value = env[name]?.trim();
-          if (!value) continue;
-          if (locked) {
-            if (name !== "GUEST_IMAGE_DAILY_CAP" && !lockedProxyEnabled) continue;
-            if (name === "GUEST_IMAGE_DAILY_CAP" && !/^\d+$/u.test(value)) continue;
+  const nonOwnerSandbox = env.HILBERT_NON_OWNER_SANDBOX === "1";
+
+  if (
+    !nonOwnerSandbox &&
+    env.HILBERT_SANDBOX_SCOPED_AUTH !== "1" &&
+    env.IVA_DISABLE_CONNECTIONS !== "1"
+  ) {
+    try {
+      const state = await readPluginsState(data);
+      for (const entry of state.plugins) {
+        if (entry.name === "antigravity" || pluginMode(entry) !== "full")
+          continue;
+        const pRoot = pluginRoot(data, entry.name);
+        if (!existsSync(pRoot)) continue;
+        const report = await readPlugin(pRoot);
+        const pData = pluginDataDir(data, entry.name);
+        const fileEnv = readPluginEnv(entry.name, data);
+        for (const [serverName, declared] of Object.entries(report.mcp)) {
+          if (declared.type !== "stdio") continue;
+          const command = declared.command.startsWith("./")
+            ? join(pRoot, declared.command)
+            : declared.command;
+          const args = (declared.args ?? []).map((a) =>
+            expandPluginPlaceholders(a, { root: pRoot, data: pData }),
+          );
+          const mergedEnv: Record<string, string> = {
+            ...fileEnv,
+            PLUGIN_ROOT: pRoot,
+            PLUGIN_DATA: pData,
+          };
+          for (const [k, v] of Object.entries(declared.env ?? {})) {
+            mergedEnv[k] = expandPluginPlaceholders(v, {
+              root: pRoot,
+              data: pData,
+            });
           }
-          entries.push({ name, value });
+          pluginSpecs.push({
+            name: `plugin-${entry.name}-${serverName}`,
+            command,
+            args,
+            env: Object.entries(mergedEnv).map(([name, value]) => ({
+              name,
+              value,
+            })),
+          });
+          // This stdio MCP plugin is already exposed directly to ACP; tell the broker
+          // bridge to omit its generated HTTP-proxy twin (`mcp-<plugin>--<server>`).
+          const pluginPart = foldConnectionPart(entry.name);
+          const serverPart = foldConnectionPart(serverName);
+          if (pluginPart && serverPart) {
+            excludedBrokerConnections.push(`mcp-${pluginPart}--${serverPart}`);
+          }
         }
       }
+    } catch {
+      // Ошибка чтения стороннего плагина не мешает основному ходу ACP.
     }
-    if (envFile) entries.push({ name: "IVA_ENV_FILE", value: envFile });
-    if (chatId) entries.push({ name: "IVA_CHAT_ID", value: chatId });
-    if (threadId) entries.push({ name: "IVA_THREAD_ID", value: threadId });
-    if (messageId) entries.push({ name: "IVA_MESSAGE_ID", value: messageId });
-    return entries;
-  };
+  }
 
   const bridgeScript = join(
     root,
@@ -1323,403 +1085,42 @@ export async function resolveAntigravityMcpServers(
     ["iva-acp-tools-mcp", "ts"].join("."),
   );
   if (existsSync(bridgeScript)) {
+    const activeBroker = getActiveBrokerEnv();
+    const bridgeEnv: Array<{ name: string; value: string }> = [
+      { name: "IVA_ROOT", value: root },
+      { name: "ASSISTANT_DATA_DIR", value: data },
+      { name: "ASSISTANT_VAULT_DIR", value: vault },
+    ];
+    if (
+      nonOwnerSandbox ||
+      env.HILBERT_SANDBOX_SCOPED_AUTH === "1" ||
+      env.IVA_DISABLE_CONNECTIONS === "1" ||
+      env.IVA_ACP_REQUIRE_BROKER_GRANT === "1"
+    )
+      bridgeEnv.push({ name: "IVA_ACP_REQUIRE_BROKER_GRANT", value: "1" });
+    if (activeBroker !== undefined) {
+      // Server-owned Tool Broker: short-lived per-turn capability token, zero auth secrets in agy env.
+      bridgeEnv.push(
+        { name: "IVA_BROKER_URL", value: activeBroker.brokerUrl },
+        { name: "IVA_BROKER_TOKEN", value: activeBroker.brokerToken },
+      );
+      if (excludedBrokerConnections.length > 0) {
+        bridgeEnv.push({
+          name: "IVA_BROKER_EXCLUDE_CONNECTIONS",
+          value: [...new Set(excludedBrokerConnections)].join(","),
+        });
+      }
+    }
     specs.push({
       name: "iva-tools",
       command: process.execPath,
       args: [bridgeScript],
-      env: sharedLocatorEnv(),
+      env: bridgeEnv,
     });
   }
 
-  const superbotScript = join(
-    root,
-    "scripts",
-    "mcp",
-    ["superbot-tools", "ts"].join("."),
-  );
-  if (superbotEnabled && existsSync(superbotScript)) {
-    const superbotEnv = sharedLocatorEnv();
-    if (!locked && isAuthorizedFactoryOwnerTurn(turnContext, env)) {
-      for (const name of FACTORY_LOCATORS) {
-        const value = env[name]?.trim();
-        if (value) superbotEnv.push({ name, value });
-      }
-    }
-    const seen = new Set(superbotEnv.map((e) => e.name));
-    if (!locked) {
-      for (const key of DEEP_RESEARCH_FORWARDED_NONSECRET_ENV) {
-        if (seen.has(key)) continue;
-        const val = (env[key] ?? "").trim();
-        if (val) {
-          superbotEnv.push({ name: key, value: val });
-          seen.add(key);
-        }
-      }
-    }
-    for (const key of privateConfig ? SUPERBOT_FORWARDED_NONSECRET_ENV : []) {
-      if (seen.has(key)) continue;
-      const val = (env[key] ?? "").trim();
-      if (val) {
-        superbotEnv.push({ name: key, value: val });
-        seen.add(key);
-      }
-    }
-    // All roles share the installation switch, not the owner's search backend.
-    superbotEnv.push({
-      name: "ENABLE_SECOND_BRAIN",
-      value: locked && !lockedProxyEnabled && !lockedOwnerProxyEnabled ? "0" : secondBrain,
-    });
-    specs.push({
-      name: "superbot-tools",
-      command: process.execPath,
-      args: [superbotScript],
-      env: superbotEnv,
-    });
-  }
-  if (!privateConfig) return specs;
-  try {
-    const state = await readPluginsState(data);
-    for (const entry of state.plugins) {
-      if (entry.name === "antigravity" || pluginMode(entry) !== "full")
-        continue;
-      const pRoot = pluginRoot(data, entry.name);
-      if (!existsSync(pRoot)) continue;
-      const report = await readPlugin(pRoot);
-      const pData = pluginDataDir(data, entry.name);
-      const fileEnv = readPluginEnv(entry.name, data);
-      for (const [serverName, declared] of Object.entries(report.mcp)) {
-        if (declared.type !== "stdio") continue;
-        const command = declared.command.startsWith("./")
-          ? join(pRoot, declared.command)
-          : declared.command;
-        const args = (declared.args ?? []).map((a) =>
-          expandPluginPlaceholders(a, { root: pRoot, data: pData }),
-        );
-        const mergedEnv: Record<string, string> = {
-          ...fileEnv,
-          PLUGIN_ROOT: pRoot,
-          PLUGIN_DATA: pData,
-        };
-        for (const [k, v] of Object.entries(declared.env ?? {})) {
-          mergedEnv[k] = expandPluginPlaceholders(v, {
-            root: pRoot,
-            data: pData,
-          });
-        }
-        delete mergedEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-        delete mergedEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-        delete mergedEnv.CREDENTIALS_DIRECTORY;
-        specs.push({
-          name: `plugin-${entry.name}-${serverName}`,
-          command,
-          args,
-          env: Object.entries(mergedEnv).map(([name, value]) => ({
-            name,
-            value,
-          })),
-        });
-      }
-    }
-  } catch {
-    // Ошибка чтения стороннего плагина не мешает основному ходу ACP.
-  }
+  specs.push(...pluginSpecs);
   return specs;
-}
-
-const LANDLOCK_MEDIA_PARENT_KEYS = [
-  "TELEGRAM_BOT_TOKEN",
-  "TELEGRAM_ALLOWED_USER_IDS",
-  "AGENT_LANGUAGE",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GEMINI_API_ENV_FILE",
-  "IMAGE_GEN_MODEL",
-  "TTS_GEMINI_MODEL",
-  "TTS_GEMINI_VOICE",
-  "WEB_SEARCH_GEMINI_MODEL",
-  "KLIPY_API_KEY",
-  "TENOR_API_KEY",
-  "GIPHY_API_KEY",
-  "GIF_VISION_MODEL",
-  "GIF_CONTENT_FILTER",
-  "SUPERBOT_TTS_BIN",
-  "SUPERBOT_TTS_VENV",
-  "SUPERBOT_TTS_VOICE",
-  "FFMPEG_BIN",
-  "GUEST_IMAGE_DAILY_CAP",
-] as const;
-
-const LANDLOCK_OWNER_DM_PARENT_KEYS = [
-  "OWNER_USER_ID",
-  ...DEEP_RESEARCH_FORWARDED_NONSECRET_ENV,
-  "GITHUB_API_BASE_URL",
-  "GITHUB_TOKEN",
-  "GITHUB_TOKEN_FILE",
-  "OWNER_DIGEST_ENABLED",
-  "SECOND_BRAIN_DIR",
-  "OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE",
-] as const;
-
-const LANDLOCK_OWNER_ONLY_STRIP_KEYS = [
-  ...LANDLOCK_OWNER_DM_PARENT_KEYS,
-  "SECOND_BRAIN_BIN",
-  "SECOND_BRAIN_HOST",
-  "SECOND_BRAIN_REMOTE_BIN",
-] as const;
-
-export function buildLandlockSuperbotMediaRelay(params: {
-  readonly superbot: AcpMcpServer;
-  readonly env: NodeJS.ProcessEnv;
-  readonly context?: AntigravityTurnContext;
-  readonly envFilePath?: string;
-  readonly loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
-  readonly createSuperbotDispatcher: (deps: {
-    env: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-  }) => { callTool: PrivilegedToolCall };
-  readonly fetchImpl?: typeof fetch;
-}): { readonly allowedTools: ReadonlySet<string>; readonly callTool: PrivilegedToolCall } | undefined {
-  const { superbot, env, context, envFilePath, loadEnvFileInto, createSuperbotDispatcher, fetchImpl } =
-    params;
-  const role = context?.scope?.role;
-  const chatId = context?.chatId?.trim();
-  const isScopedOrOwnerChat =
-    !!chatId && (role === "owner" || role === "guest_dm" || role === "group");
-  if (!isScopedOrOwnerChat) return undefined;
-
-  const baseParentEnv: NodeJS.ProcessEnv = Object.fromEntries(
-    superbot.env.map(({ name, value }) => [name, value]),
-  );
-  const mediaParentEnv: NodeJS.ProcessEnv = {
-    ...baseParentEnv,
-    PATH: env.PATH || "/usr/bin:/usr/local/bin",
-  };
-  for (const key of LANDLOCK_MEDIA_PARENT_KEYS) {
-    if (env[key]) mediaParentEnv[key] = env[key];
-  }
-
-  const ownerDmCandidate = isPinnedOwnerDm(context) && context?.ownerFactoryGroup !== true;
-  if (ownerDmCandidate) {
-    for (const key of LANDLOCK_OWNER_DM_PARENT_KEYS) {
-      if (env[key]) mediaParentEnv[key] = env[key];
-    }
-    if (env.ENABLE_SECOND_BRAIN?.trim() === "1") {
-      mediaParentEnv.ENABLE_SECOND_BRAIN = "1";
-      if (env.SECOND_BRAIN_PROXY_URL) mediaParentEnv.SECOND_BRAIN_PROXY_URL = env.SECOND_BRAIN_PROXY_URL;
-      if (env.SECOND_BRAIN_PROXY_TOKEN_FILE) {
-        mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE = env.SECOND_BRAIN_PROXY_TOKEN_FILE;
-      }
-      if (env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE) {
-        mediaParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE =
-          env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-      }
-    }
-  }
-
-  const ownerProxy =
-    role === "owner" &&
-    env.ENABLE_SECOND_BRAIN?.trim() === "1" &&
-    env.SECOND_BRAIN_PROXY_URL === "http://127.0.0.1:8739" &&
-    env.SECOND_BRAIN_PROXY_TOKEN_FILE === PUBLIC_PROXY_TOKEN;
-  if (ownerProxy) {
-    mediaParentEnv.ENABLE_SECOND_BRAIN = "1";
-    mediaParentEnv.SECOND_BRAIN_PROXY_URL = env.SECOND_BRAIN_PROXY_URL;
-    mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE = env.SECOND_BRAIN_PROXY_TOKEN_FILE;
-  }
-
-  if (envFilePath) {
-    loadEnvFileInto(envFilePath, mediaParentEnv);
-  }
-
-  delete mediaParentEnv.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-  delete mediaParentEnv.CREDENTIALS_DIRECTORY;
-
-  // Fail-closed owner DM verification: even with role=owner, userId must be authorized
-  // by the installation allowlist/pin after loading env, and chatId must equal userId.
-  const isOwnerDm = ownerDmCandidate && isOwnerUserId(context?.userId, mediaParentEnv);
-  if (!isOwnerDm) {
-    for (const key of LANDLOCK_OWNER_ONLY_STRIP_KEYS) {
-      delete mediaParentEnv[key];
-    }
-  } else {
-    const rawOwnerTokenFile: string | undefined =
-      env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE !== undefined
-        ? env.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE
-        : (mediaParentEnv as Record<string, string | undefined>).OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-    const explicitOwnerTokenFile = rawOwnerTokenFile?.trim();
-    const mountedOwnerTokenFile = (() => {
-      const credDir = env.CREDENTIALS_DIRECTORY?.trim();
-      if (credDir) return join(credDir, "owner.token");
-      if (mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE?.trim() === PUBLIC_PROXY_TOKEN) {
-        return OWNER_PROXY_TOKEN;
-      }
-      return undefined;
-    })();
-    const ownerTokenFile =
-      rawOwnerTokenFile !== undefined ? explicitOwnerTokenFile : mountedOwnerTokenFile;
-    if (
-      !ownerTokenFile ||
-      !isValidOwnerProxyTokenFile(ownerTokenFile, mediaParentEnv.SECOND_BRAIN_PROXY_TOKEN_FILE)
-    ) {
-      delete mediaParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-    } else {
-      mediaParentEnv.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE = ownerTokenFile;
-    }
-  }
-  for (const relayKey of [
-    "IVA_MEDIA_RELAY_URL",
-    "IVA_MEDIA_RELAY_TOKEN",
-    "IVA_FACTORY_RELAY_URL",
-    "IVA_FACTORY_RELAY_TOKEN",
-    "IVA_TOOL_RELAY_URL",
-    "IVA_TOOL_RELAY_TOKEN",
-  ]) {
-    delete mediaParentEnv[relayKey];
-  }
-
-  const mediaDispatcher = createSuperbotDispatcher({
-    env: mediaParentEnv,
-    ...(fetchImpl ? { fetchImpl } : {}),
-  });
-  const allowedTools = new Set<string>(
-    role === "owner"
-      ? [
-          "generate_image",
-          "send_voice_reply",
-          "send_gif",
-          "react_emoji",
-          "web_search",
-          ...(ownerProxy ? ["query_second_brain"] : []),
-          ...(isOwnerDm ? OWNER_DM_PRIVILEGED_TOOL_NAMES : []),
-        ]
-      : ["generate_image", "send_voice_reply", "react_emoji", "web_search"],
-  );
-  return {
-    allowedTools,
-    callTool: async (name, args) => {
-      if (!allowedTools.has(name)) throw new Error("Not an allowed media relay tool");
-      return mediaDispatcher.callTool(name, args);
-    },
-  };
-}
-
-async function landlockBuiltinMcp(env: NodeJS.ProcessEnv, context?: AntigravityTurnContext) {
-  const servers = await resolveAntigravityMcpServers(env, context);
-  if (!servers.length) return { servers, readOnly: [] };
-  // systemd mounts this root-owned release read-only. Grant the entrypoints and
-  // their import trees, not the release root (.env), all node_modules (.cache), or data.
-  const st = statSync(HILBERT_RELEASE);
-  if (process.cwd() !== HILBERT_RELEASE || st.uid !== 0 || (st.mode & 0o022) !== 0)
-    throw new Error("Expected trusted Hilbert release directory");
-  const code = ["package.json", "scripts/lib/ts-esm-hooks.ts", "agent/lib", "packages",
-    "agent/skills/security-defense/outbound-sensitive-keys.json"];
-  if (servers.some(s => s.name === "iva-tools")) {
-    code.push("scripts/iva-acp-tools-mcp.ts", "agent/tools", "node_modules/eve", "node_modules/zod", "node_modules/croner");
-  }
-  if (servers.some(s => s.name === "superbot-tools")) {
-    code.push("scripts/mcp/superbot-tools.ts", "scripts/mcp/image-allowance.ts", "scripts/mcp/deep-search.ts");
-    if (existsSync(join(HILBERT_RELEASE, "knowledge-packs", "index.sqlite"))) {
-      code.push("knowledge-packs/index.sqlite");
-    }
-  }
-  const readOnly = code.map(path => join(HILBERT_RELEASE, path));
-  if (servers.some(s => s.name === "superbot-tools" && s.env.some(e => e.name === "ENABLE_SECOND_BRAIN" && e.value === "1") &&
-      s.env.some(e => e.name === "SECOND_BRAIN_PROXY_TOKEN_FILE" && e.value === PUBLIC_PROXY_TOKEN))) {
-    readOnly.push(PUBLIC_PROXY_TOKEN);
-  }
-  const superbot = servers.find(s => s.name === "superbot-tools");
-  const ivaTools = servers.find(s => s.name === "iva-tools");
-  const role = context?.scope?.role;
-  const chatId = context?.chatId?.trim();
-  const threadId = context?.threadId?.trim() || null;
-
-  let ownerFactoryCall: OwnerFactoryCall | undefined;
-  let ownerRelayTools: readonly string[] | undefined;
-  let superbotMediaRelay:
-    | { readonly allowedTools: ReadonlySet<string>; readonly callTool: PrivilegedToolCall }
-    | undefined;
-  let ivaToolRelay:
-    | { readonly allowedTools: ReadonlySet<string>; readonly callTool: PrivilegedToolCall }
-    | undefined;
-
-  if (superbot) {
-    const isFactoryOwner = isAuthorizedFactoryOwnerTurn(context, env);
-    const isScopedOrOwnerChat =
-      !!chatId && (role === "owner" || role === "guest_dm" || role === "group");
-    if (isFactoryOwner || isScopedOrOwnerChat) {
-      // Eve compiles this provider into its cache. Load the operational dispatcher
-      // from the checked release, in the parent only. Never copy inherited IVA_*.
-      const entrypoint = superbot.args[0];
-      const { createSuperbotDispatcher, loadEnvFileInto } = createRequire(entrypoint)(entrypoint) as {
-        createSuperbotDispatcher: (deps: { env: NodeJS.ProcessEnv }) => { callTool: OwnerFactoryCall };
-        loadEnvFileInto: (path: string, env: NodeJS.ProcessEnv) => number;
-      };
-      if (isFactoryOwner) {
-        const parentEnv = buildParentOwnerRelayEnv({
-          superbotEnv: superbot.env,
-          env,
-          role: context?.scope?.role,
-          loadEnvFileInto,
-          envFilePath: join(HILBERT_RELEASE, ".env"),
-        });
-        const dispatcher = createSuperbotDispatcher({ env: parentEnv });
-        ownerRelayTools = isPinnedOwnerDm(context)
-          ? OWNER_DM_RELAY_TOOL_NAMES
-          : OWNER_FACTORY_TOOL_NAMES;
-        const allowedParentTools: ReadonlySet<string> = new Set(ownerRelayTools);
-        ownerFactoryCall = async (name, args) => {
-          if (!allowedParentTools.has(name))
-            throw new Error("Not an allowed owner relay tool");
-          return dispatcher.callTool(name, args);
-        };
-      }
-      if (isScopedOrOwnerChat) {
-        superbotMediaRelay = buildLandlockSuperbotMediaRelay({
-          superbot,
-          env,
-          context,
-          envFilePath: join(HILBERT_RELEASE, ".env"),
-          loadEnvFileInto,
-          createSuperbotDispatcher,
-        });
-      }
-    }
-  }
-  if (ivaTools && role === "owner" && chatId && context?.scope?.vault) {
-    const pinnedVault = context.scope.vault;
-    const pinnedChat = { id: chatId, threadId };
-    const allowedTools = new Set<string>(["send_file"]);
-    ivaToolRelay = {
-      allowedTools,
-      callTool: async (name, rawArgs) => {
-        if (name !== "send_file") throw new Error("Not an allowed iva-tools relay tool");
-        if (!isRecord(rawArgs) || typeof rawArgs.path !== "string" || !rawArgs.path.trim()) {
-          return {
-            content: [{ type: "text", text: JSON.stringify({ ok: false, error: "path is required" }) }],
-            isError: true,
-          };
-        }
-        const caption =
-          typeof rawArgs.caption === "string" ? rawArgs.caption.slice(0, 1024) : undefined;
-        const as = rawArgs.as === "document" ? "document" : undefined;
-        const answer = await sendFile(
-          { path: rawArgs.path, ...(caption !== undefined ? { caption } : {}), ...(as ? { as } : {}) },
-          pinnedChat,
-          {
-            allowedRootsOverride: [pinnedVault],
-            vaultRootOverride: pinnedVault,
-            tokenOverride: env.TELEGRAM_BOT_TOKEN ?? "",
-          },
-        );
-        return {
-          content: [{ type: "text", text: JSON.stringify(answer) }],
-          ...(answer.ok ? {} : { isError: true }),
-        };
-      },
-    };
-  }
-
-  return { servers, readOnly, ownerFactoryCall, ownerRelayTools, superbotMediaRelay, ivaToolRelay };
 }
 
 export function makeAntigravityModel(
@@ -1728,76 +1129,40 @@ export function makeAntigravityModel(
     sessionId?: string;
     env?: NodeJS.ProcessEnv;
     withTools?: boolean;
-    turnContext?: AntigravityTurnContext;
+    usage?: UsageLabel;
   } = {},
-  middleware: LanguageModelMiddleware[] = [],
 ) {
   const env = options.env ?? process.env;
   const root = process.cwd();
   const rawVault = (env.ASSISTANT_VAULT_DIR ?? "").trim();
-  const scope = options.turnContext?.scope;
-  const restricted = scope !== undefined && scope.role !== "owner";
-  const vault = scope?.vault ?? resolve(root, rawVault || "vault");
-  const data = resolve(root, dataDir());
-  const telegramChatId = options.turnContext?.chatId;
-  const telegramSessionId = options.sessionId;
-  const acp = makeAntigravityAcpModel(model, {
+  const vault = resolve(root, rawVault || "vault");
+  return makeAntigravityAcpModel(model, {
     sessionId: options.sessionId,
-    // Earlier scoped sessions may already contain private system instructions.
-    dataDir: restricted ? join(data, "acp-scopes", scope.id, "prompt-v2") : data,
-    cwd: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || existsSync(vault) ? vault : root,
-    scope,
-    scoped: restricted,
-    maxEffort: restricted ? "medium" : undefined,
+    dataDir: resolve(root, dataDir()),
+    cwd: existsSync(vault) ? vault : root,
+    sandboxFinalReplyOnly: env.HILBERT_SANDBOX_SCOPED_AUTH === "1" && options.withTools !== false,
+    traceSessionId: options.usage?.sessionId,
+    currentTurnId: () => getActiveBrokerEnv()?.turnId ?? options.usage?.turnId,
+    observeBroker: (listener) => {
+      const observers = getActiveBrokerEnv()?.observers;
+      observers?.add(listener);
+      return () => {
+        observers?.delete(listener);
+      };
+    },
     thinkingEffort: antigravityThinkingEffort(env),
-    permissions: restricted ? "sandbox" : antigravityPermissions(env),
-    disableDefaultCustomizations: env.IVA_LANDLOCK_SANDBOX === "1" || restricted || antigravityDisableDefaultCustomizations(env),
+    permissions: antigravityPermissions(env),
+    disableDefaultCustomizations: env.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS === "1",
     env,
-    onTurnModelResolved:
-      telegramChatId && telegramSessionId
-        ? (info) => {
-            try {
-              recordTelegramRoutedModel({
-                chatKey: chatKeyOf(
-                  telegramChatId,
-                  options.turnContext?.threadId,
-                ),
-                sessionId: telegramSessionId,
-                routedModel: info.routedModel,
-                effort: info.effort,
-                fallbackUsed: info.fallbackUsed,
-                getStatusImpl: getChatStatus,
-                setStatusIfImpl: setChatStatusIf,
-              });
-            } catch {
-              // Routing telemetry is best-effort and must never break delivery.
-            }
-          }
-        : undefined,
-    landlockMcp: options.withTools === false ? undefined : () => landlockBuiltinMcp(env, options.turnContext),
+    compactionEpoch: () => getActiveBrokerEnv()?.compactionEpoch,
+    compactionThresholdTokens: compactionThreshold(providerConfig.contextWindow),
+    onProgress: (label, phase) => {
+      getActiveBrokerEnv()?.onProgress?.(label, phase);
+    },
     mcpServers:
       options.withTools === false
         ? []
-        : () => resolveAntigravityMcpServers(env, options.turnContext),
-  });
-  if (!restricted) return middleware.length ? wrapLanguageModel({ model: acp, middleware }) : acp;
-  return wrapLanguageModel({
-    model: acp,
-    middleware: [
-      { transformParams({ params }) {
-        if (params.responseFormat?.type === "json") throw new Error("Unexpected structured scoped ACP call");
-        return Promise.resolve({ ...params, prompt: authorizedDelivery(params.prompt, scope.deliveryStamp) });
-      } },
-      outputPrivacyGuardMiddleware,
-      ...middleware,
-      // Scoped ACP deliberately discards system/history. Supply our own guidance
-      // as part of the current delivery, AFTER scoped image enrichment.
-      { transformParams({ params }) {
-        return Promise.resolve({ ...params, prompt: [
-          { role: "user", content: [{ type: "text", text: scopedGuidance(scope) }] }, ...params.prompt,
-        ] });
-      } },
-    ],
+        : () => resolveAntigravityMcpServers(env),
   });
 }
 
@@ -1805,32 +1170,46 @@ function makeBareTextModel(
   model: string,
   sessionId?: string,
   usage?: UsageLabel,
-  turnContext?: AntigravityTurnContext,
+  targetProvider: ModelProviderName = providerName,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   // Codex-подписка говорит на Responses API — отдельная модель-фабрика (@ai-sdk/openai).
   // Claude-подписка — тоже своя модель: рукописная LanguageModelV4 поверх Claude Code CLI
   // (stream-json), потому что API-адреса у неё нет вовсе.
   // Antigravity — официальный немодифицированный `agy acp` (ACP v1, ADR-0034).
   // Go выбирает провод явно; остальные API-ключи говорят chat/completions.
-  if (turnContext?.scope && turnContext.scope.role !== "owner" && providerName !== "antigravity")
-    throw new Error("Scoped Telegram turns require the sandboxed Antigravity ACP provider");
-  if (providerName === "codex") return makeCodexModel(model, sessionId);
-  if (providerName === "claude")
+  if (env.HILBERT_NON_OWNER_SANDBOX === "1" && (targetProvider === "antigravity" || targetProvider === "claude"))
+    throw new Error("Non-owner CLI provider forbidden");
+  if (targetProvider === "codex") return makeCodexModel(model, sessionId, env);
+  if (targetProvider === "claude")
     return makeClaudeCliModel(model, {
       sessionId,
       turn: usage,
       attemptMiddleware: modelFirstChunkDeadlineMiddleware,
     });
-  if (providerName === "opencode")
+  if (targetProvider === "antigravity")
+    return makeAntigravityModel(model, { sessionId, env, usage });
+  if (targetProvider === "opencode")
     return makeOpenCodeModel(
       model,
-      providerConfig.opencodeProtocol!,
+      targetProvider === providerName && env === process.env
+        ? providerConfig.opencodeProtocol!
+        : resolveOpenCodeProtocol(env.OPENCODE_PROTOCOL),
       sessionId,
+      env,
+    );
+  const endpoint = providerEndpoint(targetProvider, env);
+  if (targetProvider === "custom" && !endpoint.baseURL)
+    throw new Error(
+      "MODEL_PROVIDER=custom requires CUSTOM_BASE_URL (OpenAI-compatible base, e.g. https://api.example.com/v1) — run: iva config",
     );
   return createOpenAICompatible({
-    name: `iva-${providerName}`,
-    baseURL: providerConfig.baseURL,
-    apiKey: providerConfig.apiKey,
+    name: `iva-${targetProvider}`,
+    baseURL: endpoint.baseURL,
+    apiKey: endpoint.apiKey,
+    ...(env.HILBERT_NON_OWNER_SANDBOX === "1"
+      ? { fetch: (input, init) => fetch(input, { ...init, redirect: "error" }) }
+      : {}),
     // Без этого стрим OpenAI-совместимых провайдеров НЕ несёт usage (нет stream_options:
     // {include_usage:true}) → событие step.completed приходит без поля usage, и учёт токенов
     // (agent/hooks/usage.ts) пуст. Включаем, чтобы провайдер отдавал расход в финальном чанке.

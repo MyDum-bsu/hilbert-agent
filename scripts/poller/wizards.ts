@@ -40,8 +40,7 @@ import {
 import { runDeviceCodeLogin } from "../lib/codex-oauth.ts";
 import { compactNumber, modelSummary } from "../lib/model-summary.ts";
 import { getLang, tr } from "#lib/i18n.ts";
-import { writeSettings } from "#lib/settings.ts";
-import { readEnvValues, upsertEnv } from "../lib/env-file.ts";
+import { readEnvFresh, readEnvValues, upsertEnv } from "../lib/env-file.ts";
 import { createFlows } from "../lib/tg-flow.ts";
 import {
   button,
@@ -61,7 +60,7 @@ import {
   type TelegramFlowState,
   type WizardStep,
 } from "../lib/tg-flow.ts";
-import { ALLOWED, DATA_DIR_ABS, ENV_PATH, log } from "./config.ts";
+import { DATA_DIR_ABS, ENV_PATH, isPollerOwner, log, resolveCoreServiceUnit } from "./config.ts";
 import { reply, sc, tg } from "./transport.ts";
 
 type FlowId = number | string;
@@ -200,9 +199,10 @@ export async function runWizardRequest<T>(
 }
 
 const EFFORT_SET = new Set(EFFORTS);
+type WizardTextPick = (english: string, russian: string) => string;
 // effortLabel — функция (tr на месте вызова): язык не замораживается в module-level const.
-const effortLabel = (v: string | null) =>
-  v && EFFORT_SET.has(v) ? v : tr("not set", "не задан");
+const effortLabel = (v: string | null, pick: WizardTextPick = tr) =>
+  v && EFFORT_SET.has(v) ? v : pick("not set", "не задан");
 
 export function isStaleWizard(
   st: WizardSnapshot | null,
@@ -296,14 +296,14 @@ export function selectableWizardOptions(
   ].slice(0, limit);
 }
 
-function thinkingAvailable(provider: string, env: Record<string, string>) {
+function thinkingAvailable(provider: string, env: NodeJS.ProcessEnv) {
   return (
     providerSupportsReasoning(provider) &&
     (provider !== "opencode" ||
       resolveOpenCodeProtocol(env.OPENCODE_PROTOCOL) === "chat-completions")
   );
 }
-function helperModelLabel(provider: string, env: Record<string, string>) {
+function helperModelLabel(provider: string, env: NodeJS.ProcessEnv) {
   const model = env.HELPER_MODEL?.trim();
   return model === undefined
     ? provider === "claude"
@@ -314,7 +314,7 @@ function helperModelLabel(provider: string, env: Record<string, string>) {
     : model || tr("same as Iva", "как у Ивы");
 }
 export async function currentConfig({
-  readEnv = () => readEnvValues(ENV_PATH),
+  readEnv = () => readEnvFresh(ENV_PATH),
 } = {}) {
   const env = await readEnv();
   const configured = env.MODEL_PROVIDER ?? "ollama";
@@ -425,7 +425,12 @@ const refuseInputInGroup = (st: WizardState) =>
 
 // Уровни размышлений — равноправные короткие варианты без пояснений: ряд кнопок на
 // каждый экран плюс «не задавать» и сохранение/выход — кнопкой в ряду.
-function effortLines(ns: string, withKeep: boolean, efforts: string[]) {
+function effortLines(
+  ns: string,
+  withKeep: boolean,
+  efforts: string[],
+  pick: WizardTextPick = tr,
+) {
   const lines: string[] = [];
   for (let i = 0; i < efforts.length; i += 3) {
     lines.push(
@@ -438,13 +443,62 @@ function effortLines(ns: string, withKeep: boolean, efforts: string[]) {
   }
   lines.push(
     buttonRow([
-      button(tr("Don't set", "Не задавать"), `${ns}:eff:unset`),
+      button(pick("Don't set", "Не задавать"), `${ns}:eff:unset`),
       withKeep
-        ? button(tr("Keep", "Оставить"), `${ns}:keep`)
-        : button(tr("Cancel", "Отмена"), "iva_model:cancel", "danger"),
+        ? button(pick("Keep", "Оставить"), `${ns}:keep`)
+        : button(pick("Cancel", "Отмена"), "iva_model:cancel", "danger"),
     ]),
   );
   return lines;
+}
+
+type ModelIntroView = {
+  providerLabel: string;
+  model: string;
+  effort: string | null;
+  helperModel: string;
+};
+
+/** Стартовый экран /model — единый источник для боевого хендоффа и превью меню. */
+export function modelIntroMarkdown(
+  view: ModelIntroView,
+  pick: WizardTextPick = tr,
+): string {
+  return [
+    `# ${pick("🧠 Model", "🧠 Модель")}`,
+    [
+      `| ${pick("Provider", "Провайдер")} | ${pick("Model", "Модель")} | ${pick("Thinking", "Размышления")} |`,
+      "| --- | --- | --- |",
+      `| ${escapeRichText(view.providerLabel)} | ${escapeRichText(view.model)} | ${escapeRichText(effortLabel(view.effort, pick))} |`,
+    ].join("\n"),
+    button(
+      `${pick("Helpers", "Помощники")}: ${escapeRichText(view.helperModel)}`,
+      "iva_model:helper",
+    ),
+    button(pick("Change", "Сменить"), "iva_model:chg"),
+    button(pick("Keep", "Оставить"), "iva_model:keep"),
+  ].join("\n\n");
+}
+
+type ThinkingEffortView = {
+  model: string;
+  effort: string | null;
+  efforts: string[];
+};
+
+/** Экран уровней /think — единый источник для боевого хендоффа и превью меню. */
+export function thinkingEffortMarkdown(
+  view: ThinkingEffortView,
+  pick: WizardTextPick = tr,
+): string {
+  return [
+    `# ${pick("🤔 Thinking", "🤔 Размышления")}`,
+    pick(
+      `Thinking level for ${escapeRichText(view.model)}: ${escapeRichText(effortLabel(view.effort, pick))}.`,
+      `Уровень размышлений для ${escapeRichText(view.model)}: ${escapeRichText(effortLabel(view.effort, pick))}.`,
+    ),
+    ...effortLines("iva_think", true, view.efforts, pick),
+  ].join("\n\n");
 }
 
 // {msgId} (опц.) — хендофф из /menu: визард заменяет flow-слот и рисует в ТО ЖЕ сообщение меню.
@@ -457,20 +511,12 @@ async function handleModelCmd(
   const st = newWizard(chatId, from, "model");
   st.msgId = msgId ?? null;
   st.step = "intro";
-  const text = [
-    `# ${tr("🧠 Model", "🧠 Модель")}`,
-    [
-      `| ${tr("Provider", "Провайдер")} | ${tr("Model", "Модель")} | ${tr("Thinking", "Размышления")} |`,
-      "| --- | --- | --- |",
-      `| ${escapeRichText(providerLabel)} | ${escapeRichText(model)} | ${escapeRichText(effortLabel(effort))} |`,
-    ].join("\n"),
-    button(
-      `${tr("Helpers", "Помощники")}: ${escapeRichText(helperModel)}`,
-      "iva_model:helper",
-    ),
-    button(tr("Change", "Сменить"), "iva_model:chg"),
-    button(tr("Keep", "Оставить"), "iva_model:keep"),
-  ].join("\n\n");
+  const text = modelIntroMarkdown({
+    providerLabel,
+    model,
+    effort,
+    helperModel,
+  });
   return wizScreen(st, text);
 }
 
@@ -547,14 +593,7 @@ async function handleThinkCmd(
   st.step = "effort";
   return wizScreen(
     st,
-    [
-      `# ${tr("🤔 Thinking", "🤔 Размышления")}`,
-      tr(
-        `Thinking level for ${escapeRichText(model)}: ${escapeRichText(effortLabel(effort))}.`,
-        `Уровень размышлений для ${escapeRichText(model)}: ${escapeRichText(effortLabel(effort))}.`,
-      ),
-      ...effortLines("iva_think", true, st.efforts),
-    ].join("\n\n"),
+    thinkingEffortMarkdown({ model, effort, efforts: st.efforts }),
   );
 }
 
@@ -1412,16 +1451,7 @@ export async function validateAndSaveWizard(
   );
 }
 
-const saveWizard = async (st: WizardState) => {
-  await validateAndSaveWizard(st);
-  if (st.flow === "think" && st.effort) {
-    try {
-      writeSettings({ thinkingEffort: st.effort });
-    } catch {
-      /* settings.json pin is best-effort; .env THINKING_EFFORT is already saved */
-    }
-  }
-};
+const saveWizard = (st: WizardState) => validateAndSaveWizard(st);
 
 export async function showSaved(st: WizardState) {
   const {
@@ -1640,7 +1670,7 @@ async function onWizardRestartNow(st: WizardState): Promise<boolean> {
   );
   // Plain restart: a config change is not a recovery — parked
   // conversations in .workflow-data survive and resume under the new model.
-  const ok = await sc("restart", "iva.service");
+  const ok = await sc("restart", resolveCoreServiceUnit());
   if (ok) {
     const { provider, model, effort } = await currentConfig();
     await reply(
@@ -1714,7 +1744,7 @@ function wizardSender(cq: {
   const senderId = cq.from?.id;
   const from = senderId === undefined ? null : String(senderId);
   if (from === null) return { verdict: false };
-  if (ALLOWED.size === 0 || !ALLOWED.has(from)) return { verdict: true }; // swallow untrusted taps
+  if (!isPollerOwner(from)) return { verdict: true }; // swallow non-owner/untrusted taps
   return { from };
 }
 

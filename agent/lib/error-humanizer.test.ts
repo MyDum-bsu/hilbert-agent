@@ -23,6 +23,43 @@ test("humanizes the production usage-limit error and preserves its reset interva
   });
 });
 
+test("tool permission denial explains read-only alternatives before silence or generic failures", () => {
+  for (const input of [
+    { message: "Antigravity ACP tool permission denied and no assistant reply was returned" },
+    { message: "TOOL PERMISSION DENIED: run_command private-data" },
+    { message: "produced no output for 30s", details: { upstreamMessage: "ACP tool permission denied", answerStarted: true } },
+  ]) {
+    const { ru, en } = humanizeProviderError({ ...input, provider: "antigravity" });
+    assert.match(ru, /безопасности.*публичную ссылку.*чтения/u);
+    assert.match(en, /Security rules.*public link.*read-only/u);
+    assert.doesNotMatch(ru + en, /не разобрал|ACP|run_command|private-data|\/model/u);
+  }
+  assert.doesNotMatch(humanizeProviderError({ message: "filesystem permission denied" }).en, /read-only/u);
+});
+
+test("Antigravity ACP startup, exit and nested runtime failures are actionable in RU and EN", () => {
+  for (const input of [
+    { message: "Antigravity CLI (agy) was not found on PATH. Install it from https://antigravity.google/download or set ANTIGRAVITY_COMMAND.", cause: new Error("spawn agy ENOENT") },
+    { message: "Failed to start /opt/bin/agy acp: spawn /opt/bin/agy EACCES" },
+    { message: "Antigravity ACP server exited unexpectedly (code=1, signal=null)" },
+    { message: "Model produced no output for 90s", details: { cause: new Error("bwrap: execvp agy: No such file or directory") } },
+    { message: "wrapped", details: { cause: "bwrap: execvp agy: ENOENT" } },
+    { message: "wrapped", cause: new Error("Antigravity ACP server exited unexpectedly (code=1, signal=null)") },
+  ]) {
+    assert.deepEqual(humanizeProviderError({ ...input, provider: "antigravity" }), {
+      ru: "Сбой запуска модели (ACP_EXIT): процесс Antigravity не запустился или аварийно завершился. Попробуй повторить запрос или проверь логи сервиса.",
+      en: "Model runtime failure (ACP_EXIT): Antigravity process failed to start or exited unexpectedly. Retry shortly or check service logs.",
+    });
+  }
+});
+
+test("Claude spawn errors never inherit Antigravity diagnostics", () => {
+  for (const message of ["spawn claude ENOENT", "bwrap: execvp claude: ENOENT"]) {
+    const { ru, en } = humanizeProviderError({ provider: "claude", message });
+    assert.doesNotMatch(ru + en, /ACP_EXIT|Antigravity/u);
+  }
+});
+
 test("humanizes the production upstream failure", () => {
   assert.deepEqual(humanizeProviderError({ message: REAL_UPSTREAM_ERROR }), {
     en: "The provider has a failure on its side. Write again in a couple of minutes.",
@@ -210,13 +247,13 @@ test("an unknown failure is told in words, the provider text stays out of the ch
     }),
     {
       en: "I could not answer: OpenRouter returned something I could not read. Write again; if it repeats, /new starts over.",
-      ru: "Не получилось ответить: OpenRouter вернул ответ, который я не разобрала. Напиши ещё раз; если повторится, /new начнёт заново.",
+      ru: "Не получилось ответить: OpenRouter вернул ответ, который я не разобрал. Напиши ещё раз; если повторится, /new начнёт заново.",
     },
   );
   // Без имени провайдера слово стоит посреди фразы со строчной, в начале — с заглавной.
   assert.equal(
     humanizeProviderError({ message: "strange" }).ru,
-    "Не получилось ответить: провайдер вернул ответ, который я не разобрала. Напиши ещё раз; если повторится, /new начнёт заново.",
+    "Не получилось ответить: провайдер вернул ответ, который я не разобрал. Напиши ещё раз; если повторится, /new начнёт заново.",
   );
 });
 

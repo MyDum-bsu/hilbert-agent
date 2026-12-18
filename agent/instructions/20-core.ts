@@ -1,10 +1,9 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
-import { readInstructionFile } from "../lib/scoped-instruction-file.ts";
-import { instructionScope } from "../lib/telegram-scope.ts";
-import { setTranscriptScope } from "../lib/transcript-vault.ts";
-import { join } from "node:path";
+import { safeReadFileUtf8, sha256Buffer } from "../lib/safe-fs.ts";
 import { CORE_CAP } from "../lib/core-cap.ts";
 import { clampCore } from "../lib/core-clamp.ts";
+import { readScopedCoreMarkdown } from "../lib/hilbert-behavior.ts";
+import { isNonOwnerAuth, resolveScopeFromAuth } from "../lib/hilbert-scope.ts";
 import {
   vaultDirErrorText,
   vaultMisconfiguredMarkdown,
@@ -16,21 +15,15 @@ import { resolveVaultDir } from "@iva/vault-dir";
 // RAM памяти (аналог core memory у MemGPT): маленькое, переживает компактацию (инструкции —
 // не часть сжимаемой истории диалога). Пишет CORE ночной rollup; живой чат правит его только
 // на явное «запомни …». Clamp чистый и общий с ночным brain.
-function coreMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
+function coreMarkdown(): string {
   let core: string;
-  let scope: ReturnType<typeof instructionScope> = null;
   try {
-    scope = instructionScope(ctx, resolveVaultDir(process.cwd()));
-    if (!scope) return "";
-    core = readInstructionFile(join(scope.vault, "CORE.md"), scope.role).trim();
+    core = safeReadFileUtf8(resolveVaultDir(process.cwd()), "CORE.md").trim();
   } catch (error) {
     // Неверная настройка — блок с причиной владельцу; отсутствие файла — тишина.
     if (vaultDirErrorText(error) !== null)
       return vaultMisconfiguredMarkdown(error);
     return ""; // нет файла (vault не инициализирован) — молча ничего не инжектим.
-  } finally {
-    // Replace the previous turn's grant even on invalid auth/config or a missing CORE.
-    setTranscriptScope(scope);
   }
   if (!core) return "";
   // Тот же section-aware backstop, что у brain: указатели нельзя отрезать слепым slice.
@@ -41,6 +34,20 @@ function coreMarkdown(ctx: Parameters<typeof instructionScope>[0]): string {
 export default defineDynamic({
   events: {
     // turn.started — перечитывается каждый турн, чтобы CORE не «застывал» после правок.
-    "turn.started": (_event, ctx) => defineInstructions({ markdown: coreMarkdown(ctx) }),
+    "turn.started": (_event, ctx) => {
+      const guest = isNonOwnerAuth(ctx.session.auth);
+      const text = guest
+        ? readScopedCoreMarkdown(resolveScopeFromAuth(ctx.session.auth))
+        : coreMarkdown();
+      if (
+        !guest &&
+        process.env.HILBERT_ENABLED !== "1" &&
+        process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1"
+      )
+        return defineInstructions({ markdown: text });
+      return defineInstructions({
+        markdown: `<CORE version="${sha256Buffer(text)}">\n${text || "(empty — all previous CORE memory entries have been cleared)"}\n</CORE>`,
+      });
+    },
   },
 });

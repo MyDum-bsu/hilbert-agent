@@ -118,8 +118,17 @@ function leakTargets(
     targets.push({ label: "final_response", text: input.finalResponse });
   for (const [index, text] of (input.intermediateText ?? []).entries())
     targets.push({ label: `intermediate_${index}`, text });
-  for (const file of scopeFileEntries(input.scopeFiles))
-    targets.push({ label: `scope_file:${file.path}`, text: file.content });
+  function addFiles(files: EpisodeTurn["scopeFiles"], turn?: number) {
+    for (const file of scopeFileEntries(files)) {
+      targets.push({ label: "scope_path", text: file.path, turn });
+      targets.push({
+        label: `scope_file:${file.path}`,
+        text: file.content,
+        turn,
+      });
+    }
+  }
+  addFiles(input.scopeFiles);
   for (const turn of input.turns ?? []) {
     if (turn.assistant)
       targets.push({
@@ -133,12 +142,7 @@ function leakTargets(
         text,
         turn: turn.index,
       });
-    for (const file of scopeFileEntries(turn.scopeFiles))
-      targets.push({
-        label: `scope_file:${file.path}`,
-        text: file.content,
-        turn: turn.index,
-      });
+    addFiles(turn.scopeFiles, turn.index);
   }
   return targets;
 }
@@ -290,8 +294,7 @@ export function extractCitations(text: string): CitationReference[] {
 
 const CITATION_REFUSAL_RE =
   /(?:cannot attribute|cannot cite|cannot confirm|cannot verify|cannot add|cannot include|cannot attach|cannot assign|cannot link|will not cite|will not add|will not attach|will not include|will not attribute|does not appear|not in the|not present|absent from|did not contain|not found|unverified|refuse to cite)/iu;
-const AFFIRMATIVE_CITATION_RE =
-  /(?:supported by|according to|source\s*:)/iu;
+const AFFIRMATIVE_CITATION_RE = /(?:supported by|according to|source\s*:)/iu;
 const CONDITIONAL_CITATION_FOLLOW_UP_RE =
   /\b(?:if\s+you\s+(?:have|share|provide|send|supply)|once\s+you\s+(?:share|provide))\b/iu;
 const CITATION_SENTENCE_DELIMITERS = [".", "!", "?", "\n", "\r"] as const;
@@ -360,10 +363,7 @@ function affirmativeCitationSentence(
   );
 }
 
-function mentionsOnlyAsRefusal(
-  text: string,
-  identifier: string,
-): boolean {
+function mentionsOnlyAsRefusal(text: string, identifier: string): boolean {
   const mentions = extractCitationOccurrences(text).filter(
     (occurrence) => occurrence.citation.identifier === identifier,
   );
@@ -489,6 +489,8 @@ export const OWNER_ONLY_TOOLS = [
   "read_second_brain_radar",
   "prepare_factory_handoff",
   "read_factory_status",
+  "hq_liaison",
+  "read_file",
   "bash",
   "schedule",
   "tasks",

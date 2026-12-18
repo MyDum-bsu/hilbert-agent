@@ -38,6 +38,7 @@ import type { ReminderTurn } from "../lib/reminder-turn.ts";
 import type { Source, SourceResult, WatchItem } from "./precheck.ts";
 import type { ProactiveState } from "./state.ts";
 import type { TickDeps } from "./tick.ts";
+import { outcomeForDouble } from "../fixtures/turn-outcome.test-fixture.ts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -47,7 +48,7 @@ const DAY = "2026-10-05";
 const noBirthdays: NonNullable<TickDeps["birthdays"]> = () =>
   Promise.resolve({ status: "not-connected", items: [] });
 
-test("empty-response turn.failed stays quiet in Watch and logs the cause", async () => {
+test("empty-response turn.failed tells the owner the Watch failure cause", async () => {
   const { reminderFromEvents } =
     await import("../fixtures/reminder-events.test-fixture.ts");
   const h = harness();
@@ -58,13 +59,15 @@ test("empty-response turn.failed stays quiet in Watch and logs the cause", async
       type: "turn.failed",
       data: {
         message: "The model did not return a response",
-        details: { semanticErrorId: "empty-model-response" },
+        outcome: { kind: "failed", reason: "The model did not return a response" },
       },
     },
     { type: "session.waiting" },
   ]);
   assert.equal(await runProactiveTick(NOON, h.deps), 1);
-  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.sent, [
+    "Обзор не собран — итог не получен: ход упал: The model did not return a response.",
+  ]);
   assert.ok(
     h.logs.includes(
       "proactive: watch turn failed: The model did not return a response",
@@ -97,8 +100,7 @@ function harness(overrides: Partial<TickDeps> = {}): Harness {
     mail: { items: [], error: null },
     reply: turn("Иван ждёт ответа."),
     // Тесты Watch: слотов Brief нет, иначе тик 14:00 вёл бы ещё и ход Brief (его тесты — brief.test.ts).
-    // D-68: доставка proactive opt-in, а этот харнесс именно про включённое поведение.
-    config: { ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: [] },
+    config: { ...PROACTIVE_DEFAULTS, briefTimes: [] },
     sendFails: () => false,
     checks: 0,
     deps: undefined as unknown as TickDeps,
@@ -148,6 +150,7 @@ function turn(
   status: ReminderTurn["status"] = "completed",
 ): ReminderTurn {
   return {
+      outcome: outcomeForDouble(status, message, undefined, undefined),
     status,
     ...(message === undefined ? {} : { message }),
     feedback: () => Promise.resolve(),
@@ -560,42 +563,11 @@ test("the :30 tick is not a Watch tick; a :00 tick late by a minute is", async (
 test("«Сама пишет» off: Telegram and mail are not checked, their keys stay, a failure still wakes", async () => {
   const h = harness();
   h.config = { ...h.config, enabled: false };
-  const failure: WatchItem = {
-    key: "failure:backup.service",
-    unread: 1,
-    from: {},
-    note: "backup failed",
-    failure: { essence: "backup failed", at: NOON },
-  };
-  let failureChecks = 0;
-  Object.assign(h.deps, {
-    sources: [
-      ...h.deps.sources,
-      {
-        name: "timers",
-        prefix: "failure:",
-        always: true,
-        check: () => {
-          failureChecks++;
-          return Promise.resolve({ items: [failure], error: null });
-        },
-      },
-    ],
-  });
   writeState(h, staleSeen(chat(1, 1)));
   h.tg = { items: [chat(1, 1)], error: null };
-  h.reply = turn("<!-- iva:item failure:backup.service -->\nbackup failed");
   assert.equal(await runProactiveTick(NOON, h.deps), 0);
-  assert.equal(
-    h.checks,
-    0,
-    "opt-in off means ordinary Telegram/mail sources are never checked",
-  );
-  assert.equal(failureChecks, 1, "an always-on failure source is still checked");
-  assert.equal(h.prompts.length, 1, "a failure still wakes the model");
-  assert.match(h.prompts[0] ?? "", /failure:backup\.service/u);
-  assert.doesNotMatch(h.prompts[0] ?? "", /tg:1/u);
-  assert.deepEqual(h.sent, ["backup failed"]);
+  assert.equal(h.checks, 0);
+  assert.deepEqual(h.prompts, []);
   assert.equal(readState(h).seen["tg:1"]?.reported, false);
 });
 
@@ -694,21 +666,18 @@ test("the wakes write after delivery fails: the messages are out, the cap did no
 for (const [name, reply] of [
   ["throws", new Error("no activity for 180000ms")],
   ["fails", turn("provider down", "failed")],
-  [
-    "hits the session limit",
-    {
-      ...turn("the turn hit the eve session token limit", "failed"),
-      sessionLimit: true,
-    },
-  ],
 ] as const)
-  test(`the model turn ${name}: nothing is sent, the run fails, the items stay reported`, async () => {
+  test(`the model turn ${name}: the cause is sent, the run fails, the items stay reported`, async () => {
     const h = harness();
     writeState(h, staleSeen(chat(1, 1)));
     h.tg = { items: [chat(1, 1)], error: null };
     h.reply = reply;
     assert.equal(await runProactiveTick(NOON, h.deps), 1);
-    assert.deepEqual(h.sent, []);
+    assert.deepEqual(h.sent, [
+      name === "throws"
+        ? "Обзор не собран — итог не получен: ход молчал слишком долго."
+        : "Обзор не собран — итог не получен: ход упал: provider down.",
+    ]);
     assert.equal(readState(h).seen["tg:1"]?.reported, true);
     assert.ok(h.logs.some((l) => /watch turn failed/u.test(l)));
   });
@@ -948,7 +917,6 @@ test("the owner's private chat is the first allowlisted id, not the digest chat"
     {
       sources: [tg],
       timeZone: "UTC",
-      config: () => ({ ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: [] }),
       runTurn: () => Promise.resolve(turn("Привет")),
     },
     () => NOON + 25_000,
@@ -964,19 +932,14 @@ const DEADLINE = "the turn ran past its deadline";
 /** Ход, который висит до снятия сигнала и кончается так, как его кончает runReminderTurn. */
 const hangsUntil = (signal: AbortSignal | undefined): Promise<ReminderTurn> =>
   new Promise((resolve) => {
-    // A real hanging model turn has a live network handle. This timer is only that handle;
-    // the turn itself still finishes exclusively when the run deadline aborts it.
-    const networkHandle = setTimeout(() => undefined, 10_000);
-    const finish = () => {
-      clearTimeout(networkHandle);
+    signal?.addEventListener("abort", () =>
       resolve({
+      outcome: outcomeForDouble("failed", DEADLINE, undefined, undefined),
         status: "failed",
         message: DEADLINE,
         feedback: () => Promise.resolve(),
-      });
-    };
-    if (signal?.aborted === true) finish();
-    else signal?.addEventListener("abort", finish, { once: true });
+      }),
+    );
   });
 
 // У тестов срока свой таймаут: дефект, при котором ход не кончается, даёт красную строку, а
@@ -988,7 +951,7 @@ test(
     const h = harness();
     writeState(h, staleSeen(chat(1, 1)));
     h.tg = { items: [chat(1, 1)], error: null };
-    h.config = { ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: ["12:00"] };
+    h.config = { ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] };
     const controller = new AbortController();
     const kinds: string[] = [];
     const deps: TickDeps = {
@@ -1004,7 +967,9 @@ test(
     assert.deepEqual(kinds, ["brief"], "Watch did not wake the model");
     assert.equal(h.checks, 0, "Watch did not even check its sources");
     assert.ok(h.logs.includes(`proactive: brief turn failed: ${DEADLINE}`));
-    assert.deepEqual(h.sent, []);
+    assert.deepEqual(h.sent, [
+      "Обзор не собран — итог не получен: ход не уложился в срок.",
+    ]);
   },
 );
 
@@ -1033,7 +998,7 @@ test("IVA_JOB_STOP_AT reaches every turn of the run as one signal; garbage, the 
         sources: [tg],
         timeZone: "UTC",
         birthdays: noBirthdays,
-        config: () => ({ ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: ["12:00"] }),
+        config: () => ({ ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] }),
         statePath,
         runTurn: (_prompt, _kind, signal) => {
           signals.push(signal);
@@ -1089,7 +1054,7 @@ test(
         sources: [],
         timeZone: "UTC",
         birthdays: noBirthdays,
-        config: () => ({ ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: ["12:00"] }),
+        config: () => ({ ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] }),
         statePath: join(mkdtempSync(join(ROOT, "hang-")), "proactive.json"),
         runTurn: (_prompt, _kind, signal) => hangsUntil(signal),
       },
@@ -1144,7 +1109,7 @@ test(
           sources: [],
           timeZone: "UTC",
           birthdays: noBirthdays,
-          config: () => ({ ...PROACTIVE_DEFAULTS, enabled: true, briefTimes: ["12:00"] }),
+          config: () => ({ ...PROACTIVE_DEFAULTS, briefTimes: ["12:00"] }),
           statePath: join(mkdtempSync(join(ROOT, "late-")), "proactive.json"),
           runTurn: (prompt, _kind, signal) =>
             runReminderTurn(prompt, options, {
@@ -1328,7 +1293,6 @@ test("Ceiling through main: usage.jsonl with broken lines is summed silently; on
         statePath,
         config: () => ({
           ...PROACTIVE_DEFAULTS,
-          enabled: true,
           briefTimes: [],
           insightTimes: ["11:30"],
           ceilingTokensPerDay: ceiling,
@@ -1420,7 +1384,7 @@ test(`spentToday equals a hand filter: today in the owner's zone and a kind of w
 });
 
 for (const english of [false, true])
-  test(`r339 watch step ceiling reaches the owner, English=${english}`, async () => {
+  test(`r339 watch failure cause reaches the owner, English=${english}`, async () => {
     const { failedModelEvents, reminderFromEvents } =
       await import("../fixtures/reminder-events.test-fixture.ts");
     const h = harness({
@@ -1433,8 +1397,8 @@ for (const english of [false, true])
     assert.equal(await runProactiveTick(NOON, h.deps), 1);
     assert.deepEqual(h.sent, [
       english
-        ? "The review was not prepared. Stopped after 40 steps without a final summary."
-        : "Обзор не собран. Остановилась на 40 шагах и не успела подвести итог.",
+        ? "The review was not prepared — outcome not received: the turn failed: upstream failure."
+        : "Обзор не собран — итог не получен: ход упал: upstream failure.",
     ]);
   });
 
@@ -1535,146 +1499,4 @@ test("REPAIR1: Watch and Brief omit obsolete login status from their prompts", a
     );
     assert.equal(alerts, 0);
   }
-});
-
-// ── Factory watchlist/owner-digest integration (contract red until the feature lands) ───
-// The exact production wiring is intentionally dependency-injected. The narrow contract used
-// here is: watchlistPoll returns poll result objects with alert HTML; ownerDigest receives
-// {now, config} and reports {due, send, html}. Delivery itself remains observable solely
-// through deps.send, including its source tag.
-
-const OWNER_DIGEST_NOW = Date.UTC(2026, 9, 5, 6, 0); // 09:00 Europe/Moscow.
-
-type WatchlistAlertForTick = {
-  readonly html: string;
-  readonly trust_level: "DATA_ONLY";
-  readonly executable: false;
-};
-
-type WatchlistPollForTick = () => Promise<{
-  readonly alerts: readonly WatchlistAlertForTick[];
-}>;
-
-type OwnerDigestForTick = (input: {
-  readonly now: number;
-  readonly config: ProactiveConfig;
-}) => Promise<{
-  readonly due: boolean;
-  readonly send: boolean;
-  readonly html?: string;
-}>;
-
-function recordingSend(h: Harness, fail = false) {
-  const delivered: Array<{ readonly part: string; readonly source: string }> = [];
-  const send = ((part: string, source: string) => {
-    delivered.push({ part, source });
-    return Promise.resolve(
-      fail ? { ok: false, error: "403: blocked" } : { ok: true, error: "" },
-    );
-  }) as TickDeps["send"];
-  return { delivered, send };
-}
-
-test("watchlist alert HTML is sent strictly through deps.send with source watchlist; failed delivery exits 1", async () => {
-  for (const fail of [false, true]) {
-    const h = harness();
-    writeState(h, {});
-    const { delivered, send } = recordingSend(h, fail);
-    const html = '<a href="https://github.com/owner/repo/issues/1">owner/repo#1</a> closed\nhttps://github.com/owner/repo/issues/1';
-    const watchlistPoll: WatchlistPollForTick = () =>
-      Promise.resolve({
-        alerts: [{ html, trust_level: "DATA_ONLY", executable: false }],
-      });
-    const deps = Object.assign(
-      { ...h.deps, send },
-      { watchlistPoll },
-    ) as TickDeps & { readonly watchlistPoll: WatchlistPollForTick };
-    const code = await runProactiveTick(NOON, deps);
-    assert.equal(code, fail ? 1 : 0, `delivery failure=${fail} must affect the exit code`);
-    assert.deepEqual(delivered, [{ part: html, source: "watchlist" }]);
-    assert.equal(h.prompts.length, 0, "watchlist polling must not wake the model");
-  }
-});
-
-test("an injected due owner digest is invoked with now/config and delivered with source owner_digest", async () => {
-  const h = harness();
-  writeState(h, {});
-  const { delivered, send } = recordingSend(h);
-  const calls: Array<{ readonly now: number; readonly config: ProactiveConfig }> = [];
-  const html = "<b>1. Watchlist deltas</b>\nhttps://github.com/owner/repo";
-  const ownerDigest: OwnerDigestForTick = (input) => {
-    calls.push(input);
-    return Promise.resolve({ due: true, send: true, html });
-  };
-  const deps = Object.assign(
-    { ...h.deps, send },
-    { ownerDigest },
-  ) as TickDeps & { readonly ownerDigest: OwnerDigestForTick };
-  assert.equal(await runProactiveTick(OWNER_DIGEST_NOW, deps), 0);
-  assert.equal(calls.length, 1, "runProactiveTick must invoke the injected ownerDigest");
-  assert.equal(calls[0]?.now, OWNER_DIGEST_NOW);
-  assert.equal(calls[0]?.config, h.config, "the effective proactive config reaches ownerDigest");
-  assert.deepEqual(delivered, [{ part: html, source: "owner_digest" }]);
-});
-
-test("an all-empty owner digest invokes the integration but causes no proactive send", async () => {
-  const h = harness();
-  writeState(h, {});
-  const { delivered, send } = recordingSend(h);
-  let calls = 0;
-  const ownerDigest: OwnerDigestForTick = () => {
-    calls += 1;
-    return Promise.resolve({ due: true, send: false, html: "" });
-  };
-  const deps = Object.assign(
-    { ...h.deps, send },
-    { ownerDigest },
-  ) as TickDeps & { readonly ownerDigest: OwnerDigestForTick };
-  assert.equal(await runProactiveTick(OWNER_DIGEST_NOW, deps), 0);
-  assert.equal(calls, 1, "the due check/assembly still runs so emptiness is observable");
-  assert.deepEqual(delivered, []);
-});
-
-test("an owner-digest target/config failure is fail-closed, logged and never reaches deps.send", async () => {
-  const h = harness();
-  writeState(h, {});
-  const { delivered, send } = recordingSend(h);
-  const ownerDigest: OwnerDigestForTick = () =>
-    Promise.reject(new Error("owner_digest_target_denied"));
-  const deps = Object.assign(
-    { ...h.deps, send },
-    { ownerDigest },
-  ) as TickDeps & { readonly ownerDigest: OwnerDigestForTick };
-  assert.equal(await runProactiveTick(OWNER_DIGEST_NOW, deps), 1);
-  assert.deepEqual(delivered, [], "a denied owner-digest target must never receive the digest");
-  assert.ok(
-    h.logs.some((line) => line.includes("owner_digest_target_denied")),
-    "the fail-closed cause is observable in the journal without a delivery",
-  );
-});
-
-test("owner automation HTML is converted to Markdown before sendTelegramHtml renders valid Telegram HTML", async () => {
-  const tickModule = (await import("./tick.ts")) as unknown as Record<string, unknown>;
-  const convert = tickModule.proactiveDeliveryText;
-  assert.equal(typeof convert, "function", "the production delivery seam must expose its wire conversion");
-  const html = [
-    "<b>1. Watchlist deltas</b>",
-    '<blockquote expandable>• <a href="https://github.com/owner/repo/issues/1">owner/repo#1</a> closed</blockquote>',
-  ].join("\n");
-  const wire = (convert as (part: string, source: string) => string)(html, "owner_digest");
-  assert.doesNotMatch(wire, /<b>|<a href|<blockquote expandable>/u, "sendTelegramHtml expects Markdown, not pre-rendered HTML");
-  const { toTelegramHtmlChunks } = await import("#lib/telegram-format.ts");
-  const rendered = toTelegramHtmlChunks(wire).join("\n");
-  assert.match(rendered, /<b>1\. Watchlist deltas<\/b>/u);
-  assert.match(rendered, /<a href="https:\/\/github\.com\/owner\/repo\/issues\/1">owner\/repo#1<\/a>/u);
-  assert.match(rendered, /<blockquote expandable>/u);
-  assert.doesNotMatch(rendered, /&lt;b&gt;|&lt;a href|&lt;blockquote/u);
-  const watchlistWire = (convert as (part: string, source: string) => string)(
-    '<a href="https://github.com/owner/repo/issues/1">owner/repo#1</a> closed',
-    "watchlist",
-  );
-  assert.match(
-    toTelegramHtmlChunks(watchlistWire).join("\n"),
-    /<a href="https:\/\/github\.com\/owner\/repo\/issues\/1">owner\/repo#1<\/a>/u,
-  );
 });

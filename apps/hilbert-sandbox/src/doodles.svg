@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 320" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+<defs>
+  <path id="star" d="M0-6Q0 0 6 0Q0 0 0 6Q0 0-6 0Q0 0 0-6Z"/>
+  <path id="dot" d="M-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0"/>
+  <path id="spr" d="M-5 3l-2-4m6 0v-6m4 8 4-5"/>
+  <path id="heart" d="M0 6C-20-7-4-12 0-6C6-15 17-6 0 6Z"/>
+</defs>
+<g transform="translate(39 48) rotate(-16)"><path d="M-26-9l52-10L5 20l-10-14-14 5 5-12ZM-14-1L16-13-5 6M-19 11l11-9"/><path d="M-24 17q-13 8-13 20t18 5q9-8-5-9t-11 23" stroke-dasharray="4 5"/></g>
+<g transform="translate(116 36) rotate(22)"><circle r="18"/><path d="M-16-9C-52 2-17 8 14-1S29-15 14-12M-17 6Q-3 8 17 1M-6-10l4-2m4 23 6-2"/></g>
+<g transform="translate(196 44) rotate(-9)"><path d="M-20 0L-19-23-6-14Q0-16 7-14L21-21 19 2C20 23-20 21-20 0ZM-12-2l2 1m19-1 2 1M-4 4q2 4 4 0q2 4 4 0M-16 4l-10-1m11 6-9 3M16 5l10-3m-11 6 9 3"/></g>
+<g transform="translate(293 45) rotate(23)"><path d="M0-25Q19-13 9 12H-9Q-17-11 0-25ZM-11 1l-7 6v9l9-5M11 1l7 6v9l-9-5M-5 16Q0 32 5 16M-9-13H9"/><circle cy="-4" r="4"/></g>
+<g transform="translate(76 113) rotate(14)"><path d="M-22-13h44v26h-44zM-12-13l3-5H6l3 5M13-7h4"/><circle r="9"/><circle r="6"/></g>
+<g transform="translate(155 101) rotate(24)"><path d="M0 21L-15-5H15ZM-15-5C-28-8-21-18-16-15C-12-31 5-26 9-17C19-21 25-6 15-5M-6-13l3-2m-7-4 2 2m11 5 3 1M-7 7l7-12M0 13L10-5"/></g>
+<g transform="translate(239 106) rotate(-15)"><path d="M-23 2q-2-19 12-10Q-1-19 10-9q15-9 13 11q-3 22-22 13q-19 9-24-13Z"/><circle cx="-9" cy="3" r="5"/><circle cx="9" cy="3" r="5"/><path d="M-9 2v2M9 2v2M-2 9l2 2 2-2M-13 14v6M13 14v6"/></g>
+<g transform="translate(311 137) rotate(19)"><path d="M-8 12V-16L12-22V5M-8-10l20-6"/><ellipse cx="-14" cy="13" rx="6" ry="4"/><ellipse cx="6" cy="6" rx="6" ry="4"/></g>
+<g transform="translate(31 190) rotate(-28)"><path d="M0-25Q-25-1-14 11T14 11Q25-1 0-25ZM-11-7q-5 8 0 13M-7 18h14M0 19q-6 9 3 11"/></g>
+<g transform="translate(113 185) rotate(-10)"><path d="M-23-12H23V12H-3L-13 21V12H-23Z"/><use href="#heart"/></g>
+<g transform="translate(196 178) rotate(25)"><path d="M-23-11H13V3Q13 17-5 17T-23 3ZM13-8q19-4 12 8q-3 5-12 5M-13-17q-5-3 0-7M-4-17q-5-3 0-7M5-17q-5-3 0-7"/></g>
+<g transform="translate(272 209) rotate(-22)"><path d="M-22 10Q-29-6-17-10Q-11-28 0-18Q9-31 15-12Q28-9 21 10ZM-17 10l3 11H15l3-11M-11-5l2 5M3-9l2 5M11 1l2-3"/></g>
+<g transform="translate(64 270) rotate(24)"><path d="M-15-19Q0-25 15-19L21 12q0 8-10 2L0 7l-11 7q-11 6-10-2ZM-13-7h10m-5-5v10"/><circle cx="8" cy="-9" r="2"/><circle cx="13" cy="-4" r="2"/></g>
+<g transform="translate(157 268) rotate(-18)"><circle r="21"/><path d="M-12-8l4 1m16-1 4 1M-12 3Q0 21 12 3M-12 3q10 4 24 0"/></g>
+<g transform="translate(229 285) rotate(24)"><path d="M-13-6l12-21-1 18H12L-7 19-3 0H-15Z"/></g>
+<g transform="translate(308 279) rotate(16)"><path d="M-21 4Q-20-2-11-1C-17-20 11-22 10-9Q27-12 20 5Q18 10 6 10H-12Q-22 10-21 4ZM-11 15l-4 7m15-6-3 5m13-6-5 10"/></g>
+<use href="#heart" transform="translate(83 69) rotate(22)"/><use href="#heart" transform="translate(324 191) rotate(-30)"/><use href="#heart" transform="translate(116 303) rotate(-20)"/>
+<use href="#spr" x="32" y="132"/><use href="#spr" x="251" y="48"/><use href="#spr" x="120" y="246"/><use href="#spr" x="195" y="234"/>
+<use href="#star" x="12" y="14"/><use href="#star" x="82" y="12"/><use href="#star" x="155" y="56"/><use href="#star" x="249" y="77"/><use href="#star" x="319" y="82"/><use href="#star" x="116" y="120"/><use href="#star" x="60" y="157"/><use href="#star" x="211" y="135"/><use href="#star" x="274" y="154"/><use href="#star" x="155" y="211"/><use href="#star" x="78" y="226"/><use href="#star" x="17" y="260"/><use href="#star" x="195" y="297"/><use href="#star" x="262" y="264"/><use href="#star" x="34" y="302"/>
+<use href="#dot" x="52" y="80"/><use href="#dot" x="119" y="78"/><use href="#dot" x="183" y="83"/><use href="#dot" x="155" y="149"/><use href="#dot" x="231" y="174"/><use href="#dot" x="66" y="192"/><use href="#dot" x="104" y="218"/><use href="#dot" x="12" y="222"/><use href="#dot" x="320" y="235"/><use href="#dot" x="222" y="218"/><use href="#dot" x="202" y="261"/><use href="#dot" x="282" y="308"/><use href="#dot" x="252" y="10"/><use href="#dot" x="66" y="306"/>
+</svg>

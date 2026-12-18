@@ -58,109 +58,120 @@ function keytermQuery(raw: string | undefined): string {
   return kept.map((term) => `&keyterm=${encodeURIComponent(term)}`).join("");
 }
 
-const TRANSCRIBE_TIMEOUT_MS = 120_000;
-const LOCAL_ASR_DEFAULT_PATH = "/v1/audio/transcriptions";
-
-export function isVoiceTranscriptionConfigured(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): boolean {
-  return Boolean(
-    (env.LOCAL_ASR_URL ?? "").trim() || (env.DEEPGRAM_API_KEY ?? "").trim(),
-  );
+export function transcribeTimeoutMs(): number {
+  const n = Number(process.env.TRANSCRIBE_TIMEOUT_MS?.trim() || 120_000);
+  return Number.isFinite(n) ? Math.min(300_000, Math.max(5_000, Math.trunc(n))) : 120_000;
 }
 
-/**
- * Normalizes `LOCAL_ASR_URL`: accepts either a full endpoint
- * (e.g. `http://127.0.0.1:44130/v1/audio/transcriptions`) or a bare base URL
- * (e.g. `http://127.0.0.1:44130`), appending `/v1/audio/transcriptions` for bare bases.
- */
-export function resolveLocalAsrUrl(raw: string | undefined): string | null {
-  const trimmed = (raw ?? "").trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.pathname === "" || parsed.pathname === "/") {
-      parsed.pathname = LOCAL_ASR_DEFAULT_PATH;
-      return parsed.toString();
-    }
-    return trimmed;
-  } catch {
-    return trimmed;
-  }
-}
-
-export async function transcribeViaLocalAsr(
+async function transcribeViaLocalAsr(
   audio: ArrayBuffer,
-  endpointUrl: string,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  baseUrl: string,
+  signal: AbortSignal,
 ): Promise<string> {
+  const endpoint = baseUrl.replace(/\/+$/u, "").endsWith("/audio/transcriptions")
+    ? baseUrl.replace(/\/+$/u, "")
+    : `${baseUrl.replace(/\/+$/u, "")}/v1/audio/transcriptions`;
   const form = new FormData();
   form.append(
     "file",
     new Blob([audio], { type: "audio/ogg" }),
     "voice.ogg",
   );
-  const model = (env.LOCAL_ASR_MODEL ?? "gigaam").trim() || "gigaam";
-  form.append("model", model);
-  form.append("response_format", "json");
-  const lang = (env.LOCAL_ASR_LANGUAGE ?? "").trim();
-  if (lang && lang.toLowerCase() !== "multi") {
-    form.append("language", lang);
+  form.append("model", (process.env.LOCAL_ASR_MODEL || "gigaam").trim());
+  if (process.env.LOCAL_ASR_LANGUAGE?.trim()) {
+    form.append("language", process.env.LOCAL_ASR_LANGUAGE.trim());
   }
-
   const headers: Record<string, string> = {};
   const bearer = (
-    env.LOCAL_ASR_API_KEY ??
-    env.LOCAL_ASR_BEARER_TOKEN ??
+    process.env.LOCAL_ASR_BEARER_TOKEN ||
+    process.env.LOCAL_ASR_API_KEY ||
     ""
   ).trim();
-  if (bearer) {
-    headers.Authorization = `Bearer ${bearer}`;
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  const res = await fetch(endpoint, { method: "POST", headers, body: form, signal });
+  if (!res.ok) throw new Error(`Local ASR HTTP ${res.status}`);
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const json = (await res.json()) as { text?: unknown; transcript?: unknown };
+    return typeof json.text === "string"
+      ? json.text.trim()
+      : typeof json.transcript === "string"
+        ? json.transcript.trim()
+        : "";
   }
-
-  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
-  try {
-    const res = await fetch(endpointUrl, {
-      signal,
-      method: "POST",
-      headers,
-      body: form,
-    });
-    if (!res.ok) throw new Error(`Local ASR HTTP ${res.status}`);
-    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-    if (contentType.includes("application/json")) {
-      const json = (await res.json()) as { text?: unknown };
-      return typeof json.text === "string" ? json.text : "";
-    }
-    const rawBody = await res.text();
-    try {
-      const parsed = JSON.parse(rawBody) as { text?: unknown };
-      if (typeof parsed.text === "string") return parsed.text;
-    } catch {
-      /* plain text response */
-    }
-    return rawBody.trim();
-  } catch (error) {
-    if (signal.aborted)
-      throw new Error(
-        `Local ASR не ответил за ${TRANSCRIBE_TIMEOUT_MS / 1000} с`,
-        { cause: error },
-      );
-    throw error;
-  }
+  return (await res.text()).trim();
 }
 
-export async function transcribe(audio: ArrayBuffer): Promise<string> {
-  const localAsrUrl = resolveLocalAsrUrl(process.env.LOCAL_ASR_URL);
-  if (localAsrUrl !== null) {
-    return transcribeViaLocalAsr(audio, localAsrUrl, process.env);
+async function transcribeViaGemini(
+  audio: ArrayBuffer,
+  apiKey: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const model = (process.env.GEMINI_ASR_MODEL || "gemini-4-hydrogen").trim();
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const res = await fetch(url, {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: "Transcribe this audio accurately in its original language(s). Output ONLY the plain transcript text with proper punctuation, no commentary.",
+            },
+            {
+              inline_data: {
+                mime_type: "audio/ogg",
+                data: Buffer.from(audio).toString("base64"),
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`Gemini ASR HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  return (
+    json.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text ?? "")
+      .join("")
+      .trim() ?? ""
+  );
+}
+
+export async function transcribe(
+  audio: ArrayBuffer | Uint8Array,
+  options?: { signal?: AbortSignal },
+): Promise<string> {
+  if (ArrayBuffer.isView(audio)) audio = new Uint8Array(audio).buffer;
+  const timeoutMs = transcribeTimeoutMs();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  signal.throwIfAborted();
+  const localUrl = (process.env.LOCAL_ASR_URL ?? "").trim();
+  if (localUrl) {
+    return transcribeViaLocalAsr(audio, localUrl, signal);
   }
+  if (process.env.LOCAL_ASR_ONLY === "1") throw new Error("Local ASR is not configured");
+  const deepgramKey = (process.env.DEEPGRAM_API_KEY ?? "").trim();
+  const geminiKey = (process.env.GEMINI_API_KEY ?? "").trim();
+  if (!deepgramKey && geminiKey) {
+    return transcribeViaGemini(audio, geminiKey, signal);
+  }
+
   const language = process.env.DEEPGRAM_LANGUAGE || "multi";
   const url =
     `https://api.deepgram.com/v1/listen?model=nova-3&language=${language}` +
     `&punctuate=true&smart_format=true` +
     keytermQuery(process.env.DEEPGRAM_KEYTERMS);
-  const signal = AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
       signal,
@@ -179,11 +190,9 @@ export async function transcribe(audio: ArrayBuffer): Promise<string> {
     };
     return json.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? "";
   } catch (error) {
+    options?.signal?.throwIfAborted();
     if (signal.aborted)
-      throw new Error(
-        `Deepgram не ответил за ${TRANSCRIBE_TIMEOUT_MS / 1000} с`,
-        { cause: error },
-      );
+      throw new Error(`Deepgram не ответил за ${timeoutMs / 1000} с`, { cause: error });
     throw error;
   }
 }

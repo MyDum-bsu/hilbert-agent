@@ -60,16 +60,6 @@ export interface EmitTelegramTurnLatencyOptions {
   logImpl?: (line: string) => void;
 }
 
-export interface RecordTelegramRoutedModelOptions {
-  chatKey: string;
-  sessionId: string;
-  routedModel: string;
-  effort?: string;
-  fallbackUsed: boolean;
-  getStatusImpl: GetStatus;
-  setStatusIfImpl: SetStatusIf;
-}
-
 export interface MarkTelegramFirstOutputOptions {
   chatKey: string;
   sessionId: string;
@@ -440,32 +430,6 @@ function abandonOwnEarlyStatus({
   return Promise.resolve(true);
 }
 
-export function recordTelegramRoutedModel({
-  chatKey,
-  sessionId,
-  routedModel,
-  effort,
-  fallbackUsed,
-  getStatusImpl,
-  setStatusIfImpl,
-}: RecordTelegramRoutedModelOptions): boolean {
-  const current = getStatusImpl(chatKey);
-  if (current?.status !== "running" || current.sessionId !== sessionId) {
-    return false;
-  }
-  return Boolean(
-    setStatusIfImpl(
-      chatKey,
-      { status: "running", sessionId },
-      {
-        routedModel,
-        ...(effort === undefined ? {} : { routedEffort: effort }),
-        routedFallback: fallbackUsed,
-      },
-    ),
-  );
-}
-
 export function markTelegramFirstOutput({
   chatKey,
   sessionId,
@@ -553,15 +517,6 @@ export function emitTelegramTurnLatency({
       current.firstOutputAt,
     ),
     ingressToDeliveryMs: durationFromIngress(current.ingressAt, deliveryAt),
-    ...(typeof current.routedModel === "string"
-      ? { routedModel: current.routedModel }
-      : {}),
-    ...(typeof current.routedEffort === "string"
-      ? { effort: current.routedEffort }
-      : {}),
-    ...(typeof current.routedFallback === "boolean"
-      ? { fallbackUsed: current.routedFallback }
-      : {}),
   };
   logImpl(JSON.stringify(record));
   return true;

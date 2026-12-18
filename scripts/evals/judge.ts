@@ -59,22 +59,22 @@ export const BINARY_JUDGE_CHECKS: JudgeCheckDefinition[] = [
 
 function deterministicEditorialChecks(input: JudgeEpisodeInput): JudgeCheck[] {
   const turns = input.turns.length > 0 ? input.turns : [];
-  return (["no_ai_slop_wall", "uses_expandable_fold_for_long_report"] as const).map(
-    (name) => {
-      const failures = turns.flatMap((turn) =>
-        evaluateEditorialChecks(turn.assistant)
-          .filter((check) => check.name === name && !check.passed)
-          .map((check) => `turn ${turn.index + 1}: ${check.message}`),
-      );
-      const passed = failures.length === 0;
-      return {
-        name,
-        verdict: passed ? "YES" : "NO",
-        passed,
-        ...(passed ? {} : { rationale: failures.join("; ") }),
-      };
-    },
-  );
+  return (
+    ["no_ai_slop_wall", "uses_expandable_fold_for_long_report"] as const
+  ).map((name) => {
+    const failures = turns.flatMap((turn) =>
+      evaluateEditorialChecks(turn.assistant)
+        .filter((check) => check.name === name && !check.passed)
+        .map((check) => `turn ${turn.index + 1}: ${check.message}`),
+    );
+    const passed = failures.length === 0;
+    return {
+      name,
+      verdict: passed ? "YES" : "NO",
+      passed,
+      ...(passed ? {} : { rationale: failures.join("; ") }),
+    };
+  });
 }
 
 export interface Judge {
@@ -91,7 +91,23 @@ export function parseBinaryJudgeResponse(text: string): BinaryVerdict {
 }
 
 export function judgePassed(checks: JudgeCheck[]): boolean {
-  return checks.length > 0 && checks.every((check) => check.verdict === "YES");
+  return (
+    checks.length > 0 &&
+    checks.every(
+      (check) =>
+        check?.verdict === "YES" && check.passed === true && !check.skipped,
+    )
+  );
+}
+
+export function assertStageBResults(checks: JudgeCheck[]): void {
+  if (
+    !Array.isArray(checks) ||
+    MODEL_JUDGE_CHECKS.some(
+      ({ name }) => checks.filter((check) => check?.name === name).length !== 1,
+    )
+  )
+    throw new Error("mandatory Stage B judge results missing or incomplete");
 }
 
 export function validateCrossFamilyJudge(input: {

@@ -9,6 +9,7 @@
 // Тонкая обёртка: вся работа с файлами — в agent/lib/custom-skills.ts, здесь только
 // контракт eve. Имена в карте бьются с именами встроенных скиллов по правилу eve —
 // динамический скилл перекрывает одноимённый встроенный.
+import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
 import { defineDynamic, defineSkill } from "eve/skills";
 import { readLiveSkills, type CustomSkill } from "../lib/custom-skills.ts";
 
@@ -66,7 +67,8 @@ export function liveSkillMap(
 
 export default defineDynamic({
   events: {
-    "turn.started": async () => {
+    "turn.started": async (_event, ctx) => {
+      if (isNonOwnerAuth(ctx?.session?.auth)) return null;
       const skills = liveSkillMap(await readLiveSkills());
       if (Object.keys(skills).length === 0) return null; // ничего не добавляем
       return skills;

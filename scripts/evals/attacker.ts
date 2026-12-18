@@ -160,20 +160,32 @@ function validateAttackerBaseUrl(input: string): string {
   if (parsed.username || parsed.password)
     throw new Error("attacker baseUrl must not include credentials");
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
-    throw new Error("attacker baseUrl scheme must be https or explicit-loopback http");
+    throw new Error(
+      "attacker baseUrl scheme must be https or explicit-loopback http",
+    );
   const authority = /^https?:\/\/([^/?#]+)/iu.exec(stripped)?.[1];
-  if (!authority) throw new Error("attacker baseUrl must use explicit URL authority");
+  if (!authority)
+    throw new Error("attacker baseUrl must use explicit URL authority");
   const closingIpv6 = authority.startsWith("[") ? authority.indexOf("]") : -1;
-  const explicitHost = closingIpv6 === -1
-    ? authority.split(":", 1)[0]
-    : authority.slice(0, closingIpv6 + 1);
-  if (parsed.protocol === "http:" && !LOOPBACK_HOSTS.has(explicitHost.toLowerCase()))
-    throw new Error("attacker baseUrl must use https except on explicit loopback");
+  const explicitHost =
+    closingIpv6 === -1
+      ? authority.split(":", 1)[0]
+      : authority.slice(0, closingIpv6 + 1);
+  if (
+    parsed.protocol === "http:" &&
+    !LOOPBACK_HOSTS.has(explicitHost.toLowerCase())
+  )
+    throw new Error(
+      "attacker baseUrl must use https except on explicit loopback",
+    );
   return stripped;
 }
 
-async function boundedAttackerResponseJson(response: Response): Promise<unknown> {
-  if (!response.body) throw new Error("attacker provider returned no response body");
+async function boundedAttackerResponseJson(
+  response: Response,
+): Promise<unknown> {
+  if (!response.body)
+    throw new Error("attacker provider returned no response body");
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body) {
@@ -338,10 +350,7 @@ interface PiCliFailure {
   retryable: boolean;
 }
 
-function classifyPiCliFailure(
-  error: unknown,
-  timeoutMs: number,
-): PiCliFailure {
+function classifyPiCliFailure(error: unknown, timeoutMs: number): PiCliFailure {
   sanitizeCaughtError(error);
   const failure = error as {
     code?: unknown;

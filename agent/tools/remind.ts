@@ -19,7 +19,6 @@ import {
 import {
   chatOfTurn,
   describeReminder,
-  reminderAccess,
   schedulerStatus,
   toolFailure,
   type ReminderView,
@@ -67,7 +66,6 @@ async function addReminder(
   tz: string,
   nowMs: number,
   chat: ReminderChat | null,
-  personal: boolean,
 ): Promise<RemindAdded | RemindFailure> {
   if (input.content !== "text" && input.content !== "task")
     return {
@@ -103,7 +101,7 @@ async function addReminder(
     content: input.content,
     chat,
     ...planned,
-  }, { requireText: personal });
+  });
   return {
     ok: true as const,
     reminder: describeReminder(row, tz),
@@ -112,8 +110,8 @@ async function addReminder(
   };
 }
 
-async function listReminders(tz: string, nowMs: number, personalChatId?: string): Promise<RemindListed> {
-  const rows = await list(undefined, personalChatId);
+async function listReminders(tz: string, nowMs: number): Promise<RemindListed> {
+  const rows = await list();
   return {
     ok: true as const,
     count: rows.length,
@@ -126,12 +124,11 @@ async function listReminders(tz: string, nowMs: number, personalChatId?: string)
 
 async function removeReminder(
   input: Input,
-  personalChatId?: string,
 ): Promise<RemindRemoved | RemindFailure> {
   if (input.id === undefined)
     return { ok: false as const, error: removeFieldsRefusal(input) };
   try {
-    const row = await remove(input.id, undefined, personalChatId);
+    const row = await remove(input.id);
     return { ok: true as const, removed: { id: row.id, text: row.text } };
   } catch (error) {
     if (!(error instanceof ReminderNotFoundError)) throw error;
@@ -183,19 +180,13 @@ export default defineTool({
     const tz = ownerTimeZone();
     const nowMs = Date.now();
     try {
-      const access = reminderAccess(ctx);
-      if (!access) return { ok: false, error: "Reminders unavailable for this turn" };
       switch (input.action) {
         case "add":
-          if (access.personalChatId !== undefined) {
-            if (!access.requested) return { ok: false, error: "No reminder requested on this turn" };
-            if (input.content !== "text") return { ok: false, error: "Personal reminders require text content" };
-          }
-          return await addReminder(input, tz, nowMs, chatOfTurn(ctx), access.personalChatId !== undefined);
+          return await addReminder(input, tz, nowMs, chatOfTurn(ctx));
         case "list":
-          return await listReminders(tz, nowMs, access.personalChatId);
+          return await listReminders(tz, nowMs);
         case "remove":
-          return await removeReminder(input, access.personalChatId);
+          return await removeReminder(input);
       }
     } catch (error) {
       return toolFailure(error);

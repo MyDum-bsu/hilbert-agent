@@ -2,7 +2,8 @@
 // константы, разбор и правку: тик (scripts/proactive/tick.ts), `iva proactive` и тумблер
 // «Сама пишет» в /menu → Уведомления читают и пишут через него, второй копии правил нет.
 //
-// D-68: proactive delivery is opt-in. Missing or invalid settings must not schedule messages.
+// Нет ключа или поля — значение по умолчанию: установка без `proactive` работает как
+// включённая. Мусор в поле — значение по умолчанию и строка в журнале, остальные поля живут.
 // Ключ digestSchedule прежних версий читать перестаём (Brief заменил дайджест), из файла не удаляем.
 
 /** Предел `list_chats` для личных чатов и для групп: `limit` прокси режет до фильтров. */
@@ -30,31 +31,22 @@ export type ProactiveConfig = {
   readonly briefTimes: readonly string[];
   readonly insightTimes: readonly string[];
   readonly urgentSenders: readonly string[];
-  /** Утренний дайджест владельца (watchlist, посты, события, найм): тумблер, время и зона.
-   *  Ключи опциональны в типе — старые сохранённые и тестовые конфиги без них читаются
-   *  по умолчанию (true, 09:00, Europe/Moscow); parse всегда их заполняет. */
-  readonly ownerDigestEnabled?: boolean;
-  readonly ownerDigestTime?: string;
-  readonly ownerDigestTimeZone?: string;
 };
 
 /** Owner silence before Watch can report a Telegram chat (beside staleMinutes). */
 export const LIVE_DIALOG_MINUTES = 15;
 
-export const PROACTIVE_DEFAULTS: Required<ProactiveConfig> = {
-  enabled: false,
+export const PROACTIVE_DEFAULTS: ProactiveConfig = {
+  enabled: true,
   quietFromHour: 23,
   quietToHour: 8,
   staleMinutes: 60,
   watchCapPerDay: 5,
   modelWakesPerDay: 15,
   ceilingTokensPerDay: 0,
-  briefTimes: [],
+  briefTimes: ["08:30", "14:00"],
   insightTimes: [],
   urgentSenders: [],
-  ownerDigestEnabled: true,
-  ownerDigestTime: "09:00",
-  ownerDigestTimeZone: "Europe/Moscow",
 };
 
 /** Варианты кнопок Insight и время включения; действующее время — только в settings.json. */
@@ -108,22 +100,7 @@ const VALID: { readonly [K in ProactiveKey]: (value: unknown) => boolean } = {
       name.trim() === name &&
       name.length <= 100,
   ),
-  ownerDigestEnabled: (value) => typeof value === "boolean",
-  ownerDigestTime: (value) =>
-    typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(value),
-  ownerDigestTimeZone: (value) =>
-    typeof value === "string" && isValidIanaTimeZone(value),
 };
-
-/** IANA-зона, которую принимает Intl: мусор и подбитые имена отклоняются конструктором. */
-function isValidIanaTimeZone(value: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en", { timeZone: value });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export const PROACTIVE_KEYS = Object.keys(VALID) as ProactiveKey[];
 
@@ -142,9 +119,6 @@ export function parseProactive(
 ): ProactiveConfig {
   const raw = rawProactive(settings);
   const config: Record<string, unknown> = { ...PROACTIVE_DEFAULTS };
-  // OWNER_DIGEST_ENABLED=0 гасит только незаданный дефолт: явная валидная настройка сильнее.
-  if ((process.env.OWNER_DIGEST_ENABLED ?? "").trim() === "0")
-    config.ownerDigestEnabled = false;
   for (const key of PROACTIVE_KEYS) {
     if (!Object.hasOwn(raw, key)) continue;
     if (VALID[key](raw[key])) config[key] = raw[key];
@@ -161,10 +135,9 @@ function parseList(text: string): string[] {
 }
 
 function parseValue(key: ProactiveKey, text: string): unknown {
-  if (key === "enabled" || key === "ownerDigestEnabled")
+  if (key === "enabled")
     return { true: true, on: true, false: false, off: false }[text];
   if (Array.isArray(PROACTIVE_DEFAULTS[key])) return parseList(text);
-  if (typeof PROACTIVE_DEFAULTS[key] === "string") return text;
   return /^\d+$/u.test(text) ? Number(text) : undefined;
 }
 
@@ -180,12 +153,7 @@ export function proactiveValue(
     return {
       error: `unknown key ${key}; keys: ${PROACTIVE_KEYS.join(", ")}`,
     };
-  // Строковые поля (время, зона) не тримим: подбитое пробелами значение обязано отклоняться.
-  const input =
-    typeof PROACTIVE_DEFAULTS[key as ProactiveKey] === "string"
-      ? text
-      : text.trim();
-  const value = parseValue(key as ProactiveKey, input);
+  const value = parseValue(key as ProactiveKey, text.trim());
   if (!VALID[key as ProactiveKey](value))
     return { error: `${key}: ${JSON.stringify(text)} is not a valid value` };
   return { value };
@@ -246,58 +214,4 @@ export function isUrgentSender(
   return config.urgentSenders.some((urgent) =>
     names.includes(urgent.replace(/^@/u, "").toLowerCase()),
   );
-}
-
-/** Окно догона утреннего дайджеста: от ownerDigestTime до +3 часов по местному времени владельца. */
-const OWNER_DIGEST_CATCHUP_MINUTES = 3 * 60;
-
-/**
- * Пора ли утренний дайджест владельца: тумблер включён, местное время в ownerDigestTimeZone
- * наступило (но не позже трёхчасового окна догона) и сегодняшняя местная дата ещё не отмечена
- * доставкой. Часы считаются минутами от полуночи через formatToParts с hourCycle h23 — края
- * «24:00» в форматировании не возникает, а слот позже 21:00 не переносится через полночь:
- * окно догона принадлежит только своей локальной дате и после полуночи не срабатывает.
- */
-export function isOwnerDigestDue(
-  nowMs: number,
-  config: ProactiveConfig,
-  lastDeliveredDate?: string | null,
-): boolean {
-  const enabled = config.ownerDigestEnabled ?? PROACTIVE_DEFAULTS.ownerDigestEnabled;
-  if (!enabled) return false;
-  const timeZone = config.ownerDigestTimeZone ?? PROACTIVE_DEFAULTS.ownerDigestTimeZone;
-  const time = config.ownerDigestTime ?? PROACTIVE_DEFAULTS.ownerDigestTime;
-  let parts: Intl.DateTimeFormatPart[];
-  try {
-    parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).formatToParts(new Date(nowMs));
-  } catch {
-    return false;
-  }
-  const fields: Record<string, string> = {};
-  for (const part of parts)
-    if (part.type !== "literal") fields[part.type] = part.value;
-  const year = fields.year ?? "";
-  const month = fields.month ?? "";
-  const day = fields.day ?? "";
-  const hour = Number(fields.hour) % 24;
-  const minute = Number(fields.minute);
-  if (!year || !month || !day || !Number.isFinite(minute)) return false;
-  const localDate = `${year}-${month}-${day}`;
-  if (lastDeliveredDate === localDate) return false;
-  const match = /^([01]\d|2[0-3]):([0-5]\d)$/u.exec(time);
-  if (!match) return false;
-  const slotMinutes = Number(match[1]) * 60 + Number(match[2]);
-  const nowMinutes = hour * 60 + minute;
-  // No +24h wrap: the window belongs to the slot of THIS local date only. With a wrap
-  // a slot after 21:00 would fire again just after midnight under the new local date.
-  const elapsed = nowMinutes - slotMinutes;
-  return elapsed >= 0 && elapsed < OWNER_DIGEST_CATCHUP_MINUTES;
 }

@@ -1185,11 +1185,11 @@ test("nightReport: русские склонения дней", () => {
   });
   assert.match(
     nightReport(RU, facts(1, 0)),
-    /^Ночью я разобрала 1 день памяти/u,
+    /^Ночью я разобрал 1 день памяти/u,
   );
-  assert.match(nightReport(RU, facts(3, 0)), /разобрала 3 дня памяти/u);
-  assert.match(nightReport(RU, facts(5, 0)), /разобрала 5 дней памяти/u);
-  assert.match(nightReport(RU, facts(11, 0)), /разобрала 11 дней памяти/u);
+  assert.match(nightReport(RU, facts(3, 0)), /разобрал 3 дня памяти/u);
+  assert.match(nightReport(RU, facts(5, 0)), /разобрал 5 дней памяти/u);
+  assert.match(nightReport(RU, facts(11, 0)), /разобрал 11 дней памяти/u);
   assert.match(nightReport(RU, facts(1, 2)), /2 дня не разобраны/u);
   assert.match(nightReport(EN, facts(2, 1)), /1 day was not processed/u);
 });

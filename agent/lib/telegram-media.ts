@@ -8,14 +8,13 @@
 //
 // Всё, что ходит наружу (Bot API, зрение, транскрипция), приходит эффектами:
 // шаг тестируется без eve и без сети.
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import { tr } from "./i18n.ts";
-import { scanAndRedactInboundSecrets } from "./inbound-secret-filter.ts";
 import { redactNotice, type NoticeSend } from "./outbox.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import {
   getTelegramMediaCacheEntry,
-  withAttachmentFile,
   saveTelegramMediaCacheEntry,
   type TelegramMediaCacheEntry,
 } from "./telegram-media-cache.ts";
@@ -24,29 +23,24 @@ import {
   injectionWarning,
 } from "./telegram-gate-notice.ts";
 import { readTelegramMessageText } from "./telegram-rich-message.ts";
+import { telegramApiBaseUrl } from "./telegram-reactions.ts";
 import { imageMediaType, MAX_IMAGE_BYTES } from "./attachment-ref.ts";
 import { appendDaily, localStamp, saveBlob } from "./vault-daily.ts";
 import type { TelegramRawMedia, TelegramRawMessage } from "./telegram-parts.ts";
 import { resolveVaultDir } from "@iva/vault-dir";
 
-type TelegramBotApiJson =
-  | string
-  | number
-  | boolean
-  | null
-  | readonly TelegramBotApiJson[]
-  | { readonly [key: string]: TelegramBotApiJson };
-
 export type TelegramMediaEffects = {
+  readonly botId?: string;
+  readonly botToken?: string;
+  readonly apiBaseUrl?: string;
   readonly request: (
     method: string,
-    body?: { readonly [key: string]: TelegramBotApiJson },
+    body?: { file_id: string },
   ) => Promise<{ body: unknown }>;
   // Служебная реплика самого канала (файл >20MB, сбой обработки) — мимо Outbox, но
   // не мимо гейта: отправку канал обязан отдать через noticeSender (см. outbox.ts).
   readonly sendMessage: NoticeSend;
-  // Owner-only fallback; scoped inbound must not receive this capability.
-  readonly describeImage?: (
+  readonly describeImage: (
     bytes: ArrayBuffer,
     mimeType?: string,
   ) => Promise<string>;
@@ -62,16 +56,13 @@ export type TelegramMediaPart = {
 };
 
 const DOWNLOAD_TIMEOUT_MS = 300_000;
-function redactMediaText(text: string): string {
-  const scan = scanAndRedactInboundSecrets(text);
-  // Preserve evidence of invisible-character flooding for the injection gate.
-  return scan.detected ? scan.redactedText : text;
-}
 
 // getFile → скачивание байтов. Возвращает байты, либо признак >20MB, либо null.
 async function fetchTelegramFile(
   request: TelegramMediaEffects["request"],
   fileId: string,
+  botToken?: string,
+  baseUrl = telegramApiBaseUrl(),
 ): Promise<{ bytes: ArrayBuffer } | { tooBig: true } | null> {
   const r = await request("getFile", { file_id: fileId });
   const body = r.body as {
@@ -84,13 +75,12 @@ async function fetchTelegramFile(
       return { tooBig: true };
     return null;
   }
-  const token = process.env.TELEGRAM_BOT_TOKEN ?? "";
+  const token = botToken ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   try {
-    const dl = await fetch(
-      `https://api.telegram.org/file/bot${token}/${filePath}`,
-      { signal },
-    );
+    const dl = await fetch(`${baseUrl}/file/bot${token}/${filePath}`, {
+      signal,
+    });
     if (!dl.ok) return null;
     return { bytes: await dl.arrayBuffer() };
   } catch (error) {
@@ -109,39 +99,25 @@ export async function processMediaPart(
   media: TelegramRawMedia,
   {
     dropSilent = false,
-    vaultDir, cacheDataDir,
-  }: { dropSilent?: boolean; vaultDir?: string; cacheDataDir?: string } = {},
+    recordDaily = true,
+    scopedVaultDir,
+  }: {
+    dropSilent?: boolean;
+    recordDaily?: boolean;
+    scopedVaultDir?: string;
+  } = {},
 ): Promise<TelegramMediaPart> {
+  const writeToOwnerVault =
+    recordDaily && effects.botId === undefined && !scopedVaultDir;
   const tag = `[${media.tag}]`;
   const failures: string[] = [];
-  const rawCaption = readTelegramMessageText(raw, "").text.trim();
-  const captionScan = scanAndRedactInboundSecrets(rawCaption);
-  if (captionScan.detected) {
-    console.warn(
-      "[security] inbound media caption secret redacted:",
-      captionScan.kinds.join(","),
-    );
-  }
-  const caption = captionScan.detected ? captionScan.redactedText : rawCaption;
+  const caption = readTelegramMessageText(raw, "").text.trim();
   const capSuffix = caption ? `\n\n${caption}` : "";
   try {
-    const vaultSetting = vaultDir ?? process.env.ASSISTANT_VAULT_DIR;
-    const vaultRoot = resolveVaultDir(process.cwd(), vaultSetting);
-    let cached: TelegramMediaCacheEntry | null = null;
-    if (media.fileUniqueId) {
+    let cached = null;
+    if (writeToOwnerVault && media.fileUniqueId) {
       try {
-        const entry = await getTelegramMediaCacheEntry(media.fileUniqueId, {
-          vaultDir: vaultRoot, dataDir: cacheDataDir,
-        });
-        // IDs share a cache file, and the same relative path may exist in two
-        // vaults. Unscoped legacy entries belong only to the configured vault.
-        if (
-          entry && (entry.vaultDir === undefined
-            ? vaultRoot === resolveVaultDir(process.cwd())
-            : entry.vaultDir === vaultRoot)
-        ) {
-          cached = entry;
-        }
+        cached = await getTelegramMediaCacheEntry(media.fileUniqueId);
       } catch (error) {
         // Кэш факультативен: сбой чтения не должен блокировать обработку медиа.
         // Причина одной строкой: объект Error в журнале оставил бы стек.
@@ -152,12 +128,8 @@ export async function processMediaPart(
       }
     }
     let rel = cached?.path;
-    let vision = cached?.vision;
-    let transcript = cached?.transcript;
-    if (vision) vision = redactMediaText(vision);
-    if (transcript) transcript = redactMediaText(transcript);
-    let updateCache =
-      vision !== cached?.vision || transcript !== cached?.transcript;
+    let vision = cached?.vision ?? "";
+    let transcript = cached?.transcript ?? "";
     const isStillImage =
       media.tag === "photo" ||
       media.tag === "sticker" ||
@@ -167,11 +139,10 @@ export async function processMediaPart(
     // Старое описание из кэша остаётся в силе: второй раз за ту же картинку не платим.
     const undecidedImage = isStillImage && cached?.vision === undefined;
     let chatSeesImage = false;
-    // Голос необязателен: без локального ASR (LOCAL_ASR_URL) и без ключа Deepgram запись
-    // сохраняется, а модели идёт подводка «расшифровка не настроена» вместо заведомого 401.
     const voiceConfigured = Boolean(
       (process.env.LOCAL_ASR_URL ?? "").trim() ||
-        (process.env.DEEPGRAM_API_KEY ?? "").trim(),
+      (process.env.DEEPGRAM_API_KEY ?? "").trim() ||
+      (process.env.GEMINI_API_KEY ?? "").trim(),
     );
     const needsTranscript =
       media.transcribe && voiceConfigured && cached?.transcript === undefined;
@@ -179,7 +150,7 @@ export async function processMediaPart(
       let bytes: ArrayBuffer | undefined;
       if (rel) {
         try {
-          const saved = withAttachmentFile(rel, vaultRoot, (fd) => readFileSync(fd));
+          const saved = readFileSync(join(resolveVaultDir(process.cwd()), rel));
           bytes = saved.buffer.slice(
             saved.byteOffset,
             saved.byteOffset + saved.byteLength,
@@ -193,13 +164,19 @@ export async function processMediaPart(
         }
       }
       if (!rel) {
-        const file = await fetchTelegramFile(effects.request, media.fileId);
+        const file = await fetchTelegramFile(
+          effects.request,
+          media.fileId,
+          effects.botToken,
+          effects.apiBaseUrl,
+        );
         if (file && "tooBig" in file) {
-          appendDaily(
-            tag,
-            `${tr("(file >20MB — Telegram won't hand it to bots)", "(файл >20MB — Telegram не отдаёт его ботам)")}${capSuffix}`,
-            vaultRoot,
-          );
+          if (writeToOwnerVault) {
+            appendDaily(
+              tag,
+              `${tr("(file >20MB — Telegram won't hand it to bots)", "(файл >20MB — Telegram не отдаёт его ботам)")}${capSuffix}`,
+            );
+          }
           try {
             await effects.sendMessage(
               tr(
@@ -231,36 +208,60 @@ export async function processMediaPart(
             tr("getFile/download failed", "getFile/скачивание не удалось"),
           );
         bytes = file.bytes;
-        rel = saveBlob(
-          bytes,
-          media.fileName,
-          media.tag,
-          media.mimeType,
-          localStamp(),
-          vaultRoot,
-        );
+        if (writeToOwnerVault) {
+          rel = saveBlob(
+            bytes,
+            media.fileName,
+            media.tag,
+            media.mimeType,
+            localStamp(),
+          );
+        } else {
+          // Non-owner media MUST stay strictly inside an explicitly configured isolated scope directory
+          // (fail closed — never fall back to a shared temp folder or the owner vault).
+          if (!scopedVaultDir) {
+            throw new Error(
+              "Scoped vault directory is required for non-owner media",
+            );
+          }
+          const baseDir = join(scopedVaultDir, "attachments");
+          mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+          const safeName = basename(
+            media.fileName || `${media.tag}.bin`,
+          ).replace(/[^A-Za-z0-9._-]/gu, "_");
+          const scopedName = `${Date.now()}-${safeName}`;
+          const targetPath = resolve(baseDir, scopedName);
+          if (!targetPath.startsWith(resolve(baseDir) + sep)) {
+            throw new Error("Invalid scoped media path");
+          }
+          writeFileSync(targetPath, Buffer.from(bytes), { mode: 0o600 });
+          rel = `attachments/${scopedName}`;
+        }
       }
       if (!bytes)
         throw new Error(
           tr("cached media read failed", "не удалось прочитать кэш медиа"),
         );
 
-      updateCache = true;
+      const cacheEntry: TelegramMediaCacheEntry = {
+        path: rel,
+        ...(cached?.vision !== undefined ? { vision: cached.vision } : {}),
+        ...(cached?.transcript !== undefined
+          ? { transcript: cached.transcript }
+          : {}),
+        at: Date.now(),
+      };
       if (undecidedImage) {
-        // Модели чата отдаём только то, что провайдер точно возьмёт: известный тип
-        // картинки и размер в пределах общего потолка. heic-документ, стикер без
-        // суффикса имени файла и тяжёлое фото туда не попадают — им прежний путь
-        // через vision-модель.
         chatSeesImage =
+          writeToOwnerVault &&
           imageMediaType(rel) !== undefined &&
           bytes.byteLength > 0 &&
           bytes.byteLength <= MAX_IMAGE_BYTES &&
           (await effects.chatModelSeesImages());
-        if (!chatSeesImage && bytes.byteLength > 0 && effects.describeImage) {
+        if (!chatSeesImage && bytes.byteLength > 0) {
           try {
-            vision = redactMediaText(
-              await effects.describeImage(bytes, media.mimeType),
-            );
+            vision = await effects.describeImage(bytes, media.mimeType);
+            cacheEntry.vision = vision;
           } catch (error) {
             console.error(
               "[telegram] vision упал, оставляю файл без описания:",
@@ -274,7 +275,8 @@ export async function processMediaPart(
 
       if (needsTranscript) {
         try {
-          transcript = redactMediaText(await effects.transcribe(bytes)).trim();
+          transcript = (await effects.transcribe(bytes)).trim();
+          cacheEntry.transcript = transcript;
         } catch (error) {
           console.error(
             "[telegram] Deepgram упал, оставляю только файл:",
@@ -284,33 +286,26 @@ export async function processMediaPart(
             failures.push(sanitizeInbound(redactNotice(error.message)).text);
         }
       }
-    }
-    if (media.fileUniqueId && updateCache && rel) {
-      const entry = {
-        path: rel,
-        vaultDir: vaultRoot,
-        ...(vision !== undefined ? { vision } : {}),
-        ...(transcript !== undefined ? { transcript } : {}),
-        at: Date.now(),
-      };
-      try {
-        await saveTelegramMediaCacheEntry(media.fileUniqueId, entry, { dataDir: cacheDataDir });
-      } catch (error) {
-        console.error("[telegram] не смог записать кэш медиа:", error);
+      if (writeToOwnerVault && media.fileUniqueId) {
+        try {
+          await saveTelegramMediaCacheEntry(media.fileUniqueId, cacheEntry);
+        } catch (error) {
+          console.error("[telegram] не смог записать кэш медиа:", error);
+        }
       }
     }
 
     const body = vision || transcript;
-    const dailyPath = appendDaily(
-      tag,
-      body ? `![[${rel}]]\n\n${body}${capSuffix}` : `![[${rel}]]${capSuffix}`,
-      vaultRoot,
-    );
-    const inlineUnavailable = isStillImage && !vision && !chatSeesImage && !effects.describeImage;
-    if (inlineUnavailable)
-      failures.push(tr("Inline image viewing is unavailable.", "Просмотр изображения в этом сообщении недоступен."));
+    const dailyPath = writeToOwnerVault
+      ? appendDaily(
+          tag,
+          body
+            ? `![[${rel}]]\n\n${body}${capSuffix}`
+            : `![[${rel}]]${capSuffix}`,
+        )
+      : undefined;
     if (
-      dropSilent && !inlineUnavailable &&
+      dropSilent &&
       (media.tag === "sticker" || media.tag === "animation") &&
       !vision &&
       !transcript &&
@@ -320,9 +315,11 @@ export async function processMediaPart(
     }
 
     // Путь в ТЕКСТЕ хода, а не на диске: владелец видит его как задал
-    // (относительный `vault/...` по умолчанию), поэтому здесь сырое значение
-    // окружения, а не resolveVaultDir. Файловые шаги резолвером не ходят.
-    const path = `${vaultSetting ?? "vault"}/${rel}`;
+    // (относительный `vault/...` по умолчанию), а гостевые/групповые ходы
+    // никогда не получают глобальный ASSISTANT_VAULT_DIR владельца.
+    const path = writeToOwnerVault
+      ? `${process.env.ASSISTANT_VAULT_DIR || "vault"}/${rel}`
+      : rel;
     // Описание пишет vision-модель, но читает она чужую картинку: текст НА
     // картинке приезжает в ход её словами. Это тот же недоверенный вход, что
     // транскрипт и подпись, поэтому и гейт тот же. Порог — атак-сигнал, а не
@@ -413,7 +410,7 @@ export async function processMediaPart(
     return { kind: "context", context };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    const token = process.env.TELEGRAM_BOT_TOKEN;
+    const token = effects.botToken ?? process.env.TELEGRAM_BOT_TOKEN;
     // Гейт до обрезки: обрезанный ключ гейт уже не узнаёт, и его хвост уехал бы в
     // чат целым куском (правило про runtime-контент — в outbox.ts).
     const contextDetail = redactNotice(

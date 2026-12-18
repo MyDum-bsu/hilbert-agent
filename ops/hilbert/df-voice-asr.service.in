@@ -1,0 +1,26 @@
+[Unit]
+Description=Hilbert local GigaAM v4 transcription on 127.0.0.1:44130
+Wants=network.target
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/naglecpopetz_gmail_com/projects/darkfactory/ops/voice-asr
+Environment=ASR_HOST=127.0.0.1
+Environment=ASR_PORT=44130
+Environment=ASR_BACKEND=gigaam-v4
+Environment=ASR_GIGAAM_MODE=native
+Environment=ASR_MODEL=gigaam-v4-e2e-rnnt
+Environment=ASR_MODEL_PATH=/home/naglecpopetz_gmail_com/.local/share/darkfactory/models/gigaam-v4-e2e-rnnt-Q8_0.gguf
+Environment=ASR_TRANSCRIBE_LIB=/home/naglecpopetz_gmail_com/.local/lib/libtranscribe.so
+Environment=LD_LIBRARY_PATH=/home/naglecpopetz_gmail_com/.local/lib
+Environment=IDLE_UNLOAD_SEC=300
+ExecStart=/usr/bin/python3 /home/naglecpopetz_gmail_com/projects/darkfactory/ops/voice-asr/server.py
+MemoryMax=900M
+UMask=0077
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

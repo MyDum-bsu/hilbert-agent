@@ -1,12 +1,11 @@
 // Thin spawner shared by agent/schedules/*.ts and agent/lib/schedule-migration.ts.
-// Runs an existing cron script under an optional flock lock (`flock -w 3900 <lockPath>
-// <nodeBin> <argv...>`) and deadline (`timeoutMs: null` means none: a reminder turn lives
-// as long as it works), and records the outcome to a status file so `iva doctor` and the
-// /menu → crons screen can see it. Never throws: eve's schedule runner and the
-// fire-and-forget migration hook both need a promise that always settles. Any release `.env`
-// is parsed and filtered strictly in the parent before spawning — Node never receives
-// `--env-file-if-exists=.env`, so late-appearing `.env` files cannot reload forbidden
-// credential locators into scheduled or wake children.
+// Runs an existing cron script exactly the way the (now retired) systemd units did —
+// `flock -w 3900 <lockPath> <nodeBin> [--env-file=<path>] <argv...>` — under a
+// deadline (`timeoutMs: null` means none: a reminder turn lives as long as it works), and
+// records the outcome to a status file so `iva doctor` and the /menu → crons screen
+// can see it. Never throws: eve's schedule runner and the fire-and-forget migration hook
+// both need a promise that always settles. A version tree without a local env file
+// inherits the service environment without a warning on every tick.
 import { lockCommand } from "./lock-command.ts";
 import {
   spawn,
@@ -14,9 +13,8 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { resolveDataDir } from "./data-dir.ts";
-import { readFileSync, realpathSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
-import { parseEnv } from "node:util";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { jobTail, recordFact, recordWake } from "./job-facts.ts";
 import { jobReservation, jobState, OWNER_STARTED_AT } from "./job-state.ts";
 import {
@@ -24,16 +22,6 @@ import {
   releaseFileLock,
   writeFileAtomicSync,
 } from "./fs-atomic.ts";
-import {
-  extractOwnerPathsFromRecord,
-  FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
-  isSafePublicProxyTokenFile,
-  scrubChildCredentialEnv,
-} from "./owner-token-guard.ts";
-import {
-  needsScheduleLandlock,
-  wrapScheduleCommandWithLandlock,
-} from "./schedule-landlock.ts";
 
 // A repeat within this window is almost certainly a double-fire (a Nitro schedule tick
 // racing a catch-up run, or a manual retrigger) rather than a genuine second cron slot —
@@ -115,6 +103,11 @@ export interface RunScheduledJobOptions {
   readonly killImpl?: (pid: number, signal: NodeJS.Signals) => unknown;
   readonly now?: () => number;
   readonly log?: (...args: unknown[]) => void;
+  /** Ссылка на живого ребёнка сразу после spawn (для событийного сигнала сверки). */
+  readonly onSpawn?: (child: {
+    readonly pid?: number;
+    kill(signal: NodeJS.Signals): boolean;
+  }) => void;
 }
 
 export interface RunScheduledJobResult {
@@ -215,120 +208,12 @@ function factError(outcome: SpawnOutcome, ok: boolean): string | null {
   return null;
 }
 
-const FORBIDDEN_DOTENV_KEYS: ReadonlySet<string> = new Set([
-  ...FORBIDDEN_CHILD_CREDENTIAL_ENV_KEYS,
-  "NODE_OPTIONS",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "LD_AUDIT",
-  JOB_STOP_AT_ENV,
-  MEMORY_LOCK_HELD_ENV,
-]);
-
-interface DiscoveredConfinement {
-  readonly ownerPaths: readonly string[];
-  readonly credDirs: readonly string[];
-  readonly forceLandlock: boolean;
-}
-
-const EMPTY_CONFINEMENT: DiscoveredConfinement = {
-  ownerPaths: [],
-  credDirs: [],
-  forceLandlock: false,
-};
-
-function addPathAndRealpath(target: Set<string>, candidate: string): void {
-  target.add(candidate);
-  try {
-    target.add(realpathSync(candidate));
-  } catch {
-    // Absent or unresolvable path still stays protected by its resolved path.
-  }
-}
-
-function addCredDirWithOwner(
-  credDirs: Set<string>,
-  ownerPaths: Set<string>,
-  candidateDir: string,
-): void {
-  addPathAndRealpath(credDirs, candidateDir);
-  addPathAndRealpath(ownerPaths, join(candidateDir, "owner.token"));
-  try {
-    const realDir = realpathSync(candidateDir);
-    addPathAndRealpath(ownerPaths, join(realDir, "owner.token"));
-  } catch {
-    // Unresolvable cred dir already recorded by candidateDir above.
-  }
-}
-
-/**
- * Prepares the child environment strictly in the parent and collects any discovered
- * owner-token paths and `CREDENTIALS_DIRECTORY` entries from `prior`, `parentEnv`, and
- * `root/.env`. Always scrubs owner-token locators, `CREDENTIALS_DIRECTORY`, and any
- * aliased `SECOND_BRAIN_PROXY_TOKEN_FILE`. Safe keys from `root/.env` (when present) are
- * merged in the parent without overriding inherited keys, and Node never receives
- * `--env-file-if-exists=.env` so a `.env` file appearing after startup check can never
- * bypass parent filtering.
- */
-function prepareSafeChildEnv(
-  parentEnv: NodeJS.ProcessEnv,
-  root: string | undefined,
-  prior: DiscoveredConfinement = EMPTY_CONFINEMENT,
-): {
-  readonly env: NodeJS.ProcessEnv;
-  readonly ownerPaths: readonly string[];
-  readonly credDirs: readonly string[];
-} {
-  const effectiveRoot = root ?? process.cwd();
-  const clean: NodeJS.ProcessEnv = { ...parentEnv };
-  const ownerPaths = new Set<string>(prior.ownerPaths);
-  const credDirs = new Set<string>(prior.credDirs);
-  for (const path of scrubChildCredentialEnv(clean, [...ownerPaths])) {
-    addPathAndRealpath(ownerPaths, resolvePath(path));
-  }
-  const parentCredDir = parentEnv.CREDENTIALS_DIRECTORY?.trim();
-  if (parentCredDir) {
-    addCredDirWithOwner(credDirs, ownerPaths, resolvePath(parentCredDir));
-  }
-  try {
-    const raw = readFileSync(join(effectiveRoot, ".env"), "utf8");
-    const parsed = parseEnv(raw);
-    for (const path of extractOwnerPathsFromRecord(parsed)) {
-      addPathAndRealpath(ownerPaths, resolvePath(effectiveRoot, path));
-    }
-    const dotEnvCredDir = parsed.CREDENTIALS_DIRECTORY?.trim();
-    if (dotEnvCredDir) {
-      addCredDirWithOwner(
-        credDirs,
-        ownerPaths,
-        resolvePath(effectiveRoot, dotEnvCredDir),
-      );
-    }
-    const extraOwnerPaths = [...ownerPaths];
-    for (const [key, value] of Object.entries(parsed)) {
-      if (FORBIDDEN_DOTENV_KEYS.has(key)) continue;
-      if (typeof value !== "string") continue;
-      if (clean[key] !== undefined) continue;
-      if (
-        key === "SECOND_BRAIN_PROXY_TOKEN_FILE" &&
-        !isSafePublicProxyTokenFile(resolvePath(effectiveRoot, value), parentEnv, {
-          requireResolvable: false,
-          extraOwnerPaths,
-        })
-      ) {
-        continue;
-      }
-      clean[key] = value;
-    }
-  } catch {
-    // Missing or unreadable .env simply contributes no keys; Node never loads .env directly.
-  }
-  scrubChildCredentialEnv(clean, [...ownerPaths]);
-  return {
-    env: clean,
-    ownerPaths: [...ownerPaths],
-    credDirs: [...credDirs],
-  };
+function envFileArgs(root = process.cwd(), env: NodeJS.ProcessEnv): string[] {
+  const configured = env.IVA_ENV_FILE?.trim();
+  const file = configured
+    ? resolve(root, configured)
+    : join(resolve(root), ".env");
+  return existsSync(file) ? [`--env-file=${file}`] : [];
 }
 
 // Fire-and-forget: раннер не ждёт хода агента (он идёт, сколько нужно работе) и не падает, если
@@ -344,8 +229,25 @@ function spawnWake(
   startedAt: number,
   factsFile: string,
   log: (...args: unknown[]) => void,
-  priorConfinement: DiscoveredConfinement = EMPTY_CONFINEMENT,
 ): void {
+  const child = spawn(
+    nodeBin,
+    [
+      ...envFileArgs(root, env),
+      join(root, "scripts/jobs/wake.ts"),
+      name,
+      String(startedAt),
+    ],
+    {
+      cwd: root,
+      env: {
+        ...env,
+        ASSISTANT_DATA_DIR: resolveDataDir(root, env.ASSISTANT_DATA_DIR),
+      },
+      detached: true,
+      stdio: "ignore",
+    },
+  );
   const failed = (reason: string): void => {
     log(`schedule-runner: ${name} wake failed — ${reason}`);
     void recordWake(
@@ -360,48 +262,6 @@ function spawnWake(
       );
     });
   };
-
-  const prepared = prepareSafeChildEnv(env, root, priorConfinement);
-  const wakeEnv: NodeJS.ProcessEnv = {
-    ...prepared.env,
-    ASSISTANT_DATA_DIR: resolveDataDir(root, prepared.env.ASSISTANT_DATA_DIR),
-  };
-  const baseArgs = [
-    join(root, "scripts/jobs/wake.ts"),
-    name,
-    String(startedAt),
-  ];
-
-  let cmd = nodeBin;
-  let args: readonly string[] = baseArgs;
-  try {
-    if (
-      priorConfinement.forceLandlock ||
-      prepared.env.IVA_LANDLOCK_SANDBOX === "1" ||
-      needsScheduleLandlock(env, prepared.ownerPaths, prepared.credDirs)
-    ) {
-      const wrapped = wrapScheduleCommandWithLandlock(
-        cmd,
-        args,
-        env,
-        wakeEnv,
-        prepared.ownerPaths,
-        prepared.credDirs,
-      );
-      cmd = wrapped.command;
-      args = wrapped.args;
-    }
-  } catch (error) {
-    failed(errorMessage(error));
-    return;
-  }
-
-  const child = spawn(cmd, args, {
-    cwd: root,
-    env: wakeEnv,
-    detached: true,
-    stdio: "ignore",
-  });
   child.on("error", (error) => failed(errorMessage(error)));
   child.on("exit", (code, signal) => {
     if (code === 0) return;
@@ -423,7 +283,7 @@ function childEnv(
   stopAt: number | null,
   lockHeld: boolean,
 ): NodeJS.ProcessEnv {
-  const rest: NodeJS.ProcessEnv = { ...env };
+  const rest = { ...env };
   delete rest[MEMORY_LOCK_HELD_ENV];
   return {
     ...rest,
@@ -514,15 +374,13 @@ function hasStatus(o: ResolvedOptions): o is WithStatus {
   return typeof o.statusPath === "string" && o.statusPath !== "";
 }
 
-// Что запуск держит между шагами: момент старта, своя бронь в статусе, провал факта и
-// выявленные при запуске пути учётных данных, чтобы пробуждение (wake) не теряло Landlock.
+// Что запуск держит между шагами: момент старта, своя бронь в статусе и провал факта.
 interface RunState {
   startedAt: number;
   reserved: boolean;
   // Провал записи обязательного факта: причину обязан увидеть тот, кто ждёт промис
   // (waitUntil расписаний), поэтому она выезжает отклонением, а не полем результата.
   factFailure: Error | null;
-  confinement: DiscoveredConfinement;
 }
 
 // Решение «пускать ли» под замком статуса. Бронь пишется в том же критическом участке,
@@ -605,50 +463,20 @@ function admitUnderLock(
 // Запуск ребёнка под сроком. Промис всегда разрешается исходом, никогда не отклоняется.
 function spawnChild(
   o: ResolvedOptions,
-  run: RunState,
+  startedAt: number,
 ): Promise<SpawnOutcome> {
   const { argv, root, nodeBin, lockPath, timeoutMs, killGraceMs, env } = o;
-  const prepared = prepareSafeChildEnv(env, root, run.confinement);
-  const landlockRequired =
-    run.confinement.forceLandlock ||
-    prepared.env.IVA_LANDLOCK_SANDBOX === "1" ||
-    needsScheduleLandlock(env, prepared.ownerPaths, prepared.credDirs);
-  run.confinement = {
-    ownerPaths: prepared.ownerPaths,
-    credDirs: prepared.credDirs,
-    forceLandlock: landlockRequired,
-  };
-  const effectiveEnv = childEnv(
-    prepared.env,
-    root,
-    timeoutMs === null ? null : run.startedAt + timeoutMs - killGraceMs,
-    Boolean(lockPath),
-  );
   const lock = lockPath
     ? lockCommand({ file: lockPath, waitSeconds: LOCK_WAIT_SECONDS })
     : null;
   const node = nodeBin ?? process.execPath;
-  const nodeArgs = [...argv];
-  let cmd = lock?.command ?? node;
-  let args: readonly string[] = lock
-    ? [...lock.args, node, ...nodeArgs]
-    : nodeArgs;
+  const cmd = lock?.command ?? node;
+  const nodeArgs = [...envFileArgs(root, env), ...argv];
+  const args = lock ? [...lock.args, node, ...nodeArgs] : nodeArgs;
 
   return new Promise<SpawnOutcome>((resolve) => {
     let child: ChildProcess;
     try {
-      if (landlockRequired) {
-        const wrapped = wrapScheduleCommandWithLandlock(
-          cmd,
-          args,
-          env,
-          effectiveEnv,
-          prepared.ownerPaths,
-          prepared.credDirs,
-        );
-        cmd = wrapped.command;
-        args = wrapped.args;
-      }
       // detached: true makes the child the leader of its OWN process group (POSIX
       // setpgid) instead of sharing ours. That matters specifically for the flock-
       // wrapped case: flock fork()s node as its child, and that fork inherits the
@@ -658,7 +486,12 @@ function spawnChild(
       // group (killImpl(-pid, ...) below) reaches flock AND the node it forked.
       child = o.spawnImpl(cmd, args, {
         cwd: root,
-        env: effectiveEnv,
+        env: childEnv(
+          env,
+          root,
+          timeoutMs === null ? null : startedAt + timeoutMs - killGraceMs,
+          Boolean(lockPath),
+        ),
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
@@ -666,6 +499,7 @@ function spawnChild(
       resolve({ code: null, signal: null, tail: "", errTail: "", error });
       return;
     }
+    o.onSpawn?.(child);
     watchChild(o, child, resolve);
   });
 }
@@ -816,13 +650,13 @@ async function recordJobFact(
     run.factFailure = error instanceof Error ? error : new Error(String(error));
     return;
   }
-  if (written && o.wake) startWake(o, factsFile, run);
+  if (written && o.wake) startWake(o, factsFile, run.startedAt);
 }
 
 function startWake(
   o: ResolvedOptions,
   factsFile: string,
-  run: RunState,
+  startedAt: number,
 ): void {
   const { name, root, nodeBin, env, log } = o;
   try {
@@ -837,9 +671,8 @@ function startWake(
           at,
           factsFile,
           log,
-          run.confinement,
         ))
-    )(name, run.startedAt);
+    )(name, startedAt);
   } catch (error) {
     log(`schedule-runner: ${name} wake not started — ${errorMessage(error)}`);
   }
@@ -1008,12 +841,11 @@ export async function runScheduledJob(
     startedAt: o.now(),
     reserved: false,
     factFailure: null,
-    confinement: EMPTY_CONFINEMENT,
   };
   try {
     if (!(await admit(o, run))) return { skipped: true, ok: true };
     o.log(`schedule-runner: ${o.name} start`);
-    return await finishRun(o, run, await spawnChild(o, run));
+    return await finishRun(o, run, await spawnChild(o, run.startedAt));
   } catch (error) {
     // Провал факта уже назван в журнале строкой «fact not recorded» — не выдаём его за
     // неожиданный сбой, а отдаём тому, кто ждёт промис.

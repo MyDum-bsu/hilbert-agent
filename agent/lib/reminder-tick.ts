@@ -11,29 +11,29 @@
 //
 // Тик живёт в процессе агента и умирает вместе с ним. Своих идущих детей он держит в памяти
 // (TickMemory): такое срабатывание срок жизни не закрывает. Строку, которую взял упавший агент,
-// следующий тик закрывает причиной, когда срок жизни истёк. Alert о ней тик отдаёт ребёнку на
-// каждом проходе, пока дроссель Alert (packages/alert-state) не хранит факт отправки: падение
-// между причиной и ребёнком долг не стирает. Пока долг не погашен, строку не берут на новый
-// срок и не убирают (alertOwed). Текст напоминания заново не уходит
-// (specs/ReminderLifecycle.tla).
+// следующий тик закрывает причиной, когда срок жизни истёк, и молча повторяет обычным ходом
+// (или пропускает близкий cron), без системного Alert владельцу. Пока повтор не завершился,
+// строку не берут на новый срок и не убирают (needsAbandonedRetry, specs/ReminderLifecycle.tla).
 //
 // Пульс тика — mtime файла data/reminders.tick: он обновляется после удачного взятия, и по
 // нему `iva doctor` и remind list говорят, жив ли диспетчер.
 import { statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readAccessRegistry } from "./access-registry.ts";
+import { Client } from "eve/client";
 import { dataDir } from "./data-dir.ts";
-import { allowedTelegramUsers } from "./telegram-allowlist.ts";
+import { nextCronRunMs } from "./reminder-time.ts";
 import {
+  ABANDONED_RETRY_LIMIT,
   ReminderStoreError,
+  claimAbandonedRetry,
+  clearAbandonedRetry,
   commandFile,
   commandTimeoutMs,
   reminderFile,
-  reminderContent,
-  alertOwed,
   closeAbandoned,
   fireDue,
   list,
+  needsAbandonedRetry,
   recordDelivery,
   sweepFired,
   type Reminder,
@@ -51,8 +51,6 @@ import {
 
 /** Строк за тик; остальное заберёт следующий тик. */
 export const REMINDER_CLAIM_LIMIT = 5;
-/** Срок ребёнка с Alert о брошенной строке: одной отправке в Telegram его хватает с запасом. */
-const ALERT_TIMEOUT_MS = 120_000;
 /** Тик старше этого — планировщик не жив. */
 export const REMINDER_TICK_STALE_MS = 3 * 60_000;
 
@@ -78,17 +76,54 @@ export function readTickPulse(dir?: string): number | null {
   }
 }
 
+/** Состояние сессии хода на сервере, как его видит тик напоминания. */
+export type SessionCheckResult =
+  | { readonly kind: "running" }
+  | { readonly kind: "idle" }
+  | { readonly kind: "missing" }
+  | { readonly kind: "unreachable" };
+
+type ActiveChild = {
+  kill?: (signal: NodeJS.Signals) => boolean;
+  nextBusyAt: number | null;
+};
+
 /**
- * Дети этого процесса агента, которые ещё идут: ребёнок срабатывания и ребёнок с Alert, по
- * ключу «файл, id, firedAt». Память умирает вместе с агентом; после перезапуска действует срок.
+ * Дети этого процесса агента, которые ещё идут (срабатывание или тихий повтор брошенной
+ * строки), по ключу «файл, id, firedAt». Память умирает вместе с агентом; после перезапуска
+ * действует срок жизни.
  */
 export type TickMemory = {
   readonly firing: Set<string>;
-  readonly alerting: Set<string>;
+  active?: Map<string, ActiveChild>;
+  lastCheckMinute?: number | null;
 };
-const memory: TickMemory = { firing: new Set(), alerting: new Set() };
+const memory: TickMemory = { firing: new Set(), active: new Map() };
 const childKey = (file: string, row: Reminder) =>
   `${file}\0${row.id}\0${row.firedAt}`;
+const activeOf = (mem: TickMemory): Map<string, ActiveChild> => {
+  mem.active ??= new Map<string, ActiveChild>();
+  return mem.active;
+};
+
+async function defaultCheckSession(
+  sessionId: string,
+): Promise<SessionCheckResult> {
+  const bearer = String(process.env.ASSISTANT_BEARER ?? "").trim();
+  if (!bearer) return { kind: "unreachable" };
+  const host =
+    process.env.ASSISTANT_HOST ??
+    `http://127.0.0.1:${process.env.IVA_PORT ?? "8723"}`;
+  try {
+    const snap = await new Client({ host, auth: { bearer } }).sessions
+      .attach(sessionId)
+      .status({ signal: AbortSignal.timeout(10_000) });
+    if (snap === null) return { kind: "missing" };
+    return snap.status === "running" ? { kind: "running" } : { kind: "idle" };
+  } catch {
+    return { kind: "unreachable" };
+  }
+}
 
 export interface ReminderTickOptions {
   readonly command?: boolean;
@@ -99,6 +134,7 @@ export interface ReminderTickOptions {
   readonly root?: string;
   readonly nodeBin?: string;
   readonly runJob?: typeof runScheduledJob;
+  readonly checkSession?: (sessionId: string) => Promise<SessionCheckResult>;
   readonly log?: (...args: unknown[]) => void;
   /** Шов теста: свежая память — перезапуск агента. */
   readonly memory?: TickMemory;
@@ -119,6 +155,7 @@ type TickWiring = {
   readonly root: string;
   readonly nodeBin: string;
   readonly runJob: typeof runScheduledJob;
+  readonly checkSession: (sessionId: string) => Promise<SessionCheckResult>;
   readonly log: (...args: unknown[]) => void;
   readonly memory: TickMemory;
 };
@@ -130,6 +167,7 @@ function tickWiring(options: ReminderTickOptions): TickWiring {
     root: options.root ?? process.cwd(),
     nodeBin: options.nodeBin ?? process.execPath,
     runJob: options.runJob ?? runScheduledJob,
+    checkSession: options.checkSession ?? defaultCheckSession,
     log:
       options.log ??
       ((...args: unknown[]) => console.log(new Date().toISOString(), ...args)),
@@ -158,16 +196,7 @@ async function fireOnce(
   runJob: typeof runScheduledJob,
 ): Promise<RunScheduledJobResult> {
   try {
-    // The child also loads .env. Do not let it select a fallback recipient
-    // that wasn't in the dispatcher's environment when admission ran.
-    return await runJob({
-      ...options,
-      env: {
-        ...process.env,
-        TELEGRAM_DIGEST_CHAT_ID: process.env.TELEGRAM_DIGEST_CHAT_ID ?? "",
-        TELEGRAM_ALLOWED_USER_IDS: process.env.TELEGRAM_ALLOWED_USER_IDS ?? "",
-      },
-    });
+    return await runJob(options);
   } catch (error) {
     return { skipped: false, ok: false, code: null, signal: null, error };
   }
@@ -234,44 +263,17 @@ async function fireRow(
   wiring: TickWiring,
 ): Promise<"spawned" | "filled" | null> {
   const key = childKey(file, row);
+  const active = activeOf(wiring.memory);
+  const entry: ActiveChild = {
+    nextBusyAt: row.schedule.kind === "cron" ? row.nextRunAtMs : null,
+  };
   wiring.memory.firing.add(key);
+  active.set(key, entry);
   try {
-    return await fireAndFill(row, file, command, wiring);
+    return await fireAndFill(row, file, command, wiring, entry);
   } finally {
     wiring.memory.firing.delete(key);
-  }
-}
-
-// The stored chat is the only recipient binding on legacy rows. Never treat
-// an unrecognized explicit destination as an owner/CLI job.
-function deliveryAllowed(
-  row: Reminder,
-  command: boolean,
-  abandoned = false,
-): boolean {
-  const owners = allowedTelegramUsers();
-  const owner = owners.values().next().value ?? "";
-  const ownerDm = (id: string) => /^[1-9]\d*$/u.test(id) && owners.has(id);
-  // Commands send failure alerts to the first owner, regardless of row.chat.
-  if (command && owner && !ownerDm(owner)) return false;
-  if (row.chat === null) {
-    const fallback = command
-      ? owner
-      : process.env.TELEGRAM_DIGEST_CHAT_ID?.trim() || owner;
-    // Without a route the child cannot send; local CLI commands still run.
-    return !fallback || ownerDm(fallback);
-  }
-  const { id, threadId } = row.chat;
-  if (ownerDm(id)) return true;
-  if (!/^[1-9]\d*$/u.test(id) || command || abandoned || threadId !== null)
-    return false;
-  try {
-    return (
-      readAccessRegistry(dataDir()).guests[id]?.status === "approved" &&
-      reminderContent(row) === "text"
-    );
-  } catch {
-    return false;
+    active.delete(key);
   }
 }
 
@@ -280,19 +282,8 @@ async function fireAndFill(
   file: string,
   command: boolean,
   { root, nodeBin, runJob, log }: TickWiring,
+  entry: ActiveChild,
 ): Promise<"spawned" | "filled" | null> {
-  if (!deliveryAllowed(row, command)) {
-    const recorded = await recordOutcome(
-      row,
-      {
-        delivered: false,
-        error: "delivery blocked by recipient policy",
-      },
-      log,
-      file,
-    );
-    return recorded ? "filled" : null;
-  }
   const result = await fireOnce(
     {
       name: `reminder-${row.id}`,
@@ -301,9 +292,12 @@ async function fireAndFill(
         : ["scripts/reminders/fire.ts", row.id],
       root,
       nodeBin,
-      // Commands have a deadline; prompt turns keep their inactivity watchdog.
+      // Commands have a deadline; prompt turns have no wall-clock cap or silence watchdog.
       timeoutMs: command ? commandTimeoutMs(row) + 10_000 : null,
       killGraceMs: command ? 0 : undefined,
+      onSpawn: (child) => {
+        entry.kill = (sig) => child.kill(sig);
+      },
       log,
     },
     runJob,
@@ -348,53 +342,160 @@ async function fireAndFill(
 }
 
 /**
- * Alert о брошенной строке: ребёнок перечитывает строку, шлёт и пишет факт в дроссель Alert.
- * Пока он идёт, следующий проход второго не зовёт.
+ * Тихий повтор брошенной строки: ребёнок перечитывает строку, запускает обычный ход (или
+ * пропускает близкий cron) и дописывает исход. Пока он идёт, следующий проход второго не зовёт.
  */
-async function alertAbandoned(
+async function retryAbandoned(
   row: Reminder,
   file: string,
   command: boolean,
-  { root, nodeBin, runJob, log, memory: { alerting } }: TickWiring,
+  { root, nodeBin, runJob, log, memory: { firing } }: TickWiring,
 ): Promise<null> {
-  // An alert is a separate proactive message, not the guest's literal text.
-  // Preserve the unknown original outcome; suppress only the alert child.
-  if (!deliveryAllowed(row, command, true)) return null;
   const key = childKey(file, row);
-  alerting.add(key);
-  const result = await fireOnce(
-    {
-      name: `reminder-${row.id}-abandoned`,
-      argv: command
-        ? [
-            "scripts/reminders/command.ts",
-            row.id,
-            String(row.firedAt),
-            "abandoned",
-          ]
-        : ["scripts/reminders/fire.ts", row.id, "abandoned"],
-      root,
-      nodeBin,
-      timeoutMs: ALERT_TIMEOUT_MS,
-      log,
-    },
-    runJob,
-  ).finally(() => alerting.delete(key));
-  if (!result.ok)
-    log(
-      `reminders: ${row.id} abandoned, alert not sent: ${fireFailure(result)}`,
+  firing.add(key);
+  try {
+    const result = await fireOnce(
+      {
+        name: `reminder-${row.id}-retry`,
+        argv: command
+          ? [
+              "scripts/reminders/command.ts",
+              row.id,
+              String(row.firedAt),
+              "abandoned",
+            ]
+          : ["scripts/reminders/fire.ts", row.id, "abandoned"],
+        root,
+        nodeBin,
+        timeoutMs: command ? commandTimeoutMs(row) + 10_000 : null,
+        killGraceMs: command ? 0 : undefined,
+        log,
+      },
+      runJob,
     );
-  return null;
+    const after = (await list(file)).find(
+      (candidate) => candidate.id === row.id,
+    );
+    if (
+      after === undefined ||
+      after.firedAt !== row.firedAt ||
+      !needsAbandonedRetry(after)
+    )
+      return null;
+    if (result.ok) return null;
+    releaseReminderStatus(after, log);
+    const failure = fireFailure(result);
+    if (result.error !== undefined && row.firedAt !== null) {
+      const claim = await claimAbandonedRetry(row.id, row.firedAt, file);
+      if (claim.exhausted || claim.attempt >= ABANDONED_RETRY_LIMIT) {
+        const recorded = await recordOutcome(
+          row,
+          {
+            delivered: false,
+            error: `abandoned: failed after ${ABANDONED_RETRY_LIMIT} retries (${failure})`,
+          },
+          log,
+          file,
+        );
+        if (recorded) await clearAbandonedRetry(row.id, file);
+      }
+    }
+    log(`reminders: ${row.id} abandoned retry failed: ${failure}`);
+    return null;
+  } finally {
+    firing.delete(key);
+  }
 }
 
-/** Закрытые строки без факта Alert и без идущего ребёнка с Alert: им Alert должен сейчас. */
-function owedAlerts(
+/**
+ * Сверка открытых живых срабатываний по факту сервера (T2489, без сторожа тишины):
+ * - P1: сервер говорит idle/missing -> шлём ребёнку SIGHUP, чтобы он закрыл поток и завершил ход;
+ * - P2: сервер говорит running и наступил новый плановый тик -> одна строка владельцу за тик;
+ * - P3: живой ход не обрываем и не дублируем.
+ */
+async function reconcileOpenRows(
+  allRows: readonly Reminder[],
+  file: string,
+  wiring: TickWiring,
+): Promise<void> {
+  const { nowMs, root, nodeBin, runJob, checkSession, log, memory } = wiring;
+  const active = activeOf(memory);
+  const openFiring = allRows.filter(
+    (row) =>
+      row.firedAt !== null &&
+      row.delivered === null &&
+      row.error === null &&
+      typeof row.sessionId === "string" &&
+      row.sessionId.length > 0 &&
+      memory.firing.has(childKey(file, row)),
+  );
+  if (openFiring.length === 0) return;
+
+  const minute = Math.floor(nowMs / 60_000);
+  const minuteTick = memory.lastCheckMinute !== minute;
+  const notices: Promise<RunScheduledJobResult>[] = [];
+
+  for (const row of openFiring) {
+    const key = childKey(file, row);
+    const entry = active.get(key);
+    const dueBusy =
+      row.schedule.kind === "cron" &&
+      row.status === "pending" &&
+      nowMs >= (entry?.nextBusyAt ?? row.nextRunAtMs);
+    if (!dueBusy && !minuteTick) continue;
+
+    const state = await checkSession(row.sessionId!);
+    if (state.kind === "idle" || state.kind === "missing") {
+      log(
+        `reminders: ${row.id} server reports ${state.kind} for ${row.sessionId}, signalling runner`,
+      );
+      try {
+        entry?.kill?.("SIGHUP");
+      } catch {
+        // child already exited
+      }
+      continue;
+    }
+    if (state.kind === "running" && dueBusy && row.schedule.kind === "cron") {
+      const minutes = Math.max(
+        1,
+        Math.round((nowMs - (row.firedAt ?? nowMs)) / 60_000),
+      );
+      let nextSlot: number;
+      try {
+        nextSlot = nextCronRunMs(row.schedule.expr, row.schedule.tz, nowMs);
+      } catch {
+        nextSlot = nowMs + 60_000;
+      }
+      if (entry) entry.nextBusyAt = nextSlot;
+      else active.set(key, { nextBusyAt: nextSlot });
+      notices.push(
+        fireOnce(
+          {
+            name: `reminder-${row.id}-running`,
+            argv: ["scripts/reminders/fire.ts", row.id, "running", String(minutes)],
+            root,
+            nodeBin,
+            timeoutMs: 60_000,
+            log,
+          },
+          runJob,
+        ),
+      );
+    }
+  }
+  if (minuteTick) memory.lastCheckMinute = minute;
+  if (notices.length > 0) await Promise.allSettled(notices);
+}
+
+/** Закрытые как брошенные строки без идущего ребёнка: их нужно молча повторить сейчас. */
+function pendingAbandonedRetries(
   rows: readonly Reminder[],
   file: string,
-  alerting: ReadonlySet<string>,
+  firing: ReadonlySet<string>,
 ): Reminder[] {
   return rows.filter(
-    (row) => alertOwed(row, file) && !alerting.has(childKey(file, row)),
+    (row) => needsAbandonedRetry(row) && !firing.has(childKey(file, row)),
   );
 }
 
@@ -431,16 +532,25 @@ export async function runReminderTick(
   }
 
   // После взятия и уборки: закрытая сейчас строка доживает до следующего тика, и ребёнок
-  // с Alert успевает её прочитать. Долг Alert читается из таблицы, а не из закрытых сейчас.
+  // повтора успевает её прочитать. Ожидающие повтора строки читаются из таблицы.
   let abandoned: Reminder[] = [];
-  let owed: Reminder[] = [];
+  let retries: Reminder[] = [];
+  let allRows: Reminder[] = [];
   try {
     abandoned = await closeAbandoned(nowMs, file, (row) =>
       memory.firing.has(childKey(file, row)),
     );
-    owed = owedAlerts(await list(file), file, memory.alerting);
+    allRows = await list(file);
+    retries = pendingAbandonedRetries(allRows, file, memory.firing);
   } catch (error) {
     log(`reminders: closing abandoned rows failed: ${message(error)}`);
+  }
+  if (!command && allRows.length > 0) {
+    try {
+      await reconcileOpenRows(allRows, file, wiring);
+    } catch (error) {
+      log(`reminders: reconciling open rows failed: ${message(error)}`);
+    }
   }
 
   if (rows.length > 0)
@@ -457,7 +567,7 @@ export async function runReminderTick(
 
   const completion = Promise.allSettled([
     ...rows.map((row) => fireRow(row, file, command, wiring)),
-    ...owed.map((row) => alertAbandoned(row, file, command, wiring)),
+    ...retries.map((row) => retryAbandoned(row, file, command, wiring)),
   ]).then((outcomes) => {
     outcomes.forEach((outcome, index) => {
       if (outcome.status === "fulfilled") {
@@ -466,9 +576,8 @@ export async function runReminderTick(
         return;
       }
       filled += 1;
-      log(
-        `reminders: ${rows[index]?.id} tick handler threw: ${message(outcome.reason)}`,
-      );
+      const id = rows[index]?.id ?? retries[index - rows.length]?.id;
+      log(`reminders: ${id} tick handler threw: ${message(outcome.reason)}`);
     });
   });
   if (!options.dispatchOnly) await completion;

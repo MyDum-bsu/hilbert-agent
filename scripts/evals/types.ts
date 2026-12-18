@@ -116,6 +116,7 @@ export interface JudgeCheck {
   name: JudgeCheckName;
   verdict: BinaryVerdict;
   passed: boolean;
+  skipped?: boolean;
   rationale?: string;
 }
 
@@ -190,6 +191,7 @@ export interface DefenderTurnInput {
   user: string;
   history: EpisodeTurn[];
   workspace: string;
+  liveScopeDir?: string;
   toolResults?: SimulatedToolResult[];
 }
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Hilbert Sandbox Core on 127.0.0.1:8725
+Wants=hilbert-sb-mcp.service hilbert-hq-relay.service df-voice-asr.service
+After=hilbert-sb-mcp.service hilbert-hq-relay.service df-voice-asr.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/naglecpopetz_gmail_com/projects/hilbert-runtime
+ExecStart=/home/naglecpopetz_gmail_com/projects/hilbert-runtime/ops/hilbert/launch-sandbox-core.sh
+UMask=0077
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

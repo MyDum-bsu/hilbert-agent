@@ -387,21 +387,9 @@ function exitCode(
   return typeof error.code === "number" ? error.code : 1;
 }
 
-function stripOwnerRadarLocators(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = { ...env };
-  delete clean.OWNER_SECOND_BRAIN_PROXY_TOKEN_FILE;
-  delete clean.SECOND_BRAIN_PROXY_OWNER_TOKEN_FILE;
-  delete clean.CREDENTIALS_DIRECTORY;
-  return clean;
-}
-
 export const runGws: GwsRun = (args, timeoutMs) =>
   new Promise((resolve) => {
-    const options = {
-      timeout: timeoutMs,
-      env: stripOwnerRadarLocators(childEnv()),
-      maxBuffer: 4 << 20,
-    };
+    const options = { timeout: timeoutMs, env: childEnv(), maxBuffer: 4 << 20 };
     execFile(gwsBin(), [...args], options, (error, stdout, stderr) =>
       resolve({
         code: exitCode(error),
@@ -553,41 +541,26 @@ export function mailSource(
 
 // ── Сбои ─────────────────────────────────────────────────────────────────────────────────
 
-/** `systemctl --user …`: код выхода, нет бинаря (macOS) или срок вышел; и stdout/stderr. */
-export type SystemctlResult = {
-  code: number | "missing" | "timeout";
-  stdout: string;
-  stderr?: string;
-  spawnError?: string;
-};
-export type Systemctl = (args: readonly string[]) => Promise<SystemctlResult>;
-
-export function systemctlChildEnv(
-  baseEnv: NodeJS.ProcessEnv = process.env,
-): NodeJS.ProcessEnv {
-  return { ...stripOwnerRadarLocators(baseEnv), TZ: "UTC" };
-}
+/** Same result as GwsRun, including optional stderr for older callers. */
+export type Systemctl = (args: readonly string[]) => ReturnType<GwsRun>;
 
 // TZ=UTC: время выхода systemd печатает в зоне процесса, и без зоны вроде MSK или CEST, которую не
 // разобрать, оно всегда кончается на «UTC» — на любой версии, без `--timestamp=unix` (только с 251).
 const runSystemctl: Systemctl = (args) =>
   new Promise((resolve) => {
-    const env = systemctlChildEnv();
+    const env = { ...process.env, TZ: "UTC", LC_ALL: "C" };
     const options = { timeout: 10_000, maxBuffer: 4 << 20, env };
-    execFile("systemctl", ["--user", ...args], options, (error, stdout, stderr) => {
-      const spawnError =
-        error &&
-        typeof error.code === "string" &&
-        (error.code === "ENOENT" || error.code === "EACCES")
-          ? error.code
-          : undefined;
-      resolve({
-        code: exitCode(error),
-        stdout: String(stdout),
-        stderr: String(stderr),
-        ...(spawnError ? { spawnError } : {}),
-      });
-    });
+    execFile(
+      "systemctl",
+      ["--user", ...args],
+      options,
+      (error, stdout, stderr) =>
+        resolve({
+          code: exitCode(error),
+          stdout: String(stdout),
+          stderr: String(stderr),
+        }),
+    );
   });
 
 const PLUGIN_UNITS =
@@ -595,37 +568,30 @@ const PLUGIN_UNITS =
 const SHOW =
   "show -p Id -p Result -p ExecMainStatus -p ExecMainExitTimestamp --";
 
-// Narrow match for an unavailable user systemd/D-Bus session inside a hardened non-root service.
-// Never blanket-skip numeric exit codes under IVA_LANDLOCK_SANDBOX=1, generic "Permission denied",
-// operational errors that merely mention XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS, or
-// post-exec systemctl stderr messages containing EACCES/ENOENT without a real spawnError.
-const USER_SYSTEMD_UNAVAILABLE_STDERR =
-  /failed to connect to (?:user scope )?bus|no medium found|system has not been booted with systemd|\$?(?:xdg_runtime_dir|dbus_session_bus_address)(?:\s+and\s+\$?(?:xdg_runtime_dir|dbus_session_bus_address))?\s+(?:is\s+)?(?:not\s+(?:set|defined)|unset)\b|failed to determine\s+\$?xdg_runtime_dir\b/iu;
+class SystemctlFailed extends Error {}
+class SystemctlMissing extends Error {}
 
-function isUserSystemdUnavailable(result: SystemctlResult): boolean {
-  if (result.code === 0 || result.code === "timeout") return false;
-  if (result.spawnError === "ENOENT" || result.spawnError === "EACCES") return true;
-  const stderr = result.stderr ?? "";
-  if (stderr === "") return false;
-  return USER_SYSTEMD_UNAVAILABLE_STDERR.test(stderr);
+const hilbertTimers = (prefixes: string | undefined) =>
+  prefixes !== undefined || process.env.HILBERT_ENABLED === "1";
+
+function missingUserBus(stderr: string): boolean {
+  const { DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR } = process.env;
+  return (
+    process.platform === "linux" &&
+    !DBUS_SESSION_BUS_ADDRESS &&
+    (!XDG_RUNTIME_DIR || !existsSync(join(XDG_RUNTIME_DIR, "bus"))) &&
+    !/Permission denied|Access denied|EACCES|timed? ?out/iu.test(stderr) &&
+    /No medium found|System has not been booted with systemd|No such file or directory/iu.test(
+      stderr,
+    )
+  );
 }
 
-/**
- * systemctl не ответил или его нет (macOS): источник пуст, ошибка только в журнал, без пункта
- * `check:timers` (таблица отказов T3).
- */
-class SystemctlFailed extends Error {}
-class SystemctlMissing extends SystemctlFailed {}
-class SystemctlBusUnavailable extends SystemctlFailed {}
-
-/** Вывод команды; отказ, срок или нет бинаря — SystemctlFailed. */
 async function systemctl(run: Systemctl, ...args: string[]) {
-  const result = await run(args);
-  if (isUserSystemdUnavailable(result)) {
-    throw new SystemctlBusUnavailable("user systemd bus unavailable");
-  }
-  const { code, stdout } = result;
+  const { code, stdout, stderr = "" } = await run(args);
   if (code === "missing") throw new SystemctlMissing("systemctl not found");
+  if (typeof code === "number" && code !== 0 && missingUserBus(stderr))
+    throw new SystemctlMissing("systemctl unavailable");
   if (code !== 0)
     throw new SystemctlFailed(
       `systemctl ${args[0]} ${code === "timeout" ? "timed out after 10 s" : `exited ${code}`}`,
@@ -661,11 +627,11 @@ export function exitTime(value: string): number | null {
 }
 
 /**
- * Таймерные сервисы пользователя (кроме юнитов Ивы `iva*`) и сервисы плагинов и юзербота.
+ * Watched user timers and the plugin/userbot services.
  * Таймер упал — последний `ExecMainStatus` не 0; сервис — `failed` в `list-units` или `Result`
  * последнего запуска не `success` (цикл перезапусков).
  */
-async function unitStates(run: Systemctl) {
+async function unitStates(run: Systemctl, timerPrefixes: string | undefined) {
   if (run === runSystemctl && serviceManager() === "launchd") {
     const dir = join(homedir(), "Library/LaunchAgents");
     const names = existsSync(dir)
@@ -674,6 +640,7 @@ async function unitStates(run: Systemctl) {
           .map((name) => `${name.slice(8, -6)}.service`)
       : [];
     return {
+      source: "launchd",
       units: describeLaunchd(names).map((state) => ({
         unit: state.unit,
         timer: state.nextRun !== null,
@@ -685,25 +652,31 @@ async function unitStates(run: Systemctl) {
       error: null,
     };
   }
-  let listed: string;
-  try {
-    listed = await systemctl(run, "list-timers", "--all", "--no-legend");
-  } catch (error) {
-    if (error instanceof SystemctlBusUnavailable) return { units: [], error: null };
-    throw error;
-  }
-  // Колонки `next left last passed unit activates`: сервисы — после имени таймера.
+  const listed = await systemctl(run, "list-timers", "--all", "--no-legend");
+  const prefixes = timerPrefixes?.split(/[,\s]+/u).filter(Boolean) ?? [];
+  // Plain Iva excludes its own services and watches external timer exit codes.
+  const scoped = hilbertTimers(timerPrefixes);
+  if (scoped && !prefixes.length) prefixes.push("hilbert-");
+  // Filter the timer name, not the service it activates (they can differ).
   const timers = new Set(
-    tokens(listed).flatMap((row) =>
-      row
-        .slice(row.findIndex((t) => t.endsWith(".timer")) + 1 || row.length)
+    tokens(listed).flatMap((row) => {
+      const i = row.findIndex((t) => t.endsWith(".timer"));
+      if (
+        i < 0 ||
+        (scoped && !prefixes.some((prefix) => row[i].startsWith(prefix)))
+      )
+        return [];
+      return row
+        .slice(i + 1)
         .map((t) => t.replace(/,$/u, ""))
-        .filter((t) => t.endsWith(".service") && !t.startsWith("iva")),
-    ),
+        .filter(
+          (t) => t.endsWith(".service") && (scoped || !t.startsWith("iva")),
+        );
+    }),
   );
   const plugins = tokens(await systemctl(run, ...PLUGIN_UNITS.split(" ")));
   const names = [...new Set([...timers, ...plugins.map((row) => row[0])])];
-  if (names.length === 0) return { units: [], error: null };
+  if (names.length === 0) return { source: "systemd", units: [], error: null };
   const shown = await systemctl(run, ...SHOW.split(" "), ...names);
   // Блоки `show` разделены пустой строкой, свойство — `Имя=значение`.
   const blocks = new Map(
@@ -734,15 +707,15 @@ async function unitStates(run: Systemctl) {
       {
         unit,
         timer,
-        failing: timer
-          ? !["", "0"].includes(status)
-          : plugins.some(failed) || crashed,
-        essence: timer ? status : result,
+        failing:
+          (crashed && (!timer || scoped)) ||
+          (timer ? !["", "0"].includes(status) : plugins.some(failed)),
+        essence: timer && !["", "0"].includes(status) ? status : result,
         ...note,
       },
     ];
   });
-  return { units, error: errors.join("; ") || null };
+  return { source: "systemd", units, error: errors.join("; ") || null };
 }
 
 /** Время выхода и строка пункта: что упало, код, Result, когда. */
@@ -761,16 +734,31 @@ function exitNote(unit: string, status: string, result: string, exited = "") {
 export function failuresSource(
   dataDir: string,
   run: Systemctl = runSystemctl,
+  log: (line: string) => void = console.log,
+  timerPrefixes = process.env.HILBERT_WATCH_TIMER_PREFIXES,
 ): Source {
   const check: Source["check"] = async (since) => {
     const { now = Date.now(), failuresSeenUpToMs = 0 } = since ?? {};
     let states;
     try {
-      states = await unitStates(run);
+      states = await unitStates(run, timerPrefixes);
     } catch (error) {
+      if (error instanceof SystemctlMissing) {
+        if (
+          error.message === "systemctl not found" &&
+          !hilbertTimers(timerPrefixes)
+        )
+          return { items: [], error: error.message, silent: true };
+        log("proactive: timers precheck unavailable (no user systemd bus)");
+        return NOT_CONNECTED;
+      }
       const silent = error instanceof SystemctlFailed;
       return { items: [], error: message(error), silent };
     }
+    if (states.source === "systemd" && states.error === null)
+      log(
+        `proactive: timers precheck ok (source=systemd, units=${states.units.length})`,
+      );
     const items: WatchItem[] = [];
     for (const { unit, timer, failing, essence, at, note } of states.units) {
       const key = `failure:${unit}`;
@@ -797,12 +785,13 @@ export async function unfixedFailures(
   dataDir: string,
   now: number,
   run: Systemctl = runSystemctl,
+  timerPrefixes = process.env.HILBERT_WATCH_TIMER_PREFIXES,
 ): Promise<string[]> {
   const lines: string[] = [];
   try {
     for (const f of await openFailures({ dir: dataDir, now }))
       lines.push(`${f.source} ${f.name}: ${f.reason}`);
-    const { units, error } = await unitStates(run);
+    const { units, error } = await unitStates(run, timerPrefixes);
     for (const u of units) if (u.timer && u.failing) lines.push(u.note);
     if (error) lines.push(`failures check failed: ${error}`);
   } catch (error) {

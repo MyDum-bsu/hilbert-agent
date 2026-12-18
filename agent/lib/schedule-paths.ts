@@ -21,7 +21,7 @@ export const memoryLockPath = (
   env: NodeJS.ProcessEnv = process.env,
 ): string => {
   const lockDir = env.IVA_LOCK_DIR?.trim();
-  return join(lockDir && lockDir.length > 0 ? lockDir : root, ".memory.lock");
+  return lockDir ? join(lockDir, ".memory.lock") : join(root, ".memory.lock");
 };
 
 export function resolvePaths(): SchedulePaths {

@@ -8,7 +8,9 @@ import {
 } from "../lib/web-gate.ts";
 import { traceEnterToolScope } from "../lib/trace.ts";
 
-// Веб-поиск с выбором провайдера (SEARCH_PROVIDER: tavily|brave|exa|parallel).
+// Веб-поиск с выбором провайдера (SEARCH_PROVIDER: tavily|brave|gemini|exa|parallel).
+// Если SEARCH_PROVIDER не задан явно — автоматически выбирается первый провайдер с заданным ключом
+// и при 429/5xx/сетевом сбое идёт fallback на следующий доступный провайдер.
 // Скрейпинг DuckDuckGo выкинут: с серверного IP он отдаёт капчу и возвращает пусто.
 // Каждый провайдер — пара чистых функций build()/parse() (SRP); провайдеры лежат в массиве
 // PROVIDERS, а execute() диспетчеризует по нему, не зная реализаций (DIP). Новый бэкенд =
@@ -117,6 +119,83 @@ const PROVIDERS: SearchProvider[] = [
     },
   },
   {
+    name: "gemini",
+    keyEnv: "GEMINI_API_KEY",
+    signupUrl: "https://aistudio.google.com/apikey",
+    build: (query, _n, key) => {
+      // Canonical Gemini 4 fast grounding model per models-canon.md (never retired argon/2.5).
+      const allowed = new Set([
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-3.5-flash-lite",
+      ]);
+      const requested = (process.env.GEMINI_SEARCH_MODEL ?? "").trim();
+      const model = allowed.has(requested) ? requested : "gemini-4-hydrogen";
+      return {
+        url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": key,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: query }] }],
+          tools: [{ google_search: {} }],
+        }),
+      };
+    },
+    parse: (json) => {
+      const d = json as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: unknown }> };
+          groundingMetadata?: {
+            groundingChunks?: Array<{
+              web?: { uri?: unknown; title?: unknown };
+            }>;
+            groundingSupports?: Array<{
+              segment?: { text?: unknown };
+              groundingChunkIndices?: unknown[];
+            }>;
+          };
+        }>;
+      };
+      const cand = d.candidates?.[0];
+      const answer = arr(cand?.content?.parts)
+        .map((p) => str((p as { text?: unknown }).text))
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      const chunks = arr(cand?.groundingMetadata?.groundingChunks);
+      const supports = arr(cand?.groundingMetadata?.groundingSupports);
+      const snippetByIndex = new Map<number, string[]>();
+      for (const s of supports) {
+        const sup = s as {
+          segment?: { text?: unknown };
+          groundingChunkIndices?: unknown[];
+        };
+        const seg = str(sup.segment?.text).trim();
+        if (!seg) continue;
+        for (const rawIdx of arr(sup.groundingChunkIndices)) {
+          if (typeof rawIdx === "number") {
+            const list = snippetByIndex.get(rawIdx) ?? [];
+            list.push(seg);
+            snippetByIndex.set(rawIdx, list);
+          }
+        }
+      }
+      const results = chunks
+        .map((c, idx) => {
+          const web = (c as { web?: { uri?: unknown; title?: unknown } }).web;
+          const url = str(web?.uri);
+          const title = str(web?.title) || url;
+          const snippet = (snippetByIndex.get(idx) ?? []).join(" … ") || answer.slice(0, 300);
+          return { title, url, snippet };
+        })
+        .filter((r) => r.url);
+      return { answer: answer || undefined, results };
+    },
+  },
+  {
     name: "exa",
     keyEnv: "EXA_API_KEY",
     signupUrl: "https://dashboard.exa.ai",
@@ -182,9 +261,23 @@ const PROVIDERS: SearchProvider[] = [
   },
 ];
 
-function pickProvider(): SearchProvider {
-  const name = (process.env.SEARCH_PROVIDER || "tavily").trim().toLowerCase();
-  return PROVIDERS.find((p) => p.name === name) ?? PROVIDERS[0]; // неизвестный → tavily
+function candidateProviders(): {
+  readonly pinned: boolean;
+  readonly list: SearchProvider[];
+} {
+  const raw = (process.env.SEARCH_PROVIDER || "").trim().toLowerCase();
+  if (raw) {
+    const matched = PROVIDERS.find((p) => p.name === raw) ?? PROVIDERS[0];
+    return { pinned: true, list: [matched] };
+  }
+  // Auto-select all providers with a configured API key (priority order in PROVIDERS).
+  const configured = PROVIDERS.filter(
+    (p) => (process.env[p.keyEnv] || "").trim().length > 0,
+  );
+  return {
+    pinned: false,
+    list: configured.length > 0 ? configured : [PROVIDERS[0]],
+  };
 }
 
 type SearchAnswer = {
@@ -257,6 +350,43 @@ function shapeAnswer(
   };
 }
 
+const TRANSIENT_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+]);
+
+function isTransientTransportError(error: unknown, turnAborted: boolean): boolean {
+  if (turnAborted) return false;
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError") return false;
+  if (error.name === "TimeoutError") return true;
+  const cause = (error as { cause?: { code?: unknown } }).cause;
+  const causeCode =
+    typeof cause?.code === "string" ? cause.code.trim().toUpperCase() : "";
+  // Explicit cause code takes precedence: non-transient config/TLS errors (e.g.
+  // UND_ERR_INVALID_ARG, ERR_TLS_CERT_ALTNAME_INVALID) must NEVER fall back even
+  // when wrapped in TypeError("fetch failed").
+  if (causeCode) {
+    return TRANSIENT_ERROR_CODES.has(causeCode);
+  }
+  const msg = error.message.toLowerCase();
+  return /(?:^fetch failed$|network|socket|timed out|timeout|econn|etimedout|enotfound|eai_again|epipe)/u.test(
+    msg,
+  );
+}
+
 export default defineTool({
   description:
     "Поиск в интернете (SEARCH_PROVIDER): title, url, snippet (+ answer). " +
@@ -276,45 +406,64 @@ export default defineTool({
     // читателю не к чему прицепить (ADR-0010).
     traceEnterToolScope(ctx, "web");
     const n = Math.min(count ?? 5, 10);
-    const provider = pickProvider();
-    const key = (process.env[provider.keyEnv] || "").trim();
-    if (!key) {
-      return {
-        error: `web_search: ключ ${provider.keyEnv} не задан (SEARCH_PROVIDER=${provider.name}). Получи на ${provider.signupUrl}, впиши в .env и перезапусти Iva.`,
-      };
+    const { list } = candidateProviders();
+    const errors: string[] = [];
+
+    for (const provider of list) {
+      const key = (process.env[provider.keyEnv] || "").trim();
+      if (!key) {
+        return {
+          error: `web_search: ключ ${provider.keyEnv} не задан (SEARCH_PROVIDER=${provider.name}). Получи на ${provider.signupUrl}, впиши в .env и перезапусти бота.`,
+        };
+      }
+
+      const req = provider.build(query, n, key);
+      let res: Response;
+      try {
+        res = await fetch(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: req.body,
+          // Отмена хода обрывает и запрос к провайдеру, а не только ожидание ответа.
+          signal: AbortSignal.any([
+            ctx.abortSignal,
+            AbortSignal.timeout(120_000),
+          ]),
+        });
+      } catch (e) {
+        const msg = `сеть: ${(e as Error).message}`;
+        if (!isTransientTransportError(e, ctx.abortSignal.aborted)) {
+          return { error: msg };
+        }
+        errors.push(msg);
+        continue;
+      }
+      const failed = httpError(provider, res.status);
+      if (failed) {
+        errors.push(failed.error);
+        // Only fall back to secondary providers on transient failures (429 / 5xx);
+        // permanent client/auth errors (400/401/403/404) return immediately.
+        if (res.status !== 429 && res.status < 500) {
+          return failed;
+        }
+        continue;
+      }
+
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch (e) {
+        // Non-transient malformed response from provider: fail immediately instead of masking format bugs.
+        return { error: `${provider.name}: некорректный JSON (${(e as Error).message})` };
+      }
+
+      try {
+        return shapeAnswer(provider, provider.parse(json), n);
+      } catch (e) {
+        return { error: `${provider.name}: ошибка разбора ответа (${(e as Error).message})` };
+      }
     }
 
-    const req = provider.build(query, n, key);
-    let res: Response;
-    try {
-      res = await fetch(req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: req.body,
-        // Отмена хода обрывает и запрос к провайдеру, а не только ожидание ответа.
-        signal: AbortSignal.any([
-          ctx.abortSignal,
-          AbortSignal.timeout(120_000),
-        ]),
-      });
-    } catch (e) {
-      return { error: `сеть: ${(e as Error).message}` };
-    }
-    const failed = httpError(provider, res.status);
-    if (failed) return failed;
-
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch (e) {
-      // Гейта здесь нет намеренно: текст ошибки собираем мы, а от провайдера в
-      // нём остаётся только обрезок тела длиной в несколько знаков (см.
-      // scripts/web-search-tool.test.ts). Второй шов ради этого — лишняя деталь.
-      return {
-        error: `${provider.name}: некорректный JSON (${(e as Error).message})`,
-      };
-    }
-
-    return shapeAnswer(provider, provider.parse(json), n);
+    return { error: errors.join(" | ") || "web_search: all providers failed" };
   },
 });

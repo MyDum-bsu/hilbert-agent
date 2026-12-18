@@ -30,6 +30,7 @@
 // потому что думающая модель молчит между дельтами дольше, чем между кадрами.
 
 import { wrapLanguageModel, type LanguageModelMiddleware } from "ai";
+import { recordCliSpawn } from "./usage-tap.ts";
 import {
   claudeAuthRotationStream,
   type ClaudeTurn,
@@ -991,12 +992,14 @@ async function spawnClaude(
   command: string[] | null,
   argv: string[],
   options: SpawnOptions,
+  run: ClaudeRun,
 ): Promise<ChildProcess> {
   if (command === null)
     throw new ClaudeCliError(
       claudeNotFound(options.env?.CLAUDE_COMMAND, options.env?.PATH),
     );
   const [head, ...args] = command;
+  recordCliSpawn("claude", head, run.sessionId, run.turnId);
   const child = spawn(head, [...args, ...argv], options);
   return await new Promise<ChildProcess>((resolve, reject) => {
     child.once("spawn", () => resolve(child));
@@ -1097,6 +1100,7 @@ type ClaudeRun = {
   readonly silenceMs: number;
   readonly upstream: string;
   readonly sessionId?: string;
+  readonly turnId?: string;
 };
 
 /** Рукописная LanguageModelV4: шаг модели — это один запуск Claude Code CLI. */
@@ -1108,6 +1112,7 @@ export function makeClaudeCliModel(
     silenceMs: settings.silenceTimeoutMs ?? CLAUDE_SILENCE_TIMEOUT_MS,
     upstream: settings.upstream ?? CLAUDE_UPSTREAM,
     sessionId: settings.sessionId,
+    turnId: settings.turn?.turnId,
   };
   const single: LanguageModelV4 = {
     specificationVersion: "v4",
@@ -1261,7 +1266,7 @@ async function runCall(context: RunContext): Promise<void> {
       stdio: ["pipe", "pipe", "ignore"],
       // Своя группа процессов: отмена бьёт по ней целиком (см. killTree).
       detached: true,
-    });
+    }, run);
     session.attach(child);
     assertLive(options.abortSignal);
     if (child.stdout === null)

@@ -12,10 +12,6 @@
 // «нового нет»), 1 — ошибка (факт в jobs.json, агент видит открытый провал).
 import { join } from "node:path";
 import { dataDir } from "#lib/data-dir.ts";
-import { pollWatchlist } from "#lib/watchlist.ts";
-import { ownerDigestHtmlToMarkdown } from "#lib/owner-digest.ts";
-import { prepareOwnerDigest } from "./owner-digest.ts";
-import { isEmptyModelResponse, stepLimitNotice } from "#lib/model-response.ts";
 import { acquireFileLock, releaseFileLock } from "#lib/fs-atomic.ts";
 import { pluginTreeDigest } from "#lib/plugin-reader.ts";
 import { findPlugin, readPluginsStateSafe } from "#lib/plugin-store.ts";
@@ -30,6 +26,7 @@ import { hasInboundAttackSignal, sanitizeInbound } from "#lib/security-gate.ts";
 import { readSettingsState } from "#lib/settings.ts";
 import { injectionWarning } from "#lib/telegram-gate-notice.ts";
 import { JOB_STOP_AT_ENV } from "#lib/schedule-runner.ts";
+import { telegramApiBaseUrl } from "#lib/telegram-reactions.ts";
 import { resolveTimeZone } from "../../packages/timezone/index.ts";
 import {
   noticeTranslator,
@@ -40,6 +37,8 @@ import {
   type Translate,
 } from "../lib/notice-policy.ts";
 import {
+  describeTurnFailure,
+  failedTurnOutcome,
   isQuietReply,
   reminderClientOptions,
   runReminderTurn,
@@ -126,30 +125,9 @@ export type TickDeps = {
   /** Одна часть в личный чат владельца; `source` — имя хода в журнале доставки. */
   readonly send: (
     part: string,
-    source: "watch" | "brief" | "insight" | "watchlist" | "owner_digest",
+    source: "watch" | "brief" | "insight",
     options?: Pick<TelegramSendOptions, "beforeAttempt" | "onAcknowledged">,
   ) => Promise<{ ok: boolean; error: string; messageIds?: readonly number[] }>;
-  /**
-   * Детерминированный опрос watchlist владельца: без модели и wake-бюджета, на каждом тике
-   * независимо от мастер-тумблера. Каждый alert уходит через send с источником watchlist.
-   */
-  readonly watchlistPoll?: () => Promise<{
-    readonly alerts: readonly { readonly html: string }[];
-  }>;
-  /**
-   * Утренний дайджест владельца: проверка слота и сборка без модели. При due+send+html
-   * сообщение идёт с источником owner_digest, а markDelivered зовётся только после
-   * подтверждённой отправки.
-   */
-  readonly ownerDigest?: (input: {
-    readonly now: number;
-    readonly config: ProactiveConfig;
-  }) => Promise<{
-    readonly due: boolean;
-    readonly send: boolean;
-    readonly html?: string;
-    readonly markDelivered?: () => void | Promise<void>;
-  }>;
   readonly translate: () => Promise<Translate>;
   /** Отметка дросселя Alert для сбоя, доставленного владельцу (T3); false — не записалась. */
   readonly recordAlert?: (key: string, essence: string) => boolean;
@@ -936,18 +914,7 @@ function afterDelivery(
     : next;
 }
 
-function emptyReview(turn: ReminderTurn, what: string): boolean {
-  return (
-    (what !== "watch" || turn.failureInfo?.code === "STEP_LIMIT_REACHED") &&
-    turn.status === "failed" &&
-    !turn.sessionLimit &&
-    !turn.cancelled &&
-    (isEmptyModelResponse(turn.failureInfo) ||
-      turn.failureInfo?.code === "STEP_LIMIT_REACHED")
-  );
-}
-
-/** Ход модели; провал, лимит сессии или отмена — null и строка в журнал. */
+/** Ход модели; провал или отмена — null и причина в журнале, финальный текст не выбрасывается. */
 async function turnText(
   deps: TickDeps,
   prompt: string,
@@ -960,27 +927,29 @@ async function turnText(
   } catch (error) {
     turn = {
       status: "failed",
-      message: message(error),
+      outcome: failedTurnOutcome(message(error)),
       feedback: () => Promise.resolve(),
     };
   }
-  if (turn.status === "failed" || turn.sessionLimit || turn.cancelled) {
-    log(`proactive: ${what} turn failed: ${turn.message ?? turn.status}`);
-    if (emptyReview(turn, what)) {
+  if (turn.outcome.kind === "failed" || turn.cancelled) {
+    const cause =
+      turn.outcome.kind === "failed"
+        ? turn.outcome.reason
+        : "the owner stopped the turn";
+    if (!turn.cancelled && cause === "the model returned an empty reply") {
+      log(`proactive: ${what} turn returned an empty reply`);
+      return "";
+    }
+    log(`proactive: ${what} turn failed: ${cause}`);
+    if (!turn.cancelled) {
       const tr = await deps.translate();
-      const notice = stepLimitNotice(turn.failureInfo, tr);
-      const prefix =
-        what === "insight"
-          ? ""
-          : tr("The review was not prepared. ", "Обзор не собран. ");
+      const reasonText = describeTurnFailure(cause, tr);
       await deliver(
         plainParts([
-          notice
-            ? `${prefix}${notice}`
-            : tr(
-                "The model gave no response. The review was not prepared; I'll try next time.",
-                "Модель не дала ответа — обзор не собран, попробую в следующий раз.",
-              ),
+          tr(
+            `The review was not prepared — outcome not received: ${reasonText}.`,
+            `Обзор не собран — итог не получен: ${reasonText}.`,
+          ),
         ]),
         (part) => deps.send(part, what),
         log,
@@ -988,7 +957,7 @@ async function turnText(
     }
     return null;
   }
-  return turn.message ?? "";
+  return turn.outcome.kind === "text" ? turn.outcome.text : "";
 }
 
 /**
@@ -1193,72 +1162,6 @@ async function startTick(
   }
 }
 
-/**
- * Wire text for the deterministic owner automations. Their assembly contract is
- * sanitized Telegram HTML for MCP/UI callers, while sendTelegramHtml consumes
- * Markdown; converting here keeps bold headings, strict links and expandable
- * blockquotes as real Telegram entities instead of escaped tag text.
- */
-export function proactiveDeliveryText(
-  part: string,
-  source: "watch" | "brief" | "insight" | "watchlist" | "owner_digest",
-): string {
-  return source === "watchlist" || source === "owner_digest"
-    ? ownerDigestHtmlToMarkdown(part)
-    : part;
-}
-
-/**
- * Watchlist-алерты и утренний дайджест владельца: опрос и сборка идут без модели, каждая
- * часть — только через deps.send со своим источником. Отказ доставки watchlist-алерта или
- * дайджеста и брошенная проверка цели дайджеста — провал прогона без отправки; markDelivered
- * зовётся лишь после подтверждённой отправки.
- */
-async function deterministicAutomations(
-  deps: TickDeps,
-  now: number,
-  config: ProactiveConfig,
-  log: (line: string) => void,
-): Promise<number> {
-  let failed = false;
-  if (deps.watchlistPoll !== undefined) {
-    try {
-      const result = await deps.watchlistPoll();
-      for (const alert of result.alerts) {
-        const ack = await deps.send(alert.html, "watchlist").catch(
-          (error: unknown) => ({ ok: false, error: message(error) }),
-        );
-        if (!ack.ok) {
-          log(`proactive: a watchlist alert was not delivered: ${ack.error}`);
-          failed = true;
-        }
-      }
-    } catch (error) {
-      log(`proactive: watchlist poll failed: ${message(error)}`);
-      failed = true;
-    }
-  }
-  if (deps.ownerDigest !== undefined) {
-    try {
-      const digest = await deps.ownerDigest({ now, config });
-      if (digest.due && digest.send && digest.html) {
-        const ack = await deps.send(digest.html, "owner_digest").catch(
-          (error: unknown) => ({ ok: false, error: message(error) }),
-        );
-        if (ack.ok) await digest.markDelivered?.();
-        else {
-          log(`proactive: the owner digest was not delivered: ${ack.error}`);
-          failed = true;
-        }
-      }
-    } catch (error) {
-      log(`proactive: owner digest failed: ${message(error)}`);
-      failed = true;
-    }
-  }
-  return failed ? 1 : 0;
-}
-
 async function tick(
   now: number,
   deps: TickDeps,
@@ -1273,9 +1176,6 @@ async function tick(
   const run = { state, stored, clock };
   const config = await ceiled(deps, deps.config(), run, log, reached);
   let failed = closed.failed;
-  // Детерминированные автоматизации владельца идут на каждом тике, независимо от
-  // мастер-тумблера proactive, и никогда не будят модель и не тратят wake-бюджеты.
-  if ((await deterministicAutomations(deps, now, config, log)) !== 0) failed = true;
   const slot = briefSlot(config, state, clock);
   if (slot !== null) {
     const result = await brief(
@@ -1662,10 +1562,17 @@ export async function main(
     const birthdays =
       overrides.birthdays ??
       (() => (birthdayRead ??= readBirthdays(now, timeZone)));
+    const apiBaseUrl = telegramApiBaseUrl(env);
+    const timerPrefixes = env.HILBERT_WATCH_TIMER_PREFIXES;
     return await runProactiveTick(now, {
       now: clock,
       closeSignal: (ids, text) =>
-        closeTelegramWatchSignal(token, chat, { messageIds: ids, text }),
+        closeTelegramWatchSignal(
+          token,
+          chat,
+          { messageIds: ids, text },
+          { apiBaseUrl },
+        ),
       config: () =>
         loadConfig(join(dir, "settings.json"), (line) => console.log(line)),
       timeZone,
@@ -1674,22 +1581,23 @@ export async function main(
         telegramSource(env, dir),
         mailSource(),
         birthdaySource(birthdays, now, timeZone),
-        failuresSource(dir),
+        failuresSource(dir, undefined, overrides.log, timerPrefixes),
       ],
       birthdays,
       runTurn: async (prompt, kind, signal) =>
         runReminderTurn(prompt, reminderClientOptions(env, kind), { signal }),
       signal: runDeadline(env[JOB_STOP_AT_ENV]),
       send: (part, source, options) =>
-        sendTelegramHtml(token, chat, proactiveDeliveryText(part, source), {
+        sendTelegramHtml(token, chat, part, {
           ...options,
+          apiBaseUrl,
           retryTransient: true,
           rich: true,
           trace: { source },
         }),
       translate: () => noticeTranslator(env),
       recordAlert: (key, essence) => recordAlert(dir, key, essence, now),
-      unfixed: () => unfixedFailures(dir, now),
+      unfixed: () => unfixedFailures(dir, now, undefined, timerPrefixes),
       // Чтение внутри `then`: синхронный бросок (EACCES) становится отказом промиса, а не обрывом тика.
       turnFailures: () =>
         Promise.resolve().then(() =>
@@ -1706,15 +1614,6 @@ export async function main(
           0,
           12,
         ),
-      // Детерминированные автоматизации владельца: опрос watchlist и слот утреннего
-      // дайджеста тем же dataDir/env и личным чатом владельца, без ходов модели.
-      watchlistPoll: () => pollWatchlist(dir, { env, now }),
-      ownerDigest: prepareOwnerDigest({
-        dataDir: dir,
-        env,
-        chatId: chat,
-        userId: chat,
-      }),
       ...overrides,
     });
   } finally {

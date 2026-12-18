@@ -4,14 +4,35 @@ import {
   discardHelperOutcomes,
 } from "../lib/helper-outcome.ts";
 import { randomInt, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import {
   telegramChannel,
+  type TelegramApiOptions,
+  type TelegramChannel,
   type TelegramChannelState,
   type TelegramHandle,
   type TelegramMessageBody,
 } from "eve/channels/telegram";
-import { POST } from "eve/channels";
+import { POST, type ChannelSource, type RouteHandlerArgs } from "eve/channels";
+import {
+  botIdFromUpdate,
+  botScopedKey,
+  configuredTelegramBotIds,
+  isConfiguredPeerBot,
+  liveTelegramEnv,
+  resolveTelegramBot,
+  TELEGRAM_BOT_ID_HEADER,
+  validTelegramBotId,
+  type TelegramBotConfig,
+} from "../../packages/telegram-bots/index.ts";
+import { completeInboundPeerAssignment } from "../lib/colleague-assignments.ts";
+import {
+  activeTelegramBot,
+  activeTelegramBotToken,
+  botFromChannelState,
+  colleagueBotIdOf,
+  withTelegramBot,
+} from "../lib/telegram-bot-context.ts";
+import { isColleaguesEnabled } from "../lib/colleagues.ts";
 import {
   flushSettledTelegramQuestions,
   postTelegramQuestion,
@@ -26,13 +47,15 @@ import {
   sendThroughOutbox,
   type NoticeSend,
   type OutboxAck,
-  type OutboxDocument,
   type OutboxTransport,
   type StatusReply,
   type StatusTransport,
 } from "../lib/outbox.js";
 import { hasRichButtons } from "../lib/telegram-format.js";
-import { parseTelegramDelivery } from "../lib/telegram-delivery.js";
+import {
+  parseTelegramDelivery,
+  parseTelegramQuiet,
+} from "../lib/telegram-delivery.js";
 import {
   TELEGRAM_RICH_REPLIES,
   type RichReplies,
@@ -42,10 +65,18 @@ import { TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
 // запись в Vault, медиа со зрением и транскрипцией, inbound-Gate и контекст хода.
 // Канал приносит ему эффекты и сам про разбор входящего ничего не знает.
 import {
+  isExplicitlyAddressedInGroup,
   runTelegramInbound,
   type TelegramInboundMessage,
 } from "../lib/telegram-inbound.js";
 import { mediaFromRaw } from "../lib/telegram-parts.js";
+import {
+  REACTION_TIMEOUT_MS,
+  setTelegramReaction,
+  telegramApiBaseUrl,
+  telegramReactionSettings,
+  TelegramTurnReactions,
+} from "../lib/telegram-reactions.ts";
 import { traceOutbox, traceStatus } from "../lib/trace.js";
 import { chatModelSeesImages, describeImage } from "../vision.js";
 import { transcribe } from "../transcribe.js";
@@ -68,6 +99,7 @@ import {
   chatKeyOf,
   chatState,
   getChatStatus,
+  isChatStatusConfirmedFree,
   RUN_STALE_MS,
   setChatStatus,
   setChatStatusIf,
@@ -85,6 +117,7 @@ import { handleTelegramDraftStopRequest } from "../lib/telegram-stop.ts";
 import {
   localSessionCompactUrl,
   requestSessionCompact,
+  type SessionCompactOutcome,
 } from "../lib/eve-compact.js";
 import {
   handleTelegramCompactRequest,
@@ -92,6 +125,7 @@ import {
 } from "../lib/telegram-compact-route.ts";
 import {
   handleAcceptedTelegramWebhook,
+  preparePeerBotWebhookRequest,
   TELEGRAM_ACCEPTANCE_ROUTE,
   wrapTelegramQueueOnMessage,
   telegramTurnPolicy,
@@ -125,6 +159,8 @@ export function outboxTransport(
   tg: Pick<TelegramHandle, "chatId" | "messageThreadId" | "request" | "post">,
   richReplies: RichReplies,
   silent = false,
+  botToken?: string,
+  apiBaseUrl = telegramApiBaseUrl(),
 ): OutboxTransport {
   const transport: OutboxTransport = {
     async sendHtml(html) {
@@ -204,13 +240,11 @@ export function outboxTransport(
                 error: "TELEGRAM_RICH_REPLIES=never",
                 retryPlain: false,
               };
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (token)
-    transport.sendDocument = (document) =>
-      sendHtmlDocument(token, tg, document, silent);
+  const token =
+    botToken ?? activeTelegramBot()?.token ?? process.env.TELEGRAM_BOT_TOKEN;
   if (TELEGRAM_WIDGETS === "auto" && token)
     transport.sendWidget = (html, caption) =>
-      sendWidget(token, tg, html, caption, silent);
+      sendWidget(token, tg, html, caption, silent, apiBaseUrl);
   return transport;
 }
 
@@ -267,67 +301,47 @@ export function statusTransport(
   };
 }
 
+type ScopedTelegramHandle = TelegramHandle & { readonly botId?: string | null };
+
+function wrapTelegramHandle(
+  tg: TelegramHandle,
+  bot: TelegramBotConfig,
+): ScopedTelegramHandle {
+  const botId = colleagueBotIdOf(bot);
+  return {
+    botId,
+    botUsername: bot.username ?? tg.botUsername,
+    chatId: tg.chatId,
+    chatType: tg.chatType,
+    conversationId: tg.conversationId,
+    messageThreadId: tg.messageThreadId,
+    request: (method, body) =>
+      withTelegramBot(bot, () => tg.request(method, body)),
+    post: (message) => withTelegramBot(bot, () => tg.post(message)),
+    postEphemeral: (userId, message, options) =>
+      withTelegramBot(bot, () => tg.postEphemeral(userId, message, options)),
+    sendMessage: (message) =>
+      withTelegramBot(bot, () => tg.sendMessage(message)),
+    startTyping: (action) => withTelegramBot(bot, () => tg.startTyping(action)),
+    answerCallbackQuery: (input) =>
+      withTelegramBot(bot, () => tg.answerCallbackQuery(input)),
+    editMessageReplyMarkup: (input) =>
+      withTelegramBot(bot, () => tg.editMessageReplyMarkup(input)),
+    editMessageText: (input) =>
+      withTelegramBot(bot, () => tg.editMessageText(input)),
+  };
+}
+
 // finishTelegramStatus удаляет сообщение-статус после своей записи и берёт для этого транспорт канала.
 const withStatusTransport = (channel: {
-  telegram: Pick<TelegramHandle, "chatId" | "messageThreadId" | "request">;
+  telegram: Pick<
+    ScopedTelegramHandle,
+    "chatId" | "messageThreadId" | "request" | "botId"
+  >;
 }) => ({
   telegram: channel.telegram,
   statusTransport: statusTransport(channel.telegram),
 });
-
-// Generated HTML reports use the plain Bot API document endpoint. The Outbox owns
-// the temporary file; this transport only reads it during the upload attempt.
-async function sendHtmlDocument(
-  token: string,
-  tg: Pick<TelegramHandle, "chatId" | "messageThreadId">,
-  document: OutboxDocument,
-  silent: boolean,
-): Promise<OutboxAck> {
-  try {
-    const data = await readFile(document.path);
-    const form = new FormData();
-    form.append("chat_id", String(tg.chatId));
-    if (tg.messageThreadId !== undefined)
-      form.append("message_thread_id", String(tg.messageThreadId));
-    if (silent) form.append("disable_notification", "true");
-    form.append(
-      "document",
-      new File([data], document.name, { type: document.contentType }),
-    );
-    const response = await fetch(
-      `https://api.telegram.org/bot${token}/sendDocument`,
-      {
-        method: "POST",
-        body: form,
-        signal: AbortSignal.timeout(30_000),
-      },
-    );
-    const body = (await response.json().catch(() => null)) as {
-      ok?: unknown;
-      description?: unknown;
-    } | null;
-    if (response.ok && body?.ok === true) return { ok: true };
-    const reason =
-      typeof body?.description === "string" ? `: ${body.description}` : "";
-    console.error(
-      "[telegram] html report document rejected, falling back to folds:",
-      response.status,
-      reason,
-    );
-    return {
-      ok: false,
-      error: `sendDocument ${response.status}${reason}`,
-      retryPlain: false,
-    };
-  } catch (error) {
-    const text = (error instanceof Error ? error.message : String(error)).replaceAll(
-      token,
-      "***",
-    );
-    console.error("[telegram] html report document upload failed:", text);
-    return { ok: false, error: `sendDocument: ${text}`, retryPlain: false };
-  }
-}
 
 // sendWidget (Bot API 10.4) идёт своим вызовом, как send_file. Отказ — подпись текстом
 // (шов Outbox).
@@ -337,9 +351,10 @@ async function sendWidget(
   html: string,
   caption: string,
   silent: boolean,
+  apiBaseUrl: string,
 ): Promise<OutboxAck> {
   try {
-    const res = await fetch(`https://api.telegram.org/bot${token}/sendWidget`, {
+    const res = await fetch(`${apiBaseUrl}/bot${token}/sendWidget`, {
       method: "POST",
       signal: AbortSignal.timeout(30_000),
       headers: { "Content-Type": "application/json" },
@@ -398,10 +413,13 @@ export async function rememberAccepted<T>(
 
 // Что сообщение об обрыве знает о вопросе. Чат не личный или тип неизвестен — цитаты нет:
 // её увидели бы все участники.
-function chatQuestion(channel: {
-  telegram: Pick<TelegramHandle, "chatId" | "messageThreadId">;
-  state: Pick<TelegramChannelState, "chatType">;
-}): {
+function chatQuestion(
+  channel: {
+    telegram: Pick<TelegramHandle, "chatId" | "messageThreadId">;
+    state: Pick<TelegramChannelState, "chatType">;
+  },
+  botId: string | null = null,
+): {
   question?: string;
   media?: boolean;
   group: boolean;
@@ -410,7 +428,7 @@ function chatQuestion(channel: {
   const tg = channel.telegram;
   const group = channel.state.chatType !== "private";
   const asked = tg.chatId
-    ? turnQuestion(chatKeyOf(tg.chatId, tg.messageThreadId))
+    ? turnQuestion(chatKeyOf(tg.chatId, tg.messageThreadId, botId))
     : undefined;
   return asked === undefined
     ? { group, chatId: tg.chatId }
@@ -425,12 +443,14 @@ function failureSender(
     TelegramHandle,
     "chatId" | "messageThreadId" | "request" | "post" | "sendMessage"
   >,
+  botToken?: string,
+  apiBaseUrl?: string,
 ): NoticeSend {
   return noticeSender(async (text) => {
     if (!hasRichButtons(text)) return tg.sendMessage(text);
     const sent = await sendThroughOutbox(
       text,
-      outboxTransport(tg, TELEGRAM_RICH_REPLIES),
+      outboxTransport(tg, TELEGRAM_RICH_REPLIES, false, botToken, apiBaseUrl),
     );
     if (!sent.ok) throw new Error(sent.error);
     return sent;
@@ -442,11 +462,13 @@ function failureSender(
 function keepTurnAlive(
   channel: { telegram: Pick<TelegramHandle, "chatId" | "messageThreadId"> },
   ctx: { session: { id: string } },
+  botId: string | null = null,
 ): void {
   markTelegramTurnAlive({
     chatKey: chatKeyOf(
       channel.telegram.chatId,
       channel.telegram.messageThreadId,
+      botId,
     ),
     sessionId: ctx.session.id,
     getStatusImpl: getChatStatus,
@@ -456,11 +478,11 @@ function keepTurnAlive(
 
 let bearerMissingLogged = false;
 
-// Поставить сессии пометку свёртки: eve возьмёт её в той же свёртке перед следующим шагом
-// модели. Без общего токена роут недоступен — причину один раз пишем в журнал.
+// Немедленно свернуть сессию через роут iva-core. Без общего токена роут недоступен —
+// причину один раз пишем в журнал.
 async function compactTelegramSession(
   sessionId: string,
-): Promise<boolean> {
+): Promise<SessionCompactOutcome> {
   const bearer = process.env.ASSISTANT_BEARER?.trim();
   if (!bearer) {
     if (!bearerMissingLogged)
@@ -468,7 +490,7 @@ async function compactTelegramSession(
         "[telegram] свёртка выключена: нет ASSISTANT_BEARER — run: iva doctor",
       );
     bearerMissingLogged = true;
-    return false;
+    return { status: "failed", error: "missing ASSISTANT_BEARER" };
   }
   return requestSessionCompact({
     url: localSessionCompactUrl(sessionId),
@@ -476,404 +498,763 @@ async function compactTelegramSession(
   });
 }
 
-const telegram = telegramChannel({
-  botUsername: process.env.TELEGRAM_BOT_USERNAME ?? "my_bot",
-  // Картинку/файл НЕ суём в запрос к модели (это и ломалось: octet-stream → reject, потом
-  // инлайн → Bad Request от провайдера, плюс привязка к конкретному vision-API). "disabled" →
-  // eve не качает и не инлайнит вложения вовсе; запрос к модели всегда чистый текст и не
-  // ломается ни на каком провайдере. Файлы качает и сохраняет inbound-пайплайн, а модели отдаёт
-  // ПУТЬ — посмотреть/прочитать она решает сама своими инструментами; не умеет — честно скажет.
-  uploadPolicy: "disabled",
-  api: { fetch: telegramDraftFetch() },
-  // Unknown callbacks receive a quiet acknowledgement.
-  onCallbackQuery: async (ctx, query) => {
-    const ack = async (text?: string) => {
-      try {
-        await ctx.telegram.request("answerCallbackQuery", {
-          callback_query_id: query.id,
-          ...(text === undefined ? {} : { text }),
-        });
-      } catch {
-        /* протухший callback_query_id Telegram отвергает штатно */
-      }
-    };
-    await ack();
-  },
-  events: {
-    async "input.requested"(data, channel, ctx) {
-      await closeTelegramDraftTurn(
-        ctx.session.id,
-        data.turnId,
-        undefined,
-        true,
-      );
-      for (const request of data.requests)
-        await postTelegramQuestion(request, channel.state, channel.telegram, {
-          rich: TELEGRAM_RICH_REPLIES === "auto",
-          continuation: channel.continuation,
-        });
-    },
-    async "input.resolved"(data, channel) {
-      try {
-        detachQueuedSignTime({
-          chatKey: chatKeyOf(
-            channel.telegram.chatId,
-            channel.telegram.messageThreadId,
-          ),
-          getStatusImpl: getChatStatus,
-          setStatusIfImpl: setChatStatusIf,
-        });
-      } catch (error) {
-        console.error("[telegram] знак очереди не отвязан от ответа:", error);
-      }
-      await settleTelegramQuestions(
-        data.resolutions,
-        channel.state,
-        channel.telegram,
-      );
-    },
-    async "turn.started"(data, channel, ctx) {
-      const tg = channel.telegram;
-      // Сообщение-статус прошлого хода, не снятое его концом (сброс, жнец, обрыв связи), уходит до нового.
-      await retireProgressMessage(
-        chatKeyOf(tg.chatId, tg.messageThreadId),
-        statusTransport(tg, STATUS_RETIRE_TIMEOUT_MS),
-      );
-      const draftId = randomInt(1, 2 ** 31);
-      const published = await publishTelegramTurnStarted({
-        chatKey: chatKeyOf(tg.chatId, tg.messageThreadId),
-        sessionId: ctx.session.id,
-        turnId: data.turnId,
-        draftId,
-        getStatusImpl: getChatStatus,
-        setStatusIfImpl: setChatStatusIf,
-        onWorkingStatusError: (error) =>
-          console.error("[telegram] turn claim failed:", error),
-      });
-      telegramDraftTurn(
-        tg,
-        ctx.session.id,
-        data.turnId,
-        published &&
-          channel.state.chatType === "private" &&
-          tg.messageThreadId === undefined,
-        { sessionId: ctx.session.id, turnId: data.turnId, draftId },
-        published,
-      );
-      await flushSettledTelegramQuestions(channel.state, channel.telegram);
-    },
-    async "turn.completed"(_data, channel, ctx) {
-      if (!ctx?.session) return;
-      await finishHelperOutcomes(
-        { sessionId: ctx.session.id, turnId: _data.turnId },
-        Date.now(),
-      );
-      try {
-        await flushSettledTelegramQuestions(channel.state, channel.telegram);
-      } finally {
-        await finishTelegramStatus(
-          withStatusTransport(channel),
-          ctx.session.id,
-          "completed",
-          _data.turnId,
-        );
-      }
-    },
-    async "turn.cancelled"(_data, channel, ctx) {
-      if (!ctx?.session) return;
-      discardHelperOutcomes(ctx.session.id, _data.turnId);
-      await finishTelegramStatus(
-        withStatusTransport(channel),
-        ctx.session.id,
-        "cancelled",
-        _data.turnId,
-      );
-    },
-    async "session.waiting"(_data, channel, ctx) {
-      await finishTelegramStatus(
-        withStatusTransport(channel),
-        ctx.session.id,
-        "completed",
-        undefined,
-      );
-      await flushSettledTelegramQuestions(channel.state, channel.telegram);
-    },
-    "message.appended"(_data, channel, ctx) {
-      telegramDraftTurn(
-        channel.telegram,
-        ctx.session.id,
-        _data.turnId,
-        channel.state.chatType === "private" &&
-          channel.telegram.messageThreadId === undefined,
-      )?.append(_data.stepIndex, _data.messageDelta);
-      markTelegramFirstOutput({
-        chatKey: chatKeyOf(
-          channel.telegram.chatId,
-          channel.telegram.messageThreadId,
-        ),
-        sessionId: ctx.session.id,
-        getStatusImpl: getChatStatus,
-        setStatusIfImpl: setChatStatusIf,
-      });
-      keepTurnAlive(channel, ctx);
-    },
-    "actions.requested"(_data, channel, ctx) {
-      keepTurnAlive(channel, ctx);
-      telegramDraftTurn(
-        channel.telegram,
-        ctx.session.id,
-        _data.turnId,
-        channel.state.chatType === "private" &&
-          channel.telegram.messageThreadId === undefined,
-      )?.requested(_data.stepIndex, _data.actions);
-    },
-    "action.partial"(_data, channel, ctx) {
-      telegramDraftTurn(
-        channel.telegram,
-        ctx.session.id,
-        _data.turnId,
-        channel.state.chatType === "private" &&
-          channel.telegram.messageThreadId === undefined,
-      );
-      keepTurnAlive(channel, ctx);
-    },
-    "action.result"(_data, channel, ctx) {
-      telegramDraftTurn(
-        channel.telegram,
-        ctx.session.id,
-        _data.turnId,
-        channel.state.chatType === "private" &&
-          channel.telegram.messageThreadId === undefined,
-      )?.result(_data.result.callId);
-      keepTurnAlive(channel, ctx);
-    },
-    async "message.completed"(data, channel, ctx) {
-      if (!ctx?.session) return;
-      if (data.finishReason === "tool-calls") {
-        const stream = telegramDraftTurn(
-          channel.telegram,
-          ctx.session.id,
-          data.turnId,
-          channel.state.chatType === "private" &&
-            channel.telegram.messageThreadId === undefined,
-        );
-        const { text } = parseTelegramDelivery(data.message ?? "");
-        // Redact the complete text before the draft renderer cuts its tail.
-        const progress = draftText(redactNotice(text), true);
-        stream?.completeStep(data.stepIndex, data.message ?? "");
-        if (stream && progress)
-          await traceStatus(
-            { turn: data.turnId, session: ctx.session.id, source: "telegram" },
-            progress,
-            () =>
-              stream.status(
-                data.stepIndex,
-                progress,
-                statusTransport(channel.telegram),
-              ),
-          );
-        return;
-      }
-      await closeTelegramDraftChat(
-        channel.telegram,
-        ctx.session.id,
-        data.turnId,
-      );
-      if (!data.message) return;
-      const { text: message, silent } = parseTelegramDelivery(data.message);
-      const recordDelivery = (delivered: boolean) =>
-        emitTelegramTurnLatency({
-          chatKey: chatKeyOf(
-            channel.telegram.chatId,
-            channel.telegram.messageThreadId,
-          ),
-          sessionId: ctx.session.id,
-          deliveryAt: Date.now(),
-          delivered,
-          getStatusImpl: getChatStatus,
-          setStatusIfImpl: setChatStatusIf,
-        });
-      const result = await traceOutbox(
-        {
-          turn: data.turnId,
-          session: ctx.session.id,
-          source: "telegram",
-        },
-        message,
-        () =>
-          sendThroughOutbox(
-            message,
-            outboxTransport(channel.telegram, TELEGRAM_RICH_REPLIES, silent),
-            {
-              editorial: {
-                chatType:
-                  channel.state.chatType === "private" ? "private" : "group",
-              },
-            },
-          ),
-      );
-      if (!result.ok) return;
-      recordDelivery(true);
-      noteHelperReply(
-        { sessionId: ctx.session.id, turnId: data.turnId },
-        message,
-      );
-    },
-    async "turn.failed"(data, channel, ctx) {
-      if (!ctx?.session) return;
-      discardHelperOutcomes(ctx.session.id, data.turnId);
-      try {
-        await finishTelegramStatus(
-          withStatusTransport(channel),
-          ctx.session.id,
-          "failed",
-          data.turnId,
-        );
-      } catch {
-        /* run-status не прибрался — сообщение об ошибке всё равно отправляем */
-      }
-      await notifyTelegramFailure(
-        ctx.session.id,
-        data.turnId,
-        { ...data, ...chatQuestion(channel) },
-        failureSender(channel.telegram),
-      );
-    },
-    async "session.failed"(data, channel) {
-      discardHelperOutcomes(data.sessionId);
-      const tg = channel.telegram;
-      if (tg.chatId) {
-        try {
-          await finishTelegramStatus(
-            withStatusTransport(channel),
-            data.sessionId,
-            "failed",
-          );
-          await dropQueuedStatus({
-            chatKey: chatKeyOf(tg.chatId, tg.messageThreadId),
-            sessionId: data.sessionId,
-            getStatusImpl: getChatStatus,
-            setStatusIfImpl: setChatStatusIf,
-          });
-        } catch {
-          /* best-effort: отсутствие chat-state не должно ломать уведомление */
-        }
-      }
-      await notifyTelegramFailure(
-        data.sessionId,
-        null,
-        { ...data, ...chatQuestion(channel) },
-        failureSender(channel.telegram),
-      );
-    },
-  },
-  // Вход: канал только подаёт эффекты, разбор апдейта живёт в пайплайне.
-  onMessage: wrapTelegramQueueOnMessage((ctx, message) => {
-    const tg = ctx.telegram;
-    const chatKey = chatKeyOf(message.chat.id, message.messageThreadId);
-    const ingressId = randomUUID();
-    const receivedState = chatState(getChatStatus(chatKey));
-    const receivedDuringTurn =
-      telegramTurnPolicy() === "steer" &&
-      (receivedState === "turn" || receivedState === "accepted");
-    return rememberAccepted(
-      chatKey,
-      message,
-      runTelegramInbound(message, {
-        botUsername: tg.botUsername,
-        request: (method, body) => tg.request(method, body),
-        sendMessage: noticeSender((text) => tg.sendMessage(text)),
-        startTyping: () => tg.startTyping(),
-        describeImage,
-        chatModelSeesImages,
-        transcribe,
-        onAccepted: async () => {
-          const claimed = await publishTelegramEarlyStatus({
-            chatKey,
-            ingressId,
-            staleMs: RUN_STALE_MS,
-            getStatusImpl: getChatStatus,
-            setStatusIfImpl: setChatStatusIf,
-          });
-          if (claimed) startTelegramAcceptedTyping(tg, claimed);
-        },
-        onAbandoned: async () => {
-          closeTelegramAcceptedTyping(tg, ingressId);
-          await abandonTelegramEarlyStatus({
-            chatKey,
-            ingressId,
-            getStatusImpl: getChatStatus,
-            setStatusIfImpl: setChatStatusIf,
-          });
-        },
-        receivedDuringTurn,
-        consumeCancelledMark: () => {
-          if (!getChatStatus(chatKey)?.wasCancelled) return false;
-          setChatStatus(chatKey, { wasCancelled: null });
-          return true;
-        },
-      }),
-    );
-  }),
-});
-
-const telegramWebhookRoute = telegram.routes.find(
-  (route) =>
-    route.transport !== "websocket" &&
-    route.method === "POST" &&
-    route.path === "/eve/v1/telegram",
-);
-if (!telegramWebhookRoute || telegramWebhookRoute.transport === "websocket") {
-  throw new Error("telegramChannel did not expose its expected webhook route");
+async function botIdFromWebhookRequest(
+  request: Request,
+): Promise<string | null> {
+  const header = request.headers.get(TELEGRAM_BOT_ID_HEADER)?.trim();
+  if (validTelegramBotId(header)) return header;
+  try {
+    return botIdFromUpdate(await request.clone().json());
+  } catch {
+    return null;
+  }
 }
 
-export default {
-  ...telegram,
-  routes: [
-    ...telegram.routes.map((route) =>
-      route === telegramWebhookRoute
-        ? {
-            ...route,
-            handler: (
-              request: Request,
-              args: Parameters<typeof telegramWebhookRoute.handler>[1],
-            ) =>
-              handleTelegramDraftStopRequest(
-                request,
-                (req) => telegramWebhookRoute.handler(req, args),
-                process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN,
-              ),
-          }
-        : route,
-    ),
-    POST<TelegramChannelState>(TELEGRAM_ACCEPTANCE_ROUTE, (request, args) =>
-      handleAcceptedTelegramWebhook(
-        telegramWebhookRoute.handler,
-        request,
-        args,
-      ),
-    ),
-    POST(TELEGRAM_COMPACT_ROUTE, (req, args) =>
-      handleTelegramCompactRequest(
-        req,
-        args,
-        (id) => compactTelegramSession(id),
-        process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN,
-      ),
-    ),
-    POST("/eve/v1/telegram/reset", (req, args) =>
-      handleTelegramResetRequest(
-        req,
-        args,
-        process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN,
-      ),
-    ),
-    POST(TELEGRAM_CANCEL_ROUTE, (req, { attachSession }) =>
-      handleTelegramCancelRequest(
-        req,
-        attachSession,
-        process.env.TELEGRAM_WEBHOOK_SECRET_TOKEN,
-      ),
-    ),
-  ],
+function scopeWebhookArgs(
+  args: RouteHandlerArgs<TelegramChannelState>,
+  bot: TelegramBotConfig | null,
+): RouteHandlerArgs<TelegramChannelState> {
+  const colleagueId = colleagueBotIdOf(bot);
+  if (colleagueId === null) return args;
+  const scoped = (address: string) => botScopedKey(address, colleagueId);
+  const attachBotState = (
+    state: TelegramChannelState | undefined,
+  ): TelegramChannelState | undefined =>
+    state === undefined
+      ? state
+      : ({
+          ...state,
+          botId: colleagueId,
+          ...(bot?.username ? { botUsername: bot.username } : {}),
+        } as TelegramChannelState);
+  return {
+    ...args,
+    resolveSession: (address) => args.resolveSession(scoped(address)),
+    from: (address) => {
+      const source = args.from(scoped(address));
+      const send: ChannelSource<TelegramChannelState>["send"] = (
+        message,
+        options,
+      ) =>
+        source.send(message, {
+          ...options,
+          ...(options?.state === undefined
+            ? {}
+            : { state: attachBotState(options.state) }),
+        });
+      return {
+        cancel: source.cancel.bind(source),
+        clear: source.clear.bind(source),
+        compact: source.compact.bind(source),
+        reset: source.reset.bind(source),
+        respond: source.respond.bind(source),
+        send,
+      };
+    },
+  };
+}
+
+type RuntimeChannelAdapter = {
+  createAdapterContext?: (base: {
+    state: TelegramChannelState;
+    session: { continuation?: { rekey: (token: string) => void } };
+    ctx: unknown;
+  }) => { telegram?: TelegramHandle; [key: string]: unknown };
+  [key: string]: unknown;
 };
+
+export function createTelegramChannel(
+  options: {
+    readonly api?: Omit<TelegramApiOptions, "credentials">;
+    readonly env?: () => NodeJS.ProcessEnv;
+  } = {},
+): TelegramChannel {
+  const getEnv = options.env ?? (() => liveTelegramEnv(process.env));
+  const apiBaseUrl = telegramApiBaseUrl(getEnv(), options.api?.apiBaseUrl);
+  const apiFetch = telegramDraftFetch(options.api?.fetch);
+  const reactions = new TelegramTurnReactions();
+  const finishTurn = async (
+    tg: ScopedTelegramHandle,
+    sessionId: string,
+    mode: "completed" | "cancelled" | "failed",
+    turnId?: string,
+  ) => {
+    try {
+      await reactions.finish(tg, sessionId, turnId, mode === "completed");
+    } finally {
+      await finishTelegramStatus(
+        withStatusTransport({ telegram: tg }),
+        sessionId,
+        mode,
+        turnId,
+      );
+    }
+  };
+  const runWithState = <T>(
+    state: TelegramChannelState,
+    telegramHandle: TelegramHandle,
+    fn: (
+      bot: TelegramBotConfig | null,
+      colleagueId: string | null,
+      tg: ScopedTelegramHandle,
+    ) => T,
+  ): T => {
+    const bot = botFromChannelState(state, getEnv());
+    const colleagueId = colleagueBotIdOf(bot);
+    const tg = bot ? wrapTelegramHandle(telegramHandle, bot) : telegramHandle;
+    return bot
+      ? withTelegramBot(bot, () => fn(bot, colleagueId, tg))
+      : fn(null, null, tg);
+  };
+
+  const isQuietEligibleChat = (
+    state: Pick<TelegramChannelState, "chatType" | "chatId">,
+    bot: TelegramBotConfig | null,
+  ): boolean =>
+    isColleaguesEnabled() &&
+    (state.chatType === "group" ||
+      state.chatType === "supergroup" ||
+      (state.chatType === "private" &&
+        isConfiguredPeerBot(state.chatId, bot?.botId, getEnv()) !== null));
+
+  const telegram = telegramChannel({
+    botUsername: getEnv().TELEGRAM_BOT_USERNAME ?? "my_bot",
+    // Картинку/файл НЕ суём в запрос к модели (это и ломалось: octet-stream → reject, потом
+    // инлайн → Bad Request от провайдера, плюс привязка к конкретному vision-API). "disabled" →
+    // eve не качает и не инлайнит вложения вовсе; запрос к модели всегда чистый текст и не
+    // ломается ни на каком провайдере. Файлы качает и сохраняет inbound-пайплайн, а модели отдаёт
+    // ПУТЬ — посмотреть/прочитать она решает сама своими инструментами; не умеет — честно скажет.
+    uploadPolicy: "disabled",
+    credentials: {
+      botToken: () => activeTelegramBotToken(getEnv()),
+    },
+    api: {
+      ...options.api,
+      apiBaseUrl,
+      fetch: (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!url.endsWith("/setMessageReaction")) return apiFetch(input, init);
+        // Stop the underlying HTTP request too: a late start must not replace done.
+        const timeout = AbortSignal.timeout(REACTION_TIMEOUT_MS);
+        const signal = init?.signal
+          ? AbortSignal.any([init.signal, timeout])
+          : timeout;
+        return apiFetch(input, { ...init, signal });
+      },
+    },
+    // Unknown callbacks receive a quiet acknowledgement.
+    onCallbackQuery: async (ctx, query) => {
+      const ack = async (text?: string) => {
+        try {
+          await ctx.telegram.request("answerCallbackQuery", {
+            callback_query_id: query.id,
+            ...(text === undefined ? {} : { text }),
+          });
+        } catch {
+          /* протухший callback_query_id Telegram отвергает штатно */
+        }
+      };
+      await ack();
+    },
+    events: {
+      async "input.requested"(data, channel, ctx) {
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (_bot, _colleagueId, tg) => {
+            await closeTelegramDraftTurn(
+              ctx.session.id,
+              data.turnId,
+              undefined,
+              true,
+            );
+            for (const request of data.requests)
+              await postTelegramQuestion(request, channel.state, tg, {
+                rich: TELEGRAM_RICH_REPLIES === "auto",
+                continuation: channel.continuation,
+              });
+          },
+        );
+      },
+      async "input.resolved"(data, channel) {
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (_bot, colleagueId, tg) => {
+            try {
+              detachQueuedSignTime({
+                chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),
+                getStatusImpl: getChatStatus,
+                setStatusIfImpl: setChatStatusIf,
+              });
+            } catch (error) {
+              console.error(
+                "[telegram] знак очереди не отвязан от ответа:",
+                error,
+              );
+            }
+            await settleTelegramQuestions(data.resolutions, channel.state, tg);
+          },
+        );
+      },
+      async "turn.started"(data, channel, ctx) {
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (bot, colleagueId, tg) => {
+            const key = chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId);
+            const status = getChatStatus(key);
+            reactions.bind(
+              key,
+              ctx.session.id,
+              data.turnId,
+              ctx.session.auth?.current?.attributes.message_id,
+              status?.ingressId ?? status?.queuedIngressId,
+            );
+            // Сообщение-статус прошлого хода, не снятое его концом (сброс, жнец, обрыв связи), уходит до нового.
+            await retireProgressMessage(
+              key,
+              statusTransport(tg, STATUS_RETIRE_TIMEOUT_MS),
+            );
+            const draftId = randomInt(1, 2 ** 31);
+            const published = await publishTelegramTurnStarted({
+              chatKey: key,
+              sessionId: ctx.session.id,
+              turnId: data.turnId,
+              draftId,
+              getStatusImpl: getChatStatus,
+              setStatusIfImpl: setChatStatusIf,
+              onWorkingStatusError: (error) =>
+                console.error("[telegram] turn claim failed:", error),
+            });
+            telegramDraftTurn(
+              tg,
+              ctx.session.id,
+              data.turnId,
+              published &&
+                channel.state.chatType === "private" &&
+                tg.messageThreadId === undefined &&
+                !isQuietEligibleChat(channel.state, bot),
+              { sessionId: ctx.session.id, turnId: data.turnId, draftId },
+              published,
+            );
+            await flushSettledTelegramQuestions(channel.state, tg);
+          },
+        );
+      },
+      async "turn.completed"(_data, channel, ctx) {
+        if (!ctx?.session) return;
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (_bot, _colleagueId, tg) => {
+            await finishHelperOutcomes(
+              { sessionId: ctx.session.id, turnId: _data.turnId },
+              Date.now(),
+            );
+            try {
+              await flushSettledTelegramQuestions(channel.state, tg);
+            } finally {
+              await finishTurn(tg, ctx.session.id, "completed", _data.turnId);
+            }
+          },
+        );
+      },
+      async "turn.cancelled"(_data, channel, ctx) {
+        if (!ctx?.session) return;
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (_bot, _colleagueId, tg) => {
+            discardHelperOutcomes(ctx.session.id, _data.turnId);
+            await finishTurn(tg, ctx.session.id, "cancelled", _data.turnId);
+          },
+        );
+      },
+      async "session.waiting"(_data, channel, ctx) {
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (_bot, _colleagueId, tg) => {
+            await finishTelegramStatus(
+              withStatusTransport({ telegram: tg }),
+              ctx.session.id,
+              "completed",
+              undefined,
+            );
+            await flushSettledTelegramQuestions(channel.state, tg);
+          },
+        );
+      },
+      "message.appended"(_data, channel, ctx) {
+        runWithState(
+          channel.state,
+          channel.telegram,
+          (bot, colleagueId, tg) => {
+            telegramDraftTurn(
+              tg,
+              ctx.session.id,
+              _data.turnId,
+              channel.state.chatType === "private" &&
+                tg.messageThreadId === undefined &&
+                !isQuietEligibleChat(channel.state, bot),
+            )?.append(_data.stepIndex, _data.messageDelta);
+            markTelegramFirstOutput({
+              chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),
+              sessionId: ctx.session.id,
+              getStatusImpl: getChatStatus,
+              setStatusIfImpl: setChatStatusIf,
+            });
+            keepTurnAlive({ telegram: tg }, ctx, colleagueId);
+          },
+        );
+      },
+      "actions.requested"(_data, channel, ctx) {
+        runWithState(
+          channel.state,
+          channel.telegram,
+          (bot, colleagueId, tg) => {
+            keepTurnAlive({ telegram: tg }, ctx, colleagueId);
+            telegramDraftTurn(
+              tg,
+              ctx.session.id,
+              _data.turnId,
+              channel.state.chatType === "private" &&
+                tg.messageThreadId === undefined &&
+                !isQuietEligibleChat(channel.state, bot),
+            )?.requested(_data.stepIndex, _data.actions);
+          },
+        );
+      },
+      "action.partial"(_data, channel, ctx) {
+        runWithState(
+          channel.state,
+          channel.telegram,
+          (bot, colleagueId, tg) => {
+            telegramDraftTurn(
+              tg,
+              ctx.session.id,
+              _data.turnId,
+              channel.state.chatType === "private" &&
+                tg.messageThreadId === undefined &&
+                !isQuietEligibleChat(channel.state, bot),
+            );
+            keepTurnAlive({ telegram: tg }, ctx, colleagueId);
+          },
+        );
+      },
+      "action.result"(_data, channel, ctx) {
+        runWithState(
+          channel.state,
+          channel.telegram,
+          (bot, colleagueId, tg) => {
+            telegramDraftTurn(
+              tg,
+              ctx.session.id,
+              _data.turnId,
+              channel.state.chatType === "private" &&
+                tg.messageThreadId === undefined &&
+                !isQuietEligibleChat(channel.state, bot),
+            )?.result(_data.result.callId);
+            keepTurnAlive({ telegram: tg }, ctx, colleagueId);
+          },
+        );
+      },
+      async "message.completed"(data, channel, ctx) {
+        if (!ctx?.session) return;
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (bot, colleagueId, tg) => {
+            // В общей группе коллег (и в межоботовой личке) ход может завершиться штатным
+            // молчанием `<!-- iva:none -->` без единого сообщения в Telegram (ADR-0030, T911).
+            // Промежуточный статус долгого хода (tool-calls > 60s) здесь не отправляется,
+            // чтобы не слать в чат статус и последующее удаление до решения говорить/молчать.
+            const quietEligible = isQuietEligibleChat(channel.state, bot);
+            if (data.finishReason === "tool-calls") {
+              const stream = telegramDraftTurn(
+                tg,
+                ctx.session.id,
+                data.turnId,
+                channel.state.chatType === "private" &&
+                  tg.messageThreadId === undefined &&
+                  !quietEligible,
+              );
+              const { text } = parseTelegramDelivery(data.message ?? "");
+              // Redact the complete text before the draft renderer cuts its tail.
+              const progress = draftText(redactNotice(text), true);
+              stream?.completeStep(data.stepIndex, data.message ?? "");
+              if (stream && progress && !quietEligible)
+                await traceStatus(
+                  {
+                    turn: data.turnId,
+                    session: ctx.session.id,
+                    source: "telegram",
+                  },
+                  progress,
+                  () =>
+                    stream.status(
+                      data.stepIndex,
+                      progress,
+                      statusTransport(tg),
+                    ),
+                );
+              return;
+            }
+            await closeTelegramDraftChat(tg, ctx.session.id, data.turnId);
+            if (!data.message) return;
+            if (quietEligible && parseTelegramQuiet(data.message).quiet) {
+              return;
+            }
+            const { text: message, silent } = parseTelegramDelivery(
+              data.message,
+            );
+            const recordDelivery = (delivered: boolean) =>
+              emitTelegramTurnLatency({
+                chatKey: chatKeyOf(tg.chatId, tg.messageThreadId, colleagueId),
+                sessionId: ctx.session.id,
+                deliveryAt: Date.now(),
+                delivered,
+                getStatusImpl: getChatStatus,
+                setStatusIfImpl: setChatStatusIf,
+              });
+            const result = await traceOutbox(
+              {
+                turn: data.turnId,
+                session: ctx.session.id,
+                source: "telegram",
+              },
+              message,
+              () =>
+                sendThroughOutbox(
+                  message,
+                  outboxTransport(
+                    tg,
+                    TELEGRAM_RICH_REPLIES,
+                    silent,
+                    bot?.token,
+                    apiBaseUrl,
+                  ),
+                ),
+            );
+            if (!result.ok) return;
+            recordDelivery(true);
+            noteHelperReply(
+              { sessionId: ctx.session.id, turnId: data.turnId },
+              message,
+            );
+          },
+        );
+      },
+      async "turn.failed"(data, channel, ctx) {
+        if (!ctx?.session) return;
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (bot, colleagueId, tg) => {
+            discardHelperOutcomes(ctx.session.id, data.turnId);
+            try {
+              await finishTurn(tg, ctx.session.id, "failed", data.turnId);
+            } catch {
+              /* run-status не прибрался — сообщение об ошибке всё равно отправляем */
+            }
+            await notifyTelegramFailure(
+              ctx.session.id,
+              data.turnId,
+              { ...data, ...chatQuestion(channel, colleagueId) },
+              failureSender(tg, bot?.token, apiBaseUrl),
+            );
+          },
+        );
+      },
+      async "session.failed"(data, channel) {
+        await runWithState(
+          channel.state,
+          channel.telegram,
+          async (bot, colleagueId, tg) => {
+            discardHelperOutcomes(data.sessionId);
+            if (tg.chatId) {
+              try {
+                await finishTurn(tg, data.sessionId, "failed");
+                const chatKey = chatKeyOf(
+                  tg.chatId,
+                  tg.messageThreadId,
+                  colleagueId,
+                );
+                const ingressId = getChatStatus(chatKey)?.queuedIngressId;
+                const dropped = await dropQueuedStatus({
+                  chatKey,
+                  ingressId,
+                  sessionId: data.sessionId,
+                  getStatusImpl: getChatStatus,
+                  setStatusIfImpl: setChatStatusIf,
+                });
+                if (dropped && ingressId)
+                  await reactions.abandon(tg, ingressId);
+              } catch {
+                /* best-effort: отсутствие chat-state не должно ломать уведомление */
+              }
+            }
+            await notifyTelegramFailure(
+              data.sessionId,
+              null,
+              { ...data, ...chatQuestion(channel, colleagueId) },
+              failureSender(tg, bot?.token, apiBaseUrl),
+            );
+          },
+        );
+      },
+    },
+    // Вход: канал только подаёт эффекты, разбор апдейта живёт в пайплайне.
+    onMessage: wrapTelegramQueueOnMessage((ctx, message) => {
+      const env = getEnv();
+      const bot = activeTelegramBot(env);
+      const colleagueId = colleagueBotIdOf(bot);
+      const colleaguesActive = isColleaguesEnabled();
+      if (colleagueId !== null && !colleaguesActive) {
+        return null;
+      }
+      const tg = bot ? wrapTelegramHandle(ctx.telegram, bot) : ctx.telegram;
+      const chatKey = chatKeyOf(
+        message.chat.id,
+        message.messageThreadId,
+        colleagueId,
+      );
+      const ingressId = randomUUID();
+      const settings = telegramReactionSettings(env);
+      // The normal reader may quarantine corrupt JSON. Take proof first, for
+      // every turn policy, before it can turn an unreadable record into ENOENT.
+      const confirmedFree = isChatStatusConfirmedFree(chatKey);
+      const receivedState = chatState(getChatStatus(chatKey));
+      const receivedDuringTurn =
+        receivedState === "turn" || receivedState === "accepted";
+      const isChatConfirmedIdle = confirmedFree && !receivedDuringTurn;
+      const botUsername = bot?.username ?? tg.botUsername;
+      const unaddressedGroup =
+        colleaguesActive &&
+        (message.chat.type === "group" || message.chat.type === "supergroup") &&
+        !isExplicitlyAddressedInGroup(message, botUsername);
+      let accepted = false;
+      const onAbandoned = async () => {
+        if (!accepted) return;
+        accepted = false;
+        closeTelegramAcceptedTyping(tg, ingressId);
+        await reactions.abandon(tg, ingressId);
+        await abandonTelegramEarlyStatus({
+          chatKey,
+          ingressId,
+          getStatusImpl: getChatStatus,
+          setStatusIfImpl: setChatStatusIf,
+        });
+      };
+      return rememberAccepted(
+        chatKey,
+        message,
+        runTelegramInbound(message, {
+          ...(colleagueId !== null ? { botId: colleagueId } : {}),
+          ...(bot?.botId ? { selfBotId: bot.botId } : {}),
+          ...(bot?.token ? { botToken: bot.token } : {}),
+          botUsername,
+          apiBaseUrl,
+          isChatConfirmedIdle,
+          ackEmoji: settings.ack,
+          setReaction: (emoji) =>
+            settings.enabled
+              ? setTelegramReaction(tg, message.messageId, emoji)
+              : Promise.resolve(false),
+          colleaguesEnabled: colleaguesActive,
+          ...(colleaguesActive
+            ? { peerBotIds: configuredTelegramBotIds(env) }
+            : {}),
+          request: (method, body) => tg.request(method, body),
+          sendMessage: noticeSender((text) => tg.sendMessage(text)),
+          startTyping: () => tg.startTyping(),
+          describeImage: (bytes, mime, scope) => describeImage(bytes, mime, undefined, scope),
+          chatModelSeesImages,
+          transcribe,
+          onAccepted: async (scope) => {
+            accepted = true;
+            const claimed = await publishTelegramEarlyStatus({
+              chatKey,
+              ingressId,
+              staleMs: RUN_STALE_MS,
+              getStatusImpl: getChatStatus,
+              setStatusIfImpl: setChatStatusIf,
+            });
+            if (claimed && !unaddressedGroup) {
+              startTelegramAcceptedTyping(tg, claimed);
+            }
+            if (scope?.role === "owner" && !unaddressedGroup)
+              await reactions.accept(
+                tg,
+                chatKey,
+                ingressId,
+                message.messageId,
+                settings,
+              );
+          },
+          onAbandoned,
+          receivedDuringTurn:
+            telegramTurnPolicy() === "steer" && receivedDuringTurn,
+          consumeCancelledMark: () => {
+            if (!getChatStatus(chatKey)?.wasCancelled) return false;
+            setChatStatus(chatKey, { wasCancelled: null });
+            return true;
+          },
+        }),
+      ).catch(async (error: unknown) => {
+        // Inbound I/O can fail after acceptance but before a turn exists.
+        await onAbandoned();
+        throw error;
+      });
+    }),
+  });
+
+  // Оборачиваем createAdapterContext на скомпилированном адаптере eve:
+  // 1) привязываем rekey() в группах к префиксу bot:<botId>: у коллег;
+  // 2) оборачиваем telegram handle, чтобы даже встроенные события eve
+  //    (authorization.required / authorization.completed) слали токеном коллеги.
+  const compiledAdapter = (
+    telegram as unknown as { adapter?: RuntimeChannelAdapter }
+  ).adapter;
+  if (compiledAdapter?.createAdapterContext) {
+    const originalCreate =
+      compiledAdapter.createAdapterContext.bind(compiledAdapter);
+    compiledAdapter.createAdapterContext = (base) => {
+      const bot = botFromChannelState(base.state, getEnv());
+      const colleagueId = colleagueBotIdOf(bot);
+      const continuation = base.session?.continuation;
+      const scopedSession =
+        colleagueId !== null && continuation
+          ? {
+              ...base.session,
+              continuation: {
+                ...continuation,
+                rekey: (token: string) =>
+                  continuation.rekey(botScopedKey(token, colleagueId)),
+              },
+            }
+          : base.session;
+      const built = originalCreate({ ...base, session: scopedSession });
+      if (bot && built.telegram) {
+        built.telegram = wrapTelegramHandle(built.telegram, bot);
+      }
+      return built;
+    };
+  }
+
+  const telegramWebhookRoute = telegram.routes.find(
+    (route) =>
+      route.transport !== "websocket" &&
+      route.method === "POST" &&
+      route.path === "/eve/v1/telegram",
+  );
+  if (!telegramWebhookRoute || telegramWebhookRoute.transport === "websocket") {
+    throw new Error(
+      "telegramChannel did not expose its expected webhook route",
+    );
+  }
+
+  const dispatchWithBot = async (
+    request: Request,
+    args: RouteHandlerArgs<TelegramChannelState>,
+  ): Promise<Response> => {
+    const env = getEnv();
+    const requestedBotId = await botIdFromWebhookRequest(request);
+    const bot = resolveTelegramBot(requestedBotId, env);
+    if (requestedBotId !== null && bot === null) {
+      return new Response(`unknown Telegram bot ${requestedBotId}`, {
+        status: 404,
+      });
+    }
+    if (colleagueBotIdOf(bot) !== null && !isColleaguesEnabled()) {
+      return new Response(null, { status: 204 });
+    }
+    const prepared = await preparePeerBotWebhookRequest(request, {
+      resolvedBot: bot,
+      env,
+      apiBaseUrl,
+      fetchImpl: options.api?.fetch,
+    });
+    if (prepared.duplicateAssignment) {
+      return new Response(null, { status: 204 });
+    }
+    const scopedArgs = scopeWebhookArgs(args, bot);
+    const response = await (bot
+      ? withTelegramBot(bot, () =>
+          telegramWebhookRoute.handler(prepared.request, scopedArgs),
+        )
+      : telegramWebhookRoute.handler(prepared.request, scopedArgs));
+    if (response.ok && prepared.assignmentIds.length > 0) {
+      for (const assignmentId of prepared.assignmentIds) {
+        try {
+          await completeInboundPeerAssignment(assignmentId);
+        } catch (error) {
+          console.error(
+            "[telegram] не смог завершить запись поручения:",
+            error,
+          );
+        }
+      }
+    }
+    return response;
+  };
+
+  return {
+    ...telegram,
+    routes: [
+      ...telegram.routes.map((route) =>
+        route === telegramWebhookRoute
+          ? {
+              ...route,
+              handler: (
+                request: Request,
+                args: RouteHandlerArgs<TelegramChannelState>,
+              ) =>
+                handleTelegramDraftStopRequest(
+                  request,
+                  (req) => dispatchWithBot(req, args),
+                  getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN,
+                ),
+            }
+          : route,
+      ),
+      POST<TelegramChannelState>(TELEGRAM_ACCEPTANCE_ROUTE, (request, args) =>
+        handleAcceptedTelegramWebhook(
+          telegramWebhookRoute.handler,
+          request,
+          args,
+          {
+            env: getEnv(),
+            apiBaseUrl,
+            fetchImpl: options.api?.fetch,
+          },
+        ),
+      ),
+      POST(TELEGRAM_COMPACT_ROUTE, (req, args) =>
+        handleTelegramCompactRequest(
+          req,
+          args,
+          (id) => compactTelegramSession(id),
+          getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN,
+        ),
+      ),
+      POST("/eve/v1/telegram/reset", (req, args) =>
+        handleTelegramResetRequest(
+          req,
+          args,
+          getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN,
+        ),
+      ),
+      POST(TELEGRAM_CANCEL_ROUTE, (req, { attachSession }) =>
+        handleTelegramCancelRequest(
+          req,
+          attachSession,
+          getEnv().TELEGRAM_WEBHOOK_SECRET_TOKEN,
+        ),
+      ),
+    ],
+  };
+}
+
+export default createTelegramChannel();

@@ -3,7 +3,8 @@ import { syncBuiltinESMExports } from "node:module";
 /* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns test registration; the async request double preserves the wizard boundary. */
 import "../fixtures/no-host-anthropic.ts";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, mock, type TestContext } from "node:test";
@@ -16,12 +17,13 @@ import {
 import fc from "fast-check";
 import { CATALOG } from "../lib/model-catalog.ts";
 import { isWizardStep, WIZARD_STEPS, type WizardStep } from "../lib/tg-flow.ts";
-import { DATA_DIR_ABS } from "./config.ts";
+import { DATA_DIR_ABS, ROOT, resolvePollerEnvPath } from "./config.ts";
 import {
   currentConfig,
   flows,
   getWizard,
   handleThinkCmd,
+  handleWizardCallback,
   handleWizardText,
   isStaleWizard,
   resetMessageCopy,
@@ -57,6 +59,49 @@ syncBuiltinESMExports();
 after(() => {
   settingsRead.mock.restore();
   syncBuiltinESMExports();
+});
+
+test("/model reads and writes only IVA_ENV_FILE even with a conflicting ROOT/.env", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "poller-env-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const envPath = join(root, "config/hilbert.env");
+  const stale = join(root, ".env");
+  assert.equal(resolvePollerEnvPath({}, root), stale);
+  assert.equal(resolvePollerEnvPath({ IVA_ENV_FILE: "  " }, root), stale);
+  assert.equal(resolvePollerEnvPath({ IVA_ENV_FILE: " config/hilbert.env " }, root), envPath);
+  // A real module import in an isolated root, free of this suite's fs mock.
+  mkdirSync(join(root, "scripts/poller"), { recursive: true });
+  mkdirSync(join(root, "config"));
+  for (const path of ["package.json", "packages", "node_modules", "agent", "scripts/lib", "scripts/poller/transport.ts"])
+    symlinkSync(join(ROOT, path), join(root, path));
+  for (const file of ["wizards.ts", "config.ts"])
+    copyFileSync(join(ROOT, "scripts/poller", file), join(root, "scripts/poller", file));
+  const check = (useFile: boolean) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import { currentConfig, resetMessageCopy, validateAndSaveWizard } from './scripts/poller/wizards.ts';
+    import { ENV_PATH } from './scripts/poller/config.ts';
+    import { readEnvFresh } from './scripts/lib/env-file.ts';
+    const config = await currentConfig();
+    assert.equal(config.provider, 'antigravity');
+    assert.equal(config.model, 'gemini-4-neon');
+    assert.match(resetMessageCopy('/new', await readEnvFresh(ENV_PATH)).complete, /Antigravity · gemini-4-neon/);
+    if (process.env.IVA_ENV_FILE) {
+      await validateAndSaveWizard({flow:'model',provider:'antigravity',model:'gemini-4-hydrogen',effort:null}, {validate: async () => ({})});
+      assert.equal((await currentConfig()).model, 'gemini-4-hydrogen');
+    }
+  `], { cwd: root, env: {
+    HOME: root, PATH: process.env.PATH,
+    ...(useFile ? { IVA_ENV_FILE: envPath, MODEL_PROVIDER: "ollama" }
+      : { MODEL_PROVIDER: "antigravity", ANTIGRAVITY_MODEL: "gemini-4-neon" }),
+  } });
+  check(false);
+  const old = "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\n";
+  writeFileSync(stale, old);
+  writeFileSync(envPath, "MODEL_PROVIDER=antigravity\nANTIGRAVITY_MODEL=gemini-4-neon\nSEARCH_PROVIDER=gemini\n", { mode: 0o600 });
+  check(true);
+  assert.equal(readFileSync(stale, "utf8"), old);
+  assert.match(readFileSync(envPath, "utf8"), /ANTIGRAVITY_MODEL=gemini-4-hydrogen\nSEARCH_PROVIDER=gemini/u);
+  assert.equal(statSync(envPath).mode & 0o777, 0o600);
 });
 
 test("reset copy rejects an invalid context window with the typed error", () => {
@@ -298,6 +343,32 @@ function telegramSpy(t: TestContext): SentCall[] {
     });
   };
   return sent;
+}
+
+for (const [enabled, unit] of [[undefined, "iva.service"], ["0", "iva.service"], ["1", "hilbert-prod.service"]] as const) {
+  test(`/model restart now targets ${unit} (HILBERT_ENABLED=${enabled ?? "unset"})`, async (t) => {
+    telegramSpy(t);
+    const dir = mkdtempSync(join(tmpdir(), "wizard-systemctl-"));
+    const { PATH, OWNER_USER_ID, HILBERT_ENABLED } = process.env;
+    t.after(() => {
+      for (const [key, value] of Object.entries({ PATH, OWNER_USER_ID, HILBERT_ENABLED })) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    });
+    writeFileSync(join(dir, "systemctl"), '#!/bin/sh\necho "$@" >> "$0.args"\n', { mode: 0o755 });
+    process.env.PATH = dir;
+    assert.equal(execFileSync("/bin/sh", ["-c", "command -v systemctl"], { encoding: "utf8" }).trim(), join(dir, "systemctl"));
+    process.env.OWNER_USER_ID = "42";
+    if (enabled === undefined) delete process.env.HILBERT_ENABLED;
+    else process.env.HILBERT_ENABLED = enabled;
+    flows.start(7, "42", "model", { step: "saved", msgId: 7 });
+    assert.equal(await handleWizardCallback({
+      id: "restart", data: "iva_model:rs:now", from: { id: 42 }, message: { chat: { id: 7 }, message_id: 7 },
+    }), true);
+    assert.equal(readFileSync(join(dir, "systemctl.args"), "utf8"), `--user restart ${unit}\n`);
+  });
 }
 
 // Гвард в /think до этого не вызывал ни один тест: удали его — и весь сьют оставался

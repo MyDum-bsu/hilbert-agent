@@ -2,13 +2,7 @@
 import { execFile } from "node:child_process";
 import { screenPayload } from "../lib/telegram-buttons.ts";
 import { redactTelegramBody } from "../lib/notice.ts";
-import { API, CONFIGURED_BOT_USERNAME, TOKEN, log } from "./config.ts";
-import {
-  isGroupChatType,
-  ownerFactoryGroupId,
-} from "#lib/telegram-allowlist.ts";
-import type { TelegramQueueMessage } from "../lib/telegram-queue.ts";
-import { ownBotUsername, mayTargetUsername } from "#lib/telegram-bot-identity.ts";
+import { API, TOKEN, log } from "./config.ts";
 import { serviceManager } from "../lib/service-manager.ts";
 import { runLaunchd } from "../lib/launchd.ts";
 
@@ -37,8 +31,9 @@ const errorMessage = (error: unknown) => (error as ErrorLike).message;
 async function tg(
   method: string,
   body: unknown,
-  { timeoutMs = 30_000 }: { timeoutMs?: number } = {},
+  { timeoutMs = 30_000, token }: { timeoutMs?: number; token?: string } = {},
 ): Promise<unknown> {
+  const base = token ? `https://api.telegram.org/bot${token}` : API;
   // Long-polling getUpdates must not reuse a keep-alive TCP socket across polls:
   // upstream/NAT idle drops (~5 min) leave reused sockets half-open and stall the Bridge
   // until AbortSignal.timeout fires. Closing after each getUpdates keeps every socket
@@ -47,27 +42,13 @@ async function tg(
     "Content-Type": "application/json",
     ...(method === "getUpdates" ? { Connection: "close" } : {}),
   };
-  const res = await fetch(`${API}/${method}`, {
+  const res = await fetch(`${base}/${method}`, {
     method: "POST",
     headers,
     body: JSON.stringify(await redactTelegramBody(body ?? {})),
     signal: AbortSignal.timeout(timeoutMs),
   });
   return res.json();
-}
-
-export function resolveBotUsername() {
-  return CONFIGURED_BOT_USERNAME ?? ownBotUsername(() => tg("getMe", {}));
-}
-
-export function groupMentionUsername(msg?: TelegramQueueMessage, groups?: ReadonlySet<string>) {
-  if (CONFIGURED_BOT_USERNAME) return CONFIGURED_BOT_USERNAME;
-  const chatId = String(msg?.chat?.id ?? "");
-  if (!TOKEN || !msg?.from?.id || msg.from.is_bot || !isGroupChatType(msg.chat?.type) ||
-      (groups && !groups.has(chatId) && chatId !== ownerFactoryGroupId())) return undefined;
-  const parts = Array.isArray(msg.iva_parts) ? msg.iva_parts : [msg];
-  return parts.some(part => mayTargetUsername(part?.text ?? part?.caption ?? ""))
-    ? resolveBotUsername() : undefined;
 }
 
 // Read a web ReadableStream as UTF-8 text with a HARD cap: it stops and cancels the stream the moment
@@ -101,19 +82,24 @@ export async function readCappedStream(body: unknown, maxBytes: number) {
 // Download a Telegram file's bytes as UTF-8 text (getFile → file download), hard-capped at maxBytes and
 // deadline-bounded at every step (getFile call, the download connection, and the streamed read — a size
 // cap alone doesn't save the loop from a stalled socket). Returns null on any failure or over-size.
-async function downloadTelegramFile(fileId: string, maxBytes: number) {
+async function downloadTelegramFile(
+  fileId: string,
+  maxBytes: number,
+  { token }: { token?: string } = {},
+) {
   try {
     const info = await tg(
       "getFile",
       { file_id: fileId },
-      { timeoutMs: 10_000 },
+      { timeoutMs: 10_000, token },
     );
     const filePath = (info as TelegramResponse | null)?.result as
       { file_path?: unknown } | undefined;
     const path = filePath?.file_path;
     if (!path) return null;
+    const effectiveToken = token ?? TOKEN;
     const res = await fetch(
-      `https://api.telegram.org/file/bot${TOKEN}/${String(path)}`,
+      `https://api.telegram.org/file/bot${effectiveToken}/${String(path)}`,
       {
         signal: AbortSignal.timeout(15_000),
       },
@@ -131,14 +117,18 @@ async function downloadTelegramFile(fileId: string, maxBytes: number) {
 async function reply(
   chatId: number | string,
   text: string,
-  { silent = false }: { silent?: boolean } = {},
+  { silent = false, token }: { silent?: boolean; token?: string } = {},
 ) {
   try {
-    const data = (await tg("sendMessage", {
-      chat_id: chatId,
-      text,
-      ...(silent ? { disable_notification: true } : {}),
-    })) as TelegramResponse;
+    const data = (await tg(
+      "sendMessage",
+      {
+        chat_id: chatId,
+        text,
+        ...(silent ? { disable_notification: true } : {}),
+      },
+      { token },
+    )) as TelegramResponse;
     if (!data.ok)
       throw new Error(String(data.description || "sendMessage failed"));
     return data.result;
@@ -155,13 +145,18 @@ async function edit(
   chatId: number | string,
   messageId: number,
   markdown: string,
+  { token }: { token?: string } = {},
 ) {
   try {
-    const data = (await tg("editMessageText", {
-      chat_id: chatId,
-      message_id: messageId,
-      ...screenPayload(markdown),
-    })) as TelegramResponse;
+    const data = (await tg(
+      "editMessageText",
+      {
+        chat_id: chatId,
+        message_id: messageId,
+        ...screenPayload(markdown),
+      },
+      { token },
+    )) as TelegramResponse;
     if (!data.ok)
       throw new Error(String(data.description || "editMessageText failed"));
     return data.result;

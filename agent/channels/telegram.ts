@@ -647,25 +647,23 @@ export function createTelegramChannel(
     },
     beforeHitlRespond: async (query, tg) => {
       const env = getEnv();
-      const scope = resolveTelegramAccess({
+      const actor = {
         chatId: tg.chatId,
         chatType: tg.chatType ?? "",
         userId: query.from.id,
         isBot: query.from.isBot,
-      }, env);
-      if (!scope) {
-        await tg.answerCallbackQuery({
-          callbackQueryId: query.id, showAlert: true, text: tr("No access.", "Нет доступа."),
-        }).catch(() => undefined);
+      };
+      const deny = async (text = tr("No access.", "Нет доступа.")) => {
+        await tg.sendMessage(text).catch(() => undefined);
         return false;
-      }
+      };
+      const scope = resolveTelegramAccess(actor, env);
+      if (!scope) return deny();
       if (scope.role === "guest_dm") {
         const refusal = await guestQuotaRefusal(scope.userId, [`cb:${query.id}`], env);
-        if (refusal) {
-          await tg.answerCallbackQuery({ callbackQueryId: query.id }).catch(() => undefined);
-          await tg.sendMessage(refusal).catch(() => undefined);
-          return false;
-        }
+        if (refusal) return deny(refusal);
+        // Quota can wait on a lock. Re-read the ACL before handing off to respond().
+        if (resolveTelegramAccess(actor, getEnv())?.role !== "guest_dm") return deny();
       }
       return true;
     },

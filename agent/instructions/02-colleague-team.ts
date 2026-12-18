@@ -1,5 +1,6 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
 import { colleagueBotIdOfTurn } from "../lib/eve-auth.ts";
+import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
 import {
   colleagueTeamMarkdown,
   isColleaguesEnabled,
@@ -10,7 +11,7 @@ import {
 export default defineDynamic({
   events: {
     "turn.started": (_event, ctx) => {
-      if (!isColleaguesEnabled()) return null;
+      if (isNonOwnerAuth(ctx.session.auth) || !isColleaguesEnabled()) return null;
       return defineInstructions({
         markdown: colleagueTeamMarkdown(colleagueBotIdOfTurn(ctx)),
       });

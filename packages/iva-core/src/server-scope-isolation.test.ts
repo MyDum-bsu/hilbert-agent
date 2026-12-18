@@ -14,14 +14,17 @@ import { join, dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import fc from "fast-check";
 import { Client, type MessageStreamEvent, type StreamHandle } from "./client.ts";
-import { loadAgentApp, startIvaServer } from "./server.ts";
+import { loadAgentApp, resolveTurnInstructions, startIvaServer } from "./server.ts";
 import { getCliSpawnTelemetry } from "../../../agent/lib/usage-tap.ts";
 import { traceDay, traceFilePath, type TraceEvent } from "../../../agent/lib/trace.ts";
 import { SessionManager } from "./sessions.ts";
 import { SandboxOutputFilter, loadSandboxCanary } from "./sandbox-output-filter.ts";
 import { extractToolResultMeta } from "./tool-broker.ts";
 import { EMPTY_FILE_SHA256, withFileLock } from "../../../agent/lib/safe-fs.ts";
-import { buildHilbertScope, GUEST_ALLOWED_SKILLS } from "../../../agent/lib/hilbert-scope.ts";
+import {
+  buildHilbertScope, GUEST_ALLOWED_SKILLS, includeStaticInstructionsForHilbertScope,
+  isToolAllowedForHilbertScope, scopeAuthAttributes, type HilbertRole,
+} from "../../../agent/lib/hilbert-scope.ts";
 import { addBehaviorRule, removeBehaviorRule } from "../../../agent/lib/hilbert-behavior.ts";
 import {
   BufferedAcpReply,
@@ -325,6 +328,59 @@ void test("real app projects the entire prompt and broker skill packages only fo
   }
 });
 
+function telegramAuth(role: HilbertRole, botId?: string) {
+  const userId = role === "owner" ? "1" : "2";
+  const chatId = role === "group" ? "-9" : userId;
+  const issuer = role === "group" ? `telegram:${chatId}` : "telegram";
+  const principal = {
+    authenticator: "telegram-webhook", issuer, principalType: "user", principalId: `${issuer}:${userId}`,
+    attributes: {
+      ...scopeAuthAttributes(buildHilbertScope(role, chatId, userId)),
+      chat_type: role === "group" ? "supergroup" : "private", chat_id: chatId, user_id: userId,
+      ...(botId ? { bot_id: botId } : {}),
+    },
+  };
+  return { initiator: principal, current: principal };
+}
+
+void test("enabled colleague role and team roster stay out of guest and group system prompts", async (t) => {
+  const { srv, env } = await fixture(t, [], undefined, true);
+  process.env.TELEGRAM_BOT_TOKEN = "77:fixture";
+  process.env.TELEGRAM_COLLEAGUE_BOT_TOKENS = "probe_bot=88:fixture";
+  write(join(env.ASSISTANT_DATA_DIR, "settings.json"), JSON.stringify({ colleagues: { enabled: true, items: {
+    "88": { role: "critic", provider: "custom", model: "fixture", name: "RosterMarker" },
+  } } }));
+  const prompt = async (role: HilbertRole, botId?: string) => {
+    const { systemParts } = await resolveTurnInstructions(srv.app, {
+      type: "turn.started", data: { sessionId: "s", turnId: "t", sequence: 0 },
+    }, {
+      session: { id: "s", auth: telegramAuth(role, botId) }, channel: { kind: "channel:telegram" },
+      getSandbox: () => assert.fail("unexpected sandbox"),
+    });
+    return systemParts.join("\n\n");
+  };
+  const owner = await prompt("owner", "88");
+  assert.match(owner, /## Colleague Role — RosterMarker/u);
+  assert.match(owner, /Team bots:[\s\S]*@probe_bot/u);
+  for (const role of ["guest_dm", "group"] as const) {
+    for (const botId of [undefined, "88"]) {
+      const systemPrompt = await prompt(role, botId);
+      assert.match(systemPrompt, /## Scope: (Guest DM|Group Chat)/u);
+      assert.doesNotMatch(systemPrompt, /memory_search|write_card|colleague|Team bots:|bot_id=|RosterMarker|@probe_bot/iu);
+    }
+  }
+});
+
+void test("unknown explicit roles never receive static owner instructions", (t) => {
+  const previous = process.env;
+  t.after(() => { process.env = previous; });
+  const current = { authenticator: "test", principalId: "test", attributes: { hilbert_role: "unknown" } };
+  for (const mode of ["0", "1"]) {
+    process.env = { ...previous, HILBERT_SANDBOX_SCOPED_AUTH: mode };
+    assert.equal(includeStaticInstructionsForHilbertScope({ initiator: current, current }, "http"), false);
+  }
+});
+
 void test("owner CORE and last rule clear on ACP resume and stay cleared across Core restart", async (t) => {
   const { owner, env, turns, restart } = await fixture(t, ["20-core.ts", "30-owner-rules.ts"]);
   const scope = buildHilbertScope("owner", "1", "1", env);
@@ -567,6 +623,40 @@ void test("turn stream uses durable summary after eviction and ACP receives only
   assert.equal(replay[0].type, "turn.completed");
   assert.equal((await owner.status(id))?.turnOutcomes.turn_0.outcome.kind, "text");
   await assert.rejects(events(owner.stream(id, { turnId: "turn_999" })), { status: 404 });
+});
+
+void test("HTTP bearer cannot resume a parked Telegram owner DM with manage_access", async (t) => {
+  const dir = temp(t);
+  const previous = process.env;
+  process.env = {
+    HOME: dir, ASSISTANT_DATA_DIR: dir, OWNER_USER_ID: "1", ASSISTANT_BEARER: "test-core",
+    HILBERT_SANDBOX_SCOPED_AUTH: "0", IVA_DISABLE_CONNECTIONS: "1", IVA_DISABLE_SCHEDULES: "1",
+  };
+  t.after(() => { process.env = previous; });
+  write(join(dir, "agent/agent.ts"), "export default {};");
+  write(join(dir, "agent/channels/eve.ts"), `
+    import { createEveAuth } from "${resolve("agent/lib/eve-auth.ts")}";
+    export default { __eveKind: "eve-channel", auth: createEveAuth() };`);
+  const srv = await startIvaServer({ rootDir: dir, host: "127.0.0.1", port: 0 });
+  t.after(() => srv.close());
+  const rec = srv.sessions.create({ channelKind: "channel:telegram", auth: telegramAuth("owner") });
+  assert.equal(isToolAllowedForHilbertScope("manage_access", rec.auth, rec.channelKind), true);
+  rec.status = "waiting";
+  rec.pendingInputs = [{
+    requestId: "q", batchId: "b", turnId: "turn_0", stepIndex: 0, callId: "c", toolName: "ask_question",
+    prompt: "Choose", input: {}, createdAt: new Date().toISOString(),
+  }];
+  srv.sessions.save(rec);
+  const url = `http://127.0.0.1:${srv.port}/eve/v1/session/${rec.id}`;
+  assert.equal((await fetch(url + "/snapshot", { headers: credentials })).status, 200);
+  for (const path of ["/input", "/send", ""]) {
+    const body = path === "/input" ? { responses: [{ requestId: "q", text: "yes" }] } : { message: "yes" };
+    const response = await fetch(url + path, { method: "POST", headers: credentials, body: JSON.stringify(body) });
+    assert.equal(response.status, 403, path);
+    assert.equal(rec.pendingInputs[0].response, undefined);
+    assert.equal(rec.turnSeq, 0);
+    assert.equal(rec.auth?.current?.authenticator, "telegram-webhook");
+  }
 });
 
 void test("HITL preallocates a queued continuation, cancellation leaves another running turn and another session intact", async (t) => {

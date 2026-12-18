@@ -843,10 +843,11 @@ export async function runTelegramInbound(
     return null;
   }
   if (hilbertScope?.role === "guest_dm" && peerOrigin === null) {
+    const prefix = effects.botId ? `msg:bot:${effects.botId}` : "msg";
     const partDedupeKeys = partsRaw.flatMap((part, i) => {
       if (nothingReadable([part], [readings[i]])) return [];
       const sourceId = part.message_id ?? `${message.messageId}:${i}`;
-      return [`msg:${message.chat.id}:${sourceId}`];
+      return [`${prefix}:${message.chat.id}:${sourceId}`];
     });
     if (!partDedupeKeys.length) {
       await unreadableNotes(message, effects, partsRaw, readings);

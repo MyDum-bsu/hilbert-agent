@@ -2385,6 +2385,21 @@ await test("guest album overflow is atomic before acceptance, downloads, vision 
     ["msg:43:1", "msg:43:2", "msg:43:2:2"]);
 });
 
+await test("guest message IDs deduplicate per bot but share one daily counter", async () => {
+  const env = guestEnv(2);
+  const { readGuestUsageToday } = await import("./guest-rate-limit.ts");
+  const msg = guestMessage(7, { text: "hello" });
+  const primary = harness({ env, colleaguesEnabled: true });
+  const colleague = harness({ env, colleaguesEnabled: true, botId: "88" });
+  for (const { effects } of [primary, colleague, primary, colleague]) {
+    assert.ok(await inbound.runTelegramInbound(msg, effects));
+  }
+  assert.equal(readGuestUsageToday("43", env).used, 2);
+  for (const { effects } of [primary, colleague]) {
+    assert.equal(await inbound.runTelegramInbound(guestMessage(8, { text: "next" }), effects), null);
+  }
+});
+
 await test("guest replay [A] -> [A,B] rejects the new part; exhausted quota also blocks freeform HITL", async (t) => {
   const env = guestEnv();
   const { readGuestUsageToday } = await import("./guest-rate-limit.ts");
@@ -2468,7 +2483,11 @@ await test("real eve:* webhook checks the current ACL and quota before resuming 
   const channel = createTelegramChannel({ env: () => env, api: {
     fetch: (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
-      calls.push({ method: url.split("/").at(-1)!, body: JSON.parse(String(init?.body)) });
+      const method = url.split("/").at(-1)!;
+      const body = JSON.parse(String(init?.body));
+      calls.push({ method, body });
+      if (method === "answerCallbackQuery" && body.callback_query_id === "revoke-during-ack")
+        revokeGroupAccess("-45", env);
       return Promise.resolve(Response.json({ ok: true, result: { message_id: 1 } }));
     },
   } });
@@ -2509,11 +2528,24 @@ await test("real eve:* webhook checks the current ACL and quota before resuming 
   assert.equal(responses, 1);
   assert.equal(calls[1].method, "sendMessage");
   assert.match(String(calls[1].body.text), /limit reached \(1\/1\)/u);
-  revokeGuestAccess("43", env);
+  // Hold the real quota lock so revocation lands after admission but before resume.
+  const { acquireLock, releaseLock } = await import("./json-store.ts");
+  const lock = join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json.lock");
+  const token = await acquireLock(lock);
+  const replay = tap("first");
+  try {
+    await t.waitFor(() => assert.equal(calls[0]?.method, "answerCallbackQuery"));
+    revokeGuestAccess("43", env);
+  } finally {
+    releaseLock(lock, token);
+  }
+  await replay;
+  assert.equal(responses, 1);
+  assert.equal(calls[1].method, "sendMessage");
+  assert.equal(calls[1].body.text, "No access.");
   await tap("first"); // even an already billed callback must re-check the ACL
   assert.equal(responses, 1);
-  assert.equal(calls[0].body.show_alert, true);
-  assert.equal(calls[0].body.text, "No access.");
+  assert.equal(calls[1].body.text, "No access.");
   grantGuestAccess("43", undefined, env);
   writeFileSync(join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json"), "{");
   await tap("corrupt");
@@ -2522,9 +2554,9 @@ await test("real eve:* webhook checks the current ACL and quota before resuming 
   await tap("owner", 42, 42);
   await tap("group", -45);
   assert.equal(responses, 3);
-  revokeGroupAccess("-45", env);
-  await tap("revoked", -45, 42);
-  assert.equal(calls[0].body.show_alert, true);
+  await tap("revoke-during-ack", -45, 42);
+  assert.equal(calls[1].method, "sendMessage");
+  assert.equal(calls[1].body.text, "No access.");
   assert.equal(responses, 3);
 });
 

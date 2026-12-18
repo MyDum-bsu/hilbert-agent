@@ -495,7 +495,7 @@ export const includeStaticInstructionsForHilbertScope: NonNullable<AgentConfig["
   auth,
 ) => {
   const role = readAttr(auth?.current ?? auth?.initiator, "hilbert_role");
-  return !isNonOwnerAuth(auth) && (Boolean(role) || process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1");
+  return !isNonOwnerAuth(auth) && (role ? role === "owner" : process.env.HILBERT_SANDBOX_SCOPED_AUTH !== "1");
 };
 
 export const projectSkillForHilbertScope: NonNullable<AgentConfig["transformSkill"]> = (

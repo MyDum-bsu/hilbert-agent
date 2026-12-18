@@ -1,5 +1,5 @@
 import { TELEGRAM_COMPACT_ROUTE } from "#lib/telegram-compact-route.ts";
-import { isOwnerUserId } from "#lib/hilbert-scope.ts";
+import { isOwnerUserId, isRevokedGroupChat } from "#lib/hilbert-scope.ts";
 import { approveHqDraftServerSide, executeHqLiaison } from "#tools/hq_liaison.ts";
 import { localChannelUrl } from "#lib/telegram-cancel-route.ts";
 import { botCommands, helpText, startText, tr } from "#lib/i18n.ts";
@@ -735,6 +735,9 @@ async function handleControl(
   update: TelegramUpdate,
   deps: ControlDeps = {},
 ): Promise<ControlResult> {
+  const chat = update.stopped_message_generation?.chat ?? update.callback_query?.message?.chat ?? update.message?.chat;
+  if (chat && (chat.type === "group" || chat.type === "supergroup" || Number(chat.id) < 0) &&
+      isRevokedGroupChat(String(chat.id))) return true;
   const io = controlIo(deps);
   if (update.stopped_message_generation) {
     await handleTelegramDraftStop(update.stopped_message_generation, {

@@ -1001,8 +1001,8 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 conversationId: state.conversationId ?? undefined,
                 messageThreadId: state.messageThreadId ?? undefined,
               });
-              if (config.beforeHitlRespond && !(await config.beforeHitlRespond(query, tg))) return;
               await tg.answerCallbackQuery({ callbackQueryId: query.id }).catch(() => undefined);
+              if (config.beforeHitlRespond && !(await config.beforeHitlRespond(query, tg))) return;
               await from(token).respond([telegramCallbackInputResponse(query.data)], { state });
               return;
             }

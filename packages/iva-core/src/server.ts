@@ -1939,6 +1939,14 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         return;
       }
       const sessionAuth: SessionAuthContext = { initiator: authResult, current: authResult };
+      // Explicit input and freeform sends both resume HITL under the parked auth.
+      // Leave Telegram questions for the webhook rather than lending its principal to HTTP.
+      const rejectsTelegramAnswer = (rec: StoredSessionRecord) => {
+        const principal = rec.auth?.current ?? rec.auth?.initiator;
+        return principal?.authenticator === "telegram-webhook" &&
+          authResult.authenticator !== principal.authenticator &&
+          rec.pendingInputs?.some((p) => !p.response);
+      };
 
       const pathId = pathname.split("/")[4];
       if (pathId && scoped) {
@@ -1980,6 +1988,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           message?: string;
           turnPolicy?: "cancel" | "queue" | "steer" | "reject";
         };
+        if (rejectsTelegramAnswer(rec))
+          return sendWebResponse(res, new Response("forbidden", { status: 403 }));
         const turnId = enqueueSessionTurn(rec, body.message ?? "", {
           auth: sessionAuth,
           turnPolicy: body.turnPolicy,
@@ -2007,6 +2017,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           const body = (await webReq.json().catch(() => null)) as {
             responses?: InputResponse[];
           } | null;
+          if (rejectsTelegramAnswer(rec))
+            return sendWebResponse(res, new Response("forbidden", { status: 403 }));
           const responses = body?.responses;
           const invalid = () =>
             sendWebResponse(
@@ -2206,6 +2218,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
             return;
           }
           const body = (await webReq.json().catch(() => ({}))) as { message?: string };
+          if (rejectsTelegramAnswer(rec))
+            return sendWebResponse(res, new Response("forbidden", { status: 403 }));
           const turnId = enqueueSessionTurn(rec, body.message ?? "", { auth: sessionAuth });
           await sendWebResponse(
             res,

@@ -1751,6 +1751,25 @@ test("/usage answers from the usage log without the model", async () => {
   });
 });
 
+test("owner /usage is consumed without replying in a revoked group or supergroup", async (t) => {
+  const { grantGroupAccess, revokeGroupAccess } = await import("#lib/hilbert-scope.ts");
+  const previous = process.env;
+  process.env = { ...previous, ASSISTANT_DATA_DIR: tempDir("iva-control-acl-"), OWNER_USER_ID: "42" };
+  t.after(() => { process.env = previous; });
+  const id = -45;
+  await withBotApi(botOk, async (calls) => {
+    grantGroupAccess(String(id));
+    assert.equal(await handleControl(textUpdate(1100, "/usage", { chat: { id, type: "group" } })), true);
+    assert.equal(calls[0].method, "sendMessage");
+    calls.length = 0;
+    revokeGroupAccess(String(id));
+    for (const type of ["group", "supergroup"]) {
+      assert.equal(await handleControl(textUpdate(1101, "/usage", { chat: { id, type } })), true);
+    }
+    assert.deepEqual(calls, []);
+  });
+});
+
 test("/usage names the reason when the log cannot be summarized", async () => {
   const usageLog = join(dataDir, "usage.jsonl");
   writeFileSync(

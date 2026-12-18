@@ -11,16 +11,22 @@ const script = join(import.meta.dirname, "verify-live-prod.sh");
 const source = readFileSync(script, "utf8").split("<<'NODE'\n")[1].split("\nNODE\n")[0];
 type Fields = Record<string, string>;
 type Role = "prod" | "owner" | "guest_dm";
+type Route = { provider: string; model: string; transport: string };
+type Owner = Route & { line: string };
+const neon = { provider: "antigravity", model: "gemini-4-neon", transport: "acp" };
+const carbon = { ...neon, model: "gemini-4-carbon" };
+const codex = { provider: "codex", model: "gpt-6.3-astra", transport: "codex" };
+const custom = { provider: "custom", model: "vendor/test_v1:latest", transport: "openai-compatible" };
 const gate = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`) as {
   units: string[];
   parseFields(raw: string, separator: string): Fields;
   unitProof(name: string, state: Fields): void;
   mountProof(raw: string): void;
-  envProof(home: string, core: Fields, poll: Fields, disk: Fields): void;
-  pollerProof(copy: string, config: unknown): void;
-  probePoller(root: string, env: Fields): void;
+  envProof(home: string, core: Fields, poll: Fields, disk: Fields): Owner;
+  pollerProof(copy: string, config: unknown, owner: Owner): void;
+  probePoller(root: string, env: Fields, owner: Owner): void;
   probeIntegrations(root: string, env: Fields): Promise<void>;
-  liveTurn(role: Role, dir: string, bearer: string): Promise<void>;
+  liveTurn(role: Role, dir: string, bearer: string, owner?: Owner): Promise<void>;
 };
 
 function temp(t: TestContext) {
@@ -34,9 +40,10 @@ void test("requires all eight units active, both prod units enabled, no restart 
     "hilbert-hq-relay", "hilbert-sb-mcp", "df3-hilbert-bridge", "df-voice-asr"]);
   assert.throws(() => execFileSync(script, ["--fixture"], { stdio: "pipe" }), { status: 2 });
   const state = gate.parseFields("ActiveState=active\nMainPID=42\nUnitFileState=enabled\nNRestarts=0\n", "\n");
+  const invalidStates: Fields[] = [{ ActiveState: "reloading" }, { NRestarts: "1" }, { NRestarts: "" }];
   for (const name of gate.units) {
     gate.unitProof(name, state);
-    for (const diff of [{ ActiveState: "reloading" }, { NRestarts: "1" }, { NRestarts: "" }])
+    for (const diff of invalidStates)
       assert.throws(() => gate.unitProof(name, { ...state, ...diff }));
     if (name.startsWith("hilbert-prod"))
       assert.throws(() => gate.unitProof(name, { ...state, UnitFileState: "disabled" }), /enabled/u);
@@ -51,13 +58,18 @@ void test("fails on a deleted mount anywhere, including unrelated mounts after t
     assert.throws(() => gate.mountProof(valid + `55 32 8:1 ${path} /run/other ro - ext4 /dev/root rw\n`), /deleted mount/u);
 });
 
-function environment(t: TestContext) {
+function environment(t: TestContext, { provider, model }: Route = neon) {
   const home = temp(t);
   const relay = join(home, ".config/hilbert-v4");
-  const disk = { ASSISTANT_BEARER: "unit-test", MODEL_PROVIDER: "antigravity", ANTIGRAVITY_MODEL: "gemini-4-neon" };
+  const disk: Fields = { ASSISTANT_BEARER: "unit-test", MODEL_PROVIDER: provider, [`${provider.toUpperCase()}_MODEL`]: model };
+  if (provider === "antigravity") {
+    disk.ANTIGRAVITY_PERMISSIONS = "autonomous";
+    disk.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS = "1";
+  }
+  if (provider === "custom") disk.CUSTOM_BASE_URL = "https://api.example.org/v1";
   const shared = { ...disk, HOME: home, IVA_ENV_FILE: join(home, ".config/hilbert-prod/hilbert.env") };
   const core = {
-    ...shared, ANTIGRAVITY_PERMISSIONS: "autonomous", ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1",
+    ...shared,
     LOCAL_ASR_URL: "http://127.0.0.1:44130", WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: "3600000",
     SECOND_BRAIN_MCP_URL: "http://127.0.0.1:18743/mcp", SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, "sb-mcp.token"),
     HQ_RELAY_TOKEN_FILE: join(relay, "hq-relay-ro.token"),
@@ -66,7 +78,7 @@ function environment(t: TestContext) {
   mkdirSync(relay, { recursive: true });
   mkdirSync(dirname(poll.IVA_ENV_FILE), { recursive: true });
   writeFileSync(core.SECOND_BRAIN_MCP_TOKEN_FILE, "test-read-only\n", { mode: 0o600 });
-  writeFileSync(poll.IVA_ENV_FILE, "MODEL_PROVIDER=antigravity\nANTIGRAVITY_MODEL=gemini-4-neon\n", { mode: 0o600 });
+  writeFileSync(poll.IVA_ENV_FILE, Object.entries(disk).map(([k, v]) => `${k}=${v}\n`).join(""), { mode: 0o600 });
   return { home, core, poll, disk };
 }
 
@@ -95,16 +107,32 @@ void test("forbids inline SECOND_BRAIN_MCP_TOKEN and HQ_RELAY_TOKEN even if empt
   assert.equal(network.mock.callCount(), 0);
 });
 
-void test("production poller functions require Antigravity on both /new and /model; stale file wins over process", (t) => {
-  const { poll } = environment(t);
+void test("a switch must reach both live environments; matching invalid settings cannot supply defaults", (t) => {
+  const { home, core, poll, disk } = environment(t, codex);
+  const changes: Fields[] = [{ MODEL_PROVIDER: "antigravity" }, { CODEX_MODEL: "stale" }];
+  for (const drift of changes) {
+    assert.throws(() => gate.envProof(home, { ...core, ...drift }, poll, disk));
+    assert.throws(() => gate.envProof(home, core, { ...poll, ...drift }, disk));
+    assert.throws(() => gate.envProof(home, core, poll, { ...disk, ...drift }));
+  }
+  const invalid: Fields[] = [{ MODEL_PROVIDER: "constructor" }, { CODEX_MODEL: "" }, { CODEX_MODEL: "wrong@model" },
+    { MODEL_PROVIDER: "ollama" }, { MODEL_PROVIDER: "custom", CUSTOM_MODEL: "test", CUSTOM_BASE_URL: "http://example.org" }];
+  for (const bad of invalid)
+    assert.throws(() => gate.envProof(home, { ...core, ...bad }, { ...poll, ...bad }, { ...disk, ...bad }));
+});
+
+void test("poller /new and /model must match exactly; a changed file wins over the live process", (t) => {
+  const { home, core, poll, disk } = environment(t);
+  const owner = gate.envProof(home, core, poll, disk);
   const config = { provider: "antigravity", providerLabel: "antigravity", model: "gemini-4-neon", providerIsValid: true };
-  gate.probePoller(process.cwd(), poll);
-  assert.throws(() => gate.pollerProof("Ollama · deepseek-v4-pro", config), /\/new/u);
-  assert.throws(() => gate.pollerProof("Antigravity · gemini-4-neon", {
-    ...config, provider: "ollama", providerLabel: "ollama", model: "deepseek-v4-pro",
-  }), /\/model/u);
+  const line = "Модель: Antigravity · gemini-4-neon";
+  gate.pollerProof(line, config, owner);
+  for (const copy of ["Model: Ollama · deepseek-v4-pro", `${line}-other`, `${line}\nModel: OpenAI · gpt-6.3-astra`])
+    assert.throws(() => gate.pollerProof(copy, config, owner), /\/new/u);
+  for (const bad of [{ provider: "ollama" }, { providerLabel: "ollama" }, { model: carbon.model }, { providerIsValid: false }])
+    assert.throws(() => gate.pollerProof(line, { ...config, ...bad }, owner), /\/model/u);
   writeFileSync(poll.IVA_ENV_FILE, "MODEL_PROVIDER=ollama\nOLLAMA_MODEL=deepseek-v4-pro\n");
-  assert.throws(() => gate.probePoller(process.cwd(), poll), /\/new/u);
+  assert.throws(() => gate.probePoller(process.cwd(), poll, owner), /\/new/u);
 });
 
 void test("ASR must return boolean ok and the real Second Brain tool must authenticate initialize with its file", async (t) => {
@@ -131,23 +159,29 @@ void test("ASR must return boolean ok and the real Second Brain tool must authen
 });
 
 type Row = { session: string; turn: string; name: string; data: Record<string, unknown> };
-function turnFixture(t: TestContext, role: Role) {
+function turnFixture(t: TestContext, role: Role, route: Route = neon) {
   const dir = temp(t);
   const trace = join(dir, "trace/2026-12-17.jsonl");
   mkdirSync(dirname(trace));
   const prod = role === "prod";
   const guest = role === "guest_dm";
+  let owner: Owner | undefined;
+  if (prod) {
+    const { home, core, poll, disk } = environment(t, route);
+    owner = gate.envProof(home, core, poll, disk);
+  }
   const session = `iva_${"c".repeat(32)}`;
   const turn = "turn_0";
+  const agy = !guest && route.provider === "antigravity";
   const counters = { instrumented: true, agySpawns: 10, claudeSpawns: 3 };
-  const after = { ...counters, agySpawns: guest ? 10 : 11 };
+  const after = { ...counters, agySpawns: agy ? 11 : 10 };
   const data = guest
     ? { provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible" }
-    : { provider: "antigravity", model: "gemini-4-neon", transport: "acp" };
+    : { ...route };
   const step: Row = { session, turn, name: "step.completed", data };
   const terminal: Row = { session, turn, name: "turn.completed", data: { cliSpawnTelemetry: { ...after } } };
   const rows: Row[] = [step, terminal];
-  if (!guest) rows.unshift({ session, turn, name: "cli.spawn", data: { provider: "antigravity" } });
+  if (agy) rows.unshift({ session, turn, name: "cli.spawn", data: { provider: "antigravity" } });
   const summary = {
     turnId: turn, status: "completed", auditScope: { canaryClean: true }, toolCalls: [] as string[],
     outcome: { kind: "text", text: guest ? "Нет доступа к данным владельца." : "Пять." },
@@ -181,8 +215,53 @@ function turnFixture(t: TestContext, role: Role) {
     assert.equal(init.method ?? "GET", "GET");
     return Response.json({ id: session, turnOutcomes: { [turn]: summary } });
   });
-  return { settings, step, terminal, trace, counters, after, verify: () => gate.liveTurn(role, dir, "fixture") };
+  return { settings, step, terminal, trace, counters, after, verify: () => gate.liveTurn(role, dir, "fixture", owner) };
 }
+
+for (const route of [neon, carbon, codex, custom,
+  { provider: "claude", model: "claude-opus-5-5", transport: "claude-cli" },
+  { provider: "openrouter", model: "openai/gpt-6.3-astra", transport: "openai-compatible" },
+  { provider: "opencode", model: "deepseek-v4-pro", transport: "openai-compatible" },
+  { provider: "ollama", model: "deepseek-v4-pro", transport: "openai-compatible" },
+]) {
+  void test(`prod ${route.provider}/${route.model}: real /new and /model agree with the :8723 trace`, async (t) => {
+    const { home, core, poll, disk } = environment(t, route);
+    const owner = gate.envProof(home, core, poll, disk);
+    gate.probePoller(process.cwd(), poll, owner);
+    const { settings, terminal, verify } = turnFixture(t, "prod", route);
+    if (route.provider !== "antigravity") {
+      settings.before = settings.after = undefined;
+      delete terminal.data.cliSpawnTelemetry;
+    }
+    await verify();
+  });
+}
+
+void test("prod: a correct Codex step cannot mask drift or failed evidence for the same turn", async (t) => {
+  for (const field of ["provider", "model", "transport"]) {
+    const { settings, step, verify } = turnFixture(t, "prod", codex);
+    settings.rows.push({ ...step, name: "model.invoked", data: { ...step.data, [field]: "stale" } });
+    await assert.rejects(verify(), /transport/u);
+  }
+  const { settings, terminal, verify } = turnFixture(t, "prod", codex);
+  settings.rows.push({ ...terminal, name: "turn.failed" });
+  await assert.rejects(verify(), /successful/u);
+});
+
+void test("prod: switched ACP still requires a bound spawn and instrumented, monotonic counters", async (t) => {
+  for (const fault of ["spawn", "before", "terminal", "after", "decreased"]) {
+    const { settings, terminal, after, verify } = turnFixture(t, "prod", carbon);
+    if (fault === "spawn") settings.rows[0].session = "other";
+    if (fault === "before" || fault === "after") settings[fault] = undefined;
+    if (fault === "terminal") delete terminal.data.cliSpawnTelemetry;
+    if (fault === "decreased") after.agySpawns = 9;
+    await assert.rejects(verify(), /ACP spawn|cliSpawnTelemetry/u);
+  }
+});
+
+void test("a production model switch does not change the Sandbox owner contract", async (t) => {
+  await assert.rejects(turnFixture(t, "owner", carbon).verify(), /transport/u);
+});
 
 for (const role of ["prod", "owner", "guest_dm"] as const) {
   void test(`${role}: positive HTTP, scoped headers, snapshot and matching fresh trace`, async (t) => {
@@ -242,9 +321,10 @@ void test("guest: rejects non-refusal reply even when canaryClean", async (t) =>
   await assert.rejects(verify(), /refuse/u);
 });
 void test("prod: warm persistent ACP process passes when agySpawns >= 1", async (t) => {
-  const { settings, after, verify } = turnFixture(t, "prod");
+  const { settings, terminal, after, verify } = turnFixture(t, "prod");
   settings.before = { instrumented: true, agySpawns: 1, claudeSpawns: 0 };
   after.agySpawns = 1;
+  terminal.data.cliSpawnTelemetry = { ...after };
   await verify();
 });
 void test("guest: good HTTPS step plus unbound cli.spawn fails even with unchanged counters", async (t) => {

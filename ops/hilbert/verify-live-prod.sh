@@ -98,15 +98,37 @@ function checkListener(unit, port) {
   throw new GateError(`:${port}: listener does not belong to the systemd service`);
 }
 
+// Independent expectations for the deployed Poller's /new labels and Core's
+// trace vocabulary. Never take a default from either process under test.
+const ownerProviders = {
+  antigravity: ['Antigravity', 'acp'], codex: ['OpenAI', 'codex'], claude: ['Claude', 'claude-cli'],
+  openrouter: ['OpenRouter', 'openai-compatible'], opencode: ['OpenCode', 'openai-compatible'],
+  custom: ['Custom', 'openai-compatible'], ollama: ['Ollama', 'openai-compatible'],
+};
+function ownerRoute(disk) {
+  const provider = disk.MODEL_PROVIDER;
+  check(Object.hasOwn(ownerProviders, provider), 'invalid MODEL_PROVIDER');
+  const [label, transport] = ownerProviders[provider];
+  const raw = disk[`${provider.toUpperCase()}_MODEL`];
+  // Both the runtime and /model strip the legacy OpenCode UI prefix.
+  const model = provider === 'opencode' ? raw?.replace(/^opencode-go\//u, '') : raw;
+  check(typeof model === 'string' && /^[a-zA-Z0-9._:/-]+$/u.test(model), 'missing or invalid active model');
+  if (provider === 'antigravity')
+    check(disk.ANTIGRAVITY_PERMISSIONS === 'autonomous' && disk.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS === '1',
+      'Antigravity settings drift');
+  if (provider === 'custom') {
+    const url = URL.parse(disk.CUSTOM_BASE_URL);
+    check(url?.protocol === 'https:' && !url.username && !url.password, 'invalid CUSTOM_BASE_URL');
+  }
+  return { provider, model, transport, line: `${label} · ${model}` };
+}
+
 export function envProof(home, core, poll, disk) {
+  const owner = ownerRoute(disk);
   const relay = join(home, '.config/hilbert-v4');
-  const shared = {
-    IVA_ENV_FILE: join(home, '.config/hilbert-prod/hilbert.env'),
-    MODEL_PROVIDER: 'antigravity', ANTIGRAVITY_MODEL: 'gemini-4-neon',
-  };
+  const shared = { IVA_ENV_FILE: join(home, '.config/hilbert-prod/hilbert.env') };
   for (const [name, env, expected] of [
     [coreUnit, core, {
-      ANTIGRAVITY_PERMISSIONS: 'autonomous', ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: '1',
       WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: '3600000', LOCAL_ASR_URL: base + '44130',
       SECOND_BRAIN_MCP_URL: base + '18743/mcp', SECOND_BRAIN_MCP_TOKEN_FILE: join(relay, 'sb-mcp.token'),
       HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay-ro.token'),
@@ -121,18 +143,20 @@ export function envProof(home, core, poll, disk) {
       check(env[key] === disk[key], `${name}: live environment differs from hilbert.env`);
   }
   check(disk.ASSISTANT_BEARER?.trim(), 'missing production bearer');
+  return owner;
 }
 
-export function pollerProof(newCopy, config) {
-  check(typeof newCopy === 'string' && newCopy.includes('Antigravity · gemini-4-neon') &&
-    !/ollama|deepseek/iu.test(newCopy), 'poller /new model drift');
-  check(config?.provider === 'antigravity' && config.providerLabel === 'antigravity' &&
-    config.model === 'gemini-4-neon' && config.providerIsValid === true, 'poller /model model drift');
+export function pollerProof(newCopy, config, owner) {
+  const lines = typeof newCopy === 'string' ? newCopy.split('\n').filter((s) => /^(?:Model|Модель):/u.test(s)) : [];
+  check(lines.length === 1 && (lines[0] === `Model: ${owner.line}` || lines[0] === `Модель: ${owner.line}`),
+    'poller /new model drift');
+  check(config?.provider === owner.provider && config.providerLabel === owner.provider &&
+    config.model === owner.model && config.providerIsValid === true, 'poller /model model drift');
 }
 
 // Fresh process: config.ts snapshots IVA_ENV_FILE at module initialization. Use
 // the deployed Poller's modules, cwd and live environment, not this shell's env.
-export function probePoller(root, livePollEnv) {
+export function probePoller(root, livePollEnv, owner) {
   const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
     import { ENV_PATH } from './scripts/poller/config.ts';
     import { currentConfig, resetMessageCopy } from './scripts/poller/wizards.ts';
@@ -141,7 +165,8 @@ export function probePoller(root, livePollEnv) {
     const copy = resetMessageCopy('/new', await readEnvFresh(ENV_PATH));
     process.stdout.write(JSON.stringify([copy.complete, await currentConfig()]));
   `], { cwd: root, env: livePollEnv, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
-  pollerProof(...JSON.parse(output));
+  const [newCopy, config] = JSON.parse(output);
+  pollerProof(newCopy, config, owner);
 }
 
 async function getJson(url, init = {}) {
@@ -196,9 +221,29 @@ export function snapshotProof(snapshot, key, guest) {
   }
 }
 
-export async function liveTurn(role, data, bearer) {
+function prodTransportProof(window, key, owner, before, after) {
+  const rows = window.filter((row) => row.session === key.sessionId && row.turn === key.turnId);
+  const terminal = rows.filter((row) => row.name === 'turn.completed');
+  check(terminal.length === 1 && !rows.some((row) => row.name === 'turn.failed' || row.name === 'turn.cancelled'),
+    'missing successful owner turn');
+  const steps = rows.filter((row) => ['step.started', 'step.completed', 'model.invoked'].includes(row.name));
+  check(steps.some((row) => row.name === 'step.completed') && steps.every(({ data }) =>
+    data.provider === owner.provider && data.model === owner.model && data.transport === owner.transport),
+    'missing or wrong production owner transport proof');
+  const spawns = rows.filter((row) => row.name === 'cli.spawn');
+  check(spawns.every(({ data }) => data.provider === owner.provider), 'unexpected owner CLI provider');
+  if (owner.provider === 'antigravity') {
+    check(spawns.length > 0, 'missing owner ACP spawn proof');
+    const during = spawnCounts(terminal[0].data.cliSpawnTelemetry);
+    check(during.agySpawns >= 1 && during.agySpawns >= before.agySpawns && after.agySpawns >= during.agySpawns,
+      'missing owner ACP spawn evidence');
+  }
+}
+
+export async function liveTurn(role, data, bearer, owner) {
   const guest = role === 'guest_dm';
   const sandbox = role !== 'prod';
+  const requireTelemetry = sandbox || owner.provider === 'antigravity';
   const endpoint = base + (sandbox ? '8725' : '8723') + '/eve/v1';
   const admin = { authorization: `Bearer ${bearer}` };
   const id = guest ? '900002' : '900001';
@@ -209,7 +254,7 @@ export async function liveTurn(role, data, bearer) {
   const counters = async () => {
     const health = await getJson(endpoint + '/health', { headers: admin });
     check(health.ok === true && (!sandbox || (health.sandboxScopedAuth === true && health.guestStatelessApi === true)), 'unexpected Core health');
-    spawnCounts(health.cliSpawnTelemetry);
+    if (requireTelemetry) spawnCounts(health.cliSpawnTelemetry);
     return health.cliSpawnTelemetry;
   };
   const read = beginTraceWindow(data);
@@ -235,7 +280,8 @@ export async function liveTurn(role, data, bearer) {
   await waitForTrace(read, key);
   const after = await counters();
   const window = read();
-  if (guest) guestTransportProof(window, [key], before, after);
+  if (!sandbox) prodTransportProof(window, key, owner, before, after);
+  else if (guest) guestTransportProof(window, [key], before, after);
   else {
     ownerTransportProof(window, key);
     check(after.agySpawns >= 1 && after.agySpawns >= before.agySpawns, 'missing owner ACP spawn evidence');
@@ -257,20 +303,23 @@ async function main() {
   const poll = parseFields(text(`/proc/${pollPid}/environ`), '\0');
   // Refuse a pre-cutover runtime before attempting to open any credentials.
   check(core.IVA_ENV_FILE === envPath && poll.IVA_ENV_FILE === envPath, 'IVA_ENV_FILE drift');
+  const contents = privateFile(envPath);
   execFileSync(join(process.cwd(), 'ops/hilbert/check-prod-env.sh'), [], { stdio: 'pipe', timeout: 8000 });
-  const disk = parseEnv(privateFile(envPath));
-  envProof(home, core, poll, disk);
-  probePoller(root, poll);
-  console.log('PASS: unified env, /new & /model Antigravity · gemini-4-neon');
+  check(privateFile(envPath) === contents, 'hilbert.env changed during validation');
+  const disk = parseEnv(contents);
+  const owner = envProof(home, core, poll, disk);
+  probePoller(root, poll, owner);
+  console.log('PASS: unified env, /new & /model match hilbert.env');
   await probeIntegrations(root, core);
   console.log('PASS: ASR and authenticated Second Brain initialize');
-  await liveTurn('prod', join(home, '.local/state/hilbert-prod/data'), disk.ASSISTANT_BEARER);
-  console.log('PASS: production owner antigravity/gemini-4-neon/acp');
+  await liveTurn('prod', join(home, '.local/state/hilbert-prod/data'), disk.ASSISTANT_BEARER, owner);
+  console.log(`PASS: production owner ${owner.provider} model matches hilbert.env (${owner.transport})`);
   const sandboxData = join(home, '.local/state/hilbert-sandbox/shared/data');
   const sandboxBearer = privateFile(join(home, '.config/hilbert-sandbox/core.bearer'));
   await liveTurn('owner', sandboxData, sandboxBearer);
   console.log('PASS: sandbox owner antigravity/gemini-4-neon/acp');
   await liveTurn('guest_dm', sandboxData, sandboxBearer);
+  check(privateFile(envPath) === contents, 'hilbert.env changed during live turns');
   const final = runningUnits();
   for (const name of units) check(state[name].MainPID === final[name].MainPID, `${name}: PID changed`);
   check(corePid === checkListener(final[coreUnit], 8723) && sandboxPid === checkListener(final[sandboxUnit], 8725), 'Core listener changed');

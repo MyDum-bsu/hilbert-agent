@@ -84,10 +84,47 @@ void test("unified env requires each integration, exact settings and an allowed 
   const result = await check();
   assert.equal(result.stdout + result.stderr, "");
   for (const line of lines) await reject(contents.replace(line, ""));
-  for (const line of lines.slice(0, 13)) await reject(contents.replace(line, `${line.split("=")[0]}=wrong\n`));
+  for (const line of lines) {
+    const key = line.split("=")[0];
+    await reject(contents.replace(line, `${key}=wrong@value\n`));
+    if (key === "HQ_RELAY_URL") break;
+  }
   for (const bad of ["0", "-1", "01", "11", "1.5"]) await reject(contents.replace("OWNER_USER_ID=1", `OWNER_USER_ID=${bad}`));
   await reject(contents + "HILBERT_GUEST_BASE_URL=http://example.org\nHILBERT_GUEST_API_KEY=key\n");
   await reject(contents + "HILBERT_GUEST_BASE_URL=https://example.org\n");
+});
+
+void test("/model accepts each active provider and optional GIF keys, never a missing or malformed model", async (t) => {
+  const { check, reject, path, contents } = await prodEnv(t);
+  const integrations = contents.slice(contents.indexOf("HILBERT_GUEST_PROVIDER="));
+  const gif = "KLIPY_API_KEY=test\nTENOR_API_KEY=test\nGIPHY_API_KEY=test\n";
+  for (const [provider, model, options = ""] of [
+    ["antigravity", "gemini-4-carbon", "ANTIGRAVITY_PERMISSIONS=autonomous\nANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS=1\n"],
+    ["codex", "gpt-6.3-astra"], ["claude", "claude-opus-5-5"],
+    ["openrouter", "openai/gpt-6.3-astra"], ["opencode", "deepseek-v4-pro"],
+    ["custom", "vendor/test_v1:latest", "CUSTOM_BASE_URL=https://api.example.org:8443/v1\n"],
+    ["ollama", "gemma4:31b"],
+  ]) {
+    const base = `${integrations}MODEL_PROVIDER=${provider}\n${options}${gif}`;
+    const key = `${provider.toUpperCase()}_MODEL`;
+    await put(path, `${base}${key}=${model}\n`);
+    const result = await check();
+    assert.equal(result.stdout + result.stderr, "");
+    await reject(base);
+    if (provider === "opencode") await reject(`${base}${key}=opencode-go/\n`);
+    for (const bad of ["", "a@b", "a,b", "a+b", "a=b", "a b"]) await reject(`${base}${key}=${bad}\n`);
+  }
+});
+
+void test("/model rejects unknown providers and custom endpoints without a valid HTTPS authority", async (t) => {
+  const { reject, contents } = await prodEnv(t);
+  for (const provider of ["", "unknown", "Codex", "constructor"])
+    await reject(contents.replace("MODEL_PROVIDER=antigravity", `MODEL_PROVIDER=${provider}`));
+  const custom = contents.replace("MODEL_PROVIDER=antigravity", "MODEL_PROVIDER=custom") + "CUSTOM_MODEL=example\n";
+  await reject(custom);
+  for (const url of ["", "http://example.org/v1", "https://", "https:///v1", "https://a..b/v1",
+    "https://user@example.org/v1", "https://example.org:0", "https://example.org:65536", "https://256.0.0.1/v1"])
+    await reject(`${custom}CUSTOM_BASE_URL=${url}\n`);
 });
 
 void test("check-prod-env and cutover reject every unit override, inline secret and ambiguous assignment", async (t) => {

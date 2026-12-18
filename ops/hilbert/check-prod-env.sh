@@ -32,9 +32,33 @@ while IFS= read -r line || [[ -n $line ]]; do
   values[$key]=$value
 done < "$file"
 
-for assignment in MODEL_PROVIDER=antigravity ANTIGRAVITY_MODEL=gemini-4-neon \
-  ANTIGRAVITY_PERMISSIONS=autonomous ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS=1 \
-  HILBERT_GUEST_PROVIDER=custom HILBERT_GUEST_MODEL=gemini-4-hydrogen SEARCH_PROVIDER=gemini \
+# /model retains inactive providers' settings. Never accept a runtime fallback
+# for the active model, even when that provider has a built-in default.
+provider=${values[MODEL_PROVIDER]:-}
+case "$provider" in
+  antigravity)
+    [[ ${values[ANTIGRAVITY_PERMISSIONS]:-} == autonomous ]] || fail 'missing or invalid ANTIGRAVITY_PERMISSIONS'
+    [[ ${values[ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS]:-} == 1 ]] || fail 'missing or invalid ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS' ;;
+  custom)
+    url=${values[CUSTOM_BASE_URL]:-}
+    [[ $url =~ ^https://([a-zA-Z0-9.-]+)(:([0-9]{1,5}))?(/.*)?$ ]] || fail 'missing or invalid HTTPS CUSTOM_BASE_URL'
+    host=${BASH_REMATCH[1]} port=${BASH_REMATCH[3]:-443}
+    label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [[ $host =~ ^$label(\.$label)*$ ]] && (( ${#host} <= 253 && 10#$port >= 1 && 10#$port <= 65535 )) || fail 'invalid CUSTOM_BASE_URL'
+    # URL parsers treat a numeric last label as IPv4, not a DNS name.
+    if [[ ${host##*.} =~ ^([0-9]+|0[xX][a-fA-F0-9]*)$ ]]; then
+      octet='(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+      [[ $host =~ ^$octet(\.$octet){3}$ ]] || fail 'invalid CUSTOM_BASE_URL'
+    fi ;;
+  codex|claude|openrouter|opencode|ollama) ;;
+  *) fail 'missing or invalid MODEL_PROVIDER' ;;
+esac
+key=${provider^^}_MODEL
+model=${values[$key]:-}
+if [[ $provider == opencode ]]; then model=${model#opencode-go/}; fi
+[[ $model =~ ^[a-zA-Z0-9._:/-]+$ ]] || fail "missing or invalid $key"
+
+for assignment in HILBERT_GUEST_PROVIDER=custom HILBERT_GUEST_MODEL=gemini-4-hydrogen SEARCH_PROVIDER=gemini \
   LOCAL_ASR_URL=http://127.0.0.1:44130 LOCAL_ASR_MODEL=gigaam LOCAL_ASR_LANGUAGE=ru \
   TRANSCRIBE_TIMEOUT_MS=180000 SECOND_BRAIN_MCP_URL=http://127.0.0.1:18743/mcp \
   HQ_RELAY_URL=http://127.0.0.1:18742; do

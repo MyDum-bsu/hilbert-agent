@@ -252,7 +252,7 @@ export function providerEndpoint(
     case "claude":
       return { baseURL: "process://claude", apiKey: undefined };
     case "antigravity":
-      return { baseURL: "process://antigravity", apiKey: undefined };
+      return { baseURL: "acp://antigravity", apiKey: undefined };
     case "custom":
       return {
         baseURL: (env.CUSTOM_BASE_URL ?? "").trim().replace(/\/+$/, ""),

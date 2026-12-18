@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { acquireLock, releaseLock } from "./json-store.ts";
 import { safePath, safeReadFileUtf8, safeWriteFileAtomic } from "./safe-fs.ts";
 import { join, resolve, sep } from "node:path";
 import type { AgentConfig, AuthPrincipal, SessionAuthContext } from "eve";
@@ -17,10 +19,45 @@ export interface HilbertScope {
   readonly coreFile: string;
 }
 
+export const DEFAULT_GUEST_DAILY_LIMIT = 30;
+export const MAX_GUEST_DAILY_LIMIT = 10_000;
+export const GUEST_USER_ID_RE = /^[1-9]\d{0,23}$/u;
+export const GROUP_CHAT_ID_RE = /^-[1-9]\d{0,23}$/u;
+
+export interface GuestAccessEntry {
+  readonly label?: string;
+  readonly addedAt: string;
+  readonly dailyLimit?: number;
+}
+
 export interface AccessRegistry {
   readonly version: 1;
-  readonly guests: Record<string, { readonly label?: string; readonly addedAt: string }>;
+  readonly defaultGuestDailyLimit?: number;
+  readonly guests: Record<string, GuestAccessEntry>;
   readonly groups: Record<string, { readonly title?: string; readonly addedAt: string }>;
+  readonly revokedGuests?: Record<string, { readonly revokedAt: string }>;
+  readonly revokedGroups?: Record<string, { readonly revokedAt: string }>;
+}
+
+const dailyLimit = z.int().min(1).max(MAX_GUEST_DAILY_LIMIT);
+const guestId = z.string().regex(GUEST_USER_ID_RE);
+const groupId = z.string().regex(GROUP_CHAT_ID_RE);
+const revocation = z.strictObject({ revokedAt: z.string() });
+const accessSchema = z.strictObject({
+  version: z.literal(1),
+  defaultGuestDailyLimit: dailyLimit.optional(),
+  guests: z.record(guestId, z.strictObject({
+    label: z.string().optional(), addedAt: z.string(), dailyLimit: dailyLimit.optional(),
+  })),
+  groups: z.record(groupId, z.strictObject({ title: z.string().optional(), addedAt: z.string() })),
+  revokedGuests: z.record(guestId, revocation).optional(),
+  revokedGroups: z.record(groupId, revocation).optional(),
+});
+
+export function parseGuestDailyLimit(raw: unknown): number | null {
+  if (typeof raw === "string" && /^[1-9]\d{0,4}$/u.test(raw)) raw = Number(raw);
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_GUEST_DAILY_LIMIT
+    ? raw : null;
 }
 
 export interface GroupContextMessage {
@@ -74,36 +111,54 @@ export function isOwnerUserId(
   return owner !== null && userId === owner;
 }
 
-function registryPath(env: NodeJS.ProcessEnv = process.env): string {
-  const root = env.ASSISTANT_DATA_DIR?.trim()
-    ? resolve(process.cwd(), env.ASSISTANT_DATA_DIR.trim())
-    : resolve(process.cwd(), dataDir());
-  return join(root, "hilbert-access.json");
-}
-
-function emptyRegistry(): AccessRegistry {
-  return { version: 1, guests: {}, groups: {} };
+function registryPath(env: NodeJS.ProcessEnv): string {
+  return join(resolvedDataRoot(env), "hilbert-access.json");
 }
 
 export function readAccessRegistry(env: NodeJS.ProcessEnv = process.env): AccessRegistry {
-  const file = registryPath(env);
   try {
-    const parsed = JSON.parse(
-      safeReadFileUtf8(resolve(file, ".."), file),
-    ) as Partial<AccessRegistry>;
-    return {
-      version: 1,
-      guests: parsed.guests && typeof parsed.guests === "object" ? parsed.guests : {},
-      groups: parsed.groups && typeof parsed.groups === "object" ? parsed.groups : {},
-    };
-  } catch {
-    return emptyRegistry();
+    const raw = safeReadFileUtf8(resolvedDataRoot(env), registryPath(env));
+    return accessSchema.parse(JSON.parse(raw));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return { version: 1, guests: {}, groups: {} };
+    throw new Error("Access registry unavailable", { cause: error });
   }
 }
 
-function writeAccessRegistry(reg: AccessRegistry, env: NodeJS.ProcessEnv = process.env): void {
-  const file = registryPath(env);
-  safeWriteFileAtomic(resolve(file, ".."), file, JSON.stringify(reg, null, 2) + "\n");
+// An unreadable deny list must not silently reactivate env grants or peer bypasses.
+function registryForAdmission(env: NodeJS.ProcessEnv): AccessRegistry | null {
+  try {
+    return readAccessRegistry(env);
+  } catch {
+    return null;
+  }
+}
+
+function writeAccessRegistry(reg: AccessRegistry, env: NodeJS.ProcessEnv): void {
+  const data = JSON.stringify(accessSchema.parse(reg), null, 2) + "\n";
+  safeWriteFileAtomic(resolvedDataRoot(env), registryPath(env), data);
+}
+
+export async function mutateAccessRegistry(
+  mutator: (current: AccessRegistry) => AccessRegistry,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<AccessRegistry> {
+  const lock = registryPath(env) + ".lock";
+  const token = await acquireLock(lock);
+  try {
+    const next = mutator(readAccessRegistry(env));
+    writeAccessRegistry(next, env);
+    return next;
+  } finally {
+    releaseLock(lock, token);
+  }
+}
+
+export function resolveGuestDailyLimit(userId: string, env: NodeJS.ProcessEnv = process.env): number {
+  const reg = readAccessRegistry(env);
+  return reg.guests[userId]?.dailyLimit ?? reg.defaultGuestDailyLimit ??
+    parseGuestDailyLimit(env.HILBERT_GUEST_DAILY_LIMIT) ?? DEFAULT_GUEST_DAILY_LIMIT;
 }
 
 export function replaceSandboxAcl(body: unknown, env = process.env): boolean {
@@ -134,64 +189,70 @@ export function replaceSandboxAcl(body: unknown, env = process.env): boolean {
   return true;
 }
 
-export function grantGuestAccess(
-  userId: string,
-  label?: string,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (!SAFE_ID_RE.test(userId)) return false;
-  const reg = readAccessRegistry(env);
-  const next: AccessRegistry = {
-    ...reg,
-    guests: {
-      ...reg.guests,
-      [userId]: { ...(label ? { label: label.slice(0, 80) } : {}), addedAt: new Date().toISOString() },
-    },
-  };
-  writeAccessRegistry(next, env);
-  return true;
-}
-
-export function revokeGuestAccess(userId: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  const reg = readAccessRegistry(env);
-  if (!(userId in reg.guests)) return false;
+// Pure transitions shared by the locked production tool and synchronous fixture helpers.
+export function withGuestAccess(
+  reg: AccessRegistry, userId: string, grant: { label?: string; dailyLimit?: number } | null,
+): AccessRegistry {
   const guests = { ...reg.guests };
-  delete guests[userId];
-  writeAccessRegistry({ ...reg, guests }, env);
-  return true;
+  const revokedGuests = { ...reg.revokedGuests };
+  const now = new Date().toISOString();
+  if (grant) {
+    delete revokedGuests[userId];
+    guests[userId] = { ...(guests[userId] ?? { addedAt: now }), ...grant };
+  } else {
+    delete guests[userId];
+    revokedGuests[userId] = { revokedAt: now };
+  }
+  return { ...reg, guests, revokedGuests };
 }
 
-export function grantGroupAccess(
-  chatId: string,
-  title?: string,
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  if (!SAFE_ID_RE.test(chatId)) return false;
-  const reg = readAccessRegistry(env);
-  const next: AccessRegistry = {
-    ...reg,
-    groups: {
-      ...reg.groups,
-      [chatId]: { ...(title ? { title: title.slice(0, 100) } : {}), addedAt: new Date().toISOString() },
-    },
-  };
-  writeAccessRegistry(next, env);
-  return true;
-}
-
-export function revokeGroupAccess(chatId: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  const reg = readAccessRegistry(env);
-  if (!(chatId in reg.groups)) return false;
+export function withGroupAccess(
+  reg: AccessRegistry, chatId: string, grant: { title?: string } | null,
+): AccessRegistry {
   const groups = { ...reg.groups };
-  delete groups[chatId];
-  writeAccessRegistry({ ...reg, groups }, env);
+  const revokedGroups = { ...reg.revokedGroups };
+  const now = new Date().toISOString();
+  if (grant) {
+    delete revokedGroups[chatId];
+    groups[chatId] = { ...(groups[chatId] ?? { addedAt: now }), ...grant };
+  } else {
+    delete groups[chatId];
+    revokedGroups[chatId] = { revokedAt: now };
+  }
+  return { ...reg, groups, revokedGroups };
+}
+
+export function grantGuestAccess(userId: string, label?: string, env = process.env): boolean {
+  if (!GUEST_USER_ID_RE.test(userId)) return false;
+  const grant = label ? { label: label.slice(0, 80) } : {};
+  writeAccessRegistry(withGuestAccess(readAccessRegistry(env), userId, grant), env);
+  return true;
+}
+
+export function revokeGuestAccess(userId: string, env = process.env): boolean {
+  if (!GUEST_USER_ID_RE.test(userId)) return false;
+  writeAccessRegistry(withGuestAccess(readAccessRegistry(env), userId, null), env);
+  return true;
+}
+
+export function grantGroupAccess(chatId: string, title?: string, env = process.env): boolean {
+  if (!GROUP_CHAT_ID_RE.test(chatId)) return false;
+  const grant = title ? { title: title.slice(0, 100) } : {};
+  writeAccessRegistry(withGroupAccess(readAccessRegistry(env), chatId, grant), env);
+  return true;
+}
+
+export function revokeGroupAccess(chatId: string, env = process.env): boolean {
+  if (!GROUP_CHAT_ID_RE.test(chatId)) return false;
+  writeAccessRegistry(withGroupAccess(readAccessRegistry(env), chatId, null), env);
   return true;
 }
 
 export function allowedGuestUserIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
   const owner = resolveOwnerUserId(env);
-  const reg = readAccessRegistry(env);
+  const reg = registryForAdmission(env);
   const set = new Set<string>();
+  if (!reg) return set;
   for (const id of splitIds(env.TELEGRAM_ALLOWED_USER_IDS)) {
     if (id !== owner) set.add(id);
   }
@@ -201,11 +262,20 @@ export function allowedGuestUserIds(env: NodeJS.ProcessEnv = process.env): Reado
   for (const id of Object.keys(reg.guests)) {
     if (SAFE_ID_RE.test(id) && id !== owner) set.add(id);
   }
+  for (const id of Object.keys(reg.revokedGuests ?? {})) set.delete(id);
   return set;
 }
 
-export function allowedGroupChatIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
-  const reg = readAccessRegistry(env);
+export function isRevokedGroupChat(chatId: string, env = process.env): boolean {
+  const reg = registryForAdmission(env);
+  return !reg || Object.hasOwn(reg.revokedGroups ?? {}, chatId);
+}
+
+export function allowedGroupChatIds(
+  env: NodeJS.ProcessEnv = process.env,
+  reg = registryForAdmission(env),
+): ReadonlySet<string> {
+  if (!reg) return new Set();
   const set = new Set<string>(splitIds(env.TELEGRAM_ALLOWED_GROUP_IDS));
   for (const id of splitIds(env.OWNER_FACTORY_GROUP_ID)) {
     set.add(id);
@@ -213,10 +283,11 @@ export function allowedGroupChatIds(env: NodeJS.ProcessEnv = process.env): Reado
   for (const id of Object.keys(reg.groups)) {
     if (SAFE_ID_RE.test(id)) set.add(id);
   }
+  for (const id of Object.keys(reg.revokedGroups ?? {})) set.delete(id);
   return set;
 }
 
-function resolvedDataRoot(env: NodeJS.ProcessEnv = process.env): string {
+export function resolvedDataRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.ASSISTANT_DATA_DIR?.trim();
   return configured ? resolve(process.cwd(), configured) : resolve(process.cwd(), dataDir());
 }
@@ -299,14 +370,16 @@ export function resolveTelegramAccess(
   }
 
   if (chatType === "group" || chatType === "supergroup") {
-    if (allowedGroupChatIds(env).has(chatId)) {
+    const reg = registryForAdmission(env);
+    if (!reg || Object.hasOwn(reg.revokedGroups ?? {}, chatId)) return null;
+    if (allowedGroupChatIds(env, reg).has(chatId)) {
       return buildHilbertScope("group", chatId, userId, env);
     }
     // Even if no explicit groups are registered yet, group chats NEVER receive owner role
     // (owner privileges and private vault are strictly restricted to verified owner private DM).
     const groupsConfigured =
       Boolean((env.TELEGRAM_ALLOWED_GROUP_IDS ?? "").trim()) ||
-      Object.keys(readAccessRegistry(env).groups).length > 0;
+      Object.keys(reg.groups).length > 0;
     if (!groupsConfigured && userId === ownerId) {
       return buildHilbertScope("group", chatId, userId, env);
     }

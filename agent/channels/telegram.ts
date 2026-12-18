@@ -33,6 +33,8 @@ import {
   withTelegramBot,
 } from "../lib/telegram-bot-context.ts";
 import { isColleaguesEnabled } from "../lib/colleagues.ts";
+import { resolveTelegramAccess } from "../lib/hilbert-scope.ts";
+import { tr } from "../lib/i18n.ts";
 import {
   flushSettledTelegramQuestions,
   postTelegramQuestion,
@@ -65,6 +67,7 @@ import { TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
 // запись в Vault, медиа со зрением и транскрипцией, inbound-Gate и контекст хода.
 // Канал приносит ему эффекты и сам про разбор входящего ничего не знает.
 import {
+  guestQuotaRefusal,
   isExplicitlyAddressedInGroup,
   runTelegramInbound,
   type TelegramInboundMessage,
@@ -642,6 +645,30 @@ export function createTelegramChannel(
         return apiFetch(input, { ...init, signal });
       },
     },
+    beforeHitlRespond: async (query, tg) => {
+      const env = getEnv();
+      const scope = resolveTelegramAccess({
+        chatId: tg.chatId,
+        chatType: tg.chatType ?? "",
+        userId: query.from.id,
+        isBot: query.from.isBot,
+      }, env);
+      if (!scope) {
+        await tg.answerCallbackQuery({
+          callbackQueryId: query.id, showAlert: true, text: tr("No access.", "Нет доступа."),
+        }).catch(() => undefined);
+        return false;
+      }
+      if (scope.role === "guest_dm") {
+        const refusal = await guestQuotaRefusal(scope.userId, [`cb:${query.id}`], env);
+        if (refusal) {
+          await tg.answerCallbackQuery({ callbackQueryId: query.id }).catch(() => undefined);
+          await tg.sendMessage(refusal).catch(() => undefined);
+          return false;
+        }
+      }
+      return true;
+    },
     // Unknown callbacks receive a quiet acknowledgement.
     onCallbackQuery: async (ctx, query) => {
       const ack = async (text?: string) => {
@@ -1051,6 +1078,7 @@ export function createTelegramChannel(
         chatKey,
         message,
         runTelegramInbound(message, {
+          env,
           ...(colleagueId !== null ? { botId: colleagueId } : {}),
           ...(bot?.botId ? { selfBotId: bot.botId } : {}),
           ...(bot?.token ? { botToken: bot.token } : {}),

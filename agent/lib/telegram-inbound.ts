@@ -11,10 +11,12 @@ import {
   type PeerBotOrigin,
 } from "../../packages/telegram-bots/index.ts";
 import { tr } from "./i18n.ts";
+import { consumeGuestQuota } from "./guest-rate-limit.ts";
 import {
   buildHilbertScope,
   ensureScopeVault,
   formatGroupContextBlock,
+  isRevokedGroupChat,
   mentionsHilbertName,
   recordGroupContextMessage,
   resolveTelegramAccess,
@@ -98,6 +100,7 @@ export type TelegramInboundTurn = {
 
 export type TelegramInboundEffects = Omit<TelegramMediaEffects, "describeImage"> & {
   readonly describeImage: (bytes: ArrayBuffer, mimeType?: string, scope?: HilbertScope) => Promise<string>;
+  readonly env?: NodeJS.ProcessEnv;
   readonly botId?: string;
   readonly selfBotId?: string;
   readonly botUsername?: string;
@@ -648,6 +651,26 @@ async function richMediaEntries(
   return entries;
 }
 
+/** Shared admission for text, media and HITL buttons. Never expose filesystem errors to chat. */
+export async function guestQuotaRefusal(
+  userId: string, dedupeKeys: readonly string[], env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  try {
+    const quota = await consumeGuestQuota(userId, { dedupeKeys, env });
+    if (quota.allowed) return null;
+    return tr(
+      `Daily message limit reached (${quota.used}/${quota.limit}). Your quota resets tomorrow at 00:00.`,
+      `Достигнут дневной лимит сообщений (${quota.used}/${quota.limit}). Лимит обновится завтра в 00:00.`,
+    );
+  } catch (error) {
+    console.error("[telegram] guest quota check failed", error instanceof Error ? error.name : "error");
+    return tr(
+      "Temporarily unavailable. Please try again later.",
+      "Сервис временно недоступен. Попробуйте позже.",
+    );
+  }
+}
+
 export async function runTelegramInbound(
   message: TelegramInboundMessage,
   effects: TelegramInboundEffects,
@@ -657,12 +680,13 @@ export async function runTelegramInbound(
   // пишут швы снаружи — acceptance-обёртка, Gate, Outbox, старт хода.
   traceInboundReceived(message);
 
+  const env = effects.env ?? process.env;
   const raw: TelegramRawMessage = message.raw;
   const colleaguesEnabled = effects.colleaguesEnabled === true;
   const selfBotId =
     effects.selfBotId ??
     effects.botId ??
-    process.env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0];
+    env.TELEGRAM_BOT_TOKEN?.trim().split(":")[0];
   const rawPeerOrigin = parsePeerBotOrigin(raw[TELEGRAM_PEER_BOT_FROM_FIELD]);
   const peerOrigin =
     colleaguesEnabled &&
@@ -677,6 +701,7 @@ export async function runTelegramInbound(
   const allowed = allowedTelegramUsers();
   const isGroupMessage =
     message.chat.type === "group" || message.chat.type === "supergroup";
+  if (peerOrigin && isGroupMessage && isRevokedGroupChat(message.chat.id, env)) return null;
   const hilbertScope =
     peerOrigin === null
       ? resolveTelegramAccess({
@@ -684,12 +709,13 @@ export async function runTelegramInbound(
           chatType: message.chat.type,
           userId,
           isBot: message.from?.isBot,
-        })
+        }, env)
       : isGroupMessage
         ? buildHilbertScope(
             "group",
             message.chat.id,
             userId ?? peerOrigin.botId,
+            env,
           )
         : null;
   if (peerOrigin === null && hilbertScope === null) {
@@ -815,6 +841,22 @@ export async function runTelegramInbound(
   if (!shouldDispatchAny) {
     await unreadableNotes(message, effects, partsRaw, readings);
     return null;
+  }
+  if (hilbertScope?.role === "guest_dm" && peerOrigin === null) {
+    const partDedupeKeys = partsRaw.flatMap((part, i) => {
+      if (nothingReadable([part], [readings[i]])) return [];
+      const sourceId = part.message_id ?? `${message.messageId}:${i}`;
+      return [`msg:${message.chat.id}:${sourceId}`];
+    });
+    if (!partDedupeKeys.length) {
+      await unreadableNotes(message, effects, partsRaw, readings);
+      return null;
+    }
+    const refusal = await guestQuotaRefusal(hilbertScope.userId, partDedupeKeys, env);
+    if (refusal) {
+      await effects.sendMessage(refusal).catch(() => undefined);
+      return null;
+    }
   }
   await effects.onAccepted(hilbertScope);
 

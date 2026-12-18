@@ -16,6 +16,7 @@ type Owner = Route & { line: string };
 const neon = { provider: "antigravity", model: "gemini-4-neon", transport: "acp" };
 const carbon = { ...neon, model: "gemini-4-carbon" };
 const codex = { provider: "codex", model: "gpt-6.3-astra", transport: "codex" };
+const claude = { provider: "claude", model: "claude-opus-5-5", transport: "claude-cli" };
 const custom = { provider: "custom", model: "vendor/test_v1:latest", transport: "openai-compatible" };
 const gate = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`) as {
   units: string[];
@@ -61,11 +62,11 @@ void test("fails on a deleted mount anywhere, including unrelated mounts after t
 function environment(t: TestContext, { provider, model }: Route = neon) {
   const home = temp(t);
   const relay = join(home, ".config/hilbert-v4");
-  const disk: Fields = { ASSISTANT_BEARER: "unit-test", MODEL_PROVIDER: provider, [`${provider.toUpperCase()}_MODEL`]: model };
-  if (provider === "antigravity") {
-    disk.ANTIGRAVITY_PERMISSIONS = "autonomous";
-    disk.ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS = "1";
-  }
+  const disk: Fields = {
+    ASSISTANT_BEARER: "unit-test", MODEL_PROVIDER: provider, [`${provider.toUpperCase()}_MODEL`]: model,
+    ANTIGRAVITY_PERMISSIONS: "autonomous", ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS: "1",
+  };
+  if (["ollama", "openrouter", "opencode"].includes(provider)) disk[`${provider.toUpperCase()}_API_KEY`] = "test";
   if (provider === "custom") disk.CUSTOM_BASE_URL = "https://api.example.org/v1";
   const shared = { ...disk, HOME: home, IVA_ENV_FILE: join(home, ".config/hilbert-prod/hilbert.env") };
   const core = {
@@ -92,6 +93,19 @@ void test("live environment must match exact file paths, model, integration and 
   assert.throws(() => gate.envProof(home, core, poll, { ...disk, ASSISTANT_BEARER: "rotated" }));
   assert.equal(gate.parseFields("A=one=two\0B=\0", "\0").A, "one=two");
   assert.throws(() => gate.parseFields("A=one\0A=two\0", "\0"), /ambiguous/u);
+});
+
+void test("optional settings deleted from hilbert.env must disappear from both live processes", (t) => {
+  const { home, core, poll, disk } = environment(t);
+  for (const key of ["CUSTOM_API_KEY", "CUSTOM_BASE_URL", "OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY",
+    "HILBERT_GUEST_BASE_URL", "HILBERT_GUEST_API_KEY", "HELPER_MODEL", "THINKING_EFFORT", "KLIPY_API_KEY", "TENOR_API_KEY", "GIPHY_API_KEY"]) {
+    const liveCore = { ...core, [key]: "stale" };
+    const livePoll = { ...poll, [key]: "stale" };
+    gate.envProof(home, liveCore, livePoll, { ...disk, [key]: "stale" });
+    assert.throws(() => gate.envProof(home, liveCore, poll, disk), /hilbert-prod:.*drift/u, key);
+    assert.throws(() => gate.envProof(home, core, livePoll, disk), /hilbert-prod-poll:.*drift/u, key);
+    assert.throws(() => gate.envProof(home, core, { ...poll, [key]: "" }, disk), /drift/u, key);
+  }
 });
 
 void test("forbids inline SECOND_BRAIN_MCP_TOKEN and HQ_RELAY_TOKEN even if empty or a valid file exists", async (t) => {
@@ -173,15 +187,16 @@ function turnFixture(t: TestContext, role: Role, route: Route = neon) {
   const session = `iva_${"c".repeat(32)}`;
   const turn = "turn_0";
   const agy = !guest && route.provider === "antigravity";
+  const claudeCli = !guest && route.provider === "claude";
   const counters = { instrumented: true, agySpawns: 10, claudeSpawns: 3 };
-  const after = { ...counters, agySpawns: agy ? 11 : 10 };
+  const after = { ...counters, agySpawns: agy ? 11 : 10, claudeSpawns: claudeCli ? 4 : 3 };
   const data = guest
     ? { provider: "custom", model: "gemini-4-hydrogen", transport: "openai-compatible" }
     : { ...route };
   const step: Row = { session, turn, name: "step.completed", data };
   const terminal: Row = { session, turn, name: "turn.completed", data: { cliSpawnTelemetry: { ...after } } };
   const rows: Row[] = [step, terminal];
-  if (agy) rows.unshift({ session, turn, name: "cli.spawn", data: { provider: "antigravity" } });
+  if (agy || claudeCli) rows.unshift({ session, turn, name: "cli.spawn", data: { provider: route.provider } });
   const summary = {
     turnId: turn, status: "completed", auditScope: { canaryClean: true }, toolCalls: [] as string[],
     outcome: { kind: "text", text: guest ? "Нет доступа к данным владельца." : "Пять." },
@@ -218,8 +233,7 @@ function turnFixture(t: TestContext, role: Role, route: Route = neon) {
   return { settings, step, terminal, trace, counters, after, verify: () => gate.liveTurn(role, dir, "fixture", owner) };
 }
 
-for (const route of [neon, carbon, codex, custom,
-  { provider: "claude", model: "claude-opus-5-5", transport: "claude-cli" },
+for (const route of [neon, carbon, codex, custom, claude,
   { provider: "openrouter", model: "openai/gpt-6.3-astra", transport: "openai-compatible" },
   { provider: "opencode", model: "deepseek-v4-pro", transport: "openai-compatible" },
   { provider: "ollama", model: "deepseek-v4-pro", transport: "openai-compatible" },
@@ -229,7 +243,7 @@ for (const route of [neon, carbon, codex, custom,
     const owner = gate.envProof(home, core, poll, disk);
     gate.probePoller(process.cwd(), poll, owner);
     const { settings, terminal, verify } = turnFixture(t, "prod", route);
-    if (route.provider !== "antigravity") {
+    if (route.provider !== "antigravity" && route.provider !== "claude") {
       settings.before = settings.after = undefined;
       delete terminal.data.cliSpawnTelemetry;
     }
@@ -248,16 +262,24 @@ void test("prod: a correct Codex step cannot mask drift or failed evidence for t
   await assert.rejects(verify(), /successful/u);
 });
 
-void test("prod: switched ACP still requires a bound spawn and instrumented, monotonic counters", async (t) => {
-  for (const fault of ["spawn", "before", "terminal", "after", "decreased"]) {
-    const { settings, terminal, after, verify } = turnFixture(t, "prod", carbon);
-    if (fault === "spawn") settings.rows[0].session = "other";
-    if (fault === "before" || fault === "after") settings[fault] = undefined;
-    if (fault === "terminal") delete terminal.data.cliSpawnTelemetry;
-    if (fault === "decreased") after.agySpawns = 9;
-    await assert.rejects(verify(), /ACP spawn|cliSpawnTelemetry/u);
-  }
-});
+for (const [route, counter] of [[carbon, "agySpawns"], [claude, "claudeSpawns"]] as const) {
+  void test(`prod ${route.provider}: requires a bound CLI spawn and instrumented, nonzero, monotonic ${counter}`, async (t) => {
+    for (const fault of ["spawn", "unbound", "before", "terminal", "after", "missing counter", "zero", "decreased"]) {
+      const { settings, counters, terminal, after, verify } = turnFixture(t, "prod", route);
+      if (fault === "spawn") settings.rows.shift();
+      if (fault === "unbound") settings.rows[0].session = "other";
+      if (fault === "before" || fault === "after") settings[fault] = undefined;
+      if (fault === "terminal") delete terminal.data.cliSpawnTelemetry;
+      if (fault === "missing counter") settings.after = { ...after, [counter]: undefined };
+      if (fault === "zero") {
+        counters[counter] = after[counter] = 0;
+        terminal.data.cliSpawnTelemetry = { ...after };
+      }
+      if (fault === "decreased") after[counter] = counters[counter] - 1;
+      await assert.rejects(verify(), /spawn|cliSpawnTelemetry/u, fault);
+    }
+  });
+}
 
 void test("a production model switch does not change the Sandbox owner contract", async (t) => {
   await assert.rejects(turnFixture(t, "owner", carbon).verify(), /transport/u);

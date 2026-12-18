@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-floating-promises, @typescript-eslint/require-await -- Node owns test registration; async doubles preserve the I/O boundary. */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -1881,8 +1882,9 @@ async function withFakeSystemctl<T>(
     { mode: 0o755 },
   );
   const previousPath = process.env.PATH;
-  process.env.PATH = `${dir}:${previousPath ?? ""}`;
+  process.env.PATH = dir;
   try {
+    assert.equal(execFileSync("/bin/sh", ["-c", "command -v systemctl"], { encoding: "utf8" }).trim(), join(dir, "systemctl"));
     return await run(argsLog);
   } finally {
     process.env.PATH = previousPath;
@@ -1937,25 +1939,27 @@ test("/new resets this private conversation and reports completion", async () =>
   });
 });
 
-test("/restart restarts the service after the reset", async () => {
-  idleSession();
-  await withFakeSystemctl(0, async (argsLog) => {
-    await withBotApi(botOk, async (calls) => {
-      const { deps } = resetDeps();
-
-      assert.equal(
-        await handleControl(textUpdate(1021, "/restart"), deps),
-        true,
-      );
-      assert.equal(
-        readFileSync(argsLog, "utf8"),
-        "--user restart iva.service\n",
-      );
-      assert.equal(edits(calls).length, 1);
-      assert.doesNotMatch(edits(calls)[0] ?? "", /не удалось/u);
+for (const [enabled, unit] of [[undefined, "iva.service"], ["0", "iva.service"], ["1", "hilbert-prod.service"]] as const) {
+  test(`/restart resets then restarts ${unit} (HILBERT_ENABLED=${enabled ?? "unset"})`, async (t) => {
+    const previous = process.env.HILBERT_ENABLED;
+    t.after(() => {
+      if (previous === undefined) delete process.env.HILBERT_ENABLED;
+      else process.env.HILBERT_ENABLED = previous;
+    });
+    if (enabled === undefined) delete process.env.HILBERT_ENABLED;
+    else process.env.HILBERT_ENABLED = enabled;
+    idleSession();
+    await withFakeSystemctl(0, async (argsLog) => {
+      await withBotApi(botOk, async (calls) => {
+        const { deps } = resetDeps();
+        assert.equal(await handleControl(textUpdate(1021, "/restart"), deps), true);
+        assert.equal(readFileSync(argsLog, "utf8"), `--user restart ${unit}\n`);
+        assert.equal(edits(calls).length, 1);
+        assert.doesNotMatch(edits(calls)[0] ?? "", /не удалось/u);
+      });
     });
   });
-});
+}
 
 test("/restart says so when the service cannot restart", async () => {
   idleSession();

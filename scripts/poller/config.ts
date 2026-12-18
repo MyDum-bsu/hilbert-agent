@@ -30,6 +30,11 @@ export function resolvePollerEnvPath(env: NodeJS.ProcessEnv = process.env, root 
   return resolve(root, env.IVA_ENV_FILE?.trim() || ".env");
 }
 export const ENV_PATH = resolvePollerEnvPath();
+
+export function resolveCoreServiceUnit(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HILBERT_ENABLED === "1" ? "hilbert-prod.service" : "iva.service";
+}
+
 export const DATA_DIR_ABS = DATA_DIR;
 export const ROUTE = `${HOST}/eve/v1/telegram`;
 export const ACCEPTANCE_ROUTE = `${HOST}${TELEGRAM_ACCEPTANCE_ROUTE}`;

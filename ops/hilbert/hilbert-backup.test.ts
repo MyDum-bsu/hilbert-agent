@@ -33,12 +33,15 @@ function fixture(t: TestContext, overrides = false) {
   return { home, state, backup, env, run };
 }
 
-void test("default backup is private, restorable and checksummed by basename; no env files or siblings", (t) => {
+void test("default backup is private, restorable and checksummed; no runtime credentials, sessions or siblings", (t) => {
   const { state, backup, run } = fixture(t);
   writeFileSync(join(state, "data/record.json"), "{}\n");
   writeFileSync(join(state, "vault/note.md"), "note\n");
-  for (const name of [".env", "hilbert.env", "unrelated", "data/.env", "data/hilbert.env", "vault/.env.local"])
-    writeFileSync(join(state, name), "excluded\n");
+  for (const name of [
+    ".env", "hilbert.env", "unrelated", "data/.env", "data/hilbert.env", "vault/.env.local",
+    "data/codex-auth.json", "data/codex-auth.json.123.tmp", "data/telegram-userbot.token",
+    "data/telegram-userbot.session", "data/telegram-userbot.session-wal", "data/secret.key", "data/cert.pem",
+  ]) writeFileSync(join(state, name), "excluded\n");
   run({ TAR_OPTIONS: "--exclude=vault" });
   const files = archives(backup);
   assert.equal(files.length, 1);
@@ -82,11 +85,46 @@ for (const keep of [undefined, "1", "3", "18446744073709551616"]) {
   });
 }
 
+void test("orphan archives and unsafe checksum files do not evict the last complete pair", (t) => {
+  const { backup, run } = fixture(t);
+  mkdirSync(backup);
+  const [complete, orphan, linked, directory] = [1, 2, 3, 4].map((day) => `hilbert-prod-2000010${day}T000000Z.tar.gz`);
+  for (const file of [complete, orphan, linked, directory]) writeFileSync(join(backup, file), "old");
+  const checksum = execFileSync("sha256sum", [complete], { cwd: backup });
+  writeFileSync(join(backup, `${complete}.sha256`), checksum);
+  symlinkSync(`${complete}.sha256`, join(backup, `${linked}.sha256`));
+  mkdirSync(join(backup, `${directory}.sha256`));
+  run({ HILBERT_BACKUP_KEEP: "2" });
+  assert.deepEqual(archives(backup).slice(0, -1), [complete, orphan, linked, directory]);
+  execFileSync("sha256sum", ["-c", `${complete}.sha256`], { cwd: backup });
+});
+
 void test("reject invalid keep counts before creating a backup directory", (t) => {
   const { backup, run } = fixture(t);
   for (const keep of ["", "0", "-1", "2+1", "1.5", " 2", "x"])
     assert.throws(() => run({ HILBERT_BACKUP_KEEP: keep }), /positive integer/u);
   assert.equal(existsSync(backup), false);
+});
+
+void test("reject a symlinked backup directory or parent before mkdir, chmod or pruning", (t) => {
+  const { home, backup, run } = fixture(t, true);
+  const target = join(home, "target");
+  mkdirSync(target);
+  chmodSync(target, 0o755);
+  symlinkSync(target, backup);
+  for (const path of [backup, `${backup}/`, `${backup}///`, `${backup}//nested`, `${backup}/../other`])
+    assert.throws(() => run({ HILBERT_BACKUP_DIR: path }), /symlink/u);
+  assert.equal(mode(target), 0o755);
+  assert.deepEqual(readdirSync(target), []);
+  assert.equal(existsSync(join(home, "other")), false);
+});
+
+void test("reject the state directory itself or an ancestor as the backup directory", (t) => {
+  const { state, home, run } = fixture(t, true);
+  for (const path of [state, `${state}/`, home, `${state}/..`])
+    assert.throws(() => run({ HILBERT_BACKUP_DIR: path }), /overlaps/u);
+  assert.deepEqual(readdirSync(state).sort(), ["data", "vault"]);
+  assert.deepEqual(readdirSync(home), ["other state"]);
 });
 
 for (const dir of ["data", "vault"]) {

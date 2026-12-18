@@ -59,6 +59,7 @@ import {
   isPollerOwner,
   pollerOwnerSet,
   log,
+  resolveCoreServiceUnit,
 } from "./config.ts";
 import { downloadTelegramFile, edit, reply, sc, tg } from "./transport.ts";
 import { chatKey } from "./offset.ts";
@@ -1829,7 +1830,7 @@ async function restartService(): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      sc("restart", "iva.service"),
+      sc("restart", resolveCoreServiceUnit()),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), SERVICE_RESTART_TIMEOUT_MS);
       }),

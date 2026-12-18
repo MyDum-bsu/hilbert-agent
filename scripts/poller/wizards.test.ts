@@ -23,6 +23,7 @@ import {
   flows,
   getWizard,
   handleThinkCmd,
+  handleWizardCallback,
   handleWizardText,
   isStaleWizard,
   resetMessageCopy,
@@ -342,6 +343,32 @@ function telegramSpy(t: TestContext): SentCall[] {
     });
   };
   return sent;
+}
+
+for (const [enabled, unit] of [[undefined, "iva.service"], ["0", "iva.service"], ["1", "hilbert-prod.service"]] as const) {
+  test(`/model restart now targets ${unit} (HILBERT_ENABLED=${enabled ?? "unset"})`, async (t) => {
+    telegramSpy(t);
+    const dir = mkdtempSync(join(tmpdir(), "wizard-systemctl-"));
+    const { PATH, OWNER_USER_ID, HILBERT_ENABLED } = process.env;
+    t.after(() => {
+      for (const [key, value] of Object.entries({ PATH, OWNER_USER_ID, HILBERT_ENABLED })) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    });
+    writeFileSync(join(dir, "systemctl"), '#!/bin/sh\necho "$@" >> "$0.args"\n', { mode: 0o755 });
+    process.env.PATH = dir;
+    assert.equal(execFileSync("/bin/sh", ["-c", "command -v systemctl"], { encoding: "utf8" }).trim(), join(dir, "systemctl"));
+    process.env.OWNER_USER_ID = "42";
+    if (enabled === undefined) delete process.env.HILBERT_ENABLED;
+    else process.env.HILBERT_ENABLED = enabled;
+    flows.start(7, "42", "model", { step: "saved", msgId: 7 });
+    assert.equal(await handleWizardCallback({
+      id: "restart", data: "iva_model:rs:now", from: { id: 42 }, message: { chat: { id: 7 }, message_id: 7 },
+    }), true);
+    assert.equal(readFileSync(join(dir, "systemctl.args"), "utf8"), `--user restart ${unit}\n`);
+  });
 }
 
 // Гвард в /think до этого не вызывал ни один тест: удали его — и весь сьют оставался

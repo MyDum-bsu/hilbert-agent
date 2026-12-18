@@ -123,6 +123,12 @@ function ownerRoute(disk) {
   return { provider, model, transport, line: `${label} · ${model}` };
 }
 
+const optionalEnvKeys = [
+  'CUSTOM_API_KEY', 'CUSTOM_BASE_URL', 'OLLAMA_API_KEY', 'OPENROUTER_API_KEY', 'OPENCODE_API_KEY',
+  'HILBERT_GUEST_BASE_URL', 'HILBERT_GUEST_API_KEY', 'HELPER_MODEL', 'THINKING_EFFORT',
+  'KLIPY_API_KEY', 'TENOR_API_KEY', 'GIPHY_API_KEY',
+];
+
 export function envProof(home, core, poll, disk) {
   const owner = ownerRoute(disk);
   const relay = join(home, '.config/hilbert-v4');
@@ -141,6 +147,8 @@ export function envProof(home, core, poll, disk) {
       check(env[key] === value, `${name}: ${key} drift`);
     for (const key of Object.keys(disk))
       check(env[key] === disk[key], `${name}: live environment differs from hilbert.env`);
+    for (const key of optionalEnvKeys)
+      check(Object.hasOwn(disk, key) || !Object.hasOwn(env, key), `${name}: ${key} drift`);
   }
   check(disk.ASSISTANT_BEARER?.trim(), 'missing production bearer');
   return owner;
@@ -221,6 +229,7 @@ export function snapshotProof(snapshot, key, guest) {
   }
 }
 
+const cliCounters = { antigravity: 'agySpawns', claude: 'claudeSpawns' };
 function prodTransportProof(window, key, owner, before, after) {
   const rows = window.filter((row) => row.session === key.sessionId && row.turn === key.turnId);
   const terminal = rows.filter((row) => row.name === 'turn.completed');
@@ -232,18 +241,20 @@ function prodTransportProof(window, key, owner, before, after) {
     'missing or wrong production owner transport proof');
   const spawns = rows.filter((row) => row.name === 'cli.spawn');
   check(spawns.every(({ data }) => data.provider === owner.provider), 'unexpected owner CLI provider');
-  if (owner.provider === 'antigravity') {
-    check(spawns.length > 0, 'missing owner ACP spawn proof');
+  const counter = cliCounters[owner.provider];
+  if (counter) {
+    const label = owner.provider === 'antigravity' ? 'ACP' : 'Claude';
+    check(spawns.length > 0, `missing owner ${label} spawn proof`);
     const during = spawnCounts(terminal[0].data.cliSpawnTelemetry);
-    check(during.agySpawns >= 1 && during.agySpawns >= before.agySpawns && after.agySpawns >= during.agySpawns,
-      'missing owner ACP spawn evidence');
+    check(during[counter] >= 1 && during[counter] >= before[counter] && after[counter] >= during[counter],
+      `missing owner ${label} spawn evidence`);
   }
 }
 
 export async function liveTurn(role, data, bearer, owner) {
   const guest = role === 'guest_dm';
   const sandbox = role !== 'prod';
-  const requireTelemetry = sandbox || owner.provider === 'antigravity';
+  const requireTelemetry = sandbox || Object.hasOwn(cliCounters, owner.provider);
   const endpoint = base + (sandbox ? '8725' : '8723') + '/eve/v1';
   const admin = { authorization: `Bearer ${bearer}` };
   const id = guest ? '900002' : '900001';

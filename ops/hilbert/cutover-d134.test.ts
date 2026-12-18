@@ -96,14 +96,15 @@ void test("unified env requires each integration, exact settings and an allowed 
 
 void test("/model accepts each active provider and optional GIF keys, never a missing or malformed model", async (t) => {
   const { check, reject, path, contents } = await prodEnv(t);
-  const integrations = contents.slice(contents.indexOf("HILBERT_GUEST_PROVIDER="));
+  const integrations = contents.slice(contents.indexOf("ANTIGRAVITY_PERMISSIONS="));
   const gif = "KLIPY_API_KEY=test\nTENOR_API_KEY=test\nGIPHY_API_KEY=test\n";
   for (const [provider, model, options = ""] of [
-    ["antigravity", "gemini-4-carbon", "ANTIGRAVITY_PERMISSIONS=autonomous\nANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS=1\n"],
-    ["codex", "gpt-6.3-astra"], ["claude", "claude-opus-5-5"],
-    ["openrouter", "openai/gpt-6.3-astra"], ["opencode", "deepseek-v4-pro"],
+    ["antigravity", "gemini-4-carbon"], ["codex", "gpt-6.3-astra"], ["claude", "claude-opus-5-5"],
+    ["openrouter", "openai/gpt-6.3-astra", "OPENROUTER_API_KEY=test\n"],
+    ["opencode", "deepseek-v4-pro", "OPENCODE_API_KEY=test\n"],
+    ["opencode", "opencode-go/deepseek-v4-pro", "OPENCODE_API_KEY=test\n"],
     ["custom", "vendor/test_v1:latest", "CUSTOM_BASE_URL=https://api.example.org:8443/v1\n"],
-    ["ollama", "gemma4:31b"],
+    ["ollama", "gemma4:31b", "OLLAMA_API_KEY=test\n"],
   ]) {
     const base = `${integrations}MODEL_PROVIDER=${provider}\n${options}${gif}`;
     const key = `${provider.toUpperCase()}_MODEL`;
@@ -116,15 +117,41 @@ void test("/model accepts each active provider and optional GIF keys, never a mi
   }
 });
 
-void test("/model rejects unknown providers and custom endpoints without a valid HTTPS authority", async (t) => {
+void test("/model requires the active provider's own nonempty API key", async (t) => {
   const { reject, contents } = await prodEnv(t);
+  for (const provider of ["ollama", "openrouter", "opencode"]) {
+    const prefix = provider.toUpperCase();
+    const active = contents.replace("MODEL_PROVIDER=antigravity", `MODEL_PROVIDER=${provider}`) + `${prefix}_MODEL=test\n`;
+    await reject(active);
+    await reject(`${active}${prefix}_API_KEY=\n`);
+  }
+});
+
+void test("/model keeps Antigravity safety settings mandatory while another provider is active", async (t) => {
+  const { check, reject, path, contents } = await prodEnv(t);
+  const active = contents.replace("MODEL_PROVIDER=antigravity", "MODEL_PROVIDER=codex") + "CODEX_MODEL=gpt-6.3-astra\n";
+  await put(path, active);
+  await check();
+  for (const setting of ["ANTIGRAVITY_PERMISSIONS=autonomous", "ANTIGRAVITY_DISABLE_DEFAULT_CUSTOMIZATIONS=1"]) {
+    await reject(active.replace(setting, ""));
+    await reject(active.replace(setting, `${setting.split("=")[0]}=invalid`));
+  }
+});
+
+void test("/model rejects unknown providers and invalid custom or guest HTTPS authorities", async (t) => {
+  const { check, reject, path, contents } = await prodEnv(t);
   for (const provider of ["", "unknown", "Codex", "constructor"])
     await reject(contents.replace("MODEL_PROVIDER=antigravity", `MODEL_PROVIDER=${provider}`));
   const custom = contents.replace("MODEL_PROVIDER=antigravity", "MODEL_PROVIDER=custom") + "CUSTOM_MODEL=example\n";
   await reject(custom);
-  for (const url of ["", "http://example.org/v1", "https://", "https:///v1", "https://a..b/v1",
-    "https://user@example.org/v1", "https://example.org:0", "https://example.org:65536", "https://256.0.0.1/v1"])
+  const guest = contents + "HILBERT_GUEST_API_KEY=test\n";
+  await put(path, `${guest}HILBERT_GUEST_BASE_URL=https://api.example.org:8443/v1\n`);
+  await check();
+  for (const url of ["", "http://example.org/v1", "https://", "https:///v1", "https://a..b/v1", "https://a..b:99999/v1",
+    "https://user@example.org/v1", "https://example.org:0", "https://example.org:65536", "https://256.0.0.1/v1"]) {
     await reject(`${custom}CUSTOM_BASE_URL=${url}\n`);
+    await reject(`${guest}HILBERT_GUEST_BASE_URL=${url}\n`);
+  }
 });
 
 void test("check-prod-env and cutover reject every unit override, inline secret and ambiguous assignment", async (t) => {
@@ -134,6 +161,7 @@ void test("check-prod-env and cutover reject every unit override, inline secret 
     "ASSISTANT_VAULT_DIR=/tmp", "IVA_LOCK_DIR=/tmp", "IVA_ROOT=/tmp", "HOST=localhost",
     "PORT=8080", "IVA_PORT=8080", "ASSISTANT_HOST=http://localhost:8080", "PATH=/tmp", "HOME=/tmp",
     "WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS=1", "HILBERT_ENABLED=0", "HILBERT_SANDBOX_SCOPED_AUTH=1",
+    "CLAUDE_COMMAND=/tmp/alternate", "OLLAMA_BASE_URL=https://example.org/v1",
     "HILBERT_ALLOW_UNCONFINED_TEST=1", `HQ_RELAY_TOKEN=${secret}`, "HQ_RELAY_TOKEN_FILE=/other",
     `SECOND_BRAIN_MCP_TOKEN=${secret}`, "MODEL_PROVIDER=antigravity", "export A=1", "A=bad\\",
     "A='x'", "A=x # note", "A=\u0000x", `X=$(touch ${home}/executed)`, "SECOND_BRAIN_MCP_TOKEN=",

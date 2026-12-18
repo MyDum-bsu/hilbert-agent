@@ -60,7 +60,7 @@ import {
   type TelegramFlowState,
   type WizardStep,
 } from "../lib/tg-flow.ts";
-import { DATA_DIR_ABS, ENV_PATH, isPollerOwner, log } from "./config.ts";
+import { DATA_DIR_ABS, ENV_PATH, isPollerOwner, log, resolveCoreServiceUnit } from "./config.ts";
 import { reply, sc, tg } from "./transport.ts";
 
 type FlowId = number | string;
@@ -1670,7 +1670,7 @@ async function onWizardRestartNow(st: WizardState): Promise<boolean> {
   );
   // Plain restart: a config change is not a recovery — parked
   // conversations in .workflow-data survive and resume under the new model.
-  const ok = await sc("restart", "iva.service");
+  const ok = await sc("restart", resolveCoreServiceUnit());
   if (ok) {
     const { provider, model, effort } = await currentConfig();
     await reply(

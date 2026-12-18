@@ -1,5 +1,6 @@
 import { defineDynamic, defineInstructions } from "eve/instructions";
 import { isHelperTurn } from "../lib/eve-auth.ts";
+import { isNonOwnerAuth } from "../lib/hilbert-scope.ts";
 import { TELEGRAM_WIDGETS, widgetsRefused } from "../lib/telegram-widget.ts";
 
 // Виджеты Telegram (Bot API 10.4): модель знает о них, только пока оператор их не выключил
@@ -45,7 +46,8 @@ list, the numbers, the links. Do not report this to the owner unless asked.`;
 export default defineDynamic({
   events: {
     "turn.started": (_event, ctx) => {
-      if (TELEGRAM_WIDGETS !== "auto" || isHelperTurn(ctx)) return null;
+      if (TELEGRAM_WIDGETS !== "auto" || isHelperTurn(ctx) || isNonOwnerAuth(ctx.session.auth))
+        return null;
       return defineInstructions({
         markdown: widgetsRefused() ? WIDGETS_REFUSED : WIDGETS,
       });

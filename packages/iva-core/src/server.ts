@@ -95,6 +95,7 @@ import type {
   SessionAuthContext,
   SessionSendOptions,
   SkillDefinition,
+  SkillProjection,
   ToolDefinition,
 } from "./types.ts";
 
@@ -197,14 +198,17 @@ export function normalizeSkillDefinition(name: string, skill: unknown): SkillDef
 }
 
 export async function resolveTurnInstructions(
-  app: Pick<LoadedAgentApp, "staticInstructions" | "dynamicInstructions">,
+  app: Pick<LoadedAgentApp, "agentConfig" | "staticInstructions" | "dynamicInstructions">,
   startEvent: MessageStreamEvent,
   hookCtx: HookContext,
 ): Promise<{
   readonly systemParts: string[];
   readonly userMessages: ModelMessage[];
 }> {
-  const systemParts = [...app.staticInstructions];
+  const include = app.agentConfig.includeStaticInstructions;
+  const systemParts = !include || include(hookCtx.session.auth ?? null, hookCtx.channel.kind ?? "")
+    ? [...app.staticInstructions]
+    : [];
   const userMessages: ModelMessage[] = [];
   for (const dyn of app.dynamicInstructions) {
     const fn = dyn.events["turn.started"] ?? dyn.events["step.started"];
@@ -1143,6 +1147,24 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           const skill = normalizeSkillDefinition(k, v);
           if (skill) skills.set(k, skill);
         }
+      }
+    }
+
+    // The prompt, leak check and broker must all see the same per-turn skill map.
+    const { allowsSkill, transformSkill } = app.agentConfig;
+    for (const [name, skill] of skills) {
+      if (allowsSkill && !allowsSkill(name, record.auth, record.channelKind)) {
+        skills.delete(name);
+      } else if (transformSkill) {
+        // An identity projection retains the full package, including binary plugin files.
+        const view: SkillProjection = {
+          description: skill.description ?? name,
+          content: skill.content ?? "",
+          ...(skill.files ? { files: Object.fromEntries(Object.entries(skill.files)
+            .filter((entry): entry is [string, string] => typeof entry[1] === "string")) } : {}),
+        };
+        const projected = transformSkill(name, view, record.auth, record.channelKind);
+        if (projected !== view) skills.set(name, projected);
       }
     }
 

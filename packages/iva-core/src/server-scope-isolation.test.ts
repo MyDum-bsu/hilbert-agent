@@ -14,14 +14,14 @@ import { join, dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import fc from "fast-check";
 import { Client, type MessageStreamEvent, type StreamHandle } from "./client.ts";
-import { startIvaServer } from "./server.ts";
+import { loadAgentApp, startIvaServer } from "./server.ts";
 import { getCliSpawnTelemetry } from "../../../agent/lib/usage-tap.ts";
 import { traceDay, traceFilePath, type TraceEvent } from "../../../agent/lib/trace.ts";
 import { SessionManager } from "./sessions.ts";
 import { SandboxOutputFilter, loadSandboxCanary } from "./sandbox-output-filter.ts";
 import { extractToolResultMeta } from "./tool-broker.ts";
 import { EMPTY_FILE_SHA256, withFileLock } from "../../../agent/lib/safe-fs.ts";
-import { buildHilbertScope } from "../../../agent/lib/hilbert-scope.ts";
+import { buildHilbertScope, GUEST_ALLOWED_SKILLS } from "../../../agent/lib/hilbert-scope.ts";
 import { addBehaviorRule, removeBehaviorRule } from "../../../agent/lib/hilbert-behavior.ts";
 import {
   BufferedAcpReply,
@@ -69,6 +69,7 @@ async function fixture(
   t: TestContext,
   instructions: string[] = [],
   guestStream?: (messages: WireMessage[]) => Response,
+  realApp = false,
 ) {
   const dir = temp(t);
   const previous = process.env;
@@ -90,7 +91,7 @@ async function fixture(
     IVA_DISABLE_SCHEDULES: "1",
     IVA_DISABLE_CATCHUP: "1",
     EVE_DEV: "1",
-    TELEGRAM_WIDGETS: "never",
+    TELEGRAM_WIDGETS: realApp ? "auto" : "never",
     HQ_DRY_RUN: "1",
     MODEL_PROVIDER: "antigravity",
     ANTIGRAVITY_MODEL: "gemini-4-neon",
@@ -184,6 +185,9 @@ async function fixture(
         return out({id,result:{stopReason:"end_turn"}});
       }
       if(q==="hold")return;
+      if(q.startsWith("probe-skills:")){
+        for(const name of q.slice(13).split(","))await tool("load_skill",{name});
+      }
       if(q==="bad-reply"||q==="bad-choice"){
         const marker=readFileSync("${dir}/marker","utf8");
         if(q==="bad-choice")await tool("ask_question",{prompt:"Choose",options:[{id:"a",label:marker}]});
@@ -211,7 +215,7 @@ async function fixture(
     });
   `,
   );
-  const start = () => startIvaServer({ rootDir: dir, host: "127.0.0.1", port: 0 });
+  const start = () => startIvaServer({ rootDir: realApp ? process.cwd() : dir, host: "127.0.0.1", port: 0 });
   let srv = await start();
   t.after(() => srv.close());
   const origin = () => "http://127.0.0.1:" + srv.port;
@@ -246,6 +250,80 @@ async function fixture(
   const prompts = () => turns().map((turn) => turn.blocks.at(-1)!);
   return { srv, api, owner, guest, env, host: origin(), register, prompts, turns, restart, requests, traces };
 }
+
+void test("real app projects the entire prompt and broker skill packages only for guests and groups", async (t) => {
+  const allowed = [...GUEST_ALLOWED_SKILLS].sort();
+  const denied = ["hilbert-hq-liaison", "self-map", "widgets", "custom-private"];
+  const names = [...allowed, ...denied];
+  const prompts: string[] = [];
+  const { srv, owner, guest, api, turns, env } = await fixture(t, [], (messages) => {
+    if (messages.some((m) => m.role === "tool")) return geminiStream({ content: "done" }, "stop");
+    prompts.push(messages.filter((m) => m.role === "system").map((m) => m.content).join("\n"));
+    return geminiStream({ tool_calls: names.map((name, index) => ({
+      index, id: `probe_${index}`, type: "function",
+      function: { name: "load_skill", arguments: JSON.stringify({ name }) },
+    })) }, "tool_calls");
+  }, true);
+  const baseline = await loadAgentApp(process.cwd());
+  assert.ok(baseline.staticInstructions.length >= 3 && baseline.staticSkills.size > names.length);
+  const custom = join(env.ASSISTANT_DATA_DIR, "custom/agent/skills/custom-private");
+  write(join(custom, "SKILL.md"), "---\ndescription: Only for owner\n---\nPrivate skill body");
+  write(join(custom, "attachment.txt"), "Private attachment");
+  const execute = t.mock.method(srv.broker, "executeTool");
+  const results = async () => {
+    const byName = new Map<string, Awaited<ReturnType<typeof srv.broker.executeTool>>>();
+    for (const call of execute.mock.calls) {
+      const [, tool, input] = call.arguments;
+      assert.equal(tool, "load_skill");
+      byName.set((input as { name: string }).name, (await call.result)!);
+    }
+    execute.mock.resetCalls();
+    assert.deepEqual([...byName.keys()].sort(), [...names].sort());
+    return byName;
+  };
+  const catalog = (prompt: string) => {
+    const parts = prompt.split("## Available skills (call load_skill before applying)\n");
+    assert.equal(parts.length, 2);
+    return [...parts[1].matchAll(/^- ([^:]+):/gmu)].map((m) => m[1]).sort();
+  };
+  const internal = /hilbert-hq-liaison|scheduling|self-map|telegram-userbot|make-plugin|agent-browser|google-workspace|report-problem|update-recovery|background-check|widgets|task-management|custom-private/iu;
+  for (const client of [guest, api(tuple("group", "2", "-9"))]) {
+    const { response } = await client.create("probe");
+    assert.equal((await response.result()).message, "done");
+    const prompt = prompts.shift()!;
+    assert.match(prompt, /## Scope: (Guest DM|Group Chat)/u);
+    assert.doesNotMatch(prompt, internal);
+    assert.deepEqual(catalog(prompt), allowed);
+    const loads = await results();
+    for (const name of denied) {
+      const result = loads.get(name)!;
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.output, { error: `Skill "${name}" not found`, availableSkills: allowed });
+    }
+    for (const name of allowed) {
+      const result = loads.get(name)!;
+      assert.equal(result.isError, false);
+      const skill = result.output as { content: string };
+      assert.ok(skill.content && skill.content !== baseline.staticSkills.get(name)?.content);
+      assert.doesNotMatch(JSON.stringify(skill), internal);
+      assert.doesNotMatch(JSON.stringify(skill), /generate_image|send_voice|write_card|hq_liaison|memory_search/iu);
+    }
+  }
+  const { response } = await owner.create("probe-skills:" + names.join(","));
+  assert.equal((await response.result()).status, "completed");
+  const prompt = turns()[0].system!;
+  for (const text of baseline.staticInstructions) assert.ok(prompt.includes(text));
+  assert.match(prompt, /## Widgets in replies/u);
+  assert.deepEqual(catalog(prompt), [...baseline.staticSkills.keys(), "custom-private"].sort());
+  const loads = await results();
+  for (const [name, result] of loads) {
+    assert.equal(result.isError, false);
+    const original = baseline.staticSkills.get(name);
+    assert.deepEqual(result.output, original
+      ? { name, description: original.description, content: original.content }
+      : { name, description: "Only for owner", content: "Private skill body", files: ["attachment.txt"] });
+  }
+});
 
 void test("owner CORE and last rule clear on ACP resume and stay cleared across Core restart", async (t) => {
   const { owner, env, turns, restart } = await fixture(t, ["20-core.ts", "30-owner-rules.ts"]);

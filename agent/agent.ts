@@ -9,8 +9,11 @@ import { readAuth } from "./lib/codex-auth.ts";
 import { resolveDataDir } from "./lib/data-dir.ts";
 import {
   ensureScopeVault,
+  includeStaticInstructionsForHilbertScope,
   isNonOwnerAuth,
+  isSkillAllowedForHilbertScope,
   isToolAllowedForHilbertScope,
+  projectSkillForHilbertScope,
   resolveScopeFromAuth,
 } from "./lib/hilbert-scope.ts";
 import { defineAgent, defineDynamic } from "eve";
@@ -152,6 +155,9 @@ function guestCustomEndpoint(env: NodeJS.ProcessEnv) {
 
 export default defineAgent({
   allowsTool: isToolAllowedForHilbertScope,
+  allowsSkill: isSkillAllowedForHilbertScope,
+  includeStaticInstructions: includeStaticInstructionsForHilbertScope,
+  transformSkill: projectSkillForHilbertScope,
   // Модель строится на каждом шаге хода, а не при сборке: OpenCode Go требует ID диалога в
   // заголовке каждого запроса, а sessionId известен только здесь. Для остальных провайдеров
   // это та же модель, что раньше была статической (см. provider.ts, providerRequestHeaders).

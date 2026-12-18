@@ -125,7 +125,7 @@ function ownerRoute(disk) {
 
 const optionalEnvKeys = [
   'CUSTOM_API_KEY', 'CUSTOM_BASE_URL', 'OLLAMA_API_KEY', 'OPENROUTER_API_KEY', 'OPENCODE_API_KEY',
-  'HILBERT_GUEST_USER_IDS', 'TELEGRAM_ALLOWED_GROUP_IDS',
+  'HILBERT_GUEST_USER_IDS', 'TELEGRAM_ALLOWED_GROUP_IDS', 'HILBERT_GUEST_DAILY_LIMIT', 'HILBERT_STATUS_REACTIONS',
   'HILBERT_GUEST_BASE_URL', 'HILBERT_GUEST_API_KEY', 'HELPER_MODEL', 'THINKING_EFFORT',
   'KLIPY_API_KEY', 'TENOR_API_KEY', 'GIPHY_API_KEY',
 ];
@@ -133,7 +133,10 @@ const optionalEnvKeys = [
 export function envProof(home, core, poll, disk) {
   const owner = ownerRoute(disk);
   const relay = join(home, '.config/hilbert-v4');
-  const shared = { IVA_ENV_FILE: join(home, '.config/hilbert-prod/hilbert.env') };
+  const shared = {
+    IVA_ENV_FILE: join(home, '.config/hilbert-prod/hilbert.env'),
+    ASSISTANT_DATA_DIR: join(home, '.local/state/hilbert-prod/data'),
+  };
   for (const [name, env, expected] of [
     [coreUnit, core, {
       WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: '3600000', LOCAL_ASR_URL: base + '44130',

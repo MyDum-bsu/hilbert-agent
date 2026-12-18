@@ -20,7 +20,7 @@ import {
   createCollector,
 } from "../lib/telegram-collect.ts";
 import { traceBridgeAdmission } from "#lib/trace.ts";
-import { resolveTelegramAccess } from "#lib/hilbert-scope.ts";
+import { isRevokedGroupChat, resolveTelegramAccess } from "#lib/hilbert-scope.ts";
 import { isColleaguesEnabled } from "#lib/colleagues.ts";
 import { ALLOWED, BOT_USERNAME, DATA_DIR, log } from "./config.ts";
 import {
@@ -32,7 +32,7 @@ import {
 } from "../../packages/telegram-bots/index.ts";
 import { chatKey } from "./offset.ts";
 import { resetEpochFor } from "./queue.ts";
-import { routeMessageUpdate, type RouteMessageResult } from "./routing.ts";
+import type { RouteMessageResult } from "./routing.ts";
 
 export const TELEGRAM_INBOX_FILE = join(DATA_DIR, "telegram-inbox.json");
 
@@ -140,6 +140,31 @@ function senderPolicy(
   return allowedUserIds.has(senderId) ? "allowed" : "terminal-drop";
 }
 
+/** Only the process-wide snapshot is subject to live ACL changes. Never mutate it. */
+export function expandAllowedUsersForHilbertUpdate(
+  update: TelegramQueueUpdate,
+  allowedUserIds: ReadonlySet<string>,
+): ReadonlySet<string> {
+  if (allowedUserIds !== ALLOWED) return allowedUserIds;
+  const sender = update.message?.from ?? update.callback_query?.from;
+  if (sender?.id === undefined || sender.is_bot === true) return allowedUserIds;
+  const id = String(sender.id);
+  const chat = update.message?.chat ?? update.callback_query?.message?.chat;
+  // Inline callbacks have no chat. Retain their existing sender policy, minus revocations.
+  const inline = !chat && typeof update.callback_query?.inline_message_id === "string";
+  if (!inline && (chat?.id === undefined || !chat.type)) return allowedUserIds;
+  const scope = resolveTelegramAccess({
+    userId: id, isBot: false, chatId: String(chat?.id ?? id), chatType: chat?.type ?? "private",
+  });
+  const allowed = scope !== null && (!inline || allowedUserIds.has(id));
+  if (allowed === allowedUserIds.has(id)) return allowedUserIds;
+  const effective = new Set(allowedUserIds);
+  // ALLOWED may still include an env-listed guest that the owner just revoked.
+  if (allowed) effective.add(id);
+  else effective.delete(id);
+  return effective;
+}
+
 function admissionPolicy(
   update: TelegramQueueUpdate,
   allowedUserIds: ReadonlySet<string>,
@@ -171,33 +196,14 @@ function admissionPolicy(
   const msgChat = hasMessage
     ? update.message?.chat
     : update.callback_query?.message?.chat;
-  const hilbertScope =
-    msgChat?.id !== undefined &&
-    typeof msgChat.type === "string" &&
-    sender?.id !== undefined &&
-    sender.is_bot !== true
-      ? resolveTelegramAccess({
-          chatId: String(msgChat.id),
-          chatType: msgChat.type,
-          userId: String(sender.id),
-          isBot: false,
-        })
-      : null;
-  // Only expand admission via Hilbert multi-user/group registry when using the live global ALLOWED set
-  // (preserves strict explicit-set isolation in unit tests passing custom allowedUserIds).
-  const hilbertAdmitted = allowedUserIds === ALLOWED && hilbertScope !== null;
-  const effectiveAllowed =
-    hilbertAdmitted && sender?.id !== undefined
-      ? new Set([...allowedUserIds, String(sender.id)])
-      : allowedUserIds;
-
-  const senderDecision = hilbertAdmitted
-    ? "allowed"
-    : senderPolicy(sender, effectiveAllowed, {
-        colleaguesEnabled: hasMessage && colleaguesEnabled,
-        peerBotIds,
-        receiverBotId,
-      });
+  if (allowedUserIds === ALLOWED && msgChat && msgChat.id < 0 && isRevokedGroupChat(String(msgChat.id)))
+    return { action: "terminal-drop" };
+  const effectiveAllowed = expandAllowedUsersForHilbertUpdate(update, allowedUserIds);
+  const senderDecision = senderPolicy(sender, effectiveAllowed, {
+    colleaguesEnabled: hasMessage && colleaguesEnabled,
+    peerBotIds,
+    receiverBotId,
+  });
   if (senderDecision !== "allowed") return { action: senderDecision };
 
   const key = inboxKeyFor(update);
@@ -365,7 +371,7 @@ export async function promoteReadyInbox({
   collectorOptions = {},
   loadImpl = async () =>
     (await loadQueueFile(TELEGRAM_INBOX_FILE, { strict: true })).document,
-  routeImpl = routeMessageUpdate,
+  routeImpl = async (update, options) => (await import("./routing.ts")).routeMessageUpdate(update, options),
   acknowledgeImpl = (key: string, ids: readonly number[]) =>
     acknowledgeQueueItems(TELEGRAM_INBOX_FILE, key, ids, { strict: true }),
   quarantineImpl = (records: readonly DamagedQueueRecord[]) =>

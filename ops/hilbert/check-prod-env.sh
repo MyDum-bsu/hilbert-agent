@@ -78,6 +78,9 @@ done
 [[ ${values[OWNER_USER_ID]} =~ ^[1-9][0-9]*$ && ,${values[TELEGRAM_ALLOWED_USER_IDS]}, == *",${values[OWNER_USER_ID]},"* ]] || fail 'invalid owner or Telegram allowlist'
 [[ ${values[SECOND_BRAIN_MCP_TOKEN_FILE]} == /* ]] || fail 'invalid Second Brain credential path'
 private_file "${values[SECOND_BRAIN_MCP_TOKEN_FILE]}" SECOND_BRAIN_MCP_TOKEN_FILE
+if [[ -v values[HILBERT_GUEST_DAILY_LIMIT] ]]; then
+  [[ ${values[HILBERT_GUEST_DAILY_LIMIT]} =~ ^([1-9][0-9]{0,3}|10000)$ ]] || fail 'invalid HILBERT_GUEST_DAILY_LIMIT (expected 1..10000)'
+fi
 if [[ -v values[HILBERT_GUEST_BASE_URL] ]]; then
   url=${values[HILBERT_GUEST_BASE_URL]}
   valid_https_url "$url" || fail 'missing or invalid HTTPS HILBERT_GUEST_BASE_URL'

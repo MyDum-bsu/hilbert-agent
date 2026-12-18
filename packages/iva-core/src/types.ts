@@ -658,6 +658,12 @@ export interface DynamicResolver<TResult = unknown> {
   >;
 }
 
+export type SkillProjection = {
+  readonly description: string;
+  readonly content: string;
+  readonly files?: Record<string, string>;
+};
+
 export interface AgentConfig {
   readonly model: LanguageModel | DynamicResolver<unknown>;
   readonly reasoning?: string | boolean;
@@ -666,6 +672,21 @@ export interface AgentConfig {
     auth: SessionAuthContext | null,
     channelKind: string,
   ) => boolean;
+  readonly allowsSkill?: (
+    skillName: string,
+    auth: SessionAuthContext | null,
+    channelKind: string,
+  ) => boolean;
+  readonly includeStaticInstructions?: (
+    auth: SessionAuthContext | null,
+    channelKind: string,
+  ) => boolean;
+  readonly transformSkill?: (
+    skillName: string,
+    skill: SkillProjection,
+    auth: SessionAuthContext | null,
+    channelKind: string,
+  ) => SkillProjection;
   readonly compaction?: {
     readonly thresholdPercent?: number;
     readonly thresholdTokens?: number;

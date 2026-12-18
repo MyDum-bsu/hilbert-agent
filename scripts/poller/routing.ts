@@ -30,6 +30,8 @@ import {
   type ChatRecordPatch,
 } from "#lib/run-status.ts";
 import { isColleaguesEnabled } from "#lib/colleagues.ts";
+import { isRevokedGroupChat, isRevokedGuestUser } from "#lib/hilbert-scope.ts";
+import { expandAllowedUsersForHilbertUpdate } from "./inbox.ts";
 import {
   botIdFromUpdate,
   configuredTelegramBotIds,
@@ -371,6 +373,10 @@ export async function routeMessageUpdate(
     resetPendingImpl?: (chatKey: string) => boolean;
   } = {},
 ): Promise<RouteMessageResult> {
+  const msgChat = update.message?.chat ?? update.callback_query?.message?.chat;
+  const revokedGroup = () => allowedUserIds === ALLOWED && msgChat && msgChat.id < 0 &&
+    isRevokedGroupChat(String(msgChat.id));
+  if (revokedGroup()) return "dropped";
   const key = chatKeyImpl(update);
   const turnPolicy = turnPolicyImpl();
   const colleaguesEnabled = colleaguesEnabledImpl();
@@ -385,6 +391,8 @@ export async function routeMessageUpdate(
     (resetPending || otherBotGroupBusy || !replyToBotImpl(update.message))
   ) {
     const queue = await loadQueueImpl();
+    // The owner can revoke a group while the durable queue is loading.
+    if (revokedGroup()) return "dropped";
     // Прямая доставка не обгоняет очередь чата (specs/QueueDrain.tla, свидетель -switch)
     // и не стартует второй бот в той же группе одновременно (specs/GroupAndAssignments.tla).
     const mustQueue =
@@ -396,15 +404,16 @@ export async function routeMessageUpdate(
     if (mustQueue) {
       const receiverBotId =
         botIdFromUpdate(update) ?? resolveTelegramBot(null)?.botId ?? null;
+      const effectiveAllowed = expandAllowedUsersForHilbertUpdate(update, allowedUserIds);
       const shouldQueueOptions = colleaguesEnabled
         ? {
-            allowedUserIds,
+            allowedUserIds: effectiveAllowed,
             botUsername,
             colleaguesEnabled: true,
             peerBotIds: peerBotIdsImpl(),
             receiverBotId,
           }
-        : { allowedUserIds, botUsername };
+        : { allowedUserIds: effectiveAllowed, botUsername };
       if (!shouldQueueImpl(update, shouldQueueOptions)) {
         return "dropped";
       }
@@ -444,6 +453,10 @@ export async function routeMessageUpdate(
     }
   }
 
+  // A reply or callback may have entered the durable inbox before a DM revocation.
+  const sender = update.message?.from ?? update.callback_query?.from;
+  if (allowedUserIds === ALLOWED && msgChat?.type === "private" && sender?.id !== undefined &&
+      !sender.is_bot && isRevokedGuestUser(String(sender.id))) return "dropped";
   return deliverDirectUpdate(update, {
     key,
     deliverImpl,

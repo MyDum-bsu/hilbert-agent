@@ -7,6 +7,10 @@ import {
   formatGroupContextBlock,
   GROUP_ALLOWED_TOOLS,
   GUEST_DM_ALLOWED_TOOLS,
+  GUEST_ALLOWED_SKILLS,
+  includeStaticInstructionsForHilbertScope,
+  isSkillAllowedForHilbertScope,
+  projectSkillForHilbertScope,
   grantGroupAccess,
   grantGuestAccess,
   isToolAllowedForHilbertScope,
@@ -163,6 +167,40 @@ void test("real step resolver overrides a configured Claude colleague for both n
     assert.equal(model.modelId, "gemini-4-hydrogen");
     assert.match(model.provider, /^iva-custom/u);
   }
+});
+
+void test("skill and static instruction policy covers HTTP, forced groups and absent sandbox roles", (t) => {
+  const previous = process.env;
+  process.env = { ...previous, HILBERT_SANDBOX_SCOPED_AUTH: "1" };
+  t.after(() => { process.env = previous; });
+  const auth = (attributes: Record<string, string>) => ({
+    current: null,
+    initiator: { principalId: "test", authenticator: "test", attributes },
+  });
+  const skill = { description: "private", content: "private", files: { private: "private" } };
+  assert.deepEqual(GUEST_ALLOWED_SKILLS, new Set([
+    "hilbert-memory-style", "hilbert-media", "web-research", "security-defense",
+  ]));
+  for (const ctx of [auth({ hilbert_role: "guest_dm" }), auth({ hilbert_role: "group" }),
+    auth({ hilbert_role: "owner", chat_type: "supergroup" }), auth({ peer_bot_id: "42" })]) {
+    assert.equal(includeStaticInstructionsForHilbertScope(ctx, "http"), false);
+    assert.equal(isSkillAllowedForHilbertScope("future-skill", ctx, "http"), false);
+    for (const name of GUEST_ALLOWED_SKILLS) {
+      assert.equal(isSkillAllowedForHilbertScope(name, ctx, "http"), true);
+      const view = projectSkillForHilbertScope(name, skill, ctx, "http");
+      assert.ok(view.content && view.description && !view.files);
+      assert.doesNotMatch(JSON.stringify(view), /"private"/u);
+    }
+  }
+  const owner = auth({ hilbert_role: "owner" });
+  assert.equal(isSkillAllowedForHilbertScope("future-skill", owner, "http"), true);
+  assert.equal(includeStaticInstructionsForHilbertScope(owner, "http"), true);
+  assert.equal(projectSkillForHilbertScope("web-research", skill, owner, "http"), skill);
+  assert.equal(isSkillAllowedForHilbertScope("web-research", null, "http"), false);
+  assert.equal(includeStaticInstructionsForHilbertScope(null, "http"), false);
+  delete process.env.HILBERT_SANDBOX_SCOPED_AUTH;
+  assert.equal(isSkillAllowedForHilbertScope("future-skill", null, "http"), true);
+  assert.equal(includeStaticInstructionsForHilbertScope(null, "http"), true);
 });
 
 void test("enforces strict tool isolation per scope without crippling owner", () => {

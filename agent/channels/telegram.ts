@@ -33,6 +33,8 @@ import {
   withTelegramBot,
 } from "../lib/telegram-bot-context.ts";
 import { isColleaguesEnabled } from "../lib/colleagues.ts";
+import { resolveTelegramAccess } from "../lib/hilbert-scope.ts";
+import { tr } from "../lib/i18n.ts";
 import {
   flushSettledTelegramQuestions,
   postTelegramQuestion,
@@ -65,6 +67,7 @@ import { TELEGRAM_WIDGETS } from "../lib/telegram-widget.ts";
 // запись в Vault, медиа со зрением и транскрипцией, inbound-Gate и контекст хода.
 // Канал приносит ему эффекты и сам про разбор входящего ничего не знает.
 import {
+  guestQuotaRefusal,
   isExplicitlyAddressedInGroup,
   runTelegramInbound,
   type TelegramInboundMessage,
@@ -642,6 +645,28 @@ export function createTelegramChannel(
         return apiFetch(input, { ...init, signal });
       },
     },
+    beforeHitlRespond: async (query, tg) => {
+      const env = getEnv();
+      const actor = {
+        chatId: tg.chatId,
+        chatType: tg.chatType ?? "",
+        userId: query.from.id,
+        isBot: query.from.isBot,
+      };
+      const deny = async (text = tr("No access.", "Нет доступа.")) => {
+        await tg.sendMessage(text).catch(() => undefined);
+        return false;
+      };
+      const scope = resolveTelegramAccess(actor, env);
+      if (!scope) return deny();
+      if (scope.role === "guest_dm") {
+        const refusal = await guestQuotaRefusal(scope.userId, [`cb:${query.id}`], env);
+        if (refusal) return deny(refusal);
+        // Quota can wait on a lock. Re-read the ACL before handing off to respond().
+        if (resolveTelegramAccess(actor, getEnv())?.role !== "guest_dm") return deny();
+      }
+      return true;
+    },
     // Unknown callbacks receive a quiet acknowledgement.
     onCallbackQuery: async (ctx, query) => {
       const ack = async (text?: string) => {
@@ -1051,6 +1076,7 @@ export function createTelegramChannel(
         chatKey,
         message,
         runTelegramInbound(message, {
+          env,
           ...(colleagueId !== null ? { botId: colleagueId } : {}),
           ...(bot?.botId ? { selfBotId: bot.botId } : {}),
           ...(bot?.token ? { botToken: bot.token } : {}),

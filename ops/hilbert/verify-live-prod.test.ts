@@ -68,7 +68,10 @@ function environment(t: TestContext, { provider, model }: Route = neon) {
   };
   if (["ollama", "openrouter", "opencode"].includes(provider)) disk[`${provider.toUpperCase()}_API_KEY`] = "test";
   if (provider === "custom") disk.CUSTOM_BASE_URL = "https://api.example.org/v1";
-  const shared = { ...disk, HOME: home, IVA_ENV_FILE: join(home, ".config/hilbert-prod/hilbert.env") };
+  const shared = {
+    ...disk, HOME: home, IVA_ENV_FILE: join(home, ".config/hilbert-prod/hilbert.env"),
+    ASSISTANT_DATA_DIR: join(home, ".local/state/hilbert-prod/data"),
+  };
   const core = {
     ...shared,
     LOCAL_ASR_URL: "http://127.0.0.1:44130", WORKFLOW_LOCAL_HEADERS_TIMEOUT_MS: "3600000",
@@ -95,10 +98,22 @@ void test("live environment must match exact file paths, model, integration and 
   assert.throws(() => gate.parseFields("A=one\0A=two\0", "\0"), /ambiguous/u);
 });
 
+void test("both processes must use the exact production access and guest quota directory", (t) => {
+  const { home, core, poll, disk } = environment(t);
+  const { ASSISTANT_DATA_DIR: _coreData, ...missingCore } = core;
+  const { ASSISTANT_DATA_DIR: _pollData, ...missingPoll } = poll;
+  assert.throws(() => gate.envProof(home, missingCore, poll, disk), /hilbert-prod: ASSISTANT_DATA_DIR drift/u);
+  assert.throws(() => gate.envProof(home, core, missingPoll, disk), /hilbert-prod-poll: ASSISTANT_DATA_DIR drift/u);
+  for (const wrong of ["", "data", join(home, ".local/state/hilbert-sandbox/shared/data"), core.ASSISTANT_DATA_DIR + "/"]) {
+    assert.throws(() => gate.envProof(home, { ...core, ASSISTANT_DATA_DIR: wrong },
+      { ...poll, ASSISTANT_DATA_DIR: wrong }, disk), /ASSISTANT_DATA_DIR drift/u);
+  }
+});
+
 void test("optional settings deleted from hilbert.env must disappear from both live processes", (t) => {
   const { home, core, poll, disk } = environment(t);
   for (const key of ["CUSTOM_API_KEY", "CUSTOM_BASE_URL", "OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY",
-    "HILBERT_GUEST_USER_IDS", "TELEGRAM_ALLOWED_GROUP_IDS",
+    "HILBERT_GUEST_USER_IDS", "TELEGRAM_ALLOWED_GROUP_IDS", "HILBERT_GUEST_DAILY_LIMIT", "HILBERT_STATUS_REACTIONS",
     "HILBERT_GUEST_BASE_URL", "HILBERT_GUEST_API_KEY", "HELPER_MODEL", "THINKING_EFFORT", "KLIPY_API_KEY", "TENOR_API_KEY", "GIPHY_API_KEY"]) {
     const liveCore = { ...core, [key]: "stale" };
     const livePoll = { ...poll, [key]: "stale" };

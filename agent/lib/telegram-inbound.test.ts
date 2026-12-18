@@ -2342,6 +2342,224 @@ await test("/rules reads only the authorized scope on each request and cannot ex
   assert.equal(calls.accepted + calls.typing + calls.methods.length, 0);
 });
 
+function guestEnv(limit = 1): NodeJS.ProcessEnv {
+  return {
+    ...process.env, ASSISTANT_DATA_DIR: tempDir("hilbert-guest-inbound-"), OWNER_USER_ID: "42",
+    TELEGRAM_ALLOWED_USER_IDS: "42,43", TELEGRAM_ALLOWED_GROUP_IDS: "-45",
+    HILBERT_GUEST_DAILY_LIMIT: String(limit),
+  };
+}
+
+function guestMessage(id: number, payload: Record<string, unknown>): Message {
+  return message({
+    chat: { id: 43, type: "private" }, from: { id: 43, is_bot: false }, message_id: id, ...payload,
+  }, { from: { id: "43", isBot: false } });
+}
+
+function assertNoWork(calls: Calls) {
+  assert.deepEqual(calls.methods, []);
+  assert.equal(calls.accepted + calls.typing + calls.downloads + calls.vision + calls.transcribed, 0);
+}
+
+await test("guest album overflow is atomic before acceptance, downloads, vision and ASR", async (t) => {
+  const env = guestEnv(3);
+  const { readGuestUsageToday } = await import("./guest-rate-limit.ts");
+  const first = await inbound.runTelegramInbound(guestMessage(1, { text: "hello" }), harness({ env }).effects);
+  assert.equal(first?.auth?.attributes.hilbert_role, "guest_dm");
+  const { effects, calls } = harness({ env });
+  stubDownload(t, calls);
+  const album = Array.from({ length: 5 }, (_, i) => ({
+    message_id: i + 2, photo: [{ file_id: `photo-${i}` }],
+  }));
+  assert.equal(await inbound.runTelegramInbound(guestMessage(2, { iva_parts: album }), effects), null);
+  assert.deepEqual(calls.sent, ["Daily message limit reached (1/3). Your quota resets tomorrow at 00:00."]);
+  assertNoWork(calls);
+  assert.equal(readGuestUsageToday("43", env).used, 1);
+  const mixed = guestMessage(2, { iva_parts: [
+    { message_id: 2, text: "part one" }, { unknown: true }, { text: "part two" },
+  ] });
+  assert.ok(await inbound.runTelegramInbound(mixed, effects));
+  assert.equal(readGuestUsageToday("43", env).used, 3);
+  const store = JSON.parse(readFileSync(join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json"), "utf8"));
+  assert.deepEqual(store.counters["43"][readGuestUsageToday("43", env).day].dedupeKeys,
+    ["msg:43:1", "msg:43:2", "msg:43:2:2"]);
+});
+
+await test("guest message IDs deduplicate per bot but share one daily counter", async () => {
+  const env = guestEnv(2);
+  const { readGuestUsageToday } = await import("./guest-rate-limit.ts");
+  const msg = guestMessage(7, { text: "hello" });
+  const primary = harness({ env, colleaguesEnabled: true });
+  const colleague = harness({ env, colleaguesEnabled: true, botId: "88" });
+  for (const { effects } of [primary, colleague, primary, colleague]) {
+    assert.ok(await inbound.runTelegramInbound(msg, effects));
+  }
+  assert.equal(readGuestUsageToday("43", env).used, 2);
+  for (const { effects } of [primary, colleague]) {
+    assert.equal(await inbound.runTelegramInbound(guestMessage(8, { text: "next" }), effects), null);
+  }
+});
+
+await test("guest replay [A] -> [A,B] rejects the new part; exhausted quota also blocks freeform HITL", async (t) => {
+  const env = guestEnv();
+  const { readGuestUsageToday } = await import("./guest-rate-limit.ts");
+  const a = guestMessage(7, { text: "A" });
+  for (let i = 0; i < 2; i++) assert.ok(await inbound.runTelegramInbound(a, harness({ env }).effects));
+  const { effects, calls } = harness({ env });
+  stubDownload(t, calls);
+  const b = { message_id: 8, voice: { file_id: "B" } };
+  assert.equal(await inbound.runTelegramInbound(guestMessage(7, { iva_parts: [a.raw, b] }), effects), null);
+  const answer = { ...guestMessage(9, { text: "answer" }), replyToMessage: { from: { isBot: true } } };
+  assert.equal(await inbound.runTelegramInbound(answer, effects), null);
+  assert.equal(calls.sent.length, 2);
+  for (const notice of calls.sent) assert.match(notice, /limit reached \(1\/1\)/u);
+  assertNoWork(calls);
+  assert.equal(readGuestUsageToday("43", env).used, 1);
+});
+
+await test("free guest acks, /rules and unreadable messages do not consume even one unit", async () => {
+  const env = guestEnv();
+  const { effects, calls } = harness({ env, isChatConfirmedIdle: true });
+  for (const payload of [{ text: "спасибо" }, { text: "/rules" }, { future_kind: true },
+    { iva_parts: [{ unknown: true }, { unknown: true }] }]) {
+    assert.equal(await inbound.runTelegramInbound(guestMessage(1, payload), effects), null);
+  }
+  assertNoWork(calls);
+  assert.equal(calls.sent.length, 5);
+  assert.equal(existsSync(join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json")), false);
+  assert.ok(await inbound.runTelegramInbound(guestMessage(2, { text: "hello" }), effects));
+  assert.equal(await inbound.runTelegramInbound(guestMessage(3, { text: "/rules" }), effects), null);
+  assert.equal(calls.sent.at(-1), "No rules yet.");
+});
+
+await test("corruption fails closed before guest media work but leaves owner and group turns unmetered", async (t) => {
+  const env = guestEnv();
+  const path = join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json");
+  writeFileSync(path, "{");
+  const errors = muteErrors(t);
+  const { effects, calls } = harness({ env });
+  stubDownload(t, calls);
+  for (let i = 0; i < 2; i++) {
+    const voice = guestMessage(i, { voice: { file_id: "voice" } });
+    assert.equal(await inbound.runTelegramInbound(voice, effects), null);
+    assert.match(calls.sent[i], /Temporarily unavailable/u);
+  }
+  assert.ok(errors.some((line) => line.includes("quota")));
+  assertNoWork(calls);
+  const owner = await inbound.runTelegramInbound(privateText("hello", { chat: { id: 42, type: "private" } }), effects);
+  assert.equal(owner?.auth?.attributes.hilbert_role, "owner");
+  const group = guestMessage(3, { chat: { id: -45, type: "group" }, text: "@iva_bot hello" });
+  assert.equal((await inbound.runTelegramInbound(group, effects))?.auth?.attributes.hilbert_role, "group");
+  assert.equal(readFileSync(path, "utf8"), "{");
+});
+
+await test("group revocation blocks a configured peer bot before admission and group history", async () => {
+  const env = guestEnv();
+  const { revokeGroupAccess, recentGroupContext, clearGroupContext } = await import("./hilbert-scope.ts");
+  clearGroupContext("-45");
+  const { effects, calls } = harness({ env, colleaguesEnabled: true, peerBotIds: new Set(["88"]) });
+  const peer = message({ chat: { id: -45, type: "supergroup" }, text: "peer", iva_peer_bot_from: { botId: "88" } },
+    { from: { id: "88", isBot: false } });
+  assert.equal((await inbound.runTelegramInbound(peer, effects))?.auth?.attributes.peer_bot_id, "88");
+  revokeGroupAccess("-45", env);
+  assert.equal(await inbound.runTelegramInbound(peer, effects), null);
+  assert.equal(calls.accepted, 1);
+  assert.equal(recentGroupContext("-45").length, 1);
+  clearGroupContext("-45");
+});
+
+await test("real eve:* webhook checks the current ACL and quota before resuming parked input", async (t) => {
+  const previous = process.env;
+  const env = guestEnv();
+  env.TELEGRAM_WEBHOOK_SECRET_TOKEN = "test-only";
+  process.env = env;
+  t.after(() => { process.env = previous; });
+  muteErrors(t);
+  await import("../../scripts/lib/ts-esm-hooks.ts");
+  const { createTelegramChannel } = await import("../channels/telegram.ts");
+  const { revokeGuestAccess, grantGuestAccess, revokeGroupAccess } = await import("./hilbert-scope.ts");
+  const { readGuestUsageToday } = await import("./guest-rate-limit.ts");
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  const channel = createTelegramChannel({ env: () => env, api: {
+    fetch: (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const method = url.split("/").at(-1)!;
+      const body = JSON.parse(String(init?.body));
+      calls.push({ method, body });
+      if (method === "answerCallbackQuery" && body.callback_query_id === "revoke-during-ack")
+        revokeGroupAccess("-45", env);
+      return Promise.resolve(Response.json({ ok: true, result: { message_id: 1 } }));
+    },
+  } });
+  const route = channel.routes.find((r) => r.transport !== "websocket" && r.path === "/eve/v1/telegram");
+  assert.ok(route && route.transport !== "websocket");
+  const { handler } = route;
+  let responses = 0;
+  const unexpected = () => assert.fail("unexpected channel operation");
+  async function tap(id: string, chatId = 43, userId = 43) {
+    calls.length = 0;
+    const pending: Promise<unknown>[] = [];
+    const request = new Request("http://127.0.0.1/eve/v1/telegram", {
+      method: "POST", headers: { "x-telegram-bot-api-secret-token": "test-only" },
+      body: JSON.stringify({ callback_query: {
+        id, data: "eve:0", from: { id: userId, is_bot: false },
+        message: { message_id: 77, chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" } },
+      } }),
+    });
+    const response = await handler(request, {
+      waitUntil: (task) => pending.push(task), attachSession: unexpected, resolveSession: unexpected,
+      from: () => ({
+        send: unexpected, compact: unexpected, clear: unexpected, reset: unexpected, cancel: unexpected,
+        respond: async () => {
+          responses++;
+          return { id: "parked", cancel: unexpected, reset: unexpected, respond: unexpected };
+        },
+      }),
+    });
+    assert.equal(response.status, 200);
+    await Promise.all(pending);
+    assert.equal(calls.filter((c) => c.method === "answerCallbackQuery").length, 1);
+    assert.equal(calls[0].body.callback_query_id, id);
+  }
+  await tap("first");
+  assert.equal(responses, 1);
+  assert.equal(readGuestUsageToday("43", env).used, 1);
+  await tap("exhausted");
+  assert.equal(responses, 1);
+  assert.equal(calls[1].method, "sendMessage");
+  assert.match(String(calls[1].body.text), /limit reached \(1\/1\)/u);
+  // Hold the real quota lock so revocation lands after admission but before resume.
+  const { acquireLock, releaseLock } = await import("./json-store.ts");
+  const lock = join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json.lock");
+  const token = await acquireLock(lock);
+  const replay = tap("first");
+  try {
+    await t.waitFor(() => assert.equal(calls[0]?.method, "answerCallbackQuery"));
+    revokeGuestAccess("43", env);
+  } finally {
+    releaseLock(lock, token);
+  }
+  await replay;
+  assert.equal(responses, 1);
+  assert.equal(calls[1].method, "sendMessage");
+  assert.equal(calls[1].body.text, "No access.");
+  await tap("first"); // even an already billed callback must re-check the ACL
+  assert.equal(responses, 1);
+  assert.equal(calls[1].body.text, "No access.");
+  grantGuestAccess("43", undefined, env);
+  writeFileSync(join(env.ASSISTANT_DATA_DIR!, "hilbert-guest-limits.json"), "{");
+  await tap("corrupt");
+  assert.equal(responses, 1);
+  assert.match(String(calls[1].body.text), /Temporarily unavailable/u);
+  await tap("owner", 42, 42);
+  await tap("group", -45);
+  assert.equal(responses, 3);
+  await tap("revoke-during-ack", -45, 42);
+  assert.equal(calls[1].method, "sendMessage");
+  assert.equal(calls[1].body.text, "No access.");
+  assert.equal(responses, 3);
+});
+
 await test("arrival snapshot survives completion during acceptance; Stop takes precedence", async () => {
   for (const stopped of [false, true]) {
     let running = true;

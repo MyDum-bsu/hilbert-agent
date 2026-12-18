@@ -94,6 +94,18 @@ void test("unified env requires each integration, exact settings and an allowed 
   await reject(contents + "HILBERT_GUEST_BASE_URL=https://example.org\n");
 });
 
+void test("guest daily limit is optional and accepts only decimal integers 1..10000", async (t) => {
+  const { check, reject, path, contents } = await prodEnv(t);
+  await check();
+  const config = (value: string) => `${contents}HILBERT_GUEST_DAILY_LIMIT=${value}\n`;
+  for (const valid of ["1", "30", "9999", "10000"]) {
+    await put(path, config(valid));
+    await check();
+  }
+  for (const invalid of ["", "0", "01", "-1", "+1", "2.5", "1e3", "10001", "100000"])
+    await reject(config(invalid));
+});
+
 void test("/model accepts each active provider and optional GIF keys, never a missing or malformed model", async (t) => {
   const { check, reject, path, contents } = await prodEnv(t);
   const integrations = contents.slice(contents.indexOf("ANTIGRAVITY_PERMISSIONS="));

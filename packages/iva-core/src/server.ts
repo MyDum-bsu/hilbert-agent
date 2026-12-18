@@ -95,6 +95,7 @@ import type {
   SessionAuthContext,
   SessionSendOptions,
   SkillDefinition,
+  SkillProjection,
   ToolDefinition,
 } from "./types.ts";
 
@@ -197,14 +198,17 @@ export function normalizeSkillDefinition(name: string, skill: unknown): SkillDef
 }
 
 export async function resolveTurnInstructions(
-  app: Pick<LoadedAgentApp, "staticInstructions" | "dynamicInstructions">,
+  app: Pick<LoadedAgentApp, "agentConfig" | "staticInstructions" | "dynamicInstructions">,
   startEvent: MessageStreamEvent,
   hookCtx: HookContext,
 ): Promise<{
   readonly systemParts: string[];
   readonly userMessages: ModelMessage[];
 }> {
-  const systemParts = [...app.staticInstructions];
+  const include = app.agentConfig.includeStaticInstructions;
+  const systemParts = !include || include(hookCtx.session.auth ?? null, hookCtx.channel.kind ?? "")
+    ? [...app.staticInstructions]
+    : [];
   const userMessages: ModelMessage[] = [];
   for (const dyn of app.dynamicInstructions) {
     const fn = dyn.events["turn.started"] ?? dyn.events["step.started"];
@@ -1146,6 +1150,24 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       }
     }
 
+    // The prompt, leak check and broker must all see the same per-turn skill map.
+    const { allowsSkill, transformSkill } = app.agentConfig;
+    for (const [name, skill] of skills) {
+      if (allowsSkill && !allowsSkill(name, record.auth, record.channelKind)) {
+        skills.delete(name);
+      } else if (transformSkill) {
+        // An identity projection retains the full package, including binary plugin files.
+        const view: SkillProjection = {
+          description: skill.description ?? name,
+          content: skill.content ?? "",
+          ...(skill.files ? { files: Object.fromEntries(Object.entries(skill.files)
+            .filter((entry): entry is [string, string] => typeof entry[1] === "string")) } : {}),
+        };
+        const projected = transformSkill(name, view, record.auth, record.channelKind);
+        if (projected !== view) skills.set(name, projected);
+      }
+    }
+
     // Resolve dynamic instructions on turn.started
     const { systemParts: instructionParts, userMessages: instructionUserMessages } =
       await resolveTurnInstructions(app, startEvent, hookCtx);
@@ -1917,6 +1939,14 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         return;
       }
       const sessionAuth: SessionAuthContext = { initiator: authResult, current: authResult };
+      // Explicit input and freeform sends both resume HITL under the parked auth.
+      // Leave Telegram questions for the webhook rather than lending its principal to HTTP.
+      const rejectsTelegramAnswer = (rec: StoredSessionRecord) => {
+        const principal = rec.auth?.current ?? rec.auth?.initiator;
+        return principal?.authenticator === "telegram-webhook" &&
+          authResult.authenticator !== principal.authenticator &&
+          rec.pendingInputs?.some((p) => !p.response);
+      };
 
       const pathId = pathname.split("/")[4];
       if (pathId && scoped) {
@@ -1958,6 +1988,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           message?: string;
           turnPolicy?: "cancel" | "queue" | "steer" | "reject";
         };
+        if (rejectsTelegramAnswer(rec))
+          return sendWebResponse(res, new Response("forbidden", { status: 403 }));
         const turnId = enqueueSessionTurn(rec, body.message ?? "", {
           auth: sessionAuth,
           turnPolicy: body.turnPolicy,
@@ -1985,6 +2017,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
           const body = (await webReq.json().catch(() => null)) as {
             responses?: InputResponse[];
           } | null;
+          if (rejectsTelegramAnswer(rec))
+            return sendWebResponse(res, new Response("forbidden", { status: 403 }));
           const responses = body?.responses;
           const invalid = () =>
             sendWebResponse(
@@ -2184,6 +2218,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
             return;
           }
           const body = (await webReq.json().catch(() => ({}))) as { message?: string };
+          if (rejectsTelegramAnswer(rec))
+            return sendWebResponse(res, new Response("forbidden", { status: 403 }));
           const turnId = enqueueSessionTurn(rec, body.message ?? "", { auth: sessionAuth });
           await sendWebResponse(
             res,

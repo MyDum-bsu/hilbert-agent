@@ -236,6 +236,7 @@ export interface TelegramChannelConfig {
   readonly botUsername?: string;
   readonly credentials?: TelegramChannelCredentials;
   readonly events?: TelegramChannelEvents;
+  readonly beforeHitlRespond?: (query: TelegramCallbackQuery, tg: TelegramHandle) => Promise<boolean>;
   readonly onCallbackQuery?: (
     ctx: TelegramContext,
     query: TelegramCallbackQuery,
@@ -1001,6 +1002,7 @@ export function telegramChannel(config: TelegramChannelConfig = {}): TelegramCha
                 messageThreadId: state.messageThreadId ?? undefined,
               });
               await tg.answerCallbackQuery({ callbackQueryId: query.id }).catch(() => undefined);
+              if (config.beforeHitlRespond && !(await config.beforeHitlRespond(query, tg))) return;
               await from(token).respond([telegramCallbackInputResponse(query.data)], { state });
               return;
             }

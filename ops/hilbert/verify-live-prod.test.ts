@@ -98,6 +98,7 @@ void test("live environment must match exact file paths, model, integration and 
 void test("optional settings deleted from hilbert.env must disappear from both live processes", (t) => {
   const { home, core, poll, disk } = environment(t);
   for (const key of ["CUSTOM_API_KEY", "CUSTOM_BASE_URL", "OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY",
+    "HILBERT_GUEST_USER_IDS", "TELEGRAM_ALLOWED_GROUP_IDS",
     "HILBERT_GUEST_BASE_URL", "HILBERT_GUEST_API_KEY", "HELPER_MODEL", "THINKING_EFFORT", "KLIPY_API_KEY", "TENOR_API_KEY", "GIPHY_API_KEY"]) {
     const liveCore = { ...core, [key]: "stale" };
     const livePoll = { ...poll, [key]: "stale" };
@@ -108,9 +109,9 @@ void test("optional settings deleted from hilbert.env must disappear from both l
   }
 });
 
-void test("forbids inline SECOND_BRAIN_MCP_TOKEN and HQ_RELAY_TOKEN even if empty or a valid file exists", async (t) => {
+void test("forbids inline tokens and provider overrides in both live processes even if empty", async (t) => {
   const { home, core, poll, disk } = environment(t);
-  for (const key of ["SECOND_BRAIN_MCP_TOKEN", "HQ_RELAY_TOKEN"]) {
+  for (const key of ["SECOND_BRAIN_MCP_TOKEN", "HQ_RELAY_TOKEN", "CLAUDE_COMMAND", "OLLAMA_BASE_URL"]) {
     for (const value of ["", "conflicting-value"]) {
       assert.throws(() => gate.envProof(home, { ...core, [key]: value }, poll, disk), /forbidden/u);
       assert.throws(() => gate.envProof(home, core, { ...poll, [key]: value }, disk), /forbidden/u);

@@ -52,11 +52,12 @@ case "$provider" in
   openrouter|opencode|ollama)
     key=${provider^^}_API_KEY
     [[ -n ${values[$key]:-} ]] || fail "missing $key" ;;
-  custom)
-    valid_https_url "${values[CUSTOM_BASE_URL]:-}" || fail 'missing or invalid HTTPS CUSTOM_BASE_URL' ;;
-  antigravity|codex|claude) ;;
+  antigravity|codex|claude|custom) ;;
   *) fail 'missing or invalid MODEL_PROVIDER' ;;
 esac
+if [[ $provider == custom || -v values[CUSTOM_BASE_URL] ]]; then
+  valid_https_url "${values[CUSTOM_BASE_URL]:-}" || fail 'missing or invalid HTTPS CUSTOM_BASE_URL'
+fi
 key=${provider^^}_MODEL
 model=${values[$key]:-}
 if [[ $provider == opencode ]]; then model=${model#opencode-go/}; fi

@@ -39,7 +39,7 @@ void test("default backup is private, restorable and checksummed; no runtime cre
   writeFileSync(join(state, "vault/note.md"), "note\n");
   for (const name of [
     ".env", "hilbert.env", "unrelated", "data/.env", "data/hilbert.env", "vault/.env.local",
-    "data/codex-auth.json", "data/codex-auth.json.123.tmp", "data/telegram-userbot.token",
+    "data/codex-auth.json", "data/codex-auth.json~", "data/codex-auth.json.123.tmp", "data/telegram-userbot.token",
     "data/telegram-userbot.session", "data/telegram-userbot.session-wal", "data/secret.key", "data/cert.pem",
   ]) writeFileSync(join(state, name), "excluded\n");
   run({ TAR_OPTIONS: "--exclude=vault" });

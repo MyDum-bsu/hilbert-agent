@@ -144,6 +144,9 @@ void test("/model rejects unknown providers and invalid custom or guest HTTPS au
     await reject(contents.replace("MODEL_PROVIDER=antigravity", `MODEL_PROVIDER=${provider}`));
   const custom = contents.replace("MODEL_PROVIDER=antigravity", "MODEL_PROVIDER=custom") + "CUSTOM_MODEL=example\n";
   await reject(custom);
+  await reject(contents + "CUSTOM_BASE_URL=http://example.org\n");
+  await put(path, contents + "CUSTOM_BASE_URL=https://example.org\n");
+  await check();
   const guest = contents + "HILBERT_GUEST_API_KEY=test\n";
   await put(path, `${guest}HILBERT_GUEST_BASE_URL=https://api.example.org:8443/v1\n`);
   await check();
@@ -201,6 +204,12 @@ void test("RO and RW credentials must be distinct and private", async (t) => {
   await verify();
   await chmod(rw, 0o644);
   await assert.rejects(verify(), /unsafe private file/u);
+});
+
+void test("poller survives core restarts to save the /restart or /model offset", async () => {
+  const unit = await readFile(join(ops, "hilbert-prod-poll.service.in"), "utf8");
+  assert.match(unit, /^Wants=hilbert-prod\.service$/mu);
+  assert.doesNotMatch(unit, /^Requires=hilbert-prod\.service$/mu);
 });
 
 void test("systemd-analyze --user verify both real templates with checkout mounted as runtime", async () => {

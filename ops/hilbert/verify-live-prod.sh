@@ -125,6 +125,7 @@ function ownerRoute(disk) {
 
 const optionalEnvKeys = [
   'CUSTOM_API_KEY', 'CUSTOM_BASE_URL', 'OLLAMA_API_KEY', 'OPENROUTER_API_KEY', 'OPENCODE_API_KEY',
+  'HILBERT_GUEST_USER_IDS', 'TELEGRAM_ALLOWED_GROUP_IDS',
   'HILBERT_GUEST_BASE_URL', 'HILBERT_GUEST_API_KEY', 'HELPER_MODEL', 'THINKING_EFFORT',
   'KLIPY_API_KEY', 'TENOR_API_KEY', 'GIPHY_API_KEY',
 ];
@@ -141,7 +142,7 @@ export function envProof(home, core, poll, disk) {
     }],
     [pollUnit, poll, { TELEGRAM_MIGRATION_NO_DROP: '1', HQ_RELAY_TOKEN_FILE: join(relay, 'hq-relay.token') }],
   ]) {
-    for (const key of ['HQ_RELAY_TOKEN', 'SECOND_BRAIN_MCP_TOKEN', 'HILBERT_ALLOW_UNCONFINED_TEST'])
+    for (const key of ['HQ_RELAY_TOKEN', 'SECOND_BRAIN_MCP_TOKEN', 'HILBERT_ALLOW_UNCONFINED_TEST', 'CLAUDE_COMMAND', 'OLLAMA_BASE_URL'])
       check(!Object.hasOwn(env, key), `${name}: forbidden ${key}`);
     for (const [key, value] of Object.entries({ ...shared, ...expected }))
       check(env[key] === value, `${name}: ${key} drift`);

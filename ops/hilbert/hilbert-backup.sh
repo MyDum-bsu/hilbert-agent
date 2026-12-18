@@ -48,7 +48,7 @@ done
 trap 'rm -f -- "$tmp" "$sum_tmp"; if [[ ! -e $archive ]]; then rm -f -- "$archive.sha256"; fi' EXIT
 set -o noclobber
 tar -czf - -C "$state" --exclude='*.env' --exclude='*.env.*' \
-  --exclude='data/codex-auth.json' --exclude='data/codex-auth.json.*' \
+  --exclude='data/codex-auth.json*' \
   --exclude='*.token' --exclude='*.session' --exclude='*.session-*' \
   --exclude='*.key' --exclude='*.pem' -- data vault > "$tmp"
 # Consume the entire listing so a late gzip/tar error also aborts publication.

@@ -1,6 +1,6 @@
 [Unit]
 Description=Hilbert production Telegram poller (RW relay credential)
-Requires=hilbert-prod.service
+Wants=hilbert-prod.service
 After=hilbert-prod.service
 
 [Service]

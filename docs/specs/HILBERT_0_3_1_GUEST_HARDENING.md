@@ -1,4 +1,4 @@
-# Hilbert `0.3.1` — Guest Skill Allowlist, Per-Guest Daily Rate Limit & Owner Chat Access Control (Rev 2)
+# Hilbert `0.3.1` — Guest Skill Allowlist, Per-Guest Daily Rate Limit & Owner Chat Access Control (Rev 3 — Final)
 
 - **Branch:** `feat/hilbert-0.3.1-guest-hardening` (base: `feat/hilbert-0.3-lean-cleanup @ feccdba0`)
 - **Methodology:** `D-133` 6-stage SDLC + `ilkruglov/developing-ai-agents-skill`
@@ -27,7 +27,7 @@
    - HITL callback parity (`R1-07`): Telegram `eve:*` callback responses (e.g., `ask_question` buttons) MUST re-verify current ACL via `resolveTelegramAccess()` AND, for `guest_dm`, consume `1` quota unit via `consumeGuestQuota()` before calling `from(token).respond(...)`. Revoked guests/groups or exhausted guests cannot continue parked HITL sessions via buttons OR text.
    - Storage & durability (`R1-06`, `R1-08`, `R1-12`): stored outside guest scope vaults in `join(resolvedDataRoot(env), "hilbert-guest-limits.json")` (`mode: 0o600`, `O_NOFOLLOW` read, atomic locked write under `acquireLock`/`releaseLock`).
      - Compute `day` **inside** the lock (`now()` evaluated after lock acquisition) and store per-day counters `counters[userId][day]` so midnight lock contention can never overwrite a newer day with an older day (`R1-08`).
-     - Deduplicate crash/replay redeliveries via bounded per-day `dedupeKeys` (`msg:${chatId}:${messageId}` / `cb:${queryId}`, cap 128) so redelivering the same Telegram update does not double-bill (`R1-12`).
+     - Deduplicate crash/replay redeliveries **per individual billable source message** (`dedupeKeys: readonly string[]`, one `msg:${chatId}:${partMessageId}` per readable part in `partsRaw`, or `cb:${queryId}` for callbacks, bounded cap 128 per day): inside the lock compute `unbilled = dedupeKeys.filter(k => !existingKeys.has(k))`; if `unbilled.length === 0`, return `allowed: true, deduplicated: true`; otherwise require `used + unbilled.length <= limit` atomically before billing `unbilled.length` and recording all `unbilled` keys. Thus reassembling `[A]` into `[A, B]` when exhausted still rejects `B` (`R1-05`, `R1-12`).
      - On corrupt JSON, invalid schema, or symlink (`R1-06`): **never delete or rename the file**; fail closed on every subsequent request and across restarts until manually repaired. Read-only `readGuestUsageToday` never mutates a corrupt file and surfaces `corrupt: true`.
    - Never apply this DM guest quota to `owner` or `group` turns.
 3. **Owner-Only Chat Access Management & Immediate Grant/Revoke in Core + Poller (closes `R1-01`, `R1-02`, `R1-04`, `R1-10`, `R1-11`):**
@@ -40,7 +40,10 @@
      - `allowedGuestUserIds(env)` and `allowedGroupChatIds(env)` ALWAYS subtract `revokedGuests` / `revokedGroups` (deny overrides both registry and env vars `HILBERT_GUEST_USER_IDS`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_ALLOWED_GROUP_IDS`, `OWNER_FACTORY_GROUP_ID`).
      - `resolveTelegramAccess()` returns `null` immediately for any `chatId` in `revokedGroups` (overriding the legacy owner-in-unconfigured-group fallback when all groups are revoked, `R1-10`).
      - `grant_guest` / `grant_group` removes the ID from `revokedGuests`/`revokedGroups` and adds it to `guests`/`groups`; `revoke_guest` / `revoke_group` removes it from `guests`/`groups` and records it in `revokedGuests`/`revokedGroups`.
-   - Poller busy-routing parity (`R1-04`): `scripts/poller/routing.ts:routeMessageUpdate()` MUST expand `allowedUserIds` using the same dynamic `resolveTelegramAccess()` helper as `scripts/poller/inbox.ts` whenever `allowedUserIds === ALLOWED`, so registry-granted guests and allowed group members are queued cleanly during busy turns and immediately dropped after revoke (zero data loss under `ADR-0002`).
+   - Poller busy-routing & peer-bot revoke parity (`R1-02`, `R1-04`):
+     - Export `isRevokedGroupChat(chatId: string, env = process.env): boolean` from `agent/lib/hilbert-scope.ts`.
+     - Check `isRevokedGroupChat(chatId)` **BEFORE** any `peerBotIds` / colleague bypass in BOTH Poller (`scripts/poller/inbox.ts`, `scripts/poller/routing.ts` → immediate `"terminal-drop"` / `"dropped"`) AND Core (`agent/lib/telegram-inbound.ts` `peerOrigin !== null && isGroupMessage` → return `null`), so revoking a group immediately blocks both humans and configured colleague bots without restart.
+     - `scripts/poller/routing.ts:routeMessageUpdate()` MUST expand `allowedUserIds` using the same dynamic `resolveTelegramAccess()` helper as `scripts/poller/inbox.ts` whenever `allowedUserIds === ALLOWED`, so registry-granted guests and allowed group members are queued cleanly during busy turns and immediately dropped after revoke (zero data loss under `ADR-0002`).
 
 ### Non-Goals
 - Do NOT change guest `second_brain` `project="shared"` policy or `GUEST_DM_ALLOWED_TOOLS` 8-tool set.
@@ -142,31 +145,34 @@
     ```
   - Strict `O_NOFOLLOW` reader (`readStoreStrict`): `ENOENT` → `{ version: 1, counters: {} }`; ANY other I/O error, symlink, invalid JSON, `version !== 1`, or invalid counter field (`!Number.isSafeInteger(count) || count < 0`, invalid `YYYY-MM-DD`) → throws `GuestRateLimitStoreError` **WITHOUT moving, deleting, or overwriting the file** (`R1-06`).
   - Export `readGuestUsageToday(userId, env, now = Date.now)`: never mutates disk; returns `{ day, used, limit, remaining, corrupt: false }` or `{ day, used: 0, limit, remaining: 0, corrupt: true }` on `GuestRateLimitStoreError`.
-  - Export `consumeGuestQuota(userId, options?: { cost?: number; dedupeKey?: string; env?: NodeJS.ProcessEnv; now?: () => number })`:
-    - Validates `cost` (positive safe integer `1..1000`, default `1`).
+  - Export `consumeGuestQuota(userId, options?: { dedupeKeys?: readonly string[]; cost?: number; env?: NodeJS.ProcessEnv; now?: () => number })`:
+    - When `dedupeKeys` is provided, each entry represents one distinct billable source message (must be non-empty array, length `1..1000`); otherwise falls back to positive integer `cost` (`1..1000`, default `1`).
     - Under `acquireLock` / `releaseLock`:
       1. Computes `nowMs = now()` and `day = formatZoned(nowMs, ownerTimeZone(env)).slice(0, 10)` **after** acquiring the lock (`R1-08`).
       2. Loads store via `readStoreStrict` (throws `GuestRateLimitStoreError` without mutating on corrupt store).
-      3. Reads `entry = store.counters[userId]?.[day]` (`used = entry?.count ?? 0`, `keys = entry?.dedupeKeys ?? []`).
-      4. If `dedupeKey` is provided and already in `keys`: returns `{ allowed: true, deduplicated: true, day, used, limit, remaining: Math.max(0, limit - used) }` without incrementing (`R1-12`).
-      5. Resolves `limit = resolveGuestDailyLimit(userId, env)`.
-      6. If `used + cost > limit`: returns `{ allowed: false, deduplicated: false, day, used, limit, remaining: Math.max(0, limit - used) }` without incrementing (`R1-05`).
-      7. Otherwise sets `store.counters[userId][day] = { count: used + cost, updatedAt: new Date(nowMs).toISOString(), dedupeKeys: ...bounded 128... }`, prunes per-user day keys older than 7 calendar days relative to `max(day, ...userDays)`, writes via `safeWriteFileAtomic` (`0o600`), and returns `{ allowed: true, deduplicated: false, day, used: used + cost, limit, remaining: Math.max(0, limit - used - cost) }`.
+      3. Reads `entry = store.counters[userId]?.[day]` (`used = entry?.count ?? 0`, `existing = new Set(entry?.dedupeKeys ?? [])`).
+      4. Computes `unbilledKeys = dedupeKeys ? [...new Set(dedupeKeys)].filter((k) => !existing.has(k)) : []` and `delta = dedupeKeys ? unbilledKeys.length : cost`.
+      5. If `dedupeKeys && delta === 0`: returns `{ allowed: true, deduplicated: true, day, used, limit, remaining: Math.max(0, limit - used) }` without incrementing (`R1-12`).
+      6. Resolves `limit = resolveGuestDailyLimit(userId, env)`.
+      7. If `used + delta > limit`: returns `{ allowed: false, deduplicated: false, day, used, limit, remaining: Math.max(0, limit - used) }` without incrementing (`R1-05`).
+      8. Otherwise sets `store.counters[userId][day] = { count: used + delta, updatedAt: new Date(nowMs).toISOString(), dedupeKeys: [...(entry?.dedupeKeys ?? []), ...unbilledKeys].slice(-128) }`, prunes per-user day keys older than 7 calendar days relative to `max(day, ...userDays)`, writes via `safeWriteFileAtomic` (`0o600`), and returns `{ allowed: true, deduplicated: false, day, used: used + delta, limit, remaining: Math.max(0, limit - used - delta) }`.
 - **Inbound enforcement (`agent/lib/telegram-inbound.ts`):**
+  - Before building `hilbertScope` for `peerOrigin !== null && isGroupMessage`: if `isRevokedGroupChat(message.chat.id)` → return `null` immediately (peer bots never bypass group revocation, `R1-02`).
   - For `hilbertScope?.role === "guest_dm" && peerOrigin === null`:
     - Placed AFTER `zeroLlmBypass` (free acks/rules don't bill) AND AFTER `nothingReadable` guard (unreadable payloads send `unreadableNotes` and return `null` without billing), and strictly BEFORE `effects.onAccepted`, media download (`getFile`), `describeImage`, `transcribe`, and turn dispatch.
-    - Compute `readableCost = partsRaw.filter((p, i) => !nothingReadable([p], [readings[i]])).length` (min `1`) and `dedupeKey = "msg:" + message.chat.id + ":" + message.messageId`.
-    - Call `consumeGuestQuota(hilbertScope.userId, { cost: readableCost, dedupeKey, env })`:
+    - Build `partDedupeKeys` for every readable part `i` in `partsRaw` (`!nothingReadable([partsRaw[i]], [readings[i]])`): `msg:${message.chat.id}:${partRaw.message_id ?? `${message.messageId}:${i}`}` (non-empty array).
+    - Call `consumeGuestQuota(hilbertScope.userId, { dedupeKeys: partDedupeKeys, env })`:
       - If `!quota.allowed` → send localized notice (`Достигнут дневной лимит сообщений (${quota.used}/${quota.limit}). Лимит обновится завтра в 00:00.` / `Daily message limit reached (${quota.used}/${quota.limit}). Your quota resets tomorrow at 00:00.`) via `effects.sendMessage` and `return null`.
       - If throws (`GuestRateLimitStoreError` / lock timeout) → log error, send safe temporary-unavailable notice, and `return null` (fail closed).
 - **HITL Callback ACL + Quota Guard (`packages/iva-core/src/telegram.ts`, `agent/channels/telegram.ts` — `R1-07`):**
   - Add optional `beforeHitlRespond?: (query: TelegramCallbackQuery, tg: TelegramHandle) => Promise<boolean>` to `TelegramChannelConfig` in `packages/iva-core/src/telegram.ts`; invoke it right before `from(token).respond(...)` at line ~1004; if it returns `false`, skip `respond(...)`.
   - Implement `beforeHitlRespond` in `agent/channels/telegram.ts`:
     1. Call `resolveTelegramAccess({ chatId, chatType, userId: query.from.id, isBot: query.from.isBot }, env)`: if `null`, answer callback with localized access-denied alert and return `false`.
-    2. If `scope.role === "guest_dm"`, call `consumeGuestQuota(scope.userId, { cost: 1, dedupeKey: "cb:" + query.id, env })`: on `!allowed` or error, answer callback + send localized limit/unavailable message and return `false`.
+    2. If `scope.role === "guest_dm"`, call `consumeGuestQuota(scope.userId, { dedupeKeys: ["cb:" + query.id], env })`: on `!allowed` or error, answer callback + send localized limit/unavailable message and return `false`.
     3. Return `true`.
 - **Tests:** `agent/lib/guest-rate-limit.test.ts`, `agent/lib/telegram-inbound.test.ts`, `agent/channels/telegram.test.ts` (or dedicated callback test in `packages/iva-core/src/server-scope-isolation.test.ts` / `agent/lib/telegram-inbound.test.ts`):
-  - Single & batched `iva_parts` billing (e.g., 5-photo batch with 2 remaining rejected atomically with `0` `getFile`/`describeImage`/`transcribe`/`onAccepted`).
+  - Single & batched `iva_parts` billing (e.g., 5-photo batch with 2 remaining rejected atomically with `0` `getFile`/`describeImage`/`transcribe`/`onAccepted`) AND reassembled batch replay `[A]` (limit=1, billed) → `[A, B]` rejected atomically (`R1-05`).
+  - Peer-bot message in a revoked group (`revokedGroups`) rejected immediately in Core (`telegram-inbound.ts`) without restart (`R1-02`).
   - Free `zeroLlmBypass` + unreadable messages do not decrement quota.
   - Owner DM and Group turns never blocked by guest DM quota.
   - Out-of-order midnight lock contention does not lose next-day counts (`R1-08`).
@@ -189,12 +195,13 @@
     - `grant_group` / `revoke_group`: validates `chatId` (`^-[1-9]\d{0,23}$`), mutates `groups` / `revokedGroups` symmetrically so revoking any group (env, registry, or last group) immediately blocks it (`R1-02`, `R1-10`).
 - **Owner instructions (`agent/instructions/04-hilbert-scope.ts`):**
   - Add 1 concise sentence to the `owner` block noting `manage_access` handles guest/group access and daily limits live without restart.
-- **Poller busy-routing dynamic ACL (`scripts/poller/inbox.ts`, `scripts/poller/routing.ts` — `R1-04`):**
+- **Poller busy-routing & peer-bot revoke parity (`scripts/poller/inbox.ts`, `scripts/poller/routing.ts` — `R1-02`, `R1-04`):**
+  - Check `isRevokedGroupChat(String(msgChat.id))` BEFORE `senderPolicy` / `shouldQueueImpl` in BOTH `inbox.ts` (`admissionPolicy`) and `routing.ts` (`routeMessageUpdate`) whenever `allowedUserIds === ALLOWED`, so even configured colleague bots (`peerBotIds`) are immediately dropped in any revoked group without restart.
   - Export shared `expandAllowedUsersForHilbertUpdate(update, allowedUserIds)` (in `scripts/poller/inbox.ts`, imported by `scripts/poller/routing.ts`): when `allowedUserIds === ALLOWED`, calls `resolveTelegramAccess(...)` and includes `String(sender.id)` iff `hilbertScope !== null` (preserving strict explicit-set isolation when unit tests pass custom `allowedUserIds`).
   - Use `expandAllowedUsersForHilbertUpdate` inside `routeMessageUpdate()` before calling `shouldQueueImpl(...)` so registry-granted guests and group members are queued (never dropped!) during busy turns and immediately dropped after `revoke_guest`/`revoke_group`.
 - **Ops guards (`ops/hilbert/check-prod-env.sh`, `ops/hilbert/verify-live-prod.sh`):**
   - `check-prod-env.sh`: if `HILBERT_GUEST_DAILY_LIMIT` is set in `hilbert.env`, validate integer `1..10000` (`^([1-9][0-9]{0,3}|10000)$`).
-  - `verify-live-prod.sh`: add `HILBERT_GUEST_DAILY_LIMIT` and `HILBERT_STATUS_REACTIONS` to `optionalEnvKeys`.
+  - `verify-live-prod.sh`: add `HILBERT_GUEST_DAILY_LIMIT` and `HILBERT_STATUS_REACTIONS` to `optionalEnvKeys`, AND assert `core.ASSISTANT_DATA_DIR === poll.ASSISTANT_DATA_DIR === join(home, '.local/state/hilbert-prod/data')` in `envProof` (proving live Core and Poller share the exact same `hilbert-access.json` and `hilbert-guest-limits.json` directory!).
 - **Tests:** `agent/tools/manage_access.test.ts`, `scripts/poller/routing.test.ts`, `scripts/poller/inbox.test.ts`, `ops/hilbert/cutover-d134.test.ts`, `ops/hilbert/verify-live-prod.test.ts`.
 
 ---
@@ -215,11 +222,15 @@ All checks below MUST pass on the frozen candidate commit on `cloud-worker`:
 1. `npm run typecheck`, `npm run test:security`, all `T1`–`T3` + Poller + Ops + `release-hygiene` test suites → `100% PASS`, `0` secrets/PII/hardcoded `/home/<user>` paths.
 2. **Stage 5 Dual Blind Cross-Family Code Review** (`pi-neon-ro` + `pi-astra-persist-ro`) → `2/2 APPROVE` (`0 P0 · 0 P1`).
 3. Provision to `~/projects/hilbert-runtime`, restart `hilbert-prod`, `hilbert-prod-poll`, `hilbert-sandbox-core`, `hilbert-sandbox`, and run `ops/hilbert/verify-live-prod.sh` → `6/6 PASS` (cold + warm).
-4. **Independent observable functional proofs against deployed `~/projects/hilbert-runtime` (zero external Telegram messages sent):**
-   - **Owner DM `manage_access` + Core/Poller zero-restart parity:** Using deployed modules pointing at an isolated temp `ASSISTANT_DATA_DIR` (and a live synthetic ID check verifying absence before/after with `try/finally` cleanup), execute `manage_access` under a verified `telegram-webhook` Owner DM principal (`grant_guest` → `list` → `revoke_guest`, and `grant_group` → `revoke_group`) and assert:
-     1. `iva-bearer` / helper / guest / group / sandbox principals are rejected fail-closed;
-     2. Poller `admissionPolicy` + `routeMessageUpdate` (busy chat!) AND Core `resolveTelegramAccess` admit the granted guest/group immediately without restart and drop them immediately after revoke (even when also set in `HILBERT_GUEST_USER_IDS` / `TELEGRAM_ALLOWED_GROUP_IDS`).
-   - **Real `loadAgentApp` & Sandbox `:8725` guest skill boundary:**
-     1. Full real-app test on `~/projects/hilbert-runtime` verifying guest/group system prompt, `## Available skills`, all 4 projected skill bodies, and broker rejection of `load_skill("hilbert-hq-liaison")` with exact 4-item `availableSkills`.
-     2. Live turn against running `hilbert-sandbox-core` (`:8725`) as `guest_dm` requesting internal skill `hilbert-hq-liaison` → zero leakage of internal skill names/contents, `0` CLI spawns.
-   - **Real Telegram inbound + HITL callback rate limit:** Deployed `runTelegramInbound` + `beforeHitlRespond` on isolated data dir with `limit=2`: 2 messages succeed, 3rd message (and batched overflow + `eve:*` HITL button tap + corrupt store) return localized refusal with `0` `getFile`/`describeImage`/`transcribe`/`onAccepted`/model calls.
+4. **Independent observable functional proofs against deployed `~/projects/hilbert-runtime` & running systemd services (zero external `api.telegram.org` messages sent — `R1-09`):**
+   - **Running systemd Core & Poller shared-state + `R1-01` proof:**
+     1. `ops/hilbert/verify-live-prod.sh` verifies live `/proc/<corePid>/environ` and `/proc/<pollPid>/environ` share identical `ASSISTANT_DATA_DIR === "$HOME/.local/state/hilbert-prod/data"`, confirming both running processes read the exact same `hilbert-access.json` without restart.
+     2. Live `POST /eve/v1/session` against running `hilbert-prod` (`:8723`, authenticated with `iva-bearer`, NOT a Telegram Owner DM) asking to invoke `manage_access` confirms `manage_access` is NOT exposed/executable outside a verified `telegram-webhook` Owner DM (`0` `manage_access` tool calls in snapshot/trace).
+     3. Live `guest_dm` turn against running `hilbert-sandbox-core` (`:8725`) asking to call `load_skill("hilbert-hq-liaison")` confirms zero leakage of internal skill names/contents and `0` CLI spawns.
+   - **End-to-end live Telegram webhook & Poller process proof on the deployed `~/projects/hilbert-runtime` build (`TELEGRAM_API_BASE_URL=http://127.0.0.1:<mockPort>`, isolated `ASSISTANT_DATA_DIR`, zero external network calls):**
+     1. Boot the real deployed `~/projects/hilbert-runtime/.output/server/index.mjs` server (`eve.js start`) with a local mock Telegram Bot API listener and run real `POST /eve/v1/telegram` webhooks + real deployed Poller `admissionPolicy` / `routeMessageUpdate`:
+        - Synthetic guest (`999999000001`, verified absent before test) initially gets `deny` in both Poller and Core webhook (`noAccessNote` on mock Bot API, `0` model turns in trace).
+        - Verified `telegram-webhook` Owner DM invokes `manage_access` (`grant_guest`) → writes `hilbert-access.json` → **without restarting Core or Poller**, guest transitions `deny → allow` in Poller (`admissionPolicy` + busy `routeMessageUpdate`) and Core webhook!
+        - Guest sends `limit=2` messages → allowed; `3rd` message, `[A, B]` reassembled batch, and `eve:*` HITL callback tap → localized refusal on mock Bot API and `0` `getFile`/ASR/vision/model trace events!
+        - Owner DM invokes `manage_access` (`revoke_guest` and `revoke_group`, including an env-listed ID and a colleague peer-bot update) → **without restart**, transitions `allow → deny` in Poller (idle, busy, and peer-bot) and Core (inbound + HITL callback)!
+     2. Real `loadAgentApp("~/projects/hilbert-runtime")` assertion confirming guest/group full `systemPrompt`, `## Available skills`, all 4 projected skill bodies, and broker `load_skill("hilbert-hq-liaison")` refusal with exact 4-item `availableSkills`.
